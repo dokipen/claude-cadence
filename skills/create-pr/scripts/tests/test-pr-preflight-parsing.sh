@@ -25,29 +25,46 @@ if [[ ! -f "$PREFLIGHT" ]]; then
     exit 2
 fi
 
-# Helper: run the live VERIFY_CMD extraction from pr-preflight.sh against a
-# given CLAUDE.md directory.  Grep-extracts the actual VERIFY_CMD=... line
-# from the script so that any future changes to the awk command are picked up
-# automatically by these tests.
+EXTRACT="$SCRIPT_DIR/../extract-verify-cmd.sh"
+
+if [[ ! -f "$EXTRACT" ]]; then
+    echo "ERROR: extract-verify-cmd.sh not found at $EXTRACT"
+    exit 2
+fi
+
+# pr-preflight.sh must use the shared parser, so these tests cover what it runs.
+if ! grep -q 'extract-verify-cmd.sh' "$PREFLIGHT"; then
+    echo "ERROR: pr-preflight.sh does not call extract-verify-cmd.sh"
+    exit 2
+fi
+
+# Helper: run the verify-command parser that pr-preflight.sh uses against a
+# given CLAUDE.md.
 run_awk() {
-    local claude_dir
-    claude_dir="$(dirname "$1")"
-    (
-        cd "$claude_dir" || exit 1
-        VERIFY_CMD=""
-        # The awk program spans several lines: extract from the assignment
-        # through the closing "  ' CLAUDE.md)" line, not just the first line.
-        local block
-        # shellcheck disable=SC2016
-        block="$(sed -n "/VERIFY_CMD=\$(awk '/,/^[[:space:]]*' CLAUDE\.md)/p" "$PREFLIGHT")"
-        if [[ -z "$block" ]] || ! grep -q "' CLAUDE\.md)" <<< "$block"; then
-            echo "HARNESS ERROR: could not extract the VERIFY_CMD awk block from $PREFLIGHT" >&2
-            exit 3
-        fi
-        # shellcheck disable=SC2094
-        eval "$block"
-        echo "$VERIFY_CMD"
-    )
+    bash "$EXTRACT" "$1"
+}
+
+# Helper: write stdin to a fresh CLAUDE.md and print its path. Called inside
+# $(...), so it cannot register cleanup itself; it creates dirs under
+# FIXTURE_ROOT, which is registered once here.
+FIXTURE_ROOT="$(mktemp -d)"
+CLEANUP_DIRS+=("$FIXTURE_ROOT")
+make_claude_md() {
+    local dir
+    dir="$(mktemp -d "$FIXTURE_ROOT/t.XXXXXX")"
+    cat > "$dir/CLAUDE.md"
+    echo "$dir/CLAUDE.md"
+}
+
+# Helper: assert that parsing a CLAUDE.md gives the expected command.
+expect_cmd() {
+    local name="$1" file="$2" expected="$3" got
+    got="$(run_awk "$file")"
+    if [[ "$got" = "$expected" ]]; then
+        ok "$name"
+    else
+        fail "$name: expected '$expected', got '$got'"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -225,156 +242,246 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Test 8 — HTML comment before bare command: skips the comment
+# Test 8 — Example heading inside a fence, then a following ## Build, then the
+# real section with a bare-line command (the cadence CLAUDE.md layout, #757)
 # ---------------------------------------------------------------------------
-echo "--- Test 8: HTML comment before bare command: skips the comment ---"
+echo "--- Test 8: Fenced example with ## Build, then real bare-line section ---"
 
-TMPDIR_T8="$(mktemp -d)"
-CLEANUP_DIRS+=("$TMPDIR_T8")
-CLAUDE_T8="$TMPDIR_T8/CLAUDE.md"
-
-cat > "$CLAUDE_T8" << 'EOF'
+CLAUDE_T8="$(make_claude_md << 'EOF'
 # Project
 
-## Verification
-<!-- run before every PR -->
-make check
-
-## Build
-make
-EOF
-
-result_t8="$(run_awk "$CLAUDE_T8")"
-if [[ "$result_t8" = "make check" ]]; then
-    ok "Test8: skips HTML comment and extracts bare command"
-else
-    fail "Test8: expected 'make check', got '$result_t8'"
-fi
-
-# ---------------------------------------------------------------------------
-# Test 9 — Empty section: next heading is not taken as the command
-# ---------------------------------------------------------------------------
-echo "--- Test 9: Empty section: next heading is not taken as the command ---"
-
-TMPDIR_T9="$(mktemp -d)"
-CLEANUP_DIRS+=("$TMPDIR_T9")
-CLAUDE_T9="$TMPDIR_T9/CLAUDE.md"
-
-cat > "$CLAUDE_T9" << 'EOF'
-# Project
-
-## Verification
-
-## Build
-make
-EOF
-
-result_t9="$(run_awk "$CLAUDE_T9")"
-if [[ -z "$result_t9" ]]; then
-    ok "Test9: empty Verification section returns empty VERIFY_CMD"
-else
-    fail "Test9: expected empty string, got '$result_t9'"
-fi
-
-# ---------------------------------------------------------------------------
-# Tests 10-15 — table-driven: prose, ~~~ fences, indented fences, comments
-# ---------------------------------------------------------------------------
-# check NAME EXPECTED CONTENT
-check() {
-    local name="$1" expected="$2" content="$3" dir result
-    dir="$(mktemp -d)"
-    CLEANUP_DIRS+=("$dir")
-    printf '%s\n' "$content" > "$dir/CLAUDE.md"
-    result="$(run_awk "$dir/CLAUDE.md")"
-    if [[ "$result" = "$expected" ]]; then
-        ok "$name"
-    else
-        fail "$name: expected '$expected', got '$result'"
-    fi
-}
-
-echo "--- Tests 10-15 ---"
-
-check "Test10: prose sentence is skipped, command after it is used" "make test" \
-'# Project
-
-## Verification
-Run the tests before every PR:
-make test'
-
-check "Test11: prose-only section yields no command" "" \
-'## Verification
-Run the tests before PR.
-
-## Build
-make'
-
-check "Test12: ~~~ fence inside section" "make check" \
-'## Verification
-~~~bash
-make check
-~~~'
-
-check "Test13: ## Verification inside ~~~ and indented example fences is ignored" "real-cmd" \
-'# Project
-
-~~~markdown
-## Verification
-<placeholder>
-~~~
-
-  ```
-## Verification
-indented-placeholder
-  ```
-
-## Verification
-real-cmd'
-
-check "Test14: multi-line HTML comment is skipped" "make lint" \
-'## Verification
-<!--
-foo
--->
-make lint'
-
-check "Test15: trailing HTML comment is stripped" "make" \
-'## Verification
-make <!-- runs everything -->'
-
-check "Test16: env-prefixed command ending in ./... is kept" "GOFLAGS=-mod=vendor go test ./..." \
-'## Verification
-GOFLAGS=-mod=vendor go test ./...'
-
-check "Test17: env-prefixed command ending in . is kept" "PYTHONPATH=. pytest ." \
-'## Verification
-PYTHONPATH=. pytest .'
-
-# shellcheck disable=SC2016  # backticks are literal markdown, not substitution
-check "Test18: prose with backticks is skipped" "make test" \
-'## Verification
-Run `make test` before a PR.
-make test'
-
-check "Test19: trailing comment stripped on fenced line" "make ci" \
-'## Verification
-```
-make ci <!-- full suite -->
-```'
-
-check "Test20: fence closes only on matching marker" "inner" \
-'# Project
+## Project Integration
 
 ```markdown
-~~~
 ## Verification
-fake
+<your verify command here, e.g.: flutter analyze && flutter test>
+
+## Build
+<your build command here, if needed>
+```
+
+## Plugin Structure
+
+```
+commands/
 ```
 
 ## Verification
+shellcheck commands/**/*.sh skills/**/*.sh
+
+## Ticket Provider
+provider: issues-api
+EOF
+)"
+expect_cmd "Test8: skips fenced example section, finds real bare-line command" \
+    "$CLAUDE_T8" "shellcheck commands/**/*.sh skills/**/*.sh"
+
+# ---------------------------------------------------------------------------
+# Test 9 — Example heading inside a fence, then the real fenced command
+# ---------------------------------------------------------------------------
+echo "--- Test 9: Fenced example, then real fenced command ---"
+
+CLAUDE_T9="$(make_claude_md << 'EOF'
+```markdown
+## Verification
+<example>
+```
+
+## Verification
+
+```bash
+make test
+```
+EOF
+)"
+expect_cmd "Test9: skips fenced example, extracts real fenced command" "$CLAUDE_T9" "make test"
+
+# ---------------------------------------------------------------------------
+# Test 10 — Tilde fence around the example, with a backtick line inside
+# ---------------------------------------------------------------------------
+echo "--- Test 10: Tilde fence with backticks inside ---"
+
+CLAUDE_T10="$(make_claude_md << 'EOF'
+~~~markdown
+## Verification
+```
+nope
+```
 ~~~
-inner
-~~~'
+
+## Verification
+npm test
+EOF
+)"
+expect_cmd "Test10: tilde fence hides its contents, including backtick lines" "$CLAUDE_T10" "npm test"
+
+# ---------------------------------------------------------------------------
+# Test 11 — No ## Verification section at all: empty (preflight skips)
+# ---------------------------------------------------------------------------
+echo "--- Test 11: No section ---"
+
+CLAUDE_T11="$(make_claude_md << 'EOF'
+# Project
+
+## Build
+make
+EOF
+)"
+expect_cmd "Test11: no section returns empty VERIFY_CMD" "$CLAUDE_T11" ""
+
+# ---------------------------------------------------------------------------
+# Test 12 — Only a fenced example section: empty (preflight skips)
+# ---------------------------------------------------------------------------
+echo "--- Test 12: Only a fenced example section ---"
+
+CLAUDE_T12="$(make_claude_md << 'EOF'
+```markdown
+## Verification
+<your verify command here>
+```
+EOF
+)"
+expect_cmd "Test12: fenced-only section returns empty VERIFY_CMD" "$CLAUDE_T12" ""
+
+# ---------------------------------------------------------------------------
+# Test 13 — Empty real section followed by another heading: empty
+# ---------------------------------------------------------------------------
+echo "--- Test 13: Empty real section ---"
+
+CLAUDE_T13="$(make_claude_md << 'EOF'
+## Verification
+
+## Build
+make
+EOF
+)"
+expect_cmd "Test13: empty section does not read the next section's body" "$CLAUDE_T13" ""
+
+# ---------------------------------------------------------------------------
+# Test 16 — Prose lead-in before a fenced command: the fenced line wins
+# ---------------------------------------------------------------------------
+echo "--- Test 16: Prose before fenced command ---"
+
+CLAUDE_T16="$(make_claude_md << 'EOF'
+## Verification
+
+Run this:
+
+```bash
+make test
+```
+EOF
+)"
+expect_cmd "Test16: prose lead-in is skipped in favour of the fenced command" "$CLAUDE_T16" "make test"
+
+# ---------------------------------------------------------------------------
+# Test 17 — HTML comment before a bare command is skipped
+# ---------------------------------------------------------------------------
+echo "--- Test 17: HTML comment before bare command ---"
+
+CLAUDE_T17="$(make_claude_md << 'EOF'
+## Verification
+<!-- keep this in sync with CI -->
+npm test
+EOF
+)"
+expect_cmd "Test17: HTML comment line is skipped" "$CLAUDE_T17" "npm test"
+
+# ---------------------------------------------------------------------------
+# Test 18 — A level-3 heading ends the section
+# ---------------------------------------------------------------------------
+echo "--- Test 18: Level-3 heading ends the section ---"
+
+CLAUDE_T18="$(make_claude_md << 'EOF'
+## Verification
+
+### Notes
+not a command
+EOF
+)"
+expect_cmd "Test18: subheading ends an empty section" "$CLAUDE_T18" ""
+
+# ---------------------------------------------------------------------------
+# Tests 19-25 — prose, comments and env-prefixed commands in bare sections
+# ---------------------------------------------------------------------------
+echo "--- Tests 19-25: prose, comments, env prefixes ---"
+
+CLAUDE_T19="$(printf '%s\n' '## Verification' 'Run the tests before every PR:' 'make test' | make_claude_md)"
+expect_cmd "Test19: prose lead-in before a bare command is skipped" "$CLAUDE_T19" "make test"
+
+CLAUDE_T20="$(printf '%s\n' '## Verification' 'Run the tests before PR.' '' '## Build' 'make' | make_claude_md)"
+expect_cmd "Test20: prose-only section is empty (prose is never run)" "$CLAUDE_T20" ""
+
+# shellcheck disable=SC2016  # backticks are literal markdown, not substitution
+CLAUDE_T21="$(printf '%s\n' '## Verification' 'Run `make test` before a PR.' 'make test' | make_claude_md)"
+expect_cmd "Test21: prose with backticks is skipped" "$CLAUDE_T21" "make test"
+
+CLAUDE_T22="$(printf '%s\n' '## Verification' 'GOFLAGS=-mod=vendor go test ./...' | make_claude_md)"
+expect_cmd "Test22: env-prefixed command ending in ./... is kept" "$CLAUDE_T22" "GOFLAGS=-mod=vendor go test ./..."
+
+CLAUDE_T23="$(printf '%s\n' '## Verification' 'PYTHONPATH=. pytest .' | make_claude_md)"
+expect_cmd "Test23: env-prefixed command ending in . is kept" "$CLAUDE_T23" "PYTHONPATH=. pytest ."
+
+CLAUDE_T24="$(printf '%s\n' '## Verification' '<!--' 'foo' '-->' 'make lint' | make_claude_md)"
+expect_cmd "Test24: multi-line HTML comment is skipped" "$CLAUDE_T24" "make lint"
+
+CLAUDE_T25="$(printf '%s\n' '## Verification' 'make <!-- runs everything -->' | make_claude_md)"
+expect_cmd "Test25: trailing HTML comment is stripped" "$CLAUDE_T25" "make"
+
+# ---------------------------------------------------------------------------
+# Test 14 — Missing CLAUDE.md: empty, exit 0
+# ---------------------------------------------------------------------------
+echo "--- Test 14: Missing file ---"
+
+MISSING_DIR="$(mktemp -d)"
+CLEANUP_DIRS+=("$MISSING_DIR")
+if out="$(bash "$EXTRACT" "$MISSING_DIR/CLAUDE.md")" && [[ -z "$out" ]]; then
+    ok "Test14: missing CLAUDE.md prints nothing and exits 0"
+else
+    fail "Test14: expected empty output and exit 0, got '$out'"
+fi
+
+# ---------------------------------------------------------------------------
+# Test 15 — End to end: pr-preflight.sh reports the skip message with no section
+# ---------------------------------------------------------------------------
+echo "--- Test 15: pr-preflight.sh end to end ---"
+
+E2E_DIR="$(mktemp -d)"
+CLEANUP_DIRS+=("$E2E_DIR")
+(
+    cd "$E2E_DIR" || exit 1
+    git init -q -b main . && git checkout -q -b 1-test
+    printf '# Project\n' > CLAUDE.md
+    # Stub gh so step 4 never depends on real auth or network.
+    mkdir -p stubbin
+    printf '#!/bin/sh\nexit 1\n' > stubbin/gh
+    chmod +x stubbin/gh
+) >/dev/null 2>&1
+E2E_PATH="$E2E_DIR/stubbin:$PATH"
+e2e_skip="$(cd "$E2E_DIR" && PATH="$E2E_PATH" bash "$PREFLIGHT" 2>&1)"
+if [[ "$e2e_skip" == *"No verification command found in CLAUDE.md — skipping"* ]]; then
+    ok "Test15a: no section prints the existing skip message"
+else
+    fail "Test15a: skip message missing from output: $e2e_skip"
+fi
+
+cat > "$E2E_DIR/CLAUDE.md" << 'EOF'
+# Project
+
+```markdown
+## Verification
+<example>
+```
+
+## Verification
+echo VERIFY-RAN
+EOF
+e2e_run="$(cd "$E2E_DIR" && PATH="$E2E_PATH" bash "$PREFLIGHT" 2>&1)"
+if [[ "$e2e_run" == *"Running: echo VERIFY-RAN"* && "$e2e_run" == *"Verification passed"* ]]; then
+    ok "Test15b: pr-preflight.sh runs the bare-line command from the real section"
+else
+    fail "Test15b: verify command did not run: $e2e_run"
+fi
 
 # ---------------------------------------------------------------------------
 # Summary

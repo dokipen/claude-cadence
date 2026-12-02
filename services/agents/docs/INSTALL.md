@@ -130,6 +130,7 @@ profiles:
     command: "claude --model sonnet --permission-mode accept --cwd {{.WorktreePath}} {{.ExtraArgs}}"
     description: "Claude Code agent"
     vault_secret: ""   # optional — Vault path for repo credentials
+    inherit_env: []    # optional — agentd credential env vars this profile may still inherit (see "Session environment: stripped credential variables")
 
 ```
 
@@ -377,8 +378,43 @@ Notes:
 
 - Without a `hub:` block, agentd does not set `AGENT_HUB_URL` (a value already in agentd's own environment is still inherited, as with any variable).
 - `AGENT_HUB_URL` is reserved like `AGENTD_SESSION_ID` (whether or not a hub is configured, case-insensitively): a create-session request that sets it in `env` is rejected, and the injected value overrides inherited and Vault-provided values.
+- `CADENCE_API_URL` is reserved in request `env` too, because `agent-hub-mcp` falls back to it when `AGENT_HUB_URL` is absent. agentd never sets it; a value in agentd's own environment or a Vault secret still reaches sessions.
 - `HUB_API_TOKEN` is **not** injected. agentd's hub token is an agent credential and stays out of session environments. If your hub requires a token for its REST API, provide `HUB_API_TOKEN` to sessions yourself (e.g. from a Vault secret or agentd's service environment).
 - `hub.api_url`, like `hub.url`, cannot be changed through remote config writes; edit it on the agentd host.
+
+### Session environment: stripped credential variables
+
+Sessions start from agentd's own environment (so `PATH`, `HOME` and the like carry over), **except** the variables agentd reads its own credentials from. agentd removes these from every session's inherited environment:
+
+| Variable | When stripped |
+|----------|---------------|
+| `VAULT_TOKEN` | Always (agentd's default Vault token variable) |
+| the name in `vault.token_env_var` | When a `vault:` block sets it |
+| the name in `vault.secret_id_env_var` | When a `vault:` block sets it |
+| the name in `hub.token_env_var` (e.g. `HUB_AGENT_TOKEN`) | When a `hub:` block sets it |
+| the name in `auth.token_env_var` (e.g. `AGENTD_TOKEN`) | When set |
+
+Names match exactly (case-sensitively). The list is computed from the config when agentd starts. Variables with other names, including `HUB_API_TOKEN` when it is not one of the names above, are inherited as before. The same variables are also kept from agentd's git subprocesses (clone, fetch, worktree) and any hooks or credential helpers they run. Remote config writes cannot change the `*_env_var` names above, since renaming one would stop the old variable being stripped.
+
+Limits:
+
+- Stripping applies when a session is created. A session that was already running (including one that survives an agentd restart or upgrade) keeps the environment it started with.
+- This is hygiene against accidental inheritance, not an isolation boundary. Sessions run as agentd's user, so a session process can still read agentd's environment (`/proc/<pid>/environ` on Linux, `ps eww` on macOS) and agentd's config file. Literal `token`, `secret_id` and `role_id` values in the config are not affected by stripping. Run agentd as a separate user if sessions must not be able to reach its credentials.
+
+A profile that legitimately needs one of these values can get it in either of two ways:
+
+- **`inherit_env`** — list the variable names in the profile, and its sessions inherit them from agentd's environment unchanged:
+
+  ```yaml
+  profiles:
+    vault-tool:
+      command: "my-vault-tool"
+      inherit_env: [VAULT_TOKEN]
+  ```
+
+  `inherit_env` takes effect for sessions created after agentd restarts. Like `hub.url` and `vault.address`, it cannot be changed through remote config writes; edit it on the agentd host.
+
+- **Explicit value** — a Vault secret on the profile (`vault_secret`) or the create-session request's `env` may set the variable; explicit values are never stripped.
 
 ### Installing with hub support
 
@@ -418,7 +454,7 @@ On Linux, write the token to the environment file (default `/etc/agentd/env`):
 ```bash
 echo "HUB_AGENT_TOKEN=your-token-here" | sudo tee /etc/agentd/env
 sudo chmod 600 /etc/agentd/env
-sudo systemctl restart agentd   # terminates all live sessions
+sudo systemctl restart agentd   # ends sessions without a PTY holder (section 11)
 ```
 
 ### Security: allowed_origins (required for production)
@@ -454,32 +490,128 @@ The agent's name (e.g. `"mbp-bob"`) should appear with `"status": "online"`. It 
 
 ---
 
-## 11. Stale Session Cleanup
+## 11. Session Lifecycle, Restarts and Cleanup
 
 agentd automatically tracks session state. When a PTY session stops (the agent
 process exits), the session transitions to a stopped state. The cleanup subsystem
 runs on a configurable interval and destroys stopped sessions that have been idle
 longer than `stale_session_ttl`.
 
-**Restarting agentd terminates all live sessions.** Agent processes are children
-of the daemon's PTYs, so they die when agentd exits (`systemctl restart`,
-`launchctl kickstart -k`, `deploy.sh`, `install.sh`). On startup agentd restores
-persisted session records: sessions whose process is gone are marked stopped
-(and later removed by the stale-session cleanup after `stale_session_ttl`), and
-sessions interrupted mid-create are marked as errors. Do not rely on running
-sessions being recovered. `deploy.sh` and `install.sh` detect live sessions
-(from the persisted session files under `session.dir`) and refuse to proceed
-unless `--force` is given. If the probe itself fails (for example ssh or sudo
-errors) they also refuse unless `--force` is given; if `session.dir` is not
-configured they warn and continue. Set `session.dir` to an absolute path:
-`~/` paths cannot be resolved when the service user differs from the invoker. agentd also logs a warning listing
-live sessions when it receives a shutdown signal.
-
 ```yaml
 cleanup:
   stale_session_ttl: "24h"   # how long to keep stopped sessions before destroying them
   check_interval: "5m"       # how often to run the cleanup scan
 ```
+
+### Sessions across an agentd restart
+
+When `session.dir` is set, each session runs under a small **PTY holder**
+process (`agentd __pty-holder`, #700). The holder owns the session's
+terminal, is the agent's parent, and runs in its own session and process
+group. When agentd stops, it only detaches from its holders. The next agentd
+reconnects to them and restores the session with the same agent pid. Scrollback
+is preserved too: the holder keeps buffering output while agentd is down. A
+session's persisted record (`<session.dir>/<id>.json`) has `holder_socket` and
+`holder_pid` when it has a holder.
+
+Sessions **without** a holder lose their terminal when agentd stops. Claude
+Code exits within seconds once the terminal master closes (#698). Processes
+that ignore the hangup, such as a shell loop, keep running orphaned. The next
+agentd restores them as `running` with no terminal: attaching fails, and after
+`cleanup.no_pty_hold` (default 1h) the session is marked as an error. Its
+process is not killed, so end it by hand (`kill -TERM -- -<agent_pid>`). A
+session has no holder when:
+
+- **it was started before the upgrade that introduced the holder.** The first
+  deploy or install of a holder-capable agentd closes these sessions'
+  terminals, and every session started afterwards has a holder.
+- **the holder could not be used.** If the socket path under the holder dir is
+  too long for a unix socket (about 104 bytes), agentd logs an error and falls
+  back to in-process terminals. Set `pty.holder_dir` to a short absolute path
+  to avoid that.
+- **`session.dir` is not set.** Holders are only used together with session
+  persistence.
+
+What happens to a session that **has** a holder:
+
+| Event | macOS (launchd) | Linux (systemd) |
+|---|---|---|
+| agentd SIGTERM / SIGKILL, no supervisor | survives (verified, #700) | survives (verified, #700) |
+| `launchctl kickstart -k` | survives (verified, #702) | n/a |
+| `launchctl bootout` + `bootstrap` | survives (verified, #702) | n/a |
+| `systemctl restart`, `stop` + `start` | n/a | survives (verified, #702, `KillMode=process`) |
+| `deploy.sh` | local: survives (verified, #702, sandbox deploy) | `--host`: not run end to end; its stop/restart and binary swap were verified separately |
+| `install.sh` over an existing install | not run end to end; uses `bootout` + `bootstrap` | not run end to end; uses `daemon-reload` + `restart` |
+| `uninstall.sh` | asks; see below | asks; see below |
+| laptop sleep / wake | survives (verified, #737) | not tested |
+| agentd crash, restarted by the supervisor | same as the supervised rows | same as the supervised rows |
+
+**systemd:** the unit sets `KillMode=process` (#701). Holders live in agentd's
+cgroup, and the default `control-group` mode would kill them on every stop.
+Hosts provisioned before that change get the setting on their next
+`deploy.sh --host` (as a drop-in, `agentd.service.d/10-killmode.conf`) or
+`install.sh`. Both reload the unit definition *before* stopping agentd, so the
+upgrade that introduces `KillMode=process` already spares holder sessions.
+Sessions without a holder still lose their terminal, as above.
+
+**Binary upgrades:** holders keep running the agentd binary they started
+from. `deploy.sh` and `install.sh` therefore install the new binary under a
+temporary name and rename it into place, never overwriting the running file.
+If you replace the binary by hand, do the same (`install`, or `cp` to a temp
+file then `mv`). On macOS an in-place `cp` invalidates the running file's code
+signature, and launchd then kills the new agentd at every start
+(`OS_REASON_CODESIGNING`). On Linux the `cp` fails with "Text file busy". With `KillMode=process`,
+systemd logs `Found left-over process … Ignoring.` once per surviving process
+on each start. That is expected.
+
+**launchd:** the plist needs no change. Holders call `setsid`, and launchd does
+not signal processes outside agentd's process group when it stops the job.
+
+**Sleep/wake (#737):** sleep does not restart agentd. agentd and its sessions
+are suspended with the machine and resume on wake. While the machine sleeps,
+the hub marks the agent `offline`. After `agent_ttl` (default 5m) it evicts the
+agent, and its sessions are unlisted until agentd reconnects after wake. That
+takes about 2s on a local network, and up to the 30s reconnect backoff
+otherwise.
+
+**On startup** agentd restores the persisted records. A session whose holder
+answers, and whose holder reports the persisted `agent_pid`, comes back
+`running`. A session whose process is gone is marked stopped (and removed by
+the stale-session cleanup after `stale_session_ttl`). A session interrupted
+mid-create is marked as an error. A holder that no restored session claims is
+killed, and stale holder sockets are removed.
+
+### Restart guard (`deploy.sh`, `install.sh`) and shutdown log
+
+`deploy.sh` (local, and `--host` over ssh + sudo) and `install.sh` read the
+persisted session files under `session.dir` before they stop agentd:
+
+- Live sessions **with** a live holder are listed as "will keep running across
+  the restart" and do not block. A holder counts as live only if its persisted
+  `holder_pid` is alive and runs `agentd __pty-holder`, and its
+  `holder_socket` exists.
+- Live sessions **without** a holder make the script refuse, unless `--force`
+  is given. With `--force` they are listed and then lose their terminal, as
+  described above.
+- If the probe itself fails (for example ssh or sudo errors), the script
+  refuses unless `--force` is given. If `session.dir` is not configured, it
+  warns and continues.
+
+Set `session.dir` to an absolute path: `~/` paths cannot be resolved when the
+service user differs from the invoker.
+
+When agentd receives a shutdown signal, it logs holder sessions at INFO
+(`detaching from live sessions; their PTY holders keep them running`) and any
+others at WARN (`… no PTY holder; their terminal closes …`). agentd decides
+from the session record alone (a holder socket is recorded). It does not probe
+the holder, so a session whose holder has died is still logged at INFO. The
+deploy/install guard checks liveness and is the stricter of the two.
+
+`uninstall.sh` stops the service, which no longer ends sessions. Before
+stopping, it lists live sessions and asks whether to terminate them: TERM to
+each agent's process group, then KILL after 5s. The default is to leave them
+running, unsupervised. A terminated session's holder exits on its own within
+10 minutes.
 
 ---
 
@@ -495,7 +627,7 @@ manual setups, use the templates in `install/`.
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.cadence.agentd.plist
 
 # Start / stop
-launchctl kickstart -k "gui/$(id -u)/com.cadence.agentd"   # terminates all live sessions
+launchctl kickstart -k "gui/$(id -u)/com.cadence.agentd"   # ends sessions without a PTY holder (section 11)
 launchctl bootout "gui/$(id -u)/com.cadence.agentd"
 
 # View logs (launchd redirects stdout/stderr to files configured in the plist)
@@ -503,7 +635,9 @@ tail -f ~/Library/Logs/agentd/agentd.stderr.log
 ```
 
 The plist template (`install/agentd.plist.tmpl`) sets `KeepAlive` and `RunAtLoad`,
-so agentd starts at login and restarts automatically on failure.
+so agentd starts at login and restarts automatically on failure. It sets no
+`AbandonProcessGroup`. None is needed, because PTY holders run in their own
+process group (`setsid`), outside the job's group that launchd signals on stop.
 
 ### Linux — systemd
 
@@ -514,7 +648,7 @@ sudo systemctl start agentd
 
 # Control
 sudo systemctl stop agentd
-sudo systemctl restart agentd   # terminates all live sessions
+sudo systemctl restart agentd   # ends sessions without a PTY holder (section 11)
 
 # View logs
 journalctl -u agentd -f
@@ -522,12 +656,19 @@ journalctl -u agentd -f
 
 The systemd unit template (`install/agentd.service.tmpl`) sets `Restart=on-failure`
 with a 5-second restart delay. Logs go to the journal (`SyslogIdentifier=agentd`).
+It sets `KillMode=process` (#701), so `stop` and `restart` signal only agentd's
+main process and leave PTY holders and session processes running. Units written
+before this change get it from `deploy.sh --host` as the drop-in
+`/etc/systemd/system/agentd.service.d/10-killmode.conf`. Check with
+`systemctl show agentd -p KillMode`.
 
 ### Deploying from inside an agentd session
 
-Agents run inside agentd sessions, so a foreground `deploy.sh` kills its own
-caller when it stops agentd. If the script dies between "stop" and "install",
-agentd stays down. When `$AGENTD_SESSION_ID` is set, a local `deploy.sh` refuses
+Agents run inside agentd sessions. If the calling session has no PTY holder
+(section 11), a foreground `deploy.sh` kills its own caller when it stops
+agentd. If the script dies between "stop" and "install", agentd stays down. The
+refusal below applies to every session, holder or not, so a deploy never
+depends on its caller surviving. When `$AGENTD_SESSION_ID` is set, a local `deploy.sh` refuses
 to run without `--detach`. A remote deploy (`--host`) is refused only when the
 caller's own session is live on that host:
 
@@ -547,13 +688,14 @@ tree and outside the agentd service, and writes its output to the printed log:
   This needs a user systemd manager (`loginctl enable-linger <user>`).
 
 The live-session check runs before detaching, so a missing `--force` fails
-immediately. With `--force`, the listing marks the calling session, which ends
-when agentd restarts. Read the log from a new session afterwards.
+immediately. The listing marks the calling session. If it has no PTY holder, it
+ends when agentd restarts: read the log from a new session afterwards.
 
 > **Never use `launchctl submit` for one-shot jobs.** Submitted jobs are
 > KeepAlive: launchd re-runs the command every time it exits. A submitted
-> deploy restarts agentd in a loop (27 times in one incident), killing every
-> session each time, until the job is removed with `launchctl remove`.
+> deploy restarts agentd in a loop (27 times in one incident), until the job is
+> removed with `launchctl remove`. That incident predates the PTY holder, and
+> every session died on each restart.
 
 The guard only checks the `$AGENTD_SESSION_ID` environment variable. Anything
 that clears it (`env -i`, `sudo`, `ssh localhost`) bypasses the refusal and
@@ -629,5 +771,5 @@ even though the host is otherwise reachable on the LAN.
 After granting permission, restart the service:
 
 ```bash
-launchctl kickstart -k "gui/$(id -u)/com.cadence.agentd"   # terminates all live sessions
+launchctl kickstart -k "gui/$(id -u)/com.cadence.agentd"   # ends sessions without a PTY holder (section 11)
 ```

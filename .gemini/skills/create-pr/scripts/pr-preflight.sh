@@ -57,34 +57,11 @@ echo ""
 echo "2. Running verification..."
 VERIFY_CMD=""
 
-# Look for verification command in CLAUDE.md. Accepts either the first line of a
-# fenced code block (``` or ~~~, optionally indented) in the section, or (as in
-# the documented template) a bare command line. Within the section, HTML
-# comments (single- or multi-line) and prose sentences (a capitalised word and a
-# space, ending in "." or ":") are skipped, and a trailing <!-- comment --> is
-# stripped. A fence closes only on the same marker it opened with. A
-# "## Verification" heading inside a fenced example block is ignored.
+# Look for verification command in CLAUDE.md (bare line or fenced block under
+# the real "## Verification" heading; headings inside fenced examples are ignored)
+PREFLIGHT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -f "CLAUDE.md" ]; then
-  VERIFY_CMD=$(awk '
-    function fence(s) { sub(/^[[:space:]]*/, "", s); return substr(s, 1, 3) }
-    function strip(s) { sub(/[[:space:]]*<!--.*-->[[:space:]]*$/, "", s); return s }
-    BEGIN { in_verify=0; in_code=0; outer_code=0; in_comment=0 }
-    in_comment { if (/-->/) in_comment=0; next }
-    !in_verify && /^[[:space:]]*(```|~~~)/ { m=fence($0); if (!outer_code) { outer_code=1; of=m } else if (m == of) { outer_code=0 }; next }
-    !in_verify && outer_code { next }
-    /^## Verification[[:space:]]*$/ { in_verify=1; next }
-    in_verify && /^## / { exit }
-    in_verify && /^[[:space:]]*(```|~~~)/ { m=fence($0); if (!in_code) { in_code=1; cf=m; next } else if (m == cf) { exit } }
-    in_verify && in_code && /[^[:space:]]/ { print strip($0); exit }
-    in_verify && /^[[:space:]]*<!--/ { if (!/-->/) in_comment=1; next }
-    in_verify && /^[A-Z][a-z]+[[:space:]].*[.:][[:space:]]*$/ { next }
-    in_verify && /[^[:space:]]/ { print strip($0); exit }
-  ' CLAUDE.md)
-fi
-
-if [ -z "$VERIFY_CMD" ] && [ -f "CLAUDE.md" ] && grep -q '^## Verification[[:space:]]*$' CLAUDE.md; then
-  echo "   Notice: CLAUDE.md has a ## Verification section but no command could be parsed from it"
-  echo "   (check for an unclosed code fence earlier in the file, or a section with only prose)"
+  VERIFY_CMD=$(bash "$PREFLIGHT_DIR/extract-verify-cmd.sh" CLAUDE.md)
 fi
 
 if [ -n "$VERIFY_CMD" ]; then
@@ -96,6 +73,10 @@ if [ -n "$VERIFY_CMD" ]; then
   echo "   Verification passed"
 else
   echo "   No verification command found in CLAUDE.md — skipping"
+  if [ -f "CLAUDE.md" ] && grep -q '^## Verification[[:space:]]*$' CLAUDE.md; then
+    echo "   Notice: CLAUDE.md has a ## Verification heading but no command was parsed from it"
+    echo "   (check for an unclosed code fence before it, or a section that holds only prose)"
+  fi
 fi
 echo ""
 

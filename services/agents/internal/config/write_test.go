@@ -300,6 +300,18 @@ func TestWrite_RejectsAndWritesNothing(t *testing.T) {
 			wantErr: "vault section",
 		},
 		{
+			name:    "inherit_env added to profile",
+			mutate:  func(m map[string]any) { sub(m, "profiles", "dev")["inherit_env"] = []any{"HUB_AGENT_TOKEN"} },
+			wantErr: "profiles.dev.inherit_env cannot be changed remotely",
+		},
+		{
+			name: "new profile with inherit_env",
+			mutate: func(m map[string]any) {
+				sub(m, "profiles")["new"] = map[string]any{"command": "x", "inherit_env": []any{"VAULT_TOKEN"}}
+			},
+			wantErr: "profiles.new.inherit_env cannot be changed remotely",
+		},
+		{
 			name:    "placeholder in non-secret field",
 			mutate:  func(m map[string]any) { sub(m, "log")["path"] = RedactedPlaceholder },
 			wantErr: "unresolved",

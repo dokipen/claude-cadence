@@ -107,6 +107,8 @@ func TestApplyDefaults_ZeroValueConfig(t *testing.T) {
 		{"RateLimit.Burst", cfg.RateLimit.Burst, 200},
 		{"Log.Level", cfg.Log.Level, "info"},
 		{"Log.Format", cfg.Log.Format, "json"},
+		{"Audit.MaxBytes", cfg.Audit.MaxBytes, int64(16 << 20)},
+		{"Audit.MaxFiles", cfg.Audit.MaxFiles, 4},
 	}
 
 	for _, c := range checks {
@@ -347,32 +349,32 @@ func TestValidate_AllowedOriginsSetOnNonLocalhost(t *testing.T) {
 			Timeout:  10 * time.Second,
 		},
 		AgentTTL: 5 * time.Minute,
-		}
-		if err := validate(cfg); err != nil {
+	}
+	if err := validate(cfg); err != nil {
 		t.Errorf("expected no error for non-localhost with allowed_origins set, got: %v", err)
-		}
-		}
+	}
+}
 
-		func TestValidate_WildcardAllowedOriginsRejected(t *testing.T) {
-		cfg := &Config{
+func TestValidate_WildcardAllowedOriginsRejected(t *testing.T) {
+	cfg := &Config{
 		Host:           "0.0.0.0",
 		Auth:           AuthConfig{Mode: "token", Token: "secret"},
 		HubAuth:        HubAuthConfig{Token: "hub-secret"},
 		AllowedOrigins: []string{"*"},
 		Heartbeat: HeartbeatConfig{
-		        Interval: 30 * time.Second,
-		        Timeout:  10 * time.Second,
+			Interval: 30 * time.Second,
+			Timeout:  10 * time.Second,
 		},
 		AgentTTL: 5 * time.Minute,
-		}
-		err := validate(cfg)
-		if err == nil {
+	}
+	err := validate(cfg)
+	if err == nil {
 		t.Fatal("expected error for wildcard allowed_origins")
-		}
-		if !strings.Contains(err.Error(), "wildcard origins") {
+	}
+	if !strings.Contains(err.Error(), "wildcard origins") {
 		t.Errorf("expected error explaining wildcard origins are not permitted, got: %v", err)
-		}
-		}
+	}
+}
 func TestValidate_TokenAuthWithoutTokenOrEnvVar(t *testing.T) {
 	cfg := &Config{
 		Host:    "127.0.0.1",
@@ -689,5 +691,21 @@ func TestValidateConfigWrite(t *testing.T) {
 	// No principals: audit path not required.
 	if err := validate(base()); err != nil {
 		t.Fatalf("default config: %v", err)
+	}
+}
+
+func TestLoad_AuditRotation(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML()+"audit:\n  path: /x/audit.jsonl\n  max_bytes: 1048576\n  max_files: 2\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Audit.MaxBytes != 1<<20 || cfg.Audit.MaxFiles != 2 {
+		t.Fatalf("audit = %+v", cfg.Audit)
+	}
+	for _, bad := range []string{"max_bytes: 1024", "max_bytes: -1", "max_files: -1"} {
+		_, err := Load(writeConfig(t, validYAML()+"audit:\n  path: /x/audit.jsonl\n  "+bad+"\n"))
+		if err == nil || !strings.Contains(err.Error(), "audit.max_") {
+			t.Errorf("%s: err = %v", bad, err)
+		}
 	}
 }

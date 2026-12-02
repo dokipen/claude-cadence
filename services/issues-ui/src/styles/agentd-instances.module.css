@@ -57,6 +57,30 @@
   text-decoration: underline;
 }
 
+.refreshButton {
+  margin-left: 0.25rem;
+  background: none;
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.15rem 0.5rem;
+  border-radius: 4px;
+  cursor: pointer;
+  line-height: 1.2;
+}
+
+.refreshButton:hover {
+  color: var(--primary-light);
+  border-color: var(--primary-light);
+}
+
+.refreshButton:focus-visible {
+  outline: 2px solid var(--primary-light);
+  outline-offset: 2px;
+}
+
 .pane {
   margin-top: 1.5rem;
   padding: 1rem;

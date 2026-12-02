@@ -237,6 +237,40 @@ type Profile struct {
 	VaultSecret string `yaml:"vault_secret,omitempty"` // Vault path for credentials (e.g. "secret/data/agentd/github/repo")
 	PluginDir   string `yaml:"plugin_dir,omitempty"`   // Claude Code plugin directory (available as {{.PluginDir}} in command template)
 	Type        string `yaml:"type,omitempty"`         // "agent" or "shell"; defaults to "agent"
+	// InheritEnv names credential env vars (see Config.CredentialEnvVars) that
+	// this profile's sessions may still inherit from agentd's environment.
+	// agentd strips them from every other session.
+	InheritEnv []string `yaml:"inherit_env,omitempty"`
+}
+
+// envVarNameRe matches a valid environment variable name.
+var envVarNameRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+// CredentialEnvVars returns the names of the environment variables agentd
+// reads its own credentials from: auth.token_env_var, the Vault token env var
+// (vault.token_env_var, else VAULT_TOKEN, which agentd always consults),
+// vault.secret_id_env_var and hub.token_env_var. agentd removes these from
+// the environment sessions inherit, unless a profile lists them in
+// inherit_env. The result is sorted and has no duplicates or empty names.
+func (c *Config) CredentialEnvVars() []string {
+	names := []string{"VAULT_TOKEN", c.Auth.TokenEnvVar}
+	if c.Vault != nil {
+		names = append(names, c.Vault.TokenEnvVar, c.Vault.SecretIDEnvVar)
+	}
+	if c.Hub != nil {
+		names = append(names, c.Hub.TokenEnvVar)
+	}
+	seen := make(map[string]bool, len(names))
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if n == "" || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Load reads and validates a YAML config file.
@@ -459,6 +493,11 @@ func validate(cfg *Config) error {
 		}
 		if p.Type != "" && p.Type != "agent" && p.Type != "shell" {
 			return fmt.Errorf("profile %q: type must be \"shell\" or \"agent\", got %q", name, p.Type)
+		}
+		for _, k := range p.InheritEnv {
+			if !envVarNameRe.MatchString(k) {
+				return fmt.Errorf("profile %q: inherit_env entry %q is not a valid env var name", name, k)
+			}
 		}
 	}
 

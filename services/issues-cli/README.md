@@ -89,9 +89,10 @@ issues auth login --code <oauth-code>
 
 ```bash
 issues auth whoami
+issues auth whoami --json   # full profile as JSON, including your user id
 ```
 
-Prints your login, display name, GitHub ID, avatar URL, and member-since date.
+Prints your login, display name, GitHub ID, avatar URL, and member-since date. With `--json`, prints the full user profile (including `id`) as JSON.
 
 ### Logout
 
@@ -121,7 +122,7 @@ issues ticket list
 
 ## JSON Output
 
-All commands (except `auth`) support a `--json` flag that outputs structured JSON instead of formatted text:
+All commands (except `auth login` and `auth logout`) support a `--json` flag that outputs structured JSON instead of formatted text:
 
 ```bash
 issues ticket view 42 --project my-project --json
@@ -200,10 +201,9 @@ issues label remove <ticketId> --label <labelId>
 issues assign <ticketId> --user <user>   # user: "me", your own login, or a user CUID
 issues assign <number> --project <id> --user me
 issues unassign <ticketId>
-
-# Your own user (the id is what mcp__issues__ticket_assign needs as userId)
-issues auth whoami --json
 ```
+
+`--user` accepts a user ID, the keyword `me`, or your own login. Other users' logins are not resolved; assign them by user ID.
 
 ### Blockers
 

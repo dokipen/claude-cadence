@@ -122,7 +122,7 @@ The two providers use different terminology in some areas:
 | Estimate | Label (`estimate:5`) | Story points field (`--points 5`) |
 | Priority | Not native (use labels) | Native field (`--priority HIGH`) |
 | Labels | By name | By ID (use `issues label list --json` to resolve) |
-| Claim/start work | Assign `@me` + add `in-progress` label | Assign yourself + transition to `IN_PROGRESS` |
+| Claim/start work | Assign `@me` + add `in-progress` label | Assign self + transition to `IN_PROGRESS` |
 | Mark refined | Add `refined` label | Transition to `REFINED` |
 | Blocking | GitHub dependencies API | `issues block add/remove --blocker X --blocked Y --json` |
 
@@ -234,35 +234,38 @@ EOF
 
 ### Claim Ticket (assign + transition to IN_PROGRESS)
 
-Claiming a ticket is two actions: **assign it to yourself** and **move it to in-progress**. Do both. This is what CLAUDE.md's **Claim Before Implementing** rule asks of any session that starts work on a ticket, inside or outside `/lead`.
+Claiming a ticket takes **both** steps: assign it to yourself, then move it to `IN_PROGRESS`. Do not skip the assign step: `/lead-watch` only skips tickets assigned to someone other than its own user, so an unassigned ticket looks free and can get a second session launched on the same ticket and branch.
 
-**Assign to yourself** (only yourself: if the ticket is already assigned to someone else, ask the user rather than reassigning it):
-
-- **GitHub:** `gh issue edit [NUMBER] --add-assignee @me`
-- **Issues API (MCP preferred):** look up your user CUID once with `issues auth whoami --json | jq -r '.id'` (needs `jq`, or read the `id` field by eye; take only `.id`; don't paste raw whoami output into tickets or PRs), then call `mcp__issues__ticket_assign` with `ticketId: "<TICKET_CUID>"` and `userId: "<YOUR_USER_CUID>"`.
-- **Issues API (CLI fallback):** `issues assign [NUMBER] --project "$PROJECT" --user me --json`. `--user` takes `me`, your own login, or a user CUID; a ticket CUID works in place of the number and needs no `--project`.
-
-**Move to in-progress:** check the ticket's current state first, then transition through required intermediate states:
-
-- If `BACKLOG`: transition BACKLOG → REFINED → IN_PROGRESS
-- If `REFINED`: transition → IN_PROGRESS
-- If already `IN_PROGRESS`: skip
-- If `CLOSED`: transition CLOSED → BACKLOG → REFINED → IN_PROGRESS
+1. **Assign** the ticket to the current user (always, even if it is already `IN_PROGRESS`). Check the assignee in the ticket view first: if it is already assigned to someone else, **stop and escalate** instead of reassigning it.
+2. **Transition** to `IN_PROGRESS`. Check the ticket's current state first, then go through the required intermediate states:
+   - If `BACKLOG`: transition BACKLOG → REFINED → IN_PROGRESS
+   - If `REFINED`: transition → IN_PROGRESS
+   - If already `IN_PROGRESS`: skip
+   - If `CLOSED`: transition CLOSED → BACKLOG → REFINED → IN_PROGRESS
 
 **GitHub (default):**
 ```bash
-gh issue edit [NUMBER] --add-label "in-progress"
+gh issue edit [NUMBER] --add-assignee @me --add-label "in-progress"
 ```
 
 **Issues API (MCP preferred):**
-Chain `mcp__issues__ticket_transition` calls as needed:
+Assign first, then chain `mcp__issues__ticket_transition` calls as needed. `ticket_assign` needs your user CUID, which the `issues` CLI prints:
+```bash
+issues auth whoami --json | jq -r '.id'
 ```
-# Step 1 — only if currently BACKLOG (skip if already REFINED):
+If this prints nothing or `null` (CLI not authenticated, or `jq` missing), stop and report it rather than calling `ticket_assign` with an empty `userId`.
+```
+# Step 1 — assign to yourself:
+mcp__issues__ticket_assign
+  ticketId: "<TICKET_CUID>"   # Required: CUID from ticket view (e.g. "cmn…")
+  userId: "<USER_CUID>"       # Required: from `issues auth whoami --json | jq -r '.id'`
+
+# Step 2 — only if currently BACKLOG (skip if already REFINED):
 mcp__issues__ticket_transition
   id: "<TICKET_CUID>"   # Required: CUID from ticket view (e.g. "cmn…")
   to: "REFINED"         # Required: BACKLOG | REFINED | IN_PROGRESS | CLOSED
 
-# Step 2:
+# Step 3:
 mcp__issues__ticket_transition
   id: "<TICKET_CUID>"   # Required: CUID from ticket view (e.g. "cmn…")
   to: "IN_PROGRESS"     # Required: BACKLOG | REFINED | IN_PROGRESS | CLOSED
@@ -270,7 +273,8 @@ mcp__issues__ticket_transition
 
 **Issues API (CLI fallback):**
 ```bash
-issues ticket transition TICKET_ID --to REFINED --json      # if currently BACKLOG
+issues assign TICKET_ID --project "$PROJECT" --user me --json
+issues ticket transition TICKET_ID --to REFINED --json          # if currently BACKLOG
 issues ticket transition TICKET_ID --to IN_PROGRESS --json
 ```
 

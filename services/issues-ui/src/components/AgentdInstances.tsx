@@ -103,7 +103,7 @@ function ConfigPane({ name }: { name: string }) {
       <p className={styles.notice} data-testid="agentd-config-asof">
         Config as of last registration
         {" "}
-        <button type="button" onClick={refresh} data-testid="agentd-config-refresh">Refresh</button>
+        <button type="button" className={styles.refreshButton} onClick={refresh} data-testid="agentd-config-refresh">Refresh</button>
       </p>
       <p className={styles.path}>
         Config path: <code data-testid="agentd-config-path">{report.path || "—"}</code>
