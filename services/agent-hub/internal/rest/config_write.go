@@ -33,7 +33,6 @@ import (
 //	403 valid read token that is not on the write allow-list, or writes not enabled
 //	404 unknown agent, or (revert) no backup to restore
 //	409 live sessions without force, or writes disabled on the agentd
-
 //	400 invalid config or an unresolvable [REDACTED] placeholder
 //	503 agent offline, live-session probe failed without force, or audit unavailable
 //	502/504 agent communication error / timeout
@@ -43,6 +42,7 @@ import (
 // remote host. The request body is never recorded. 401s, and refusals of
 // unauthenticated callers (auth mode "none"), are only logged: anyone can
 // trigger those, so recording them would let them grow the audit file.
+// Refusals are not audited when the hub has no audit store.
 
 // minPrincipalTokenLen is the minimum write token length (e.g. 16 random
 // bytes hex-encoded).
@@ -180,10 +180,13 @@ func actionFor(r *http.Request) string {
 
 // denied appends a denied audit record for a refused config change. It never
 // records the request body. Append failures are logged, not surfaced: the
-// request is refused either way. No-op when there is no audit store.
+// request is refused either way. No-op (debug log) without an audit store
+// or for unauthenticated callers.
 func (cw *configWriter) denied(r *http.Request, who, reason string, liveSessions int) {
 	if cw.store == nil || who == audit.PrincipalUnauthenticated {
-		slog.Warn("config write denied (not audited)", "principal", who, "reason", reason, "remote_addr", r.RemoteAddr)
+		// Debug only: anonymous callers must not be able to flood the logs
+		// either. Not-on-allow-list refusals are already warned in auth.
+		slog.Debug("config write denied (not audited)", "principal", who, "reason", reason, "remote_addr", r.RemoteAddr)
 		return
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
