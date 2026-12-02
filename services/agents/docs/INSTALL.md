@@ -514,6 +514,19 @@ is preserved too: the holder keeps buffering output while agentd is down. A
 session's persisted record (`<session.dir>/<id>.json`) has `holder_socket` and
 `holder_pid` when it has a holder.
 
+Each holder writes its own errors, and any crash report, to a `<hash>.log`
+file next to its `<hash>.sock` in the holder dir (mode 0600). When agentd loses
+a holder it quotes the end of that log in its own warning. The log is removed
+when the session is destroyed or the holder is swept.
+
+agentd records every holder dir it has used in `<session.dir>/holder-dirs.state`.
+If you change `pty.holder_dir`, sessions whose holders sit in the old dir are
+still reconnected, and unclaimed holders there are still stopped at startup.
+New sessions use the new dir. If you change `session.dir` itself, the old
+sessions are not restored at all. Stop their holders by hand first:
+`pkill -f '__pty-holder'` stops every holder, so run it only when no session
+should survive.
+
 Sessions **without** a holder lose their terminal when agentd stops. Claude
 Code exits within seconds once the terminal master closes (#698). Processes
 that ignore the hangup, such as a shell loop, keep running orphaned. The next

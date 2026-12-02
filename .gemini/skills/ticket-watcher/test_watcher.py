@@ -47,6 +47,7 @@ class FakeIssues:
         self.tickets = {}
         self.auth = False
         self.auth_get = False
+        self.auth_nums = set()  # get(n) raises AuthExpired for these
 
     def set(self, n, state, blockers=(), assignee=None):
         bl = []
@@ -64,7 +65,7 @@ class FakeIssues:
         return [t for t in self.tickets.values() if t["state"] == state]
 
     def get(self, n):
-        if self.auth or self.auth_get:
+        if self.auth or self.auth_get or n in self.auth_nums:
             raise w.AuthExpired()
         return self.tickets[n]
 
@@ -1305,6 +1306,49 @@ def test_launch_persisted_when_auth_fails_later_in_tick(tmp_path):
     assert sum("AUTH EXPIRED" in m for m in logs) == 1
 
 
+def test_auth_error_on_one_tracked_ticket_does_not_stop_others(tmp_path):
+    # #769: AuthExpired servicing #1 must not skip #2 in the same tick.
+    # (#1's get is caught inside _service_one; the loop-level catch is
+    # covered by test_service_loop_survives_auth_error_from_any_session.)
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    sid1 = wt.s["tracked"]["1"]["sid"]
+    sid2 = wt.s["tracked"]["2"]["sid"]
+    iss.auth_nums = {1}
+    iss.set(2, "REFINED")
+    for sid in (sid1, sid2):
+        hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    wt.tick()
+    wt.tick()
+    assert sid2 in hub.deleted and "2" not in wt.s["tracked"]
+    assert sid1 not in hub.deleted and "1" in wt.s["tracked"]
+    assert sum("AUTH EXPIRED" in m for m in logs) == 1
+
+
+def test_service_loop_survives_auth_error_from_any_session(tmp_path):
+    # #769: whatever raises AuthExpired inside one session's servicing, the
+    # loop goes on to the rest and logs AUTH EXPIRED once.
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.s["tracked"] = {"1": {}, "2": {}, "3": {}}
+    done = []
+
+    def one(key, tr):
+        if key == "1":
+            raise w.AuthExpired()
+        done.append(key)
+    wt._service_one = one
+    wt._service_tracked()
+    wt._service_tracked()
+    assert done == ["2", "3", "2", "3"]
+    assert sum("AUTH EXPIRED" in m for m in logs) == 1
+    assert wt._auth_hit and wt.auth_logged  # tick() keeps the log quiet
+
+
 def test_one_launch_failure_does_not_abort_tick(tmp_path):
     mk, iss, hub, clk, logs = make(tmp_path)
     wt = mk()
@@ -1467,6 +1511,54 @@ def test_issues_auth_and_errors(monkeypatch):
     monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp("[oops"))
     with pytest.raises(w.IssuesError):
         w.issues_json(["x"], opener="[")
+
+
+def test_issues_auth_phrase_in_successful_stdout_is_not_auth_error(
+        monkeypatch):
+    # #769: a ticket whose text quotes the CLI's auth error must still load.
+    phrase = "Authentication" + " required"
+    t = {"number": 766, "state": "REFINED", "blockedBy": [],
+         "description": "CLI printed:\nError: %s\n%s" % (phrase, phrase)}
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+        "⠋ Loading...\n" + json.dumps(t)))
+    assert w.Issues("p").get(766)["state"] == "REFINED"
+    # Exit 0 never means expired auth, even with the line on stderr.
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+        json.dumps(t), 0, "Error: %s\n" % phrase))
+    assert w.Issues("p").get(766)["state"] == "REFINED"
+
+
+def test_issues_auth_error_needs_failure_and_stderr_line(monkeypatch):
+    phrase = "Authentication" + " required"
+    # Real CLI failure: exit 1, error line on stderr (maybe coloured).
+    for err in ("Error: %s\nYour session has expired.\n" % phrase,
+                "\x1b[31mError: %s\x1b[39m\n" % phrase):
+        monkeypatch.setattr(w.subprocess, "run",
+                            lambda *a, **k: _cp("", 1, err))
+        with pytest.raises(w.AuthExpired):
+            w.Issues("p").get(1)
+    # Phrase only on stdout, or mid-line on stderr: a plain failure.
+    for out, err in (("Error: %s" % phrase, "boom"),
+                     ("", "Error: ticket says '%s'" % phrase)):
+        monkeypatch.setattr(w.subprocess, "run",
+                            lambda *a, **k: _cp(out, 1, err))
+        with pytest.raises(w.IssuesError):
+            w.Issues("p").get(1)
+
+
+def test_failed_call_stdout_cannot_look_like_network_error(monkeypatch):
+    # #769: stdout (ticket text) is kept out of the error that
+    # is_network_error scans; stderr still classifies.
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+        "ticket says: fetch failed, ECONNREFUSED", 1, "Error: boom"))
+    with pytest.raises(w.IssuesError) as ei:
+        w.Issues("p").get(1)
+    assert not w.is_network_error(ei.value)
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+        "", 1, "Error: fetch failed"))
+    with pytest.raises(w.IssuesError) as ei:
+        w.Issues("p").get(1)
+    assert w.is_network_error(ei.value)
 
 
 def test_project_list_parses_from_first_bracket(monkeypatch):
@@ -4095,3 +4187,256 @@ def test_local_origin_branch_commit(repo):
     _git(repo, "update-ref", "refs/remotes/origin/761-hub-auth", new)
     assert sig(761, ours=True) == \
         "branch 761-hub-auth has a commit in the last 30 min"
+
+
+# ------------------------------- hub says working, screen says otherwise (#765)
+
+def _working_lead(tmp_path, n=1, **kw):
+    """Lead session the hub reports running / waiting_for_input=False."""
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, **kw)
+    wt.sleep = lambda s: None
+    iss.set(n, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"][str(n)]["sid"]
+    assert hub.sess[sid]["state"] == "running"
+    assert hub.sess[sid]["waiting_for_input"] is False
+    return mk, wt, iss, hub, clk, logs, sid
+
+
+def test_hub_working_permission_dialog_approved(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    mk.peek.screens[sid] = PERM
+    wt.tick()  # first check is one interval after tracking starts
+    assert hub.sent == []
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()  # first sighting: not acted on, but now peeked every tick
+    assert hub.sent == []
+    clk.t += 30
+    wt.tick()  # same dialog again: approved
+    assert hub.sent == [(sid, "\r")]
+    assert logs.count(
+        "#1 hub reports working but screen is a permission dialog") == 1
+    assert any(m.startswith("#1 approved:") for m in logs)
+
+
+def test_hub_working_dialog_text_in_running_turn_not_approved(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    for i in range(10):
+        # dialog-like text at the tail, but the screen keeps changing
+        mk.peek.screens[sid] = "⏺ log %d\n" % i + PERM
+        clk.t += 30
+        wt.tick()
+    assert hub.sent == []
+
+
+def test_hub_working_sensitive_dialog_held(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    mk.peek.screens[sid] = PERM.replace("rm x", "sudo rm x")
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    clk.t += 30
+    wt.tick()
+    assert hub.sent == []
+    assert any(m.startswith("#1 HELD (sensitive)") for m in logs)
+    assert logs.count(
+        "#1 hub reports working but screen is a permission dialog") == 1
+
+
+def test_hub_working_stale_dialog_above_output_not_approved(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    mk.peek.screens[sid] = PERM + "\n⏺ Bash(rm x)\n  ⎿ done\n✻ Working… (esc to interrupt)"
+    for _ in range(3):
+        clk.t += w.WORK_PEEK_INTERVAL
+        wt.tick()
+    assert len(mk.peek.calls) >= 3  # it was looked at, and left alone
+    assert hub.sent == []
+    assert not any("hub reports working" in m for m in logs)
+
+
+def test_hub_working_idle_box_nudged_after_nudge_after(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    mk.peek.screens[sid] = "⏺ Done.\n\n❯ \n" + IDLE_BOX
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()  # first look: not yet known to be stalled
+    tr = wt.s["tracked"]["1"]
+    assert tr["idle_since"] is None
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()  # same screen again: stalled at the idle box
+    assert tr["idle_since"] == clk.t
+    assert logs.count("#1 hub reports working but screen is idle") == 1
+    calls = len(mk.peek.calls)
+    clk.t += 30
+    wt.tick()  # a stalled session is peeked every tick
+    assert len(mk.peek.calls) == calls + 1
+    clk.t += 9 * 60
+    wt.tick()
+    assert hub.sent == []
+    clk.t += 60
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+    assert any("nudged #1" in m for m in logs)
+
+
+def test_hub_working_changing_screen_never_idle(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    for i in range(15):
+        mk.peek.screens[sid] = "✻ Working… (%ds)\n\n❯ \n%s" % (i, IDLE_BOX)
+        clk.t += w.WORK_PEEK_INTERVAL
+        wt.tick()
+    assert wt.s["tracked"]["1"]["idle_since"] is None
+    assert hub.sent == []
+    assert not any("hub reports working" in m for m in logs)
+
+
+def test_hub_working_live_spinner_unchanged_not_idle(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    mk.peek.screens[sid] = "✻ Working… (esc to interrupt)\n\n❯ \n" + IDLE_BOX
+    for _ in range(15):
+        clk.t += w.WORK_PEEK_INTERVAL
+        wt.tick()
+    assert wt.s["tracked"]["1"]["idle_since"] is None and hub.sent == []
+
+
+def test_hub_working_peeked_at_most_once_per_interval(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    mk.peek.calls.clear()
+    for i in range(4):
+        mk.peek.screens[sid] = "✻ Working… (%ds)" % i
+        clk.t += w.WORK_PEEK_INTERVAL // 2
+        wt.tick()
+    assert len(mk.peek.calls) == 2
+
+
+def test_hub_working_peeks_round_robin_under_cap(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, max_sessions=15)
+    for n in range(1, 16):
+        iss.set(n, "REFINED")
+    wt.tick()
+    sids = [t["sid"] for t in wt.s["tracked"].values()]
+    assert len(sids) == 15
+    for i, sid in enumerate(sids):
+        mk.peek.screens[sid] = "✻ Working… (%d)" % i
+    mk.peek.calls.clear()
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    first = list(mk.peek.calls)
+    assert len(first) == w.MAX_PEEKS_PER_TICK
+    # 30 s < WORK_PEEK_INTERVAL: only the 5 never-peeked sessions are due.
+    clk.t += 30
+    wt.tick()
+    second = mk.peek.calls[len(first):]
+    assert sorted(second) == sorted(set(sids) - set(first))
+    assert len(set(mk.peek.calls)) == len(mk.peek.calls) == 15
+
+
+def _stall_idle(mk, wt, clk, sid):
+    mk.peek.screens[sid] = "⏺ Done.\n\n❯ \n" + IDLE_BOX
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    tr = wt.s["tracked"]["1"]
+    assert tr["work_idle"] and tr["idle_since"] == clk.t
+    return tr
+
+
+def test_hub_working_missed_peek_keeps_idle_clock(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    tr = _stall_idle(mk, wt, clk, sid)
+    since = tr["idle_since"]
+    mk.peek.unavailable = True
+    clk.t += 30
+    wt.tick()
+    assert tr["idle_since"] == since
+    mk.peek.unavailable = False
+    clk.t += 10 * 60
+    wt.tick()
+    assert (sid, w.NUDGE_TEXT) in hub.sent
+
+
+def test_hub_working_missed_peek_resets_when_not_stalled(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    tr = wt.s["tracked"]["1"]
+    tr["idle_since"] = clk.t  # e.g. left over; not stalled, so not kept
+    mk.peek.unavailable = True
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    assert tr["idle_since"] is None
+
+
+def test_hub_working_resumes_after_nudge_and_restalls(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    tr = _stall_idle(mk, wt, clk, sid)
+    clk.t += 10 * 60
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+    mk.peek.screens[sid] = "✻ Working… (esc to interrupt)\n\n❯ \n" + IDLE_BOX
+    clk.t += 30
+    wt.tick()
+    assert not tr["work_idle"] and tr["idle_since"] is None
+    for i in range(20):
+        mk.peek.screens[sid] = "✻ Working… (%ds)" % i
+        clk.t += w.WORK_PEEK_INTERVAL
+        wt.tick()
+    assert len(hub.sent) == 2
+    _stall_idle(mk, wt, clk, sid)
+    assert logs.count("#1 hub reports working but screen is idle") == 2
+
+
+def test_hub_working_idle_deleted_when_ticket_done(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    _stall_idle(mk, wt, clk, sid)
+    iss.set(1, "CLOSED")
+    clk.t += 30
+    wt.tick()
+    assert hub.deleted == [sid] and "1" not in wt.s["tracked"]
+    assert hub.sent == []
+
+
+def test_hub_flips_to_waiting_clears_work_state(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    tr = _stall_idle(mk, wt, clk, sid)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context="Pick?\n❯ 1. A\nEnter to select")
+    clk.t += 30
+    wt.tick()
+    assert tr["work_digest"] is None and not tr["work_idle"]
+    assert tr["work_peek_at"] is None
+    hub.sess[sid].update(waiting_for_input=False, prompt_context="")
+    mk.peek.calls.clear()
+    clk.t += 30
+    wt.tick()
+    assert mk.peek.calls == []  # first check again one interval later
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    assert mk.peek.calls == [sid]
+
+
+def test_hub_working_not_peeked_without_peek(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    wt.peek = None
+    iss.set(1, "REFINED")
+    wt.tick()
+    for _ in range(3):
+        clk.t += w.WORK_PEEK_INTERVAL
+        wt.tick()
+    assert mk.peek.calls == [] and hub.sent == []
+
+
+def test_refine_hub_working_permission_approved_and_idle_reaped(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    mk.peek.screens[sid] = PERM
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    clk.t += 30
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+    mk.peek.screens[sid] = "⏺ Done.\n\n❯ \n" + IDLE_BOX
+    for _ in range(2):
+        clk.t += w.WORK_PEEK_INTERVAL
+        wt.tick()
+    assert wt.s["tracked"]["1"]["idle_since"] == clk.t
+    clk.t += 5 * 60
+    wt.tick()
+    assert hub.deleted == [sid]
+    assert any("refine finished but ticket still BACKLOG" in m for m in logs)

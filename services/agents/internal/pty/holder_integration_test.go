@@ -66,6 +66,49 @@ func TestServeTerminal_AfterHolderReconnect(t *testing.T) {
 	readUntil(t, conn, ctx, "typed-after-restart")
 }
 
+// TestServeTerminal_RepaintsAfterHolderRedial checks that an attached client
+// is not left with a stale screen when agentd loses and redials its holder
+// connection: the program is made to repaint (bump and restore) once the
+// link is back.
+func TestServeTerminal_RepaintsAfterHolderRedial(t *testing.T) {
+	t.Cleanup(internalpty.SetRepaintGapForTest(300 * time.Millisecond))
+	dir, err := os.MkdirTemp("", "ph")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	m := internalpty.NewPTYManager(internalpty.PTYConfig{HolderDir: dir, HolderCommand: internalpty.HolderCommandForTest()})
+	script := `trap 'printf "[%s]" "$(stty size)"' WINCH; echo TRAP_READY; while true; do sleep 0.01; done`
+	if err := m.Create("rd1", t.TempDir(), []string{"sh", "-c", script}, nil, 80, 24); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Destroy("rd1") })
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if b, _ := m.ReadBuffer("rd1"); strings.Contains(string(b), "TRAP_READY") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for TRAP_READY")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// A shell-type client: no repaint on attach, so any bump seen later
+	// comes from the redial.
+	conn, ctx := startRepaintTestServer(t, m, "rd1", false)
+	if err := conn.Write(ctx, websocket.MessageBinary, []byte(`1{"columns":100,"rows":30}`)); err != nil {
+		t.Fatalf("resize write: %v", err)
+	}
+	readUntil(t, conn, ctx, "[30 100]")
+
+	socket, _ := m.HolderInfo("rd1")
+	if err := internalpty.DisplaceHolderClientForTest(socket); err != nil {
+		t.Fatalf("displace: %v", err)
+	}
+	readUntil(t, conn, ctx, "[31 100][30 100]")
+}
+
 func readUntil(t *testing.T, conn *websocket.Conn, ctx context.Context, want string) {
 	t.Helper()
 	var got strings.Builder
