@@ -183,10 +183,12 @@ curl -s -H "Authorization: Bearer $HUB_API_TOKEN" \
 
 # Send a message into another session's terminal (returns 202).
 # Only works from inside an agentd session: the hub verifies the sender from
-# AGENTD_SESSION_TOKEN.
+# the session token, which agentd's token socket hands only to processes
+# inside your session. Keep it in a variable; never echo it.
+SESSION_TOKEN=$(curl -sf --unix-socket "$AGENTD_TOKEN_SOCKET" http://agentd/v1/session-token | jq -r .token)
 curl -s -X POST \
   -H "Authorization: Bearer $HUB_API_TOKEN" \
-  -H "X-Agent-Session-Token: $AGENTD_SESSION_TOKEN" \
+  -H "X-Agent-Session-Token: $SESSION_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"text": "PR #812 merged; rebase before pushing."}' \
   https://<HUB_URL>/api/v1/sessions/<session-id>/messages
@@ -220,11 +222,12 @@ Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `proj
 - Fire-and-forget: the text is written into the target's terminal as `[agent message from <sender>] <text>` followed by Enter. There is no reply channel. The target may be busy and act on it later, or not at all.
 - Newlines and control characters are flattened to spaces; send one line.
 - Only `agent`-type sessions can receive messages. Sessions from `shell` profiles are refused (403), because a shell would run any metacharacters in the text.
-- The sender is verified. agentd gives every session a secret token in `$AGENTD_SESSION_TOKEN` (format `<session-id>.<base64url(agent-name)>.<secret>`, where agent-name is the agentd's `hub.name`; agentd stores only its hash). The hub reads the sender's session id and issuing agent from the `X-Agent-Session-Token` header and asks that agent, and only that agent, to verify the token before doing anything else, so a caller cannot send as another session and an agent that merely claims to host the sender is never asked to vouch for it. A token naming an agent other than the one the sender's session is pinned to (see below) is refused (403) without asking anyone. Only the token's SHA-256 is sent to agentd, never the token itself. The optional body `from` must match the token's session (403 otherwise). The `<sender>` shown in the delivered frame is the verified session id.
-- Renaming an agentd (`hub.name`) invalidates its existing sessions' tokens: they get a 502 naming the old agent until they are restarted.
-- **Limit:** the token is in the session's process environment, and all sessions on a host run as the agentd user. A process on the same host can read another session's environment (`ps eww` on macOS, `/proc/<pid>/environ` on Linux) and send as that session. Verification stops spoofing from other hosts and from hub clients without a token. It does not isolate sessions on the same host from each other.
-- Messages can only be sent from inside an agentd session. Sessions created before verified messaging have no token and must be restarted to send. A sender whose agentd predates verified messaging gets a 502 ("cannot verify sender").
-- Never log, echo or paste `$AGENTD_SESSION_TOKEN`; anyone holding it can send as your session. It travels as a bearer header, so only reach the hub over HTTPS (or plain HTTP on loopback).
+- The sender is verified. agentd gives every session a secret token through its token socket (`$AGENTD_TOKEN_SOCKET`, `GET /v1/session-token`; format `<session-id>.<base64url(agent-name)>.<secret>`, where agent-name is the agentd's `hub.name`; agentd stores only its hash). The hub reads the sender's session id and issuing agent from the `X-Agent-Session-Token` header and asks that agent, and only that agent, to verify the token before doing anything else, so a caller cannot send as another session and an agent that merely claims to host the sender is never asked to vouch for it. A token naming an agent other than the one the sender's session is pinned to (see below) is refused (403) without asking anyone. Only the token's SHA-256 is sent to agentd, never the token itself. The optional body `from` must match the token's session (403 otherwise). The `<sender>` shown in the delivered frame is the verified session id.
+- Renaming an agentd (`hub.name`) needs an agentd restart, after which each session's next send fetches a fresh token that names the new agent. Hub pins on the old name can still give 409 until they clear (see below).
+- Same-host isolation: the token is never in the session's environment, because all sessions on a host run as the agentd user and could read each other's. agentd learns which process is asking from the socket's peer pid, follows its parent chain up to a session's agent process, and returns only that session's token (403 for a process outside every session). agentd keeps the token in memory; after an agentd restart the next request mints a new one and the old one stops verifying.
+- **Limit:** a process that runs as the same user can still read another process's memory with a debugger (ptrace on Linux, where Yama allows it; task_for_pid on macOS, where SIP and entitlements allow it). Only separate uids per session would close that.
+- Messages can only be sent from inside an agentd session. Sessions created before the token socket (no `$AGENTD_TOKEN_SOCKET`) must be restarted to send. A sender whose agentd predates verified messaging gets a 502 ("cannot verify sender").
+- Never log, echo or paste your session token; anyone holding it can send as your session. It travels as a bearer header, so only reach the hub over HTTPS (or plain HTTP on loopback).
 - Target protection: if more than one agent reports the target's session id, the hub refuses the message (409). The hub also pins each session id to its agent when a fan-out in which every registered agent answered finds it on exactly one agent. If another agent later reports a pinned id, messages to it are refused (409) while the claim stands, even if the owner is offline; and the hub's session index only shortcuts to pinned owners, so an unpinned target is always looked up across all agents.
 - **Trust root: the hub agent token.** Session tokens stop hub API clients and other sessions from sending as a session. They do not stop an agent that holds the hub's (shared) agent token, which the hub trusts to speak for any agent name it registers under. Such an agent can:
   - send as any session that is not pinned (see above), by minting a token that names itself and answering `valid`;
@@ -252,8 +255,7 @@ Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `proj
 
 - `AGENT_HUB_URL` (e.g. `https://<HUB_URL>/api/v1`), or `CADENCE_API_URL` (`/api/v1` is appended). agentd injects `AGENT_HUB_URL` into sessions when it has a hub configured (from `hub.api_url`, or derived from `hub.url`).
 - `HUB_API_TOKEN`: optional bearer token (see Authentication above).
-- `AGENTD_SESSION_TOKEN`: injected by agentd; sent as `X-Agent-Session-Token` to prove the sender. Required to send.
-- `AGENTD_SESSION_ID`: injected by agentd. The MCP tool sends the token's session id as `from` and uses `AGENTD_SESSION_ID` only if the token is malformed.
+- `AGENTD_TOKEN_SOCKET`: injected by agentd when it has a hub configured. The MCP tool fetches the session token from it before every send and sends it as `X-Agent-Session-Token` to prove the sender, with the token's session id as `from`. Required to send. agentd no longer sets `AGENTD_SESSION_TOKEN` and strips any inherited value.
 - agentd does not inject `HUB_API_TOKEN` (secrets stay out of session env). If the hub's REST API needs a token, provide it to sessions yourself (Vault secret or agentd's service environment).
 - Build: `cd services/agent-hub-mcp && npm ci && npm run build`.
 

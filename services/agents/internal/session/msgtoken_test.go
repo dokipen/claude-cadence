@@ -126,7 +126,7 @@ func TestRestore_MessageTokenStillVerifies(t *testing.T) {
 
 func TestCreate_ReservedSessionTokenEnvRejected(t *testing.T) {
 	m := newCreateTestManager(map[string]config.Profile{"default": {Command: "true"}})
-	for _, key := range []string{SessionTokenEnv, sessionIDEnv} {
+	for _, key := range []string{SessionTokenEnv, TokenSocketEnv, sessionIDEnv} {
 		_, err := m.Create(CreateRequest{
 			AgentProfile: "default",
 			SessionName:  "reserved-" + strings.ToLower(key),
@@ -158,60 +158,60 @@ func TestPersist_MessageTokenHashRoundTrip(t *testing.T) {
 	}
 }
 
-// TestCreate_InjectsSessionToken runs a real session and checks that it sees
-// its own id and a token that verifies for it, while agentd keeps only the
-// token's hash.
-func TestCreate_InjectsSessionToken(t *testing.T) {
+// TestCreate_TokenNotInEnv runs a real session and checks that its
+// environment carries its id and the token socket path but no messaging
+// token, not even one inherited from agentd or set by a vault-like source
+// (#788). No token is minted until a process asks the socket.
+func TestCreate_TokenNotInEnv(t *testing.T) {
 	dir := t.TempDir()
-	tokFile := filepath.Join(dir, "token")
-	idFile := filepath.Join(dir, "id")
+	envFile := filepath.Join(dir, "env")
 	ptyMgr := pty.NewPTYManager(pty.PTYConfig{BufferSize: 65536})
 	t.Setenv(SessionTokenEnv, "inherited-from-agentd") // must not leak through
+	t.Setenv(TokenSocketEnv, "/inherited/token.sock")  // must be replaced
 	profiles := map[string]config.Profile{
-		"sh": {Type: "shell", Command: `printf '%s' "$AGENTD_SESSION_ID" > ` + idFile +
-			`; printf '%s' "$AGENTD_SESSION_TOKEN" > ` + tokFile + `.tmp; mv ` + tokFile + `.tmp ` + tokFile +
-			`; exec sleep 3600`},
+		"sh": {Type: "shell", Command: `printf '%s\n%s\n%s' "$AGENTD_SESSION_ID" "$AGENTD_SESSION_TOKEN" "$AGENTD_TOKEN_SOCKET" > ` +
+			envFile + `.tmp; mv ` + envFile + `.tmp ` + envFile + `; exec sleep 3600`},
 	}
 	m := NewManager(NewStore(), ptyMgr, nil, nil, profiles, 0)
 	m.SetHubAgentName("agent-7.lan")
+	m.tokenSocket = "/run/agentd/token.sock" // as ServeTokenSocket sets it
 
-	sess, err := m.Create(CreateRequest{AgentProfile: "sh", SessionName: "token-inject"})
+	sess, err := m.Create(CreateRequest{AgentProfile: "sh", SessionName: "token-env"})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	t.Cleanup(func() { _ = ptyMgr.Destroy(sess.ID) })
 
-	var token []byte
+	var data []byte
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if token, err = os.ReadFile(tokFile); err == nil {
+		if data, err = os.ReadFile(envFile); err == nil {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	if err != nil {
-		t.Fatalf("session never wrote its token: %v", err)
+		t.Fatalf("session never wrote its env: %v", err)
 	}
-	id, _ := os.ReadFile(idFile)
-	if string(id) != sess.ID {
-		t.Errorf("AGENTD_SESSION_ID = %q, want %q", id, sess.ID)
+	lines := strings.Split(string(data), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("env file %q: want 3 lines", data)
 	}
-	tok := string(token)
-	if tok == "inherited-from-agentd" {
-		t.Fatal("session inherited agentd's AGENTD_SESSION_TOKEN instead of its own")
+	if lines[0] != sess.ID {
+		t.Errorf("AGENTD_SESSION_ID = %q, want %q", lines[0], sess.ID)
 	}
-	if gotID, gotAgent, _ := splitToken(tok); gotID != sess.ID || gotAgent != "agent-7.lan" {
-		t.Errorf("token %q carries session %q agent %q, want %q %q", tok, gotID, gotAgent, sess.ID, "agent-7.lan")
+	if lines[1] != "" {
+		t.Errorf("session env has AGENTD_SESSION_TOKEN=%q, want none", lines[1])
 	}
-	if !m.VerifyMessageTokenHash(sess.ID, hashMessageToken(tok)) {
-		t.Error("the injected token does not verify for its session")
+	if lines[2] != "/run/agentd/token.sock" {
+		t.Errorf("AGENTD_TOKEN_SOCKET = %q, want agentd's socket", lines[2])
 	}
 	stored, _ := m.store.Get(sess.ID)
-	if stored.MessageTokenHash == "" || stored.MessageTokenHash == tok {
-		t.Errorf("store must hold the token's hash, got %q", stored.MessageTokenHash)
+	if stored.MessageTokenHash != "" {
+		t.Errorf("token minted at Create (hash %q); want it minted on first socket request", stored.MessageTokenHash)
 	}
 	b, _ := json.Marshal(sessionToRecord(*stored))
-	if strings.Contains(string(b), tok) {
-		t.Error("persisted record contains the plaintext token")
+	if strings.Contains(string(b), "inherited-from-agentd") {
+		t.Error("persisted record contains the inherited token")
 	}
 }
