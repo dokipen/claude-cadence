@@ -1,0 +1,78 @@
+package rest_test
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/dokipen/claude-cadence/services/agent-hub/internal/hub"
+	"github.com/dokipen/claude-cadence/services/agent-hub/internal/rest"
+)
+
+func TestIntegration_VersionEndpoint_NoAuth(t *testing.T) {
+	apiToken, agentToken := "api-tok", "agent-tok"
+	_, baseURL := startIntegrationServer(t, testConfig(apiToken, agentToken), rest.WithVersion("abc1234"))
+
+	// Auth mode is "token", but /api/v1/version needs no token.
+	code, body := doReq(t, "GET", baseURL+"/api/v1/version", "")
+	if code != 200 {
+		t.Fatalf("status %d: %s", code, body)
+	}
+	var got struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatalf("decode %q: %v", body, err)
+	}
+	if got.Version != "abc1234" {
+		t.Errorf("version = %q, want abc1234", got.Version)
+	}
+
+	// The rest of the API stays protected.
+	if code, _ := doReq(t, "GET", baseURL+"/api/v1/agents", ""); code != 401 {
+		t.Errorf("/api/v1/agents without token: status %d, want 401", code)
+	}
+	// Only GET is routed.
+	if code, _ := doReq(t, "POST", baseURL+"/api/v1/version", ""); code == 200 {
+		t.Errorf("POST /api/v1/version: status 200, want non-200")
+	}
+}
+
+func TestIntegration_VersionEndpoint_DefaultsToDev(t *testing.T) {
+	_, baseURL := startIntegrationServer(t, testConfig("api-tok", "agent-tok"))
+	code, body := doReq(t, "GET", baseURL+"/api/v1/version", "")
+	if code != 200 || body != `{"version":"dev"}` {
+		t.Fatalf("got %d %q, want 200 {\"version\":\"dev\"}", code, body)
+	}
+}
+
+func TestIntegration_AgentsReportVersion(t *testing.T) {
+	apiToken, agentToken := "api-tok", "agent-tok"
+	h, baseURL := startIntegrationServer(t, testConfig(apiToken, agentToken))
+	registerAgentWithReport(t, baseURL, agentToken, &hub.RegisterParams{Name: "v-agent", Version: "def5678"})
+	waitForAgent(t, h, "v-agent")
+
+	code, body := doReq(t, "GET", baseURL+"/api/v1/agents", apiToken)
+	if code != 200 {
+		t.Fatalf("list status %d: %s", code, body)
+	}
+	var list struct {
+		Agents []struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"agents"`
+	}
+	if err := json.Unmarshal([]byte(body), &list); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(list.Agents) != 1 || list.Agents[0].Version != "def5678" {
+		t.Errorf("agents = %+v, want v-agent with version def5678", list.Agents)
+	}
+
+	code, body = doReq(t, "GET", baseURL+"/api/v1/agents/v-agent", apiToken)
+	var one struct {
+		Version string `json:"version"`
+	}
+	if code != 200 || json.Unmarshal([]byte(body), &one) != nil || one.Version != "def5678" {
+		t.Errorf("get agent: %d %s, want version def5678", code, body)
+	}
+}

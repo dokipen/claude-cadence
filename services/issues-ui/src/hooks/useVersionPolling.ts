@@ -1,11 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { usePageVisibility } from './usePageVisibility';
+import { uiBuildSha } from '../utils/buildVersion';
 
 const MAX_BACKOFF_MS = 300_000;
-
-function getBuildSha(): string {
-  return typeof __BUILD_SHA__ !== 'undefined' ? __BUILD_SHA__ : 'dev';
-}
 
 export function useVersionPolling(intervalMs = __VERSION_POLL_INTERVAL_MS__): { updateAvailable: boolean } {
   const [updateAvailable, setUpdateAvailable] = useState(false);
@@ -46,7 +43,7 @@ export function useVersionPolling(intervalMs = __VERSION_POLL_INTERVAL_MS__): { 
           if (failureCount.current > 0) {
             failureCount.current = -1;
           }
-          if (data.sha && data.sha !== getBuildSha()) {
+          if (data.sha && data.sha !== uiBuildSha()) {
             setUpdateAvailable(true);
           } else {
             scheduleNext(intervalMs);

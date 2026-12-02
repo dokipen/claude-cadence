@@ -71,7 +71,7 @@ func main() {
 	h.Start()
 
 	// Create and start REST server.
-	srv := rest.New(h, cfg)
+	srv := rest.New(h, cfg, rest.WithVersion(Version))
 
 	// Background goroutine to snapshot gauge metrics periodically.
 	metricsCtx, metricsCancel := context.WithCancel(context.Background())

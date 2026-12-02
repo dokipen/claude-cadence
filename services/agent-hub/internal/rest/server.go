@@ -21,8 +21,24 @@ type Server struct {
 	addr       atomic.Value // stores string; set in New() and updated in Start() after bind, read by Addr()
 }
 
+// Option configures optional Server settings.
+type Option func(*options)
+
+type options struct {
+	version string
+}
+
+// WithVersion sets the build version reported by GET /api/v1/version.
+func WithVersion(v string) Option {
+	return func(o *options) { o.version = v }
+}
+
 // New creates a new REST server.
-func New(h *hub.Hub, cfg *config.Config) *Server {
+func New(h *hub.Hub, cfg *config.Config, opts ...Option) *Server {
+	o := options{version: "dev"}
+	for _, opt := range opts {
+		opt(&o)
+	}
 	mux := http.NewServeMux()
 
 	// Agent WebSocket endpoint — uses separate agent token auth, protected by rate limiter.
@@ -53,6 +69,14 @@ func New(h *hub.Hub, cfg *config.Config) *Server {
 	apiHandler = metricsMiddleware(apiHandler)
 	mux.Handle("/api/v1/", apiHandler)
 
+	// Build version — unauthenticated so a stale deploy is visible without a
+	// token. Registered on the outer mux: the more specific pattern takes
+	// precedence over the auth-protected "/api/v1/" subtree.
+	var versionHandler http.Handler = http.HandlerFunc(handleVersion(o.version))
+	versionHandler = rateLimiter(cfg.RateLimit)(versionHandler)
+	versionHandler = metricsMiddleware(versionHandler)
+	mux.Handle("GET /api/v1/version", versionHandler)
+
 	// Terminal WebSocket — rate limited and auth-protected, but no body-read
 	// deadline: setting a connection-level read deadline would kill live sessions.
 	var terminalHandler http.Handler = http.HandlerFunc(proxy.HandleTerminalProxy(h, cfg.AllowedOrigins, cfg.Terminal.IdleTimeout, cfg.Terminal.ResolveToken()))
@@ -76,8 +100,8 @@ func New(h *hub.Hub, cfg *config.Config) *Server {
 
 	s := &Server{
 		httpServer: &http.Server{
-			Addr:         addr,
-			Handler:      mux,
+			Addr:              addr,
+			Handler:           mux,
 			ReadHeaderTimeout: 10 * time.Second,
 			// ReadTimeout is intentionally not set. Go's ReadTimeout applies to
 			// the full net.Conn lifetime: setting it would kill long-lived

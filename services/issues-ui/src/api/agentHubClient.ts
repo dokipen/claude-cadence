@@ -9,6 +9,12 @@ export class HubError extends Error {
   constructor(
     public status: number,
     message: string,
+    /**
+     * True for a 404 that did not come from a hub handler (no JSON error body),
+     * i.e. the running agent-hub predates the route. Handler 404s such as
+     * "agent not found" always carry a JSON `error`.
+     */
+    public routeMissing = false,
   ) {
     super(message);
     this.name = "HubError";
@@ -30,15 +36,17 @@ export async function hubFetch<T>(
 
   if (!res.ok) {
     let message = res.statusText;
+    let handlerError = false;
     try {
       const body = await res.json();
       if (typeof body.error === "string") {
         message = body.error.slice(0, 200);
+        handlerError = true;
       }
     } catch {
       // use statusText
     }
-    throw new HubError(res.status, message);
+    throw new HubError(res.status, message, res.status === 404 && !handlerError);
   }
 
   const data = await res.json();
@@ -123,6 +131,21 @@ function validateAgentConfigReport(data: unknown): AgentConfigReport {
 /** Fetch the read-only, hub-redacted config of an agentd instance. */
 export async function fetchAgentConfig(name: string): Promise<AgentConfigReport> {
   return hubFetch(`/agents/${encodeURIComponent(name)}/config`, undefined, validateAgentConfigReport);
+}
+
+function validateHubVersion(data: unknown): string {
+  if (!isRecord(data) || typeof data.version !== "string") {
+    throw new HubError(502, 'Invalid version response: missing "version"');
+  }
+  return data.version;
+}
+
+/**
+ * Fetch the agent-hub build version. Throws HubError with routeMissing=true
+ * when the running hub predates the version endpoint.
+ */
+export async function fetchHubVersion(): Promise<string> {
+  return hubFetch("/version", { cache: "no-store" }, validateHubVersion);
 }
 
 export const VALID_SESSION_STATES = ["creating", "running", "stopped", "error", "destroying"] as const;

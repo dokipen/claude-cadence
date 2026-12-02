@@ -1,0 +1,36 @@
+.versions {
+  margin: 0 0 1rem;
+  font-size: 0.85rem;
+}
+
+.line {
+  display: flex;
+  gap: 1.25rem;
+  flex-wrap: wrap;
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.line code {
+  color: var(--text);
+}
+
+.line code.stale,
+.stale {
+  color: var(--priority-medium-text);
+  background: var(--priority-medium-bg);
+  border-radius: 3px;
+  padding: 0 0.25rem;
+}
+
+.warnings {
+  margin: 0.5rem 0 0;
+  padding: 0.5rem 0.75rem 0.5rem 1.75rem;
+  color: var(--priority-medium-text);
+  background: var(--priority-medium-bg);
+  border-radius: 4px;
+}
+
+.warnings li + li {
+  margin-top: 0.25rem;
+}

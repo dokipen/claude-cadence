@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { create } from "@bufbuild/protobuf";
-import { hubFetch, fetchAgents, createSession, fetchSession, fetchAgentConfig, HubError } from "./agentHubClient";
+import { hubFetch, fetchAgents, createSession, fetchSession, fetchAgentConfig, fetchHubVersion, HubError } from "./agentHubClient";
 import { AgentSchema, SessionSchema } from "../gen/hub/v1/hub_pb";
 
 function mockFetch(response: {
@@ -531,6 +531,34 @@ describe("fetchAgentConfig", () => {
 
   it("propagates 404 as HubError", async () => {
     mockFetch({ ok: false, status: 404, statusText: "Not Found", json: () => Promise.resolve({ error: "gone" }) });
-    await expect(fetchAgentConfig("a")).rejects.toMatchObject({ status: 404, message: "gone" });
+    await expect(fetchAgentConfig("a")).rejects.toMatchObject({ status: 404, message: "gone", routeMissing: false });
+  });
+
+  it("marks a non-JSON 404 (route missing on an old hub) as routeMissing", async () => {
+    mockFetch({ ok: false, status: 404, statusText: "Not Found", json: () => Promise.reject(new SyntaxError("bad json")) });
+    await expect(fetchAgentConfig("a")).rejects.toMatchObject({ status: 404, routeMissing: true });
+  });
+});
+
+describe("fetchHubVersion", () => {
+  it("returns the hub version", async () => {
+    const fn = mockFetch({ json: () => Promise.resolve({ version: "adcac39" }) });
+    await expect(fetchHubVersion()).resolves.toBe("adcac39");
+    expect(fn.mock.calls[0][0]).toBe("/api/v1/version");
+  });
+
+  it("rejects a payload without a version", async () => {
+    mockFetch({ json: () => Promise.resolve({}) });
+    await expect(fetchHubVersion()).rejects.toMatchObject({ status: 502 });
+  });
+
+  it("flags a hub that predates the endpoint", async () => {
+    mockFetch({ ok: false, status: 404, statusText: "Not Found", json: () => Promise.reject(new SyntaxError("bad json")) });
+    await expect(fetchHubVersion()).rejects.toMatchObject({ status: 404, routeMissing: true });
+  });
+
+  it("does not flag other failures as routeMissing", async () => {
+    mockFetch({ ok: false, status: 502, statusText: "Bad Gateway", json: () => Promise.reject(new SyntaxError("bad json")) });
+    await expect(fetchHubVersion()).rejects.toMatchObject({ status: 502, routeMissing: false });
   });
 });

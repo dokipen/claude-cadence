@@ -5,6 +5,7 @@ import { useAgents, normalizeRepo } from "../hooks/useAgents";
 import { SessionList, sessionKey } from "./SessionList";
 import { TilingLayout, MIN_COLUMNS, MAX_COLUMNS } from "./TilingLayout";
 import { AgentLaunchForm } from "./AgentLaunchForm";
+import { ComponentVersions } from "./ComponentVersions";
 import { MobileSessionView } from "./MobileSessionView";
 import { useSessionsContext } from "../hooks/SessionsContext";
 import { useIsMobile } from "../hooks/useIsMobile";
@@ -372,6 +373,7 @@ export function AgentManager({ sessions, sessionsLoaded, selectedProject }: Agen
 
   return (
     <div className={styles.agentManager} data-testid="agent-manager">
+      <ComponentVersions agents={agents} mode="warnings" />
       <AgentLaunchForm agents={agents} onLaunched={handleLaunched} repoUrl={selectedProject?.repository} projectId={selectedProject?.id} />
       <div className={styles.agentManagerBody}>
         <SessionList

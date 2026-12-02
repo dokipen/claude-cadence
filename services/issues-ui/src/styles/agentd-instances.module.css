@@ -100,3 +100,10 @@
 .error {
   color: var(--error);
 }
+
+.stale {
+  color: var(--priority-medium-text);
+  background: var(--priority-medium-bg);
+  border-radius: 3px;
+  padding: 0 0.25rem;
+}
