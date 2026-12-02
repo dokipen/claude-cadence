@@ -55,16 +55,32 @@ Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project
 
 ## Monitor (required after starting)
 
-Starting the watcher is not the end of the command. Immediately arm a `Monitor` on the log so you see events as they happen (re-arm each time it expires, until the user stops the watcher):
+Starting the watcher is not the end of the command. Immediately arm a `Monitor` that tails the log for events **and** checks every 2 minutes that the watcher is alive, so a quiet queue can be told apart from a dead or hung watcher (re-arm each time it expires, until the user stops the watcher):
 
 ```bash
+( mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
+  while ps -p $$ >/dev/null 2>&1; do
+    pid=$(cat "$STATE/pid" 2>/dev/null)
+    if [ -z "$pid" ] || ! ps -p "$pid" >/dev/null 2>&1; then
+      echo "WATCHER DEAD (pid ${pid:-file missing})"; exit 1
+    fi
+    if [ -f "$STATE/state.json" ]; then
+      age=$(( $(date +%s) - $(mtime "$STATE/state.json") ))
+      [ "$age" -gt 300 ] && echo "WATCHER STALE: state.json not written for ${age}s"
+    fi
+    sleep 120
+  done ) &
 tail -n 0 -F "$STATE/watcher.log" | awk '/launched|approved|needs human|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored|orphan|nudged|being worked/ { gsub(/[[:cntrl:]]/, " "); print substr($0, 1, 300); fflush() }'
 ```
 
 Every stage must flush per line: do not add `cut`, `head`, or `sed` without `-u` to this pipeline, since they buffer when writing to a pipe and the Monitor then receives nothing. `awk` qualifies because it calls `fflush()` after each match (it also strips control characters and truncates to 300 chars). This works as-is with BSD awk (macOS) and gawk. **mawk** (the default `awk` on Debian/Ubuntu) also buffers its *input*, so there use `mawk -W interactive` or install gawk.
 
+The liveness loop runs alongside the log tail. The watcher saves `state.json` at the end of every tick (every `--poll` seconds, default 30), so its mtime is a heartbeat. The loop prints `WATCHER DEAD` and exits when the PID in `"$STATE/pid"` is gone (or the pid file is missing), and prints `WATCHER STALE` every check while `state.json` is more than 300 s old. If you started the watcher with `--poll` above 100, raise `300` to at least three poll intervals. `stat -c %Y` is GNU (Linux); the fallback `stat -f %m` is BSD (macOS). The loop ends by itself once the Monitor's shell exits.
+
 React to events:
 
+- `WATCHER DEAD` — the watcher process is gone. Read the last lines of `watcher.log` for the cause, then restart it (step 5) with the same `--state-dir`; state persists, so nothing is relaunched. Re-arm the Monitor afterwards. If the user stopped it on purpose, stop monitoring instead.
+- `WATCHER STALE` — the PID is alive but no tick has finished for over 5 minutes: it is hung (often on a request that lost the network). Check `watcher.log` for errors or `NETWORK DOWN`, then restart it from this live session: kill the saved PID and relaunch with the same `--state-dir` (see Warnings).
 - `needs human: ...` — the session is waiting on something that is not a permission prompt (question menu, free text). Tell the user what it asks and, if they answer, send it with the agent-hub input API. Never answer on their behalf.
 - `AUTH EXPIRED` — tell the user to run `gh auth token | issues auth login --pat -`; the watcher keeps polling.
 - `NETWORK DOWN` — the watcher has failed 3 ticks in a row on connection errors (`fetch failed`, connection refused, …), almost always because the session that launched it is gone. Restart it from this live session: kill the saved PID and relaunch with the same `--state-dir` (see Warnings). Tell the user if a restart does not log `network restored` or new events. `network restored` on its own means the outage cleared; no action needed.
@@ -74,7 +90,7 @@ React to events:
 - `#N already being worked: <reason>` — informational; someone else (another session, a human, an open PR) owns the ticket. If it is an orphan whose lead died, resume it in the existing worktree yourself or tell the user. `already-worked check failed` means git or gh is failing; fix that.
 - A launched ticket with no `done` after a long time — check its session and ticket state and say what is blocking it.
 
-Silence is not success: also confirm the PID in `"$STATE/pid"` is still alive when you report status.
+Silence from the Monitor now means the watcher is alive and ticking but has nothing to report; still confirm the PID in `"$STATE/pid"` is alive when you report status.
 
 ## Check
 
