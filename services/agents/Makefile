@@ -19,11 +19,10 @@ deploy-agent:
 ifndef NAME
 	$(error NAME is required. Usage: make deploy-agent NAME=bootsy or make deploy-agent NAME=mac)
 endif
+# install/deploy.sh rebuilds the binary itself (see #721).
 ifeq ($(NAME),mac)
-	$(MAKE) build
 	bash install/deploy.sh --name $(NAME)
 else
-	$(MAKE) build-linux
 	bash install/deploy.sh --name $(NAME) --host $(NAME)
 endif
 

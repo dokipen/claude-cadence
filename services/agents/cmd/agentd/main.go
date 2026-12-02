@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -23,7 +24,13 @@ import (
 
 func main() {
 	configPath := flag.String("config", "", "path to config file")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(hub.Version)
+		return
+	}
 
 	// Fall back to env var.
 	if *configPath == "" {

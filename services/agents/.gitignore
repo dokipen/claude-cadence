@@ -1,1 +1,5 @@
+# Build artefacts: produced by `make build` / `make build-linux`.
+# install/deploy.sh always rebuilds these from the current checkout (#721);
+# never commit or hand-copy them.
 /agentd
+/agentd-linux

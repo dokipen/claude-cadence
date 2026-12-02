@@ -2,17 +2,20 @@
 
 BINARY := agent-hub
 BINARY_LINUX := agent-hub-linux
+VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS := -ldflags "-X main.Version=$(VERSION)"
 
 build:
-	go build -o $(BINARY) ./cmd/agent-hub
+	go build $(LDFLAGS) -o $(BINARY) ./cmd/agent-hub
 
 build-linux:
-	GOOS=linux GOARCH=amd64 go build -o $(BINARY_LINUX) ./cmd/agent-hub
+	GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o $(BINARY_LINUX) ./cmd/agent-hub
 
 test:
 	go test -v ./...
 
-deploy-hub: build-linux
+# install/deploy.sh rebuilds the binary itself (see #721).
+deploy-hub:
 	bash install/deploy.sh
 
 verify-hub:
