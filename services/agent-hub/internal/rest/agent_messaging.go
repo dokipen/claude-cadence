@@ -493,20 +493,20 @@ func (k *keyedLimiter) len() int {
 // limits to agent messages. now is injectable for tests.
 type messageLimiter struct {
 	ip *keyedLimiter
-	// claim bounds unverified attempts per (client IP, claimed sender)
-	// before the fan-out, so one well-formed token cannot buy a fan-out plus
-	// a verify RPC at the full IP rate. Keying on the IP too means a caller
-	// elsewhere cannot exhaust the real session's bucket.
-	claim  *keyedLimiter
+	// There is deliberately no limit keyed on the claimed (unverified)
+	// sender: anyone can forge a token naming any session, so such a bucket
+	// would let them drain the real session's budget, and behind a reverse
+	// proxy every caller shares one IP. An unverified request costs one
+	// verify RPC and is bounded by the IP flood cap; the secret is 256 bits,
+	// so guessing is hopeless.
 	sender *keyedLimiter
 	target *keyedLimiter
 	now    func() time.Time
 }
 
 // newMessageLimiter returns the production limits: 300/min burst 60 per
-// client IP, 20/min burst 10 per (client IP, claimed sender) before
-// verification, 10/min burst 5 per verified sender, 20/min burst 10 per
-// target session.
+// client IP, 10/min burst 5 per verified sender, 20/min burst 10 per target
+// session.
 //
 // The IP limit is a coarse flood cap, not a per-caller limit: it keys on
 // RemoteAddr, so behind a reverse proxy every caller shares one bucket. It is
@@ -515,7 +515,6 @@ type messageLimiter struct {
 func newMessageLimiter() *messageLimiter {
 	return &messageLimiter{
 		ip:     newKeyedLimiter(rate.Every(time.Minute/300), 60, messageLimiterMaxEntries),
-		claim:  newKeyedLimiter(rate.Every(time.Minute/20), 10, messageLimiterMaxEntries),
 		sender: newKeyedLimiter(rate.Every(time.Minute/10), 5, messageLimiterMaxEntries),
 		target: newKeyedLimiter(rate.Every(time.Minute/20), 10, messageLimiterMaxEntries),
 		now:    time.Now,
@@ -523,7 +522,6 @@ func newMessageLimiter() *messageLimiter {
 }
 
 func (m *messageLimiter) allowIP(ip string) bool      { return m.ip.allow(ip, m.now()) }
-func (m *messageLimiter) allowClaim(key string) bool  { return m.claim.allow(key, m.now()) }
 func (m *messageLimiter) allowSender(key string) bool { return m.sender.allow(key, m.now()) }
 func (m *messageLimiter) allowTarget(key string) bool { return m.target.allow(key, m.now()) }
 
@@ -561,10 +559,19 @@ func parseSessionToken(token string) (sessionID, agentName string, ok bool) {
 	}
 	name, err := base64.RawURLEncoding.DecodeString(token[i+1 : j])
 	if err != nil || len(name) == 0 || len(name) > maxAgentNameLen ||
-		!utf8.Valid(name) || strings.IndexFunc(string(name), unicode.IsControl) >= 0 {
+		!utf8.Valid(name) || strings.IndexFunc(string(name), unsafeNameRune) >= 0 {
 		return "", "", false
 	}
 	return sessionID, string(name), true
+}
+
+// unsafeNameRune reports runes refused in an agent name taken from a token:
+// controls, format characters (bidi overrides, zero-width) and line or
+// paragraph separators, which could mislead in logs and error messages.
+// Keep in step with validateHubName in services/agents/internal/config.
+func unsafeNameRune(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+		unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r)
 }
 
 // tokenSHA256 is the hex SHA-256 of a messaging token, as agentd stores it.
@@ -598,10 +605,10 @@ func verifySender(ctx context.Context, w http.ResponseWriter, h *hub.Hub, agentN
 		slog.Warn("agent message: sender verification failed", "agent", agentName, "sender", senderID, "error", err)
 		if errors.Is(err, context.DeadlineExceeded) {
 			// agentd before #739 ignores unknown methods, so it never answers.
-			writeJSONError(w, http.StatusBadGateway, "cannot verify sender: agent "+agentName+" did not answer verifySessionToken; it probably predates verified messaging, so upgrade agentd on that host")
+			writeJSONError(w, http.StatusBadGateway, "cannot verify sender: agent "+strconv.Quote(agentName)+" did not answer verifySessionToken; it probably predates verified messaging, so upgrade agentd on that host")
 			return false
 		}
-		writeJSONError(w, http.StatusBadGateway, "cannot verify sender: agent "+agentName+" did not verify the session token (it may predate verified messaging)")
+		writeJSONError(w, http.StatusBadGateway, "cannot verify sender: agent "+strconv.Quote(agentName)+" did not verify the session token (it may predate verified messaging)")
 		return false
 	}
 	var res struct {
@@ -739,12 +746,10 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 			return
 		}
 
-		// The IP flood cap and the per-(IP, claimed sender) cap are checked
-		// before the fan-out so a flood costs no RPCs. The per-sender limit
+		// The IP flood cap is checked before any RPC. The per-sender limit
 		// waits until the sender is verified, so a caller cannot drain
 		// another session's bucket by naming it.
-		ip := clientIP(r)
-		if !limits.allowIP(ip) || !limits.allowClaim(ip+"|"+from) {
+		if !limits.allowIP(clientIP(r)) {
 			writeJSONError(w, http.StatusTooManyRequests, "sender rate limit exceeded")
 			return
 		}
@@ -752,6 +757,18 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 		// One deadline for the whole request, under the 35s WriteTimeout.
 		ctx, cancel := context.WithTimeout(r.Context(), messageRequestDeadline)
 		defer cancel()
+
+		// A token naming an agent other than the one the sender's session is
+		// pinned to is refused without asking anyone: otherwise an agent
+		// holding the hub agent token could mint a token for another agent's
+		// session, name itself, and vouch for it. (Unpinned sessions and an
+		// agent registering under the owner's own name are not covered: the
+		// hub agent token is the trust root, see the agent-service skill.)
+		if owner, pinned := dir.pinOwner(from); pinned && owner != senderAgent {
+			slog.Warn("agent message refused: token names an agent other than the sender's pinned owner", "session_id", from, "owner", owner, "token_agent", senderAgent)
+			writeJSONError(w, http.StatusForbidden, invalidSessionToken(from))
+			return
+		}
 
 		// Verify the sender first, with the agent named in its token and no
 		// other: an agent that merely claims to host the sender is never

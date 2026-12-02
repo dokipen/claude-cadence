@@ -343,7 +343,6 @@ func messagingMux(h *hub.Hub, limits *messageLimiter) *http.ServeMux {
 func generousLimiter() *messageLimiter {
 	return &messageLimiter{
 		ip:     newKeyedLimiter(rate.Inf, 1, 100),
-		claim:  newKeyedLimiter(rate.Inf, 1, 100),
 		sender: newKeyedLimiter(rate.Inf, 1, 100),
 		target: newKeyedLimiter(rate.Inf, 1, 100),
 		now:    time.Now,
@@ -761,9 +760,11 @@ func TestParseSessionToken(t *testing.T) {
 		{tokenOn("abc", "agent-a", ""), "", ""},
 		{tokenOn("abc", "", "secret"), "", ""},
 		{"abc.%%%.secret", "", ""},
-		{tokenOn("x y", "agent-a", "secret"), "", ""},   // unsafe id
-		{tokenOn("abc", "a\x1bb", "secret"), "", ""},    // control character in agent
-		{tokenOn("abc", "\xff\xfe", "secret"), "", ""},  // invalid UTF-8 agent
+		{tokenOn("x y", "agent-a", "secret"), "", ""},  // unsafe id
+		{tokenOn("abc", "a\x1bb", "secret"), "", ""},   // control character in agent
+		{tokenOn("abc", "\xff\xfe", "secret"), "", ""}, // invalid UTF-8 agent
+		{tokenOn("abc", "a‮b", "secret"), "", ""},      // bidi override (Cf)
+		{tokenOn("abc", "a b", "secret"), "", ""},      // paragraph separator (Zp)
 		{tokenOn("abc", strings.Repeat("a", maxAgentNameLen+1), "s"), "", ""},
 	}
 	for _, tt := range tests {
@@ -792,27 +793,49 @@ func TestSendAgentMessage_SpoofDoesNotDrainSenderBucket(t *testing.T) {
 	}
 }
 
-// Unverified attempts are capped per (client IP, claimed sender) before any
-// RPC, and that cap does not reach callers on other IPs.
-func TestSendAgentMessage_ClaimLimitBeforeFanOut(t *testing.T) {
-	h, calls := setupTwoAgents(t, nil)
-	limits := generousLimiter()
-	limits.claim = newKeyedLimiter(rate.Every(time.Hour), 1, 100)
-	mux := messagingMux(h, limits)
-
+// Forged tokens naming a session, sent from the same IP as the real session
+// (as every caller is behind a reverse proxy), must not get the real
+// session rate-limited: nothing is keyed on the unverified claim.
+func TestSendAgentMessage_ForgedClaimsDoNotThrottleRealSender(t *testing.T) {
+	h, _ := setupTwoAgents(t, nil)
+	mux := messagingMux(h, newMessageLimiter()) // production limits
 	forged := tokenOn("s-other", "agent-b", "forged")
-	if rw := doMessageAs(t, mux, "192.0.2.9", forged, "s-lead", `{"text":"hi"}`); rw.Code != http.StatusForbidden {
-		t.Fatalf("first spoof: expected 403, got %d", rw.Code)
-	}
-	before := len(calls())
-	if rw := doMessageAs(t, mux, "192.0.2.9", forged, "s-lead", `{"text":"hi"}`); rw.Code != http.StatusTooManyRequests {
-		t.Fatalf("second spoof: expected 429, got %d", rw.Code)
-	}
-	if after := len(calls()); after != before {
-		t.Fatalf("throttled request still made %d RPC(s)", after-before)
+	for i := 0; i < 30; i++ {
+		if rw := doMessageAs(t, mux, "192.0.2.1", forged, "s-lead", `{"text":"hi"}`); rw.Code != http.StatusForbidden {
+			t.Fatalf("spoof %d: expected 403, got %d", i, rw.Code)
+		}
 	}
 	if rw := doMessageFromIP(t, mux, "192.0.2.1", "s-lead", `{"text":"hi"}`); rw.Code != http.StatusAccepted {
-		t.Fatalf("real sender on another IP: expected 202, got %d: %s", rw.Code, rw.Body.String())
+		t.Fatalf("real sender after forged claims: expected 202, got %d: %s", rw.Code, rw.Body.String())
+	}
+}
+
+// An agent holding the hub agent token cannot mint a token for a session
+// pinned to another agent by naming itself: the hub refuses it without
+// asking anyone, and the rogue (which would answer valid) is never asked.
+func TestSendAgentMessage_TokenNamingWrongAgentForPinnedSender(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	_, aCalls := connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(cadenceSessions, nil))
+	connectFakeAgent(t, h, wsURL, "agent-b", otherProfiles, sessionsHandler(otherSessions, nil))
+	_, rogueCalls := connectFakeAgent(t, h, wsURL, "agent-rogue", otherProfiles, func(method string, _ json.RawMessage) (any, *hub.RPCError) {
+		if method == "listSessions" {
+			return map[string]any{"sessions": []wireSession{}}, nil
+		}
+		return map[string]bool{"valid": true}, nil // vouches for anything
+	})
+	dir := newSessionDirectory(h)
+	mux := directoryMux(h, dir)
+	doDiscovery(t, mux, "") // complete: pins s-other to agent-b
+
+	rw := doMessageAs(t, mux, "192.0.2.1", tokenOn("s-other", "agent-rogue", "junk"), "s-lead", `{"text":"hi"}`)
+	if rw.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for a token naming the wrong agent, got %d: %s", rw.Code, rw.Body.String())
+	}
+	if n := countMethod(rogueCalls, "verifySessionToken"); n != 0 {
+		t.Fatalf("rogue was asked to verify %d time(s)", n)
+	}
+	if n := len(sendInputs(aCalls)); n != 0 {
+		t.Fatalf("message was delivered (%d sendInput calls)", n)
 	}
 }
 

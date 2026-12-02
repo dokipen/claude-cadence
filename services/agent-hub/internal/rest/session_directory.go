@@ -206,8 +206,15 @@ func (d *sessionDirectory) locate(ctx context.Context, deadline time.Duration, i
 }
 
 // lookup returns the distinct agents the index holds for ids, or ok=false if
-// any ID is unindexed, ambiguous, or indexed on a connection that is no
-// longer the online one for that name. The hub is consulted outside d.mu.
+// any ID is unindexed, ambiguous, not pinned to its indexed agent, or indexed
+// on a connection that is no longer the online one for that name. The hub is
+// consulted outside d.mu.
+//
+// Pins are set only from complete fan-outs, so while some registered agent
+// is offline (until agent_ttl reaps it) or hung, newly seen sessions stay
+// unpinned and every message to them takes the full fan-out, waiting up to
+// listAllSessionsTimeout for a hung agent. That is the price of never
+// trusting an owner learned while another agent was not heard from.
 func (d *sessionDirectory) lookup(ids []string) (agents []string, ok bool) {
 	type hit struct {
 		name string
@@ -367,6 +374,14 @@ func (d *sessionDirectory) foreignClaim(results []agentSessionsResult, ids ...st
 		}
 	}
 	return "", "", "", false
+}
+
+// pinOwner returns the agent session id is pinned to, if any.
+func (d *sessionDirectory) pinOwner(id string) (string, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	owner, ok := d.pins[id]
+	return owner, ok
 }
 
 // dropAgentLocked removes every index entry for the named agent.

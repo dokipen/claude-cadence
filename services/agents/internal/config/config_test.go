@@ -254,6 +254,41 @@ func TestValidate_Hub_MissingName(t *testing.T) {
 	}
 }
 
+// hub.name is bound into session messaging tokens; names the hub would
+// refuse there are refused at config load instead (#739).
+func TestValidate_Hub_Name(t *testing.T) {
+	tests := []struct {
+		name string
+		ok   bool
+	}{
+		{"agent-1", true},
+		{"bob's mac.lan", true},
+		{strings.Repeat("a", 128), true},
+		{strings.Repeat("a", 129), false},
+		{"bad\x1bname", false},
+		{"rtl‮name", false}, // bidi override (Cf)
+		{"line sep", false}, // Zl
+		{"bad\xffutf8", false},
+	}
+	for _, tt := range tests {
+		cfg := &Config{
+			Auth:     AuthConfig{Mode: "none"},
+			Profiles: validProfiles(),
+			Cleanup:  validCleanup(),
+			PTY:      validPTY(),
+			Hub: &HubConfig{
+				URL:               "wss://hub.example.com/ws/agent",
+				Name:              tt.name,
+				Token:             "secret",
+				ReconnectInterval: 5 * time.Second,
+			},
+		}
+		if err := validate(cfg); (err == nil) != tt.ok {
+			t.Errorf("hub.name %q: err = %v, want ok=%v", tt.name, err, tt.ok)
+		}
+	}
+}
+
 func TestValidate_Hub_MissingToken(t *testing.T) {
 	cfg := &Config{
 		Auth:     AuthConfig{Mode: "none"},

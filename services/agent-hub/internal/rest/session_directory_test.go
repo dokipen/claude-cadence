@@ -632,7 +632,7 @@ func TestSessionDirectory_PartialFanOutDoesNotPin(t *testing.T) {
 	// the hub cannot know better: it delivers. This residual (a rogue
 	// holding the hub agent token can receive messages for a session whose
 	// owner the hub has not yet seen) is documented in the agent-service
-	// skill. The sender side is unaffected: it is verified by token.
+	// skill: the hub agent token is the trust root.
 	if rw := doMessage(t, mux, "s-lead", `{"text":"hi"}`); rw.Code != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d: %s", rw.Code, rw.Body.String())
 	}

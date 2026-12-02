@@ -13,8 +13,10 @@ package session
 // Token format: "<session-id>.<base64url(agent-name)>.<base64url(32 random
 // bytes)>". The hub derives the sender's session id and its issuing agent
 // from the token alone, and asks that agent by name to verify it. An agent
-// that merely claims to host the session (a rogue, or a duplicate) is never
-// asked, however the fan-out goes.
+// that merely claims to host the session (a duplicate) is never asked. The
+// hub agent token remains the trust root: an agent holding it that names
+// itself in a forged token, or registers under the owner's name, can still
+// vouch falsely (see the agent-service skill).
 
 import (
 	"crypto/rand"
@@ -39,7 +41,7 @@ const (
 // store. Format: "<session-id>.<base64url(agent-name)>.<base64url(secret)>",
 // both unpadded, so neither encoded part contains ".". The hub asks the
 // agent named in the token, and only that agent, to verify it; no other
-// agent can vouch for the session. senderFromToken (agent-hub) and
+// agent can vouch for the session. parseSessionToken (agent-hub) and
 // sessionIdFromToken (agent-hub-mcp) parse the same format from the right.
 func newMessageToken(sessionID, agentName string) (token, hash string, err error) {
 	b := make([]byte, messageTokenSecretBytes)
