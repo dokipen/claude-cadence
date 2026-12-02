@@ -252,6 +252,8 @@ jobs:
         run: go vet ./...
       - name: Run unit tests
         working-directory: services/agents
+        # shell: bash adds pipefail, so a failed go list fails the step.
+        shell: bash
         run: go list ./... | grep -v /test/e2e | xargs go test -v
       - name: Run e2e tests
         working-directory: services/agents
