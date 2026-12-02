@@ -31,7 +31,7 @@ vi.mock("./TerminalWindow", () => ({
 // Mock CSS modules
 vi.mock("../styles/agents.module.css", () => ({ default: {} }));
 
-import { TilingLayout } from "./TilingLayout";
+import { TilingLayout, buildLayout } from "./TilingLayout";
 
 const makeSession = (id: string) =>
   create(SessionSchema, {
@@ -498,5 +498,80 @@ describe("TilingLayout — sessionStorage persistence", () => {
     const entries: [string, number][] = JSON.parse(lastCall![1]);
 
     expect(entries).toEqual([["root", 0.6]]);
+  });
+});
+
+describe("TilingLayout — column count (#703)", () => {
+  const renderWith = (ids: string[], columns?: number) =>
+    render(
+      <TilingLayout windows={makeWindows(ids)} columns={columns} onMinimize={vi.fn()} onTerminated={vi.fn()} />,
+    );
+
+  it("2 columns matches master-stack: master left, rest stacked right", () => {
+    expect(buildLayout(["a", "b", "c"], 2)).toEqual({
+      type: "split",
+      direction: "horizontal",
+      ratio: 0.5,
+      first: { type: "leaf", windowKey: "a" },
+      second: {
+        type: "split",
+        direction: "vertical",
+        ratio: 0.5,
+        first: { type: "leaf", windowKey: "b" },
+        second: { type: "leaf", windowKey: "c" },
+      },
+    });
+  });
+
+  it("clamps column count to [2, 6]", () => {
+    expect(buildLayout(["a", "b", "c"], 0)).toEqual(buildLayout(["a", "b", "c"], 2));
+    expect(buildLayout(["a", "b", "c", "d", "e", "f", "g", "h"], 99)).toEqual(
+      buildLayout(["a", "b", "c", "d", "e", "f", "g", "h"], 6),
+    );
+  });
+
+  it("renders every window exactly once for each column count", () => {
+    const ids = ["a", "b", "c", "d", "e", "f", "g"];
+    for (let n = 2; n <= 6; n++) {
+      const { unmount } = renderWith(ids, n);
+      for (const id of ids) {
+        expect(screen.getAllByTestId(`terminal-window-${id}`)).toHaveLength(1);
+      }
+      unmount();
+    }
+  });
+
+  it("does not render empty columns when windows < columns", () => {
+    renderWith(["a", "b"], 5);
+    expect(screen.getAllByTestId("tile-split")).toHaveLength(1);
+    expect(screen.getAllByTestId("tile-divider")).toHaveLength(1);
+  });
+
+  it("adds a column divider per extra column and redistributes on change", () => {
+    const ids = ["a", "b", "c", "d", "e"];
+    const { rerender } = renderWith(ids, 2);
+    // 2 columns: 1 horizontal + 3 vertical splits (right column stacks 4)
+    expect(screen.getAllByTestId("tile-split")).toHaveLength(4);
+    rerender(<TilingLayout windows={makeWindows(ids)} columns={4} onMinimize={vi.fn()} onTerminated={vi.fn()} />);
+    // 4 columns: 3 horizontal + 1 vertical (last column stacks d, e)
+    expect(screen.getAllByTestId("tile-split")).toHaveLength(4);
+    for (const id of ids) expect(screen.getAllByTestId(`terminal-window-${id}`)).toHaveLength(1);
+    rerender(<TilingLayout windows={makeWindows(ids)} columns={2} onMinimize={vi.fn()} onTerminated={vi.fn()} />);
+    for (const id of ids) expect(screen.getAllByTestId(`terminal-window-${id}`)).toHaveLength(1);
+  });
+
+  it("resets stored split ratios when the column count changes", () => {
+    const ids = ["a", "b", "c", "d"];
+    const { rerender } = renderWith(ids, 2);
+    const divider = screen.getAllByTestId("tile-divider")[0];
+    const container = divider.parentElement as HTMLElement;
+    container.getBoundingClientRect = () => ({ width: 1000, height: 1000, left: 0, top: 0, right: 1000, bottom: 1000, x: 0, y: 0, toJSON: () => ({}) });
+    fireEvent.mouseDown(divider, { clientX: 500, clientY: 0 });
+    fireEvent(document, new MouseEvent("mousemove", { clientX: 700 }));
+    fireEvent(document, new MouseEvent("mouseup"));
+    const rootFlex = () => (screen.getAllByTestId("tile-split")[0].children[0] as HTMLElement).style.flex;
+    expect(rootFlex()).toContain("0.7");
+    rerender(<TilingLayout windows={makeWindows(ids)} columns={4} onMinimize={vi.fn()} onTerminated={vi.fn()} />);
+    expect(rootFlex()).toContain("0.25");
   });
 });
