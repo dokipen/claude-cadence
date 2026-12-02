@@ -65,12 +65,15 @@ agentd_user() {
 
 # valid_session_pid <pid> <user> — 0 if pid is safe to signal as a group.
 valid_session_pid() {
-    local pid="$1" user="$2" pgid owner
+    local pid="$1" user="$2" pgid owner uid
     [[ "$pid" =~ ^[0-9]{1,9}$ ]] && (( pid > 1 )) || return 1
     pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" || return 1
     [[ "$pgid" == "$pid" ]] || return 1
-    owner="$(ps -o user= -p "$pid" 2>/dev/null | tr -d ' ')" || return 1
-    [[ -n "$user" && "$owner" == "$user" ]]
+    # Numeric uids: ps -o user= truncates long names (e.g. on Linux > 8 chars).
+    [[ -n "$user" ]] || return 1
+    uid="$(id -u "$user" 2>/dev/null)" || return 1
+    owner="$(ps -o uid= -p "$pid" 2>/dev/null | tr -d ' ')" || return 1
+    [[ -n "$owner" && "$owner" == "$uid" ]]
 }
 
 # group_alive <pgid> — any process left in the group (no privilege needed).
@@ -81,16 +84,26 @@ signal_group() {
     if [[ "$1" == "sudo" ]]; then sudo kill "-$2" -- "-$3"; else kill "-$2" -- "-$3"; fi
 }
 
-# terminate_sessions <use_sudo> <pgid...> — validated group leaders only.
-# TERM each group, wait up to 5s for every member (not just the leader) to go,
-# then KILL the groups that still have members. A pgid cannot be reused while
-# its group still has members, so the KILL reaches the same group.
+# terminate_sessions <use_sudo> <user> <pgid...> — group leaders validated by
+# handle_live_sessions; each is re-validated right before TERM, since the
+# confirm prompt can sit for a long time. TERM each group, wait up to 5s for
+# every member (not just the leader) to go, then KILL the groups that still
+# have members. A pgid cannot be reused while its group still has members, so
+# the KILL reaches the same group.
 terminate_sessions() {
-    local use_sudo="$1" pgid alive
-    shift
+    local use_sudo="$1" user="$2" pgid alive
+    local -a signalled=()
+    shift 2
     for pgid in "$@"; do
-        signal_group "$use_sudo" TERM "$pgid" 2>/dev/null || true
+        if valid_session_pid "$pgid" "$user"; then
+            signal_group "$use_sudo" TERM "$pgid" 2>/dev/null || true
+            signalled+=("$pgid")
+        else
+            warn "Session pid $pgid changed since it was listed; not signalling it."
+        fi
     done
+    [[ ${#signalled[@]} -gt 0 ]] || return 0
+    set -- "${signalled[@]}"
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         alive=""
         for pgid in "$@"; do
@@ -137,7 +150,7 @@ handle_live_sessions() {
         return 0
     fi
     if confirm "Terminate the ${#pids[@]} session(s) with pid(s) ${pids[*]} and their process groups?"; then
-        terminate_sessions "$use_sudo" "${pids[@]}"
+        terminate_sessions "$use_sudo" "$user" "${pids[@]}"
         info "Sessions terminated."
     else
         warn "Leaving the sessions running, unsupervised and with agentd's environment (including the hub token). To end one later: ${use_sudo:+sudo }kill -TERM -- -<pid>"

@@ -15,11 +15,12 @@ PIDS=()
 cleanup() {
     local p
     for p in ${PIDS[@]+"${PIDS[@]}"}; do
-        # Only our own groups: the leader recorded at creation leads its group.
-        if [[ "$(ps -o pgid= -p "$p" 2>/dev/null | tr -d ' ')" == "$p" ]]; then
+        # Only our own groups: the leader recorded at creation still leads its
+        # group, or the group still holds our sleep children (leader gone).
+        if [[ "$(ps -o pgid= -p "$p" 2>/dev/null | tr -d ' ')" == "$p" ]] \
+            || pgrep -g "$p" -f '^sleep 120$' >/dev/null 2>&1; then
             kill -KILL -- "-$p" 2>/dev/null || true
         fi
-        pkill -KILL -g "$p" 2>/dev/null || true
     done
     rm -rf "$TMP"
 }
@@ -140,6 +141,11 @@ check "invalid: not a group leader (grandchild)" invalid "$(vok "$v1g" "$ME")"
 check "invalid: owned by another user" invalid "$(vok "$v1" "not-$ME")"
 check "invalid: empty expected user" invalid "$(vok "$v1" "")"
 check "invalid: no such pid" invalid "$(vok 999999 "$ME")"
+check "invalid: unknown user" invalid "$(vok "$v1" "no-such-user-701")"
+# Re-validated at signal time: a pid that no longer qualifies is not signalled.
+tout="$(terminate_sessions "" "$ME" "$v1g" 2>&1)"
+has "terminate re-validates: refuses non-leader" "changed since it was listed; not signalling" "$tout"
+check "terminate re-validates: non-leader untouched" alive "$(alive "$v1g")"
 kill -KILL -- "-$v1" 2>/dev/null || true
 
 # 1. No live sessions: no prompt about sessions, uninstall completes.
