@@ -59,7 +59,9 @@ EOF
 cat > "$STUBS/ssh" <<'EOF'
 #!/usr/bin/env bash
 echo "ssh $*" >> "$CALLS"
-cat > /dev/null   # drain piped input (run() gives deploy.sh /dev/null as stdin)
+# drain piped input (run() gives deploy.sh /dev/null as stdin); keep what the
+# KillMode drop-in step pipes to tee, so tests can check the content.
+if [[ "$*" == *10-killmode.conf* ]]; then cat >> "$CALLS.dropin"; else cat > /dev/null; fi
 # the live-session probe arrives on stdin as "bash -s"
 if [[ "$*" == *"bash -s"* ]]; then printf '%s' "${STUB_SSH_LIVE:-}"; fi
 exit 0
@@ -104,7 +106,7 @@ SB="$TMP/sand+box"   # '+' exercises ERE escaping of the stale-process pattern
 mkdir -p "$SB/config" "$SB/sessions"
 printf 'root_dir: "%s"\nsession:\n  dir: "%s"\nhub:\n  url: "ws://127.0.0.1:9/ws/agent"\n' "$SB/root" "$SB/sessions" > "$SB/config/config.yaml"
 
-reset() { rm -f "$CALLS" "$CALLS.plist" "$SB/sessions"/*.json "$SB/config/env" "$SB/config/start.sh"; rm -rf "$SB/logs"; }
+reset() { rm -f "$CALLS" "$CALLS.plist" "$CALLS.dropin" "$SB/sessions"/*.json "$SB/config/env" "$SB/config/start.sh"; rm -rf "$SB/logs"; }
 live_caller() { printf '{"id":"%s","name":"lead-722","state":2,"agent_pid":%s}' "$CALLER" "$$" > "$SB/sessions/caller.json"; }
 
 # run <env assignments...> -- <deploy args...>; sets rc and out
@@ -315,35 +317,52 @@ check "remote deploy from another host allowed" 0 "$rc"
 has "remote deploy completes" "Deploy complete!" "$out"
 
 # 17. Remote: KillMode=process drop-in written and daemon-reloaded BEFORE the
-#     stop (#701), so the stop already uses it; idempotent on re-run.
+#     stop (#701), so the stop already uses it.
+expected_dropin=$'# Managed by deploy.sh (#701): stop/restart signal only agentd, not session children.\n[Service]\nKillMode=process'
 reset
 run AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1 --force
 check "remote deploy (drop-in) exit" 0 "$rc"
 c="$(calls)"
 dropin_line="$(printf '%s\n' "$c" | grep -n 'agentd.service.d/10-killmode.conf' | head -1 | cut -d: -f1)"
 stop_line="$(printf '%s\n' "$c" | grep -n 'systemctl stop agentd' | head -1 | cut -d: -f1)"
-has "drop-in written via tee" "sudo tee \"/etc/systemd/system/agentd.service.d/10-killmode.conf\"" "$c"
+has "drop-in ssh ends options with --" "ssh -- remote1 sudo mkdir -p \"/etc/systemd/system/agentd.service.d\"" "$c"
+has "drop-in written via tee (overwrite, not -a)" "sudo tee \"/etc/systemd/system/agentd.service.d/10-killmode.conf\" > /dev/null" "$c"
 has "drop-in step reloads systemd" "10-killmode.conf\" > /dev/null && sudo systemctl daemon-reload" "$c"
 check "drop-in + reload before stop" "yes" "$([[ -n "$dropin_line" && -n "$stop_line" && "$dropin_line" -lt "$stop_line" ]] && echo yes || echo no)"
+
+# 18. The drop-in content that actually reaches the host (ssh stdin).
+check "drop-in content piped to tee" "$expected_dropin" "$(cat "$CALLS.dropin" 2>/dev/null)"
+
+# 18b. Re-run: same command, same content, so the file is overwritten in place.
+first_cmd="$(printf '%s\n' "$c" | grep '10-killmode.conf')"
 reset
 run AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1 --force
 check "remote deploy re-run exit" 0 "$rc"
-check "re-run writes the drop-in exactly once" 1 "$(calls | grep -c '10-killmode.conf' || true)"
+check "re-run issues the identical drop-in command" "$first_cmd" "$(calls | grep '10-killmode.conf')"
+check "re-run pipes identical content" "$expected_dropin" "$(cat "$CALLS.dropin" 2>/dev/null)"
 
-# 18. The drop-in content parses as KillMode=process (what ssh receives on stdin).
-dropin="$(sed -n '/^KILLMODE_DROPIN="/,/"$/p' "$DEPLOY")"
-has "drop-in has [Service]" "[Service]" "$dropin"
-has "drop-in sets KillMode=process" "KillMode=process\"" "$dropin"
+# 18c. The template carries the same setting for fresh install.sh renders.
+check "agentd.service.tmpl has KillMode=process" 1 "$(grep -c '^KillMode=process$' "$HERE/agentd.service.tmpl")"
+
+# 18d. Live sessions without --force: refused before any drop-in or stop.
+reset
+run AGENTD_DEPLOY_HUB_TOKEN=tok STUB_SSH_LIVE="lead-1 (abc, pid 7)" -- --host remote1
+check "remote deploy with live sessions refused" 1 "$rc"
+lacks "refusal writes no drop-in" "10-killmode.conf" "$(calls)"
+lacks "refusal stops nothing" "systemctl stop" "$(calls)"
 
 # 19. The real (non-sandbox) stale pattern, as pgrep/pkill -f apply it (an ERE
 #     over the space-joined command line): matches agentd on this deploy's
-#     config, spares session wrappers and agentds on other configs.
+#     config, spares session wrappers and agentds on other configs. The
+#     production argv0 ERE is read from deploy.sh itself, then swapped in for
+#     the sandbox binary in the pattern the sandbox run actually used.
 reset
 run AGENTD_DEPLOY_HUB_TOKEN=tok -- --force
 pat="$(calls | sed -n 's/^pkill -f //p' | head -1)"
-# Swap the sandbox binary for the production form to exercise ([^ ]*/)?agentd.
+prod_bin="$(sed -n "s/^[[:space:]]*local stale_bin='\(.*\)'\$/\1/p" "$DEPLOY")"
+check "production argv0 ERE read from deploy.sh" '([^ ]*/)?agentd' "$prod_bin"
 needle="$sb_ere/bin/agentd"
-pat="${pat/"$needle"/([^ ]*/)?agentd}"
+pat="${pat/"$needle"/$prod_bin}"
 has "production argv0 form substituted" "^([^ ]*/)?agentd --config" "$pat"
 cfg="$SB/config/config.yaml"
 m() { if printf '%s\n' "$1" | grep -qE "$pat"; then echo match; else echo none; fi; }

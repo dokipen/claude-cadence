@@ -18,7 +18,9 @@
 # The sed-based JSON parsing relies on the compact (no whitespace) encoding
 # produced by json.Marshal in the persistence code (internal/session). A PID
 # that was reused by an unrelated process yields a false positive, which is
-# deliberately conservative (it only makes the guard stricter).
+# deliberately conservative for the restart guard (it only makes it stricter).
+# Callers that SIGNAL these pids must validate them first (see uninstall.sh
+# valid_session_pid): kill -0 is the only check made here.
 #
 # Exit status: 0 = detection worked (output may be empty), 2 = detection not
 # configured (no config, no session.dir, missing directory), 3 = the probe
@@ -52,7 +54,7 @@ live_sessions() {
     _run test -d "$dir" 2>/dev/null || return 2
 
     local f content state pid name id files
-    files="$(_run find "$dir" -maxdepth 1 -name '*.json' 2>/dev/null)" || return 3
+    files="$(_run find "$dir" -maxdepth 1 -type f -name '*.json' 2>/dev/null)" || return 3
     while IFS= read -r f; do
         [[ -z "$f" ]] && continue
         content="$(_run cat "$f" 2>/dev/null)" || continue
@@ -61,7 +63,7 @@ live_sessions() {
         pid="$(printf '%s' "$content" | sed -n 's/.*"agent_pid":\([0-9][0-9]*\).*/\1/p')"
         [[ -n "$pid" && "$pid" -gt 0 ]] || continue
         _run kill -0 "$pid" 2>/dev/null || continue
-        id="$(printf '%s' "$content" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+        id="$(printf '%s' "$content" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p' | tr -d '[:cntrl:]')"
         name="$(printf '%s' "$content" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p' | tr -d '[:cntrl:]')"
         printf '%s (%s, pid %s)\n' "${name:-unnamed}" "${id:-$(basename "$f" .json)}" "$pid"
     done <<< "$files"

@@ -38,40 +38,77 @@ source "$SCRIPT_DIR/lib-sessions.sh"
 # --- Live sessions ---
 # Stopping the service no longer ends sessions (#701: KillMode=process on
 # systemd; launchd never reached them), so uninstall decides explicitly.
+#
+# The pids come from persisted session files, which live_sessions only checks
+# with kill -0: a stale file can name a reused pid, and anyone who can write the
+# session dir controls them. Before anything is signalled (as root on Linux),
+# each pid must look like a session's PTY child: a number > 1 that leads its own
+# process group and runs as the agentd user. Others are reported and skipped.
 
 # session_pids <live_sessions-output> — the "pid N" of each line.
 session_pids() {
     printf '%s\n' "$1" | sed -n 's/.*, pid \([0-9][0-9]*\))$/\1/p'
 }
 
-# terminate_sessions <use_sudo> <pid...> — each pid is a session's PTY child,
-# which leads its own session and process group, so signal the whole group:
-# TERM, then KILL whatever is left after a grace period.
+# agentd_user <os> — the user sessions run as. AGENTD_USER overrides.
+agentd_user() {
+    if [[ -n "${AGENTD_USER:-}" ]]; then
+        printf '%s' "$AGENTD_USER"
+    elif [[ "$1" == "darwin" ]]; then
+        id -un
+    else
+        local u
+        u="$(systemctl show agentd -p User --value 2>/dev/null || true)"
+        printf '%s' "${u:-root}"
+    fi
+}
+
+# valid_session_pid <pid> <user> — 0 if pid is safe to signal as a group.
+valid_session_pid() {
+    local pid="$1" user="$2" pgid owner
+    [[ "$pid" =~ ^[0-9]{1,9}$ ]] && (( pid > 1 )) || return 1
+    pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" || return 1
+    [[ "$pgid" == "$pid" ]] || return 1
+    owner="$(ps -o user= -p "$pid" 2>/dev/null | tr -d ' ')" || return 1
+    [[ -n "$user" && "$owner" == "$user" ]]
+}
+
+# group_alive <pgid> — any process left in the group (no privilege needed).
+group_alive() { pgrep -g "$1" >/dev/null 2>&1; }
+
+# signal_group <use_sudo> <signal> <pgid>
+signal_group() {
+    if [[ "$1" == "sudo" ]]; then sudo kill "-$2" -- "-$3"; else kill "-$2" -- "-$3"; fi
+}
+
+# terminate_sessions <use_sudo> <pgid...> — validated group leaders only.
+# TERM each group, wait up to 5s for every member (not just the leader) to go,
+# then KILL the groups that still have members. A pgid cannot be reused while
+# its group still has members, so the KILL reaches the same group.
 terminate_sessions() {
-    local use_sudo="$1" pid alive
+    local use_sudo="$1" pgid alive
     shift
-    _sig() { if [[ "$use_sudo" == "sudo" ]]; then sudo kill "$@"; else kill "$@"; fi; }
-    for pid in "$@"; do
-        _sig -TERM -- "-$pid" 2>/dev/null || _sig -TERM "$pid" 2>/dev/null || true
+    for pgid in "$@"; do
+        signal_group "$use_sudo" TERM "$pgid" 2>/dev/null || true
     done
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         alive=""
-        for pid in "$@"; do
-            if _sig -0 "$pid" 2>/dev/null; then alive="$alive $pid"; fi
+        for pgid in "$@"; do
+            if group_alive "$pgid"; then alive="$alive $pgid"; fi
         done
         [[ -z "$alive" ]] && break
         sleep 0.5
     done
-    for pid in $alive; do
-        warn "Session process $pid ignored SIGTERM; sending SIGKILL."
-        _sig -KILL -- "-$pid" 2>/dev/null || _sig -KILL "$pid" 2>/dev/null || true
+    for pgid in $alive; do
+        warn "Session process group $pgid ignored SIGTERM; sending SIGKILL."
+        signal_group "$use_sudo" KILL "$pgid" 2>/dev/null || true
     done
 }
 
 # handle_live_sessions <os> — run before the service is stopped, while the
 # config and the persisted session files still exist.
 handle_live_sessions() {
-    local os="$1" config use_sudo live status=0
+    local os="$1" config use_sudo live status=0 user pid
     if [[ "$os" == "darwin" ]]; then
         config="${AGENTD_CONFIG:-$HOME/.config/agentd/config.yaml}"
         use_sudo=""
@@ -86,15 +123,24 @@ handle_live_sessions() {
     fi
     [[ -z "$live" ]] && return 0
 
-    local -a pids
-    read -r -a pids <<< "$(session_pids "$live" | tr '\n' ' ')"
-    warn "${#pids[@]} live agent session(s) found. Stopping the service does not end them:"
+    user="$(agentd_user "$os")"
+    local -a pids=() skipped=()
+    for pid in $(session_pids "$live"); do
+        if valid_session_pid "$pid" "$user"; then pids+=("$pid"); else skipped+=("$pid"); fi
+    done
+    warn "Live agent session(s) found. Stopping the service does not end them:"
     printf '%s\n' "$live" | sed 's/^/    /' >&2
-    if confirm "Terminate these sessions?"; then
+    if [[ ${#skipped[@]} -gt 0 ]]; then
+        warn "Not signalling pid(s) ${skipped[*]}: not a process-group leader owned by '$user' (stale record or reused pid). Check them by hand."
+    fi
+    if [[ ${#pids[@]} -eq 0 ]]; then
+        return 0
+    fi
+    if confirm "Terminate the ${#pids[@]} session(s) with pid(s) ${pids[*]} and their process groups?"; then
         terminate_sessions "$use_sudo" "${pids[@]}"
         info "Sessions terminated."
     else
-        warn "Leaving the sessions running. To end one later: ${use_sudo:+sudo }kill -TERM -- -<pid>"
+        warn "Leaving the sessions running, unsupervised and with agentd's environment (including the hub token). To end one later: ${use_sudo:+sudo }kill -TERM -- -<pid>"
     fi
 }
 
@@ -223,4 +269,7 @@ main() {
     info "Uninstall complete."
 }
 
-main "$@"
+# Sourcing (tests) only defines the functions.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

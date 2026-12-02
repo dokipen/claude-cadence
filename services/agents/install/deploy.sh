@@ -448,7 +448,7 @@ deploy_remote() {
     # definition it has loaded, so daemon-reload must come BEFORE the stop below,
     # or this first deploy would still kill every session in the cgroup.
     info "Ensuring KillMode=process drop-in on $HOST..."
-    printf '%s\n' "$KILLMODE_DROPIN" | ssh "$HOST" "sudo mkdir -p \"$KILLMODE_DROPIN_DIR\" && sudo tee \"$KILLMODE_DROPIN_DIR/10-killmode.conf\" > /dev/null && sudo systemctl daemon-reload"
+    printf '%s\n' "$KILLMODE_DROPIN" | ssh -- "$HOST" "sudo mkdir -p \"$KILLMODE_DROPIN_DIR\" && sudo tee \"$KILLMODE_DROPIN_DIR/10-killmode.conf\" > /dev/null && sudo systemctl daemon-reload"
 
     # Stop service
     info "Stopping agentd on $HOST..."
@@ -534,6 +534,10 @@ deploy_local() {
     # case): argv0 anchored at the start, config path exact. Session children
     # survive the bootout below (#701), and a bare "agentd --config" would also
     # hit a session's `bash -c` wrapper or a QA/dev agentd a session runs.
+    # Not matched (the label bootout above still stops the launchd-managed one):
+    # an agentd whose binary path contains a space ([^ ]* cannot cross it, and
+    # .* would let the pattern reach into wrapper command lines again), and an
+    # install.sh agentd whose config dir differs from this deploy's.
     # A sandbox deploy must never kill the real agentd: it also pins the binary.
     local stale_bin='([^ ]*/)?agentd'
     if [[ "$SANDBOX" == "true" ]]; then
