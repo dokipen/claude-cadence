@@ -262,7 +262,9 @@ func (p *Persister) LoadAll() ([]*Session, error) {
 	// again. So a dropped copy is renamed aside (see setAside), and a kept
 	// copy is renamed to <id>.json, the file a later destroy deletes.
 	keep := make(map[string]string, len(all)) // id -> file kept
+	loadedFiles := make(map[string]bool, len(all))
 	for _, l := range all {
+		loadedFiles[l.file] = true
 		if l.file == l.sess.ID+".json" {
 			keep[l.sess.ID] = l.file
 		} else if _, ok := keep[l.sess.ID]; !ok {
@@ -277,7 +279,16 @@ func (p *Persister) LoadAll() ([]*Session, error) {
 			continue
 		}
 		if canonical := l.sess.ID + ".json"; l.file != canonical {
-			p.adopt(l.file, canonical, l.sess.ID)
+			if loadedFiles[canonical] {
+				// <id>.json holds another session's record (a misnamed
+				// file): renaming over it would lose that record. Leave
+				// both in place; this one is adopted on a later restart
+				// once that name is free.
+				slog.Warn("persist: canonical name holds another session's record, not renaming",
+					"file", l.file, "id", l.sess.ID, "canonical", canonical)
+			} else {
+				p.adopt(l.file, canonical, l.sess.ID)
+			}
 		}
 		sessions = append(sessions, l.sess)
 	}
@@ -288,7 +299,8 @@ func (p *Persister) LoadAll() ([]*Session, error) {
 // that name is taken), a name LoadAll ignores, and returns the new name. The
 // copy is kept rather than deleted, since a backup may be intentional, but it
 // is no longer restored and its duplicate warning is not repeated on every
-// restart. Returns "" if the file could not be renamed.
+// restart. Set-aside files are never pruned; remove them by hand once no
+// longer wanted. Returns "" if the file could not be renamed.
 func (p *Persister) setAside(file string) string {
 	src := filepath.Join(p.dir, file)
 	for i := 0; i < 100; i++ {
@@ -311,9 +323,17 @@ func (p *Persister) setAside(file string) string {
 }
 
 // adopt renames the only readable file for a session ID to <id>.json, so that
-// the persister's own saves and deletes act on it. A corrupt <id>.json, which
-// LoadAll skipped, is replaced; the next save would overwrite it anyway.
+// the persister's own saves and deletes act on it. An <id>.json that LoadAll
+// skipped as unreadable or corrupt is set aside first rather than overwritten;
+// if it cannot be, the file is left under its own name.
 func (p *Persister) adopt(file, canonical, id string) {
+	if _, err := os.Lstat(filepath.Join(p.dir, canonical)); !os.IsNotExist(err) {
+		aside := p.setAside(canonical)
+		if aside == "" {
+			return
+		}
+		slog.Warn("persist: set aside unloadable canonical session file", "file", canonical, "id", id, "set_aside_as", aside)
+	}
 	if err := os.Rename(filepath.Join(p.dir, file), filepath.Join(p.dir, canonical)); err != nil {
 		slog.Warn("persist: failed to rename session file to its canonical name", "file", file, "id", id, "error", err)
 		return

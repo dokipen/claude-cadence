@@ -839,6 +839,69 @@ func TestLoadAll_LoneCopyIsAdoptedSoDestroyRemovesIt(t *testing.T) {
 	}
 }
 
+// TestLoadAll_AdoptDoesNotOverwriteAnotherSessionsRecord covers misnamed
+// files whose canonical names chain: A.json holds B's record and B.json holds
+// C's. Renaming A.json to B.json would destroy C's record, so it stays put.
+func TestLoadAll_AdoptDoesNotOverwriteAnotherSessionsRecord(t *testing.T) {
+	dir := t.TempDir()
+	a, b, c := makeSession(StateStopped), makeSession(StateStopped), makeSession(StateStopped)
+	// Fixed IDs so A.json sorts (and is processed) before B.json, the order
+	// in which an unguarded rename would overwrite C's record.
+	a.ID = "00000000-0000-4000-8000-00000000000a"
+	b.ID = "00000000-0000-4000-8000-00000000000b"
+	c.ID = "00000000-0000-4000-8000-00000000000c"
+	writeRecord(t, dir, a.ID+".json", *b)
+	writeRecord(t, dir, b.ID+".json", *c)
+
+	p, err := NewPersister(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	if got, err := p.LoadAll(); err != nil || len(got) != 2 {
+		t.Fatalf("LoadAll = %d sessions, %v; want 2", len(got), err)
+	}
+	// Whatever is renamed, each record is still on disk exactly once.
+	again, err := p.LoadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]bool{}
+	for _, s := range again {
+		ids[s.ID] = true
+	}
+	if len(again) != 2 || !ids[b.ID] || !ids[c.ID] {
+		t.Errorf("records after rename = %v, want both %s and %s", ids, b.ID, c.ID)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, c.ID+".json")); err != nil || !strings.Contains(string(data), c.ID) {
+		t.Errorf("C's record should be adopted as %s.json: %v", c.ID, err)
+	}
+}
+
+// TestLoadAll_AdoptSetsAsideCorruptCanonical: a lone readable copy replaces a
+// corrupt <id>.json, but the corrupt file is set aside, not overwritten.
+func TestLoadAll_AdoptSetsAsideCorruptCanonical(t *testing.T) {
+	dir := t.TempDir()
+	sess := makeSession(StateStopped)
+	if err := os.WriteFile(filepath.Join(dir, sess.ID+".json"), []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeRecord(t, dir, "backup.json", *sess)
+
+	p, err := NewPersister(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	if got, err := p.LoadAll(); err != nil || len(got) != 1 {
+		t.Fatalf("LoadAll = %d sessions, %v; want 1", len(got), err)
+	}
+	assertDirFiles(t, dir, sess.ID+".json", sess.ID+".json.dup")
+	if data, _ := os.ReadFile(filepath.Join(dir, sess.ID+".json.dup")); string(data) != "{corrupt" {
+		t.Errorf("corrupt canonical file not preserved: %q", data)
+	}
+}
+
 // TestLoadAll_SetAsideDoesNotOverwrite keeps an earlier set-aside copy when a
 // second copy is set aside under the same name.
 func TestLoadAll_SetAsideDoesNotOverwrite(t *testing.T) {
