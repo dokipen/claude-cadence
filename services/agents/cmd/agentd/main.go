@@ -244,8 +244,14 @@ func main() {
 
 	if sessions, err := manager.List(""); err != nil {
 		slog.Debug("could not list sessions during shutdown", "error", err)
-	} else if live := session.LiveSessions(sessions); len(live) > 0 {
-		slog.Warn("shutting down with live sessions; they will be terminated", "count", len(live), "sessions", live)
+	} else {
+		detached, terminated := session.LiveSessions(sessions)
+		if len(detached) > 0 {
+			slog.Info("detaching from live sessions; their PTY holders keep them running", "count", len(detached), "sessions", detached)
+		}
+		if len(terminated) > 0 {
+			slog.Warn("shutting down with live sessions that have no PTY holder; their terminal closes (Claude Code exits; other processes are orphaned)", "count", len(terminated), "sessions", terminated)
+		}
 	}
 
 	if hubClient != nil {
