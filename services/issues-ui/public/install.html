@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/svg+xml" href="/cadence-favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono&family=Space+Grotesk:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/install.css" />
+    <title>Install agentd on macOS</title>
+  </head>
+  <body>
+    <main>
+      <h1>Install agentd on a new Mac</h1>
+      <p class="lead">
+        Bootstrap a fresh MacBook as a Cadence agent host with one command.
+      </p>
+
+      <h2>1. Run the one-liner</h2>
+      <p>Open Terminal and paste:</p>
+      <div class="code">
+        <pre><code id="cmd">bash -c "$(curl -fsSL https://cadence.whatisbackdoor.com/install-agentd-macos.sh)"</code></pre>
+        <button type="button" id="copy" data-target="cmd">Copy</button>
+      </div>
+      <p class="note">
+        Run it as your normal user, not root. It uses <code>sudo</code> where needed and
+        will ask for your password. Use this form rather than <code>curl | bash</code>,
+        which breaks the interactive prompts.
+      </p>
+
+      <h2>2. What it does</h2>
+      <ol>
+        <li>Installs the Xcode Command Line Tools and Homebrew if missing.</li>
+        <li>Installs <code>git</code>, <code>go</code>, <code>gh</code> and <code>node</code> with Homebrew.</li>
+        <li>Installs the Claude Code CLI (a failure here only warns).</li>
+        <li>Clones <code>claude-cadence</code> to <code>~/.cadence/claude-cadence</code>.</li>
+        <li>Runs the agentd installer, which builds agentd and registers it with launchd.</li>
+      </ol>
+
+      <h2>3. Answer the installer prompts</h2>
+      <ul>
+        <li><strong>Run-as user</strong> &mdash; defaults to your current user.</li>
+        <li><strong>Directories</strong> &mdash; root for repos/worktrees, config and logs.</li>
+        <li>
+          <strong>Hub connection</strong> &mdash; accept the default
+          <code>wss://cadence.whatisbackdoor.com/ws/agent</code>, pick a name for this Mac,
+          and paste the hub agent token (input is hidden). Have the token ready.
+        </li>
+      </ul>
+
+      <h2>4. After install</h2>
+      <ul>
+        <li>Run <code>gh auth login</code> if agents need GitHub access.</li>
+        <li>Run <code>claude</code> once to sign in.</li>
+        <li>
+          Open the <a href="/">dashboard</a> and confirm the new Mac appears on the Agents page.
+        </li>
+      </ul>
+
+      <h2>Options</h2>
+      <p>Override defaults with environment variables:</p>
+      <div class="code">
+        <pre><code id="opts">CADENCE_DIR=$HOME/src/claude-cadence \
+CADENCE_BRANCH=main \
+bash -c "$(curl -fsSL https://cadence.whatisbackdoor.com/install-agentd-macos.sh)"</code></pre>
+        <button type="button" data-target="opts">Copy</button>
+      </div>
+      <p>
+        Re-running the script is safe: it updates the existing clone and re-runs the installer.
+        The installer refuses to replace a running agentd while sessions are live unless forced.
+      </p>
+
+      <h2>Inspect first</h2>
+      <p>
+        Prefer to read before running?
+        <a href="/install-agentd-macos.sh">View the script</a>.
+      </p>
+    </main>
+    <script src="/install.js"></script>
+  </body>
+</html>
