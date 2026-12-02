@@ -162,7 +162,8 @@ func (cw *configWriter) auth(next http.Handler) http.Handler {
 				writeJSONError(w, http.StatusForbidden, "remote agentd config writes are not enabled on this hub")
 				return
 			}
-			slog.Warn("config write denied: caller not on write allow-list", "path", r.URL.Path, "remote_addr", clientIP(r))
+			// The path carries the unvalidated agent name: scrub and cap it.
+			slog.Warn("config write denied: caller not on write allow-list", "path", redact.String(capField(r.URL.Path)), "remote_addr", clientIP(r))
 			cw.denied(r, who, audit.ReasonNotAllowed, 0)
 			writeJSONError(w, http.StatusForbidden, "not authorized to modify agent config")
 		default:

@@ -386,11 +386,12 @@ func (l *logFile) scan(handle func([]byte), done func() bool) error {
 		paths = append(paths, l.rotatedPath(i))
 	}
 	for _, p := range paths {
-		f, err := os.Open(p)
+		f, err := os.OpenFile(p, os.O_RDONLY|oSafeOpen, 0)
 		if err != nil {
 			// The current file is briefly missing mid-rotation; rotated
-			// files may not exist yet.
-			if errors.Is(err, os.ErrNotExist) {
+			// files may not exist yet. A symlink or a FIFO without a
+			// writer in a slot is not an audit file: skip it.
+			if errors.Is(err, os.ErrNotExist) || skipOpenErr(err) {
 				continue
 			}
 			return fmt.Errorf("open audit file: %w", err)

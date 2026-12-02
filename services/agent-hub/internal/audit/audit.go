@@ -187,7 +187,7 @@ func Open(path string, opts ...Option) (*Store, error) {
 	if o.maxBytes > 0 && o.maxFiles < 1 {
 		return nil, errors.New("audit max files must be at least 1 when rotation is enabled")
 	}
-	if o.maxFiles > MaxMaxFiles {
+	if o.maxBytes > 0 && o.maxFiles > MaxMaxFiles {
 		return nil, fmt.Errorf("audit max files must be at most %d", MaxMaxFiles)
 	}
 	dir := filepath.Dir(path)
