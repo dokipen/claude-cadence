@@ -18,6 +18,9 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == pty.HolderArg {
 		os.Exit(pty.HolderMain())
 	}
+	if len(os.Args) > 2 && os.Args[1] == tokenClientArg {
+		os.Exit(tokenClientMain(os.Args[2]))
+	}
 	os.Exit(m.Run())
 }
 

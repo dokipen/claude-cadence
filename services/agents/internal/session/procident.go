@@ -204,6 +204,7 @@ func (m *Manager) warnLookupFailure(sess *Session, err error) {
 func (m *Manager) forgetSession(sess *Session) {
 	m.clearNoPTY(sess.ID)
 	m.forgetJobAnchors(sess.ID)
+	m.forgetSessionToken(sess.ID)
 	m.reconnectMu.Lock()
 	delete(m.reconnectTried, sess.ID)
 	m.reconnectMu.Unlock()

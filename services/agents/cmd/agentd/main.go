@@ -173,6 +173,29 @@ func main() {
 		}
 	}
 
+	// Serve session messaging tokens over a unix socket rather than the
+	// session env, where other sessions could read them (#788). Started
+	// before restore and the hub client, so no session asks before it exists.
+	var stopTokenSocket func()
+	if cfg.Hub != nil {
+		path, tmpDir, err := tokenSocketPath(cfg.Session.Dir, holderDir)
+		if err == nil {
+			stopTokenSocket, err = manager.ServeTokenSocket(path)
+		}
+		if err != nil {
+			slog.Error("token socket disabled: sessions cannot send agent messages", "error", err)
+			if tmpDir != "" {
+				_ = os.RemoveAll(tmpDir)
+			}
+		} else {
+			slog.Info("serving session messaging tokens", "socket", path)
+			if tmpDir != "" {
+				stop := stopTokenSocket
+				stopTokenSocket = func() { stop(); _ = os.RemoveAll(tmpDir) }
+			}
+		}
+	}
+
 	// Restore persisted sessions from disk before starting background workers.
 	if persister != nil {
 		if err := manager.RestoreFromPersister(persister); err != nil {
@@ -286,12 +309,45 @@ func main() {
 	if pluginSyncer != nil {
 		pluginSyncer.Stop()
 	}
+	if stopTokenSocket != nil {
+		stopTokenSocket()
+	}
 	// Let go of holder-backed sessions; they keep running for the next start.
 	ptyManager.Detach()
 	if persister != nil {
 		persister.Stop()
 	}
 	slog.Info("agentd stopped")
+}
+
+// tokenSocketPath picks where the token socket lives. Sessions keep the path
+// in their env across agentd restarts, so it must be stable whenever
+// sessions can survive one: <session.dir>/token.sock, or token.sock in the
+// holder dir (which always fits sun_path) when session.dir is too long.
+// Without either, sessions do not survive a restart, and a fresh temporary
+// dir is used; it is returned as tmpDir for removal at shutdown.
+func tokenSocketPath(sessionDir, holderDir string) (path, tmpDir string, err error) {
+	for _, dir := range []string{sessionDir, holderDir} {
+		if dir == "" {
+			continue
+		}
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return "", "", err
+		}
+		if p := filepath.Join(abs, "token.sock"); len(p) <= session.MaxTokenSocketPath {
+			return p, "", nil
+		}
+	}
+	tmpDir, err = os.MkdirTemp("", "agentd-")
+	if err != nil {
+		return "", "", err
+	}
+	p := filepath.Join(tmpDir, "token.sock")
+	if len(p) > session.MaxTokenSocketPath {
+		return "", tmpDir, fmt.Errorf("token socket path %q is too long; set session.dir to a shorter path", p)
+	}
+	return p, tmpDir, nil
 }
 
 // startPluginSync warns about profiles whose plugin_dir is inside

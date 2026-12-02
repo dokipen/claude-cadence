@@ -4,7 +4,7 @@ package rest
 //
 //   GET  /api/v1/agent-sessions?project=&ticket=&state=
 //   POST /api/v1/sessions/{id}/messages   {"text": "...", "from"?: "..."}
-//        X-Agent-Session-Token: <the sender's AGENTD_SESSION_TOKEN>
+//        X-Agent-Session-Token: <the sender's session token>
 //
 // Discovery fans out listSessions to every online agent (shared and briefly
 // cached, see sessionDirectory) and flattens the result into one list
@@ -14,8 +14,8 @@ package rest
 // its PTY via sendInput, followed by a separate "\r" to submit it.
 //
 // The sender is not self-reported (issue #739). agentd gives every session a
-// token ("<session-id>.<base64url(agent-name)>.<secret>") in
-// AGENTD_SESSION_TOKEN. The hub takes the sender's session id and issuing
+// token ("<session-id>.<base64url(agent-name)>.<secret>") through its token
+// socket, only to processes inside that session (#788). The hub takes the sender's session id and issuing
 // agent from the token and asks that agent, by name, to verify the token's
 // hash (verifySessionToken RPC) before delivering. No other agent is ever
 // asked, so an agent that merely claims to host the sender cannot vouch for
@@ -55,7 +55,7 @@ const (
 	// while staying far below the generic REST body limit.
 	maxAgentMessageBodySize = 32 << 10
 
-	// sessionTokenHeader carries the sender's AGENTD_SESSION_TOKEN.
+	// sessionTokenHeader carries the sender's session token.
 	sessionTokenHeader = "X-Agent-Session-Token"
 
 	// maxSessionTokenLen bounds the token header: a 128-byte session id, a
@@ -753,7 +753,7 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 		// The sender is the session named in the token (verified below).
 		token := strings.TrimSpace(r.Header.Get(sessionTokenHeader))
 		if token == "" {
-			writeJSONError(w, http.StatusUnauthorized, "missing "+sessionTokenHeader+": messages must be sent from an agentd session with its AGENTD_SESSION_TOKEN")
+			writeJSONError(w, http.StatusUnauthorized, "missing "+sessionTokenHeader+": messages must be sent from an agentd session with its session token")
 			return
 		}
 		var from, senderAgent string
