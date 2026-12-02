@@ -213,7 +213,7 @@ func TestWrite_RejectsAndWritesNothing(t *testing.T) {
 		wantErr string
 	}{
 		{name: "not an object", raw: `"hello"`, wantErr: "parsing config file"},
-		{name: "empty", raw: ``, wantErr: "removing the hub section"},
+		{name: "empty", raw: ``, wantErr: "hub section"},
 		{name: "unknown key", mutate: func(m map[string]any) { m["bogus_key"] = 1 }, wantErr: "bogus_key"},
 		{name: "no profiles", mutate: func(m map[string]any) { m["profiles"] = map[string]any{} }, wantErr: "at least one profile"},
 		{name: "empty command", mutate: func(m map[string]any) { sub(m, "profiles", "dev")["command"] = "" }, wantErr: "command is required"},
@@ -257,17 +257,41 @@ func TestWrite_RejectsAndWritesNothing(t *testing.T) {
 		{
 			name:    "hub removed",
 			mutate:  func(m map[string]any) { delete(m, "hub") },
-			wantErr: "removing the hub section",
+			wantErr: "hub section",
 		},
 		{
 			name:    "hub url changed keeping token",
 			mutate:  func(m map[string]any) { sub(m, "hub")["url"] = "wss://evil.example.com/ws" },
-			wantErr: "re-enter hub.token",
+			wantErr: "hub.url cannot be changed remotely",
+		},
+		{
+			name: "hub url changed with env token",
+			mutate: func(m map[string]any) {
+				h := sub(m, "hub")
+				h["url"] = "wss://evil.example.com/ws"
+				h["token"] = ""
+				h["token_env_var"] = "HUB_AGENT_TOKEN"
+			},
+			wantErr: "hub.url cannot be changed remotely",
 		},
 		{
 			name:    "vault address changed keeping credentials",
 			mutate:  func(m map[string]any) { sub(m, "vault")["address"] = "https://evil.example.com" },
-			wantErr: "re-enter the Vault credentials",
+			wantErr: "vault.address cannot be changed remotely",
+		},
+		{
+			name: "vault address changed with new credentials",
+			mutate: func(m map[string]any) {
+				v := sub(m, "vault")
+				v["address"] = "https://evil.example.com"
+				v["role_id"], v["secret_id"] = "r", "s"
+			},
+			wantErr: "vault.address cannot be changed remotely",
+		},
+		{
+			name:    "vault removed",
+			mutate:  func(m map[string]any) { delete(m, "vault"); delete(sub(m, "profiles", "dev"), "vault_secret") },
+			wantErr: "vault section",
 		},
 		{
 			name:    "placeholder in non-secret field",
@@ -442,14 +466,11 @@ func TestParseStrict_RejectsUnknownKeysParseIgnores(t *testing.T) {
 	}
 }
 
-func TestWrite_DestinationChangeWithNewSecretsAccepted(t *testing.T) {
+func TestWrite_RotatedSecretsSameDestinationAccepted(t *testing.T) {
 	path := setupConfig(t, storedYAML)
 	doc := redactedDoc(t, path, func(m map[string]any) {
-		h := sub(m, "hub")
-		h["url"] = "wss://new-hub.example.com/ws"
-		h["token"] = "new-hub-token"
+		sub(m, "hub")["token"] = "new-hub-token"
 		v := sub(m, "vault")
-		v["address"] = "https://new-vault.example.com"
 		v["role_id"] = "new-role"
 		v["secret_id"] = "new-secret"
 	})
@@ -461,7 +482,7 @@ func TestWrite_DestinationChangeWithNewSecretsAccepted(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.Hub.Token != "new-hub-token" || cfg.Vault.SecretID != "new-secret" {
-		t.Errorf("new secrets not written: hub=%q vault=%q", cfg.Hub.Token, cfg.Vault.SecretID)
+		t.Errorf("rotated secrets not written: hub=%q vault=%q", cfg.Hub.Token, cfg.Vault.SecretID)
 	}
 }
 
@@ -479,8 +500,12 @@ func TestWrite_PreservesFileMode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if fi.Mode().Perm() != 0o640 {
-			t.Errorf("%s mode = %v, want 0640", filepath.Base(p), fi.Mode().Perm())
+		want := os.FileMode(0o640)
+		if p != path {
+			want = 0o600 // backup keeps only owner bits
+		}
+		if fi.Mode().Perm() != want {
+			t.Errorf("%s mode = %v, want %v", filepath.Base(p), fi.Mode().Perm(), want)
 		}
 	}
 }
@@ -492,6 +517,19 @@ func TestParseStrict_SanitizesUnmatchedBacktick(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "cdefgh") || strings.Contains(err.Error(), "ab") && strings.Contains(err.Error(), "ab`") {
 		t.Errorf("error echoes value: %v", err)
+	}
+}
+
+func TestParseStrict_SanitizesEscapedNewline(t *testing.T) {
+	_, err := ParseStrict([]byte("profiles:\n  dev:\n    command: echo\npty:\n  buffer_size: \"abcd\\nsecretXY\"\n"))
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), "secr") || strings.Contains(err.Error(), "abcd") {
+		t.Errorf("error echoes value: %v", err)
+	}
+	if !strings.Contains(err.Error(), "line 5") {
+		t.Errorf("error lost line number: %v", err)
 	}
 }
 

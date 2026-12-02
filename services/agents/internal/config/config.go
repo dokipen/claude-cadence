@@ -223,9 +223,10 @@ func ParseStrict(data []byte) (*Config, error) {
 
 // yamlSnippetRe matches the backquoted source excerpts yaml.v3 embeds in type
 // errors (e.g. "cannot unmarshal !!str `abc` into int"); they may echo a
-// value. It spans the first to the last backquote on a line (or to the end of
-// the line) so an excerpt that itself contains a backquote is fully removed.
-var yamlSnippetRe = regexp.MustCompile("`[^\\n]*`|`[^\\n]*")
+// value. Excerpts may contain backquotes and newlines, so everything from the
+// first to the last backquote in the message (or to its end) is removed. Line
+// numbers before the first excerpt are kept.
+var yamlSnippetRe = regexp.MustCompile("(?s)`.*`|`.*")
 
 // decode unmarshals one YAML document into cfg. strict rejects unknown keys;
 // sanitize strips value excerpts from errors. An empty document decodes to

@@ -166,24 +166,12 @@ func MergeSecrets(in, stored *Config) error {
 		sProf = stored.Profiles
 	}
 
-	if stored != nil && stored.Hub != nil && in.Hub == nil {
-		return invalid("hub: removing the hub section is not allowed remotely; it would disconnect this agentd from the hub")
-	}
-
 	if err := mergeSecret(&in.Auth.Token, sAuth.Token, "auth.token"); err != nil {
 		return err
 	}
 	if v := in.Vault; v != nil {
-		// A preserved Vault credential must not be sent to a new Vault server.
 		if err := mergeScrubbed(&v.Address, sVault.Address, "vault.address"); err != nil {
 			return err
-		}
-		if v.Address != sVault.Address {
-			for _, f := range []string{v.Token, v.RoleID, v.SecretID} {
-				if f == RedactedPlaceholder {
-					return invalid("vault: address changed; re-enter the Vault credentials instead of keeping %s values", RedactedPlaceholder)
-				}
-			}
 		}
 		for _, f := range []struct {
 			dst  *string
@@ -200,16 +188,15 @@ func MergeSecrets(in, stored *Config) error {
 		}
 	}
 	if h := in.Hub; h != nil {
-		// A preserved hub token must not be sent to a new hub.
 		if err := mergeScrubbed(&h.URL, sHub.URL, "hub.url"); err != nil {
 			return err
-		}
-		if h.URL != sHub.URL && h.Token == RedactedPlaceholder {
-			return invalid("hub: url changed; re-enter hub.token instead of keeping the %s value", RedactedPlaceholder)
 		}
 		if err := mergeSecret(&h.Token, sHub.Token, "hub.token"); err != nil {
 			return err
 		}
+	}
+	if err := checkDestinations(in, stored); err != nil {
+		return err
 	}
 	for name, p := range in.Profiles {
 		sp := sProf[name]
@@ -227,6 +214,36 @@ func MergeSecrets(in, stored *Config) error {
 			return err
 		}
 		in.Profiles[name] = p
+	}
+	return nil
+}
+
+// checkDestinations refuses remote changes to where agentd sends credentials:
+// hub.url and vault.address (including adding or removing either section).
+// Credentials may come from env vars agentd always consults (VAULT_TOKEN,
+// *_env_var), which no submitted value can be checked against, so a new
+// destination could receive them on restart. Changing the hub section would
+// also cut off the connection these RPCs arrive on. Make such changes locally.
+func checkDestinations(in, stored *Config) error {
+	var storedHub, inHub, storedVault, inVault string
+	var storedHasHub, inHasHub, storedHasVault, inHasVault bool
+	if stored != nil && stored.Hub != nil {
+		storedHub, storedHasHub = stored.Hub.URL, true
+	}
+	if in.Hub != nil {
+		inHub, inHasHub = in.Hub.URL, true
+	}
+	if stored != nil && stored.Vault != nil {
+		storedVault, storedHasVault = stored.Vault.Address, true
+	}
+	if in.Vault != nil {
+		inVault, inHasVault = in.Vault.Address, true
+	}
+	if storedHasHub != inHasHub || storedHub != inHub {
+		return invalid("hub: the hub section and hub.url cannot be changed remotely; edit the config on the agentd host")
+	}
+	if storedHasVault != inHasVault || storedVault != inVault {
+		return invalid("vault: the vault section and vault.address cannot be changed remotely; edit the config on the agentd host")
 	}
 	return nil
 }
@@ -257,8 +274,9 @@ func mergeScrubbed(dst *string, stored, field string) error {
 }
 
 // replaceWithBackup atomically replaces path with data. The current file, if
-// any, is first saved to path+BackupSuffix (also atomically). Files keep the
-// current config's permission bits (0600 for a new config), are fsynced
+// any, is first saved to path+BackupSuffix (also atomically). The new config
+// keeps the current config's permission bits (0600 for a new config); the
+// backup is limited to the owner bits since it holds old secrets. Files are fsynced
 // before rename, and the directory is fsynced after.
 //
 // Only one backup generation is kept. If the final rename fails after the
@@ -285,7 +303,7 @@ func replaceWithBackup(path string, data []byte) (backupCreated bool, err error)
 	current, err := os.ReadFile(path)
 	switch {
 	case err == nil:
-		bakTmp, werr := writeTemp(dir, current, mode)
+		bakTmp, werr := writeTemp(dir, current, mode&0o700)
 		if werr != nil {
 			return false, werr
 		}
