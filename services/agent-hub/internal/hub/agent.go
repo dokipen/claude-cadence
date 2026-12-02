@@ -49,6 +49,8 @@ type ConnectedAgent struct {
 	// baselineStale is set when a write/revert had an unknown outcome, so the
 	// hub no longer knows what is on disk.
 	baselineStale bool
+	configYAML    string // already redacted; "" if none
+	configSource  string // ConfigSourceFile, ConfigSourceParsed or ""
 
 	terminalMu       sync.Mutex
 	terminalChannels map[uuid.UUID]*terminalRelay
@@ -84,18 +86,29 @@ type AgentMeta struct {
 	Arch     string `json:"arch"`
 }
 
+// Config YAML sources reported in ConfigReport.Source.
+const (
+	// ConfigSourceFile: the config file as written (comments, key order).
+	ConfigSourceFile = "file"
+	// ConfigSourceParsed: the parsed config rendered as YAML, for agentd
+	// versions that do not report the file.
+	ConfigSourceParsed = "parsed"
+)
+
 // ConfigReport is a redacted snapshot of an agent's effective config.
 type ConfigReport struct {
 	Meta   AgentMeta
 	Path   string
 	Config map[string]any // nil if the agent never reported config
+	YAML   string         // redacted YAML; "" if unavailable
+	Source string         // ConfigSourceFile, ConfigSourceParsed or ""
 }
 
 // Config returns the agent's reported metadata and redacted config.
 func (a *ConnectedAgent) Config() ConfigReport {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return ConfigReport{Meta: a.meta, Path: a.configPath, Config: a.configReport}
+	return ConfigReport{Meta: a.meta, Path: a.configPath, Config: a.configReport, YAML: a.configYAML, Source: a.configSource}
 }
 
 // ConfigBaseline returns the redacted view of the config currently on disk as
@@ -144,20 +157,53 @@ func (a *ConnectedAgent) setReport(params *RegisterParams) {
 	defer a.mu.Unlock()
 	a.meta = AgentMeta{Version: redact.String(params.Version), Hostname: redact.String(params.Hostname), OS: redact.String(params.OS), Arch: redact.String(params.Arch)}
 	a.configPath = redact.String(params.ConfigPath)
-	a.configReport = nil
-	if len(params.Config) == 0 {
-		return
+	a.configReport = redactConfigJSON(a.Name, params.Config)
+	a.configYAML, a.configSource = "", ""
+	if y := redactConfigYAML(a.Name, params.ConfigYAML); y != "" {
+		a.configYAML, a.configSource = y, ConfigSourceFile
+	} else if a.configReport != nil {
+		if y, err := redact.MarshalYAML(a.configReport); err == nil {
+			a.configYAML, a.configSource = y, ConfigSourceParsed
+		}
 	}
-	if len(params.Config) > MaxConfigReportBytes {
-		slog.Warn("ignoring oversized agent config report", "agent", a.Name, "bytes", len(params.Config))
-		return
+}
+
+// redactConfigJSON parses and redacts the JSON config report. Oversized or
+// malformed reports are dropped (nil).
+func redactConfigJSON(agent string, raw json.RawMessage) map[string]any {
+	if len(raw) == 0 {
+		return nil
+	}
+	if len(raw) > MaxConfigReportBytes {
+		slog.Warn("ignoring oversized agent config report", "agent", agent, "bytes", len(raw))
+		return nil
 	}
 	var tree map[string]any
-	if err := json.Unmarshal(params.Config, &tree); err != nil || tree == nil {
-		slog.Warn("ignoring malformed agent config report", "agent", a.Name)
-		return
+	if err := json.Unmarshal(raw, &tree); err != nil || tree == nil {
+		slog.Warn("ignoring malformed agent config report", "agent", agent)
+		return nil
 	}
-	a.configReport, _ = redact.Tree(tree).(map[string]any)
+	out, _ := redact.Tree(tree).(map[string]any)
+	return out
+}
+
+// redactConfigYAML re-redacts the agent-reported config file. Oversized or
+// invalid YAML is dropped (""). Neither the content nor the parser error is
+// logged.
+func redactConfigYAML(agent, src string) string {
+	if src == "" {
+		return ""
+	}
+	if len(src) > MaxConfigReportBytes {
+		slog.Warn("ignoring oversized agent config yaml", "agent", agent, "bytes", len(src))
+		return ""
+	}
+	out, err := redact.YAML(src)
+	if err != nil {
+		slog.Warn("ignoring invalid agent config yaml", "agent", agent, "bytes", len(src))
+		return ""
+	}
+	return out
 }
 
 // NewConnectedAgent creates a new agent entry.

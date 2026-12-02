@@ -275,21 +275,26 @@ func handleGetAgentConfig(h *hub.Hub) http.HandlerFunc {
 			return
 		}
 		rep := agent.Config()
-		var cfg any // nil -> JSON null
+		var cfg, cfgYAML, cfgSource any // nil -> JSON null
 		if rep.Config != nil {
 			cfg = rep.Config
 		}
+		if rep.YAML != "" {
+			cfgYAML, cfgSource = rep.YAML, rep.Source
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(map[string]any{
-			"name":      agent.Name,
-			"status":    agent.Status(),
-			"last_seen": agent.LastSeen(),
-			"version":   rep.Meta.Version,
-			"hostname":  rep.Meta.Hostname,
-			"os":        rep.Meta.OS,
-			"arch":      rep.Meta.Arch,
-			"path":      rep.Path,
-			"config":    cfg,
+			"name":          agent.Name,
+			"status":        agent.Status(),
+			"last_seen":     agent.LastSeen(),
+			"version":       rep.Meta.Version,
+			"hostname":      rep.Meta.Hostname,
+			"os":            rep.Meta.OS,
+			"arch":          rep.Meta.Arch,
+			"path":          rep.Path,
+			"config":        cfg,
+			"config_yaml":   cfgYAML,
+			"config_source": cfgSource,
 		}); err != nil {
 			slog.Error("failed to encode agent config response", "error", err)
 		}

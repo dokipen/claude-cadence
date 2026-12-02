@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"math/rand/v2"
@@ -86,6 +87,9 @@ type Client struct {
 	// the hub on every register. Set via SetConfigReport before Start.
 	configPath   string
 	configReport json.RawMessage
+	// configYAML is the config file as written, with secrets redacted
+	// (config.RedactYAML). Empty when the file could not be read or parsed.
+	configYAML string
 
 	mu      sync.Mutex
 	conn    *websocket.Conn
@@ -126,11 +130,16 @@ func NewClient(cfg config.HubConfig, profiles map[string]config.Profile, ttyd co
 	}
 }
 
-// SetConfigReport records the config file path and the redacted effective
-// config that register sends to the hub on every (re)connect. Call before
-// Start. The raw config is never logged.
+// maxConfigYAMLBytes caps the config file read for the YAML report. Matches
+// the hub's MaxConfigReportBytes; larger files are not reported as YAML.
+const maxConfigYAMLBytes = 256 * 1024
+
+// SetConfigReport records the config file path, the redacted effective
+// config and the redacted config file source that register sends to the hub
+// on every (re)connect. Call before Start. The raw config is never logged.
 func (c *Client) SetConfigReport(path string, cfg *config.Config) {
 	c.configPath = path
+	c.configYAML = readConfigYAML(path)
 	if cfg == nil {
 		return
 	}
@@ -140,6 +149,36 @@ func (c *Client) SetConfigReport(path string, cfg *config.Config) {
 		return
 	}
 	c.configReport = b
+}
+
+// readConfigYAML returns the redacted YAML source of the config file at path,
+// or "" when it is unset, unreadable, too large or invalid. Errors are logged
+// without detail since they may quote file content.
+func readConfigYAML(path string) string {
+	if path == "" {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		slog.Warn("failed to build config yaml report")
+		return ""
+	}
+	defer f.Close()
+	src, err := io.ReadAll(io.LimitReader(f, maxConfigYAMLBytes+1))
+	if err != nil {
+		slog.Warn("failed to build config yaml report")
+		return ""
+	}
+	if len(src) > maxConfigYAMLBytes {
+		slog.Warn("config file too large for yaml report", "limit_bytes", maxConfigYAMLBytes)
+		return ""
+	}
+	out, err := config.RedactYAML(src)
+	if err != nil || len(out) > maxConfigYAMLBytes {
+		slog.Warn("failed to build config yaml report")
+		return ""
+	}
+	return out
 }
 
 // Start begins the connection loop in a background goroutine.
@@ -270,6 +309,7 @@ func (c *Client) register(ctx context.Context, conn *websocket.Conn) error {
 		Arch:       runtime.GOARCH,
 		ConfigPath: c.configPath,
 		Config:     c.configReport,
+		ConfigYAML: c.configYAML,
 	}
 	if h, err := os.Hostname(); err == nil {
 		params.Hostname = h
@@ -705,6 +745,9 @@ type registerParams struct {
 	Arch       string          `json:"arch,omitempty"`
 	ConfigPath string          `json:"config_path,omitempty"`
 	Config     json.RawMessage `json:"config,omitempty"`
+	// ConfigYAML is the config file as written (comments and key order
+	// preserved) with secrets redacted (issue #726).
+	ConfigYAML string `json:"config_yaml,omitempty"`
 }
 
 type profileInfo struct {
