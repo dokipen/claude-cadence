@@ -113,38 +113,52 @@ Run **both** applicable sub-sections below. A PR that touches both agent-service
 
 #### Agent-service changes
 
-These services have hard host dependencies (the `claude` CLI, OS service integration) that make them impractical to containerize. Run them on the host alongside the compose stack.
+> **Throwaway instances only.** The lead runs agent-service QA itself, on a throwaway agentd + agent-hub pair built from the branch. **Never** build, install, restart or redeploy the installed agentd (`com.cadence.agentd`), bootsy's agentd or the production hub as QA, and never create, kill or signal real sessions. Restarting the installed agentd kills every live session on the host, including this lead and any other leads or watchers. Do not offer the human a "you run it / you redeploy it, I merge after" option for these services.
 
-1. **Ensure `.env.dev` exists** with the agent-service secrets (`HUB_API_TOKEN`, `HUB_AGENT_TOKEN`, `AGENTD_TOKEN`):
+1. **Start the throwaway pair** from the worktree:
    ```bash
-   # If .env.dev doesn't exist yet, copy the example and fill in secrets first
-   cp .env.dev.example .env.dev
-   $EDITOR .env.dev
+   bash "$CADENCE_ROOT/commands/lead/scripts/qa-agent-services.sh" up "$WORKTREE_DIR"
    ```
+   The script builds `agentd` and `agent-hub` from the worktree into `$WORKTREE_DIR/.qa-agents/` (gitignored) and runs them as plain background processes. They are not launchd/systemd services. The pair gets its own config, a free loopback port (starting at 14200), freshly generated tokens, and its own `root_dir`, session dir and logs. agentd registers with the QA hub as `qa-<port>` and has a `shell` profile for throwaway sessions. The processes start with an allowlisted environment, so the caller's `AGENTD_SESSION_ID`, production tokens and other credentials are not inherited. If the start fails, the script stops whatever did come up.
 
-2. **Direct the user to build and install the host services:**
+2. **Exercise the change against the pair** with throwaway sessions only. The API token is in `.qa-agents/curl.cfg` (mode 600). Pass it with `curl -K` so it never shows on a command line or lands in your shell environment:
    ```bash
-   # Build and install agentd
-   cd services/agents && make build
-   ./install/install.sh
-
-   # Build agent-hub
-   cd services/agent-hub && make build
-   ./agent-hub --config <your-config.yaml>
+   QA="$WORKTREE_DIR/.qa-agents"
+   QA_HUB_URL=$(cat "$QA/hub_url"); QA_AGENT_NAME=$(cat "$QA/agent_name")
+   curl -K "$QA/curl.cfg" -X POST -H 'Content-Type: application/json' \
+     -d '{"agent_profile":"shell","session_name":"qa-1"}' "$QA_HUB_URL/api/v1/agents/$QA_AGENT_NAME/sessions"
    ```
-   See [`docs/dev-environment.md`](docs/dev-environment.md) and [`services/agents/docs/INSTALL.md`](services/agents/docs/INSTALL.md) for full configuration details.
+   - **Logs** are in `.qa-agents/logs/`.
+   - **Restart or crash behaviour:** stop or kill only the QA pids, which `qa-agent-services.sh status` prints.
+   - **Config:** edit `.qa-agents/agentd.yaml` or `.qa-agents/hub.yaml`, then run `qa-agent-services.sh restart "$WORKTREE_DIR"`. `restart` rebuilds both binaries and keeps the configs, tokens and sessions dir. `up` always starts from fresh state.
+   - **UI:** if the UI needs to talk to the pair, point the `start-qa-env.sh` stack (below) at `$QA_HUB_URL` and the QA token. Never give it the production hub URL or production tokens.
 
-3. **Start the compose stack.** If the Visual/UI section above already ran the `start-qa-env.sh` script, that stack is already running — skip this step and use the URL it printed. Otherwise, run the script now:
+3. **Install/deploy-script changes** (`services/agents/install/`, `deploy-agent`/`deploy-hub` make targets) are QA'd with PATH stubs, never with a real deploy. Follow the pattern in [`services/agents/install/test-deploy.sh`](../../services/agents/install/test-deploy.sh):
+   - Copy the service tree into a temp dir.
+   - Stub `launchctl`, `systemctl`, `systemd-run`, `ssh`, `scp`, `pgrep`, `pkill` and `make` on `PATH`, with a canary that checks every stub resolves first.
+   - Set all of `deploy.sh`'s sandbox overrides to throwaway values. It refuses a partial set. The list is `AGENTD_LABEL`, `AGENTD_BIN_DIR`, `AGENTD_CONFIG_DIR`, `AGENTD_ROOT_DIR` and `AGENTD_PLIST_DIR`, plus `AGENTD_DEPLOY_LABEL` and `AGENTD_DEPLOY_LOG_DIR`, which otherwise default to real names.
+   - Copy `run()` in `test-deploy.sh`, which already does all of this.
+
+   Extend that test, or add a sibling, for the new behaviour, and run it.
+
+4. **If the UI also changed**, start the compose stack. If the Visual/UI section above already ran `start-qa-env.sh`, that stack is already running, so reuse it. Otherwise:
    ```bash
    bash "$CADENCE_ROOT/commands/lead/scripts/start-qa-env.sh" "$WORKTREE_DIR"
    ```
 
-4. Wait for user feedback (user intervention required)
-5. Address issues if reported, return to Phase 5 after fixes
+5. **Post the QA results on the PR** (`gh pr comment`): what you ran, against which throwaway instance, and the observed vs. expected behaviour. Only escalate to the user if QA cannot be done on a throwaway instance, and explain why rather than asking them to deploy.
+
+6. Address any failures and return to Phase 5 after fixes.
 
 #### Teardown (after QA is confirmed)
 
-Once the user confirms QA passes, stop the compose stack using the project name printed by `start-qa-env.sh`:
+Stop the throwaway agent-service pair. This destroys its sessions through the QA hub, stops the QA hub and agentd (matched by pidfile and `.qa-agents/bin/` path), stops any session processes that survived, and removes the state dir:
+
+```bash
+bash "$CADENCE_ROOT/commands/lead/scripts/qa-agent-services.sh" down "$WORKTREE_DIR"
+```
+
+If `start-qa-env.sh` ran, stop the compose stack using the project name it printed:
 
 ```bash
 docker compose -p <PROJECT_NAME> down

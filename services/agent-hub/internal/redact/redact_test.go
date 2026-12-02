@@ -35,13 +35,11 @@ func TestTree(t *testing.T) {
 	}
 	b, _ := json.Marshal(Tree(in))
 	out := string(b)
-	for _, lit := range []string{"lit1", "lit2", "lit3", "lit4", "lit6", "lit8", `lit 7`} {
+	for _, lit := range []string{"lit1", "lit2", "lit3", "lit4", "lit5", "lit6", "lit8", `lit 7`} {
 		if strings.Contains(out, lit) {
 			t.Errorf("leaked %s in %s", lit, out)
 		}
 	}
-	// "--password" as its own arg followed by a separate arg is not detectable
-	// per-string; the following element is plain text. Document, don't assert.
 	for _, keep := range []string{"MY_TOKEN", "--model x", "/bin", "8200", `"mode":"token"`} {
 		if !strings.Contains(out, keep) {
 			t.Errorf("missing %s in %s", keep, out)
@@ -49,6 +47,49 @@ func TestTree(t *testing.T) {
 	}
 	if strings.Contains(string(mustJSON(in)), Placeholder) {
 		t.Error("input mutated")
+	}
+}
+
+func TestTreeArgvLists(t *testing.T) {
+	P := Placeholder
+	cases := []struct{ in, want []any }{
+		{[]any{"--password", "hunter2"}, []any{"--password", P}},
+		{[]any{"-password", "hunter2"}, []any{"-password", P}},
+		{[]any{"run", "--api-key", "k 1", "--model", "x"}, []any{"run", "--api-key", P, "--model", "x"}},
+		{[]any{"--token", "--verbose"}, []any{"--token", "--verbose"}},
+		{[]any{"--password", "-hunter2"}, []any{"--password", P}},
+		{[]any{"--password", 12345.0}, []any{"--password", P}},
+		{[]any{"--password", true}, []any{"--password", P}},
+		{[]any{"--password", nil}, []any{"--password", nil}},
+		{[]any{"--model", 3.0}, []any{"--model", 3.0}},
+		{[]any{"--token", ""}, []any{"--token", ""}},
+		{[]any{"--token=a", "b"}, []any{"--token=" + P, "b"}},
+		{[]any{"--token-env", "MYTOK"}, []any{"--token-env", "MYTOK"}},
+		{[]any{"--path", "/x", "--passthrough", "y"}, []any{"--path", "/x", "--passthrough", "y"}},
+		{[]any{"-H", "X-Api-Key: abc"}, []any{"-H", "X-Api-Key: " + P}},
+		{[]any{"--header", "X-Secret:abc"}, []any{"--header", "X-Secret:" + P}},
+		{[]any{"-H", "Authorization: Bearer abc"}, []any{"-H", "Authorization: " + P}},
+		{[]any{"-H", "Authorization: Basic Ym9iOnB3"}, []any{"-H", "Authorization: " + P}},
+		{[]any{"-H", "Cookie: sid=abc; token=zzz"}, []any{"-H", "Cookie: " + P}},
+		{[]any{"-H", "X-Api-Key: abc sk-aaaaaaaaaaaaaaaaaaaaaa"}, []any{"-H", "X-Api-Key: " + P}},
+		{[]any{"--api-key", "k1", "--api-key", "k2"}, []any{"--api-key", P, "--api-key", P}},
+		{[]any{"--password", "--token", "x"}, []any{"--password", "--token", P}},
+		{[]any{"-H", "Accept: json"}, []any{"-H", "Accept: json"}},
+		{[]any{"-u", "bob:hunter2"}, []any{"-u", P}},
+		{[]any{"--user", "bob"}, []any{"--user", "bob"}},
+		{[]any{"sed", "-u", "file"}, []any{"sed", "-u", "file"}},
+		{[]any{"--password", P}, []any{"--password", P}},
+		{[]any{"echo", "password", "x"}, []any{"echo", "password", "x"}},
+	}
+	for _, c := range cases {
+		if got, want := string(mustJSON(Tree(c.in))), string(mustJSON(c.want)); got != want {
+			t.Errorf("Tree(%v) = %s, want %s", c.in, got, want)
+		}
+	}
+	// Nested in a config and in an audit-style diff value.
+	out := string(mustJSON(Tree(map[string]any{"p": map[string]any{"args": []any{"x", "--password", "hunter2"}}})))
+	if want := `{"p":{"args":["x","--password","` + P + `"]}}`; out != want {
+		t.Errorf("nested argv = %s, want %s", out, want)
 	}
 }
 

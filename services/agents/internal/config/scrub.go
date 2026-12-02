@@ -7,7 +7,9 @@ import (
 )
 
 // Mirror of services/agent-hub/internal/redact (the authoritative copy). Keep
-// the key rules, string rules and the _env/_env_var carve-out in sync.
+// the key rules, string rules and the _env/_env_var carve-out in sync. The hub's
+// argv list rule (redact.argvValue) is not mirrored because this report has no
+// list-valued fields; mirror it if one is added.
 
 // RedactedPlaceholder replaces secret values in the config report.
 const RedactedPlaceholder = "[REDACTED]"

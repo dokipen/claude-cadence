@@ -194,6 +194,9 @@ func MergeSecrets(in, stored *Config) error {
 		if err := mergeSecret(&h.Token, sHub.Token, "hub.token"); err != nil {
 			return err
 		}
+		if err := mergeScrubbed(&h.APIURL, sHub.APIURL, "hub.api_url"); err != nil {
+			return err
+		}
 	}
 	if err := checkDestinations(in, stored); err != nil {
 		return err
@@ -219,19 +222,20 @@ func MergeSecrets(in, stored *Config) error {
 }
 
 // checkDestinations refuses remote changes to where agentd sends credentials:
-// hub.url and vault.address (including adding or removing either section).
+// hub.url, hub.api_url and vault.address (including adding or removing either
+// section). hub.api_url is where session agents send HUB_API_TOKEN.
 // Credentials may come from env vars agentd always consults (VAULT_TOKEN,
 // *_env_var), which no submitted value can be checked against, so a new
 // destination could receive them on restart. Changing the hub section would
 // also cut off the connection these RPCs arrive on. Make such changes locally.
 func checkDestinations(in, stored *Config) error {
-	var storedHub, inHub, storedVault, inVault string
+	var storedHub, inHub, storedHubAPI, inHubAPI, storedVault, inVault string
 	var storedHasHub, inHasHub, storedHasVault, inHasVault bool
 	if stored != nil && stored.Hub != nil {
-		storedHub, storedHasHub = stored.Hub.URL, true
+		storedHub, storedHubAPI, storedHasHub = stored.Hub.URL, stored.Hub.APIURL, true
 	}
 	if in.Hub != nil {
-		inHub, inHasHub = in.Hub.URL, true
+		inHub, inHubAPI, inHasHub = in.Hub.URL, in.Hub.APIURL, true
 	}
 	if stored != nil && stored.Vault != nil {
 		storedVault, storedHasVault = stored.Vault.Address, true
@@ -239,8 +243,8 @@ func checkDestinations(in, stored *Config) error {
 	if in.Vault != nil {
 		inVault, inHasVault = in.Vault.Address, true
 	}
-	if storedHasHub != inHasHub || storedHub != inHub {
-		return invalid("hub: the hub section and hub.url cannot be changed remotely; edit the config on the agentd host")
+	if storedHasHub != inHasHub || storedHub != inHub || storedHubAPI != inHubAPI {
+		return invalid("hub: the hub section, hub.api_url and hub.url cannot be changed remotely; edit the config on the agentd host")
 	}
 	if storedHasVault != inHasVault || storedVault != inVault {
 		return invalid("vault: the vault section and vault.address cannot be changed remotely; edit the config on the agentd host")

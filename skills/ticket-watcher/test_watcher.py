@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -9,7 +10,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import watcher as w  # noqa: E402
 
 IDLE_BOX = "... ⏵⏵ auto mode on (shift+tab to cycle)  \x0f"
-PERM = "Bash command\n  rm x\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel"
+PERM = "────────────────────────────────────────\nBash command\n  rm x\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel"
 
 
 # ------------------------------------------------------- prompt detection
@@ -353,6 +354,253 @@ def test_permission_variants(why):
     assert w.is_permission_dialog(ctx)
 
 
+# ------------------------------------------- sensitive prompts held (#725)
+
+def _bash_prompt(cmd, desc="Do the thing", extra=""):
+    return ("● Earlier output: rm -rf was discussed here\n"
+            "────────────────────────────────────────\n"
+            " Bash command\n\n   %s\n   %s\n%s\n Do you want to proceed?\n"
+            " ❯ 1. Yes\n   2. Yes, and don't ask again\n   3. No\n\n"
+            " Esc to cancel" % (cmd, desc, extra))
+
+
+HOOK_HINT = "[settings] settings.json to update hooks"
+HOOK_HINT2 = "Edit .claude/settings.json to update hooks"
+
+
+def test_prompt_command_extracts_dialog_body_only():
+    cmd = w.prompt_command(_bash_prompt("go test ./...", "Run tests"))
+    assert cmd == "Bash command go test ./... Run tests Do you want to proceed?"
+    assert "rm -rf" not in cmd  # scrollback above the dialog rule is ignored
+
+
+def test_prompt_command_drops_hook_hint():
+    ctx = _bash_prompt("go build ./...", "Build",
+                       "Hook PreToolUse:Bash requires confirmation\n" + HOOK_HINT
+                       + "\n" + HOOK_HINT2) + "\n" + HOOK_HINT
+    cmd = w.prompt_command(ctx)
+    assert "go build" in cmd and "hooks" not in cmd
+
+
+_DEFAULT_RE = [re.compile(p) for p in w.DEFAULT_HOLD]
+
+
+def _held(cmd):
+    return w.held_match(w.prompt_command(_bash_prompt(cmd)), _DEFAULT_RE)
+
+
+@pytest.mark.parametrize("cmd", [
+    "ssh bootsy 'echo ok; sudo -n true && echo sudo-ok'",
+    "sudo launchctl kickstart x",
+    "rm -rf build", "rm -fr /tmp/x", "rm -Rf x", "rm -r -f x", "rm -f -r x",
+    "cd a && rm -rf b",
+    "git push --force origin main", "git push -f", "git push origin +main",
+    "git push --force-with-lease", "npm install --force",
+    "chmod -R 777 /etc", "chown -R me ~/x", "chmod -R a+w ../other",
+    "cat .claude/settings.local.json", "vim settings.local.json",
+    "cp x .claude/settings.json",
+    "launchctl unload foo.plist", "systemctl restart agentd",
+    "kill 123", "pkill -f agentd", "killall node", "ps x | xargs kill",
+    "doas reboot", "/usr/bin/sudo true", "find . -name '*.o' -delete",
+    "git push origin --delete old", "git push -d origin old",
+    "git push origin :old", "git push origin main:+main",
+    "git push --mirror backup",
+    "chmod --recursive 700 /srv", "chown -R me $DIR",
+])
+def test_default_hold_matches(cmd):
+    assert _held(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "go test ./...", "rm x", "rm -r build", "rm -f x.o",
+    "git push origin 725-branch", "git push -u origin HEAD",
+    "chmod -R u+w ./build", "chmod +x script.sh", "chown me file",
+    "cat .claude/settings.json.example.md", "grep skill notes.md",
+    "timeout --kill-after=5 10 make", "pytest -k 'not kill_test'",
+    "shellcheck x.sh", "echo forced", "make skillet", "chmod -R u+w src/x",
+    "find . -name '*.o'", "git push origin main:main",
+])
+def test_default_hold_ignores(cmd):
+    assert not _held(cmd), cmd
+
+
+def test_edit_settings_local_question_held():
+    ctx = ("──────────\n Edit file\n .claude/settings.local.json\n"
+           " Do you want to make this edit to settings.local.json?\n"
+           " ❯ 1. Yes\n   2. No\n Esc to cancel")
+    assert w.held_match(w.prompt_command(ctx), _DEFAULT_RE)
+
+
+def test_edit_file_dialog_ignores_diff_body():
+    ctx = ("──────────\n Edit file\n scripts/deploy.sh\n"
+           "  12 - echo old\n  12 + sudo systemctl restart x\n"
+           " Do you want to make this edit to deploy.sh?\n"
+           " ❯ 1. Yes\n   2. No\n Esc to cancel")
+    cmd = w.prompt_command(ctx)
+    assert "deploy.sh" in cmd and "sudo" not in cmd
+    assert not w.held_match(cmd, _DEFAULT_RE)
+
+
+def test_prompt_dialog_without_top_flags_it():
+    # No rule + tool header: the lines above the question are used, and the
+    # caller is told the top was not found.
+    ctx = ("● earlier\n   sudo -n true\n   Check sudo\n"
+           " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel")
+    d = w.prompt_dialog(ctx)
+    assert not d.top_found
+    assert "earlier" in d.text and "sudo -n true" in d.text
+    assert w.held_match(d.text, _DEFAULT_RE)
+    assert w.prompt_dialog(_bash_prompt("ls")).top_found
+
+
+def test_prompt_dialog_boxed_layout():
+    ctx = ("╭" + "─" * 40 + "╮\n│ Bash command        │\n│   sudo true         │\n"
+           "│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰" + "─" * 40 + "╯")
+    d = w.prompt_dialog(ctx)
+    assert d.top_found and d.text.startswith("Bash command sudo true")
+
+
+@pytest.mark.parametrize("line", [
+    "sudo settings.json to update hooks", "kill settings.json to update hooks",
+    "sudo cp x settings.json to update hooks"])
+def test_hook_hint_cannot_hide_command(line):
+    assert w.held_match(w.prompt_command(_bash_prompt(line)), _DEFAULT_RE)
+
+
+def test_wrapped_settings_path_held():
+    d = w.prompt_dialog(_bash_prompt("cp x .claude/sett\n   ings.local.json"))
+    assert not w.held_match(d.text, _DEFAULT_RE)  # split by the wrap
+    assert w.held_match(d.text, _DEFAULT_RE, d.joins)
+
+
+def _long_sudo_screen():
+    body = "\n".join("   line %d of the script" % i for i in range(20))
+    return _bash_prompt("sudo rm -rf /x\n" + body)
+
+
+def _hub_tail(screen, n=15):
+    return "\n".join(screen.split("\n")[-n:])
+
+
+def test_long_command_truncated_hub_ctx_uses_full_peek(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    screen = _long_sudo_screen()
+    assert not w.prompt_dialog(_hub_tail(screen)).top_found
+    mk.peek.screens[sid] = screen
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=_hub_tail(screen))
+    wt.tick()
+    assert hub.sent == []
+    held = [m for m in logs if "HELD (sensitive)" in m]
+    assert len(held) == 1 and "sudo rm -rf /x" in held[0]
+
+
+def test_long_command_truncated_hub_ctx_no_peek_held(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    mk.peek.unavailable = True
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=_hub_tail(_long_sudo_screen()))
+    wt.tick()
+    assert hub.sent == []
+    assert sum("HELD (dialog top not found)" in m for m in logs) == 1
+
+
+def test_long_benign_command_approved_after_full_peek(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    body = "\n".join("   echo %d" % i for i in range(20))
+    screen = _bash_prompt("set -e\n" + body)
+    mk.peek.screens[sid] = screen
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=_hub_tail(screen))
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+    assert not any("HELD" in m for m in logs)
+
+
+def test_sudo_prompt_held_never_approved_logged_once(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    ctx = _bash_prompt("ssh bootsy 'sudo -n true && echo sudo-ok'", "Check sudo")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    for _ in range(3):
+        wt.tick()
+        clk.t += 30
+    assert hub.sent == []
+    held = [m for m in logs if "HELD (sensitive)" in m]
+    assert len(held) == 1
+    assert held[0].startswith("#1 HELD (sensitive): ")
+    assert "ssh bootsy 'sudo -n true && echo sudo-ok'" in held[0]
+    assert not any("approved" in m or "needs human" in m for m in logs)
+    assert wt.s["tracked"]["1"]["human_since"] is not None
+
+
+def test_held_prompt_relogged_after_it_clears(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    ctx = _bash_prompt("sudo true")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    hub.sess[sid].update(waiting_for_input=False, prompt_context="")
+    wt.tick()
+    wt.tick()  # gone for two polls: forgotten
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    assert sum("HELD" in m for m in logs) == 2
+    assert hub.sent == []
+
+
+def test_held_prompt_not_relogged_after_one_poll_blip(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    ctx = _bash_prompt("sudo true")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    hub.sess[sid].update(waiting_for_input=False, prompt_context="")
+    wt.tick()  # one-poll misread
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    assert sum("HELD" in m for m in logs) == 1
+    assert hub.sent == []
+
+
+def test_hook_prompt_with_only_hint_match_approved(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    ctx = _bash_prompt("go build ./...", "Build",
+                       "Hook PreToolUse:Bash requires confirmation\n"
+                       + HOOK_HINT + "\n" + HOOK_HINT2)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+    assert not any("HELD" in m for m in logs)
+
+
+def test_plain_go_test_prompt_approved(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=_bash_prompt("go test ./...", "Run tests"))
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+    assert not any("HELD" in m for m in logs)
+
+
+def test_hold_list_configurable(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, hold=[r"\bgo test\b"])
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=_bash_prompt("go test ./..."))
+    wt.tick()
+    assert hub.sent == [] and any("HELD" in m for m in logs)
+    hub.sess[sid]["prompt_context"] = _bash_prompt("sudo true")
+    clk.t += 30
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]  # defaults replaced by the custom list
+
+
 def test_option3_switch_to_auto_mode_only_sends_enter(tmp_path):
     mk, iss, hub, clk, logs = make(tmp_path)
     wt = mk()
@@ -360,7 +608,8 @@ def test_option3_switch_to_auto_mode_only_sends_enter(tmp_path):
     iss.set(1, "BACKLOG")
     wt.tick()
     sid = wt.s["tracked"]["1"]["sid"]
-    ctx = ("Do you want to proceed?\n❯ 1. Yes\n  2. Yes, allow all edits\n"
+    ctx = ("─" * 40 + "\n Edit file\n x.py\n"
+           "Do you want to proceed?\n❯ 1. Yes\n  2. Yes, allow all edits\n"
            "  3. Yes, and switch to auto mode\n  4. No\nEsc to cancel")
     hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
     wt.tick()
@@ -380,7 +629,8 @@ def _tracked(mk, iss, mode="refine", n=1):
 def test_peek_fallback_approves_with_noise(tmp_path):
     mk, iss, hub, clk, logs = make(tmp_path)
     wt, sid = _tracked(mk, iss)
-    mk.peek.screens[sid] = ("\x1b[1mDo you want to proceed?\x1b]8;id=1;http://x\x1b\\\n"
+    mk.peek.screens[sid] = ("─" * 40 + "\n Bash command\n  ls\n"
+                            "\x1b[1mDo you want to proceed?\x1b]8;id=1;http://x\x1b\\\n"
                             "❯ 1. Yes\n  2. No\nEsc to cancel")
     hub.sess[sid].update(waiting_for_input=True, prompt_context="")
     wt.tick()
@@ -2241,6 +2491,36 @@ def test_orphan_cli_flags():
             assert seen["orphans"] is orphans
             assert seen["merged_pr"] is w.gh_merged_pr
             assert seen["self_login"] == "me"
+    finally:
+        w.Watcher = orig
+
+
+def test_hold_cli_flags():
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    orig = w.Watcher
+
+    def fake(*a, **k):
+        seen.update(k)
+        raise Stop()
+    w.Watcher = fake
+    try:
+        for argv, expect in (
+                ([], list(w.DEFAULT_HOLD)),
+                (["--hold", "x1", "--hold", "x2"],
+                 list(w.DEFAULT_HOLD) + ["x1", "x2"]),
+                (["--no-default-hold", "--hold", "x1"], ["x1"])):
+            seen.clear()
+            try:
+                _run_main_until_watcher(argv)
+            except Stop:
+                pass
+            assert seen["hold"] == expect
+        with pytest.raises(SystemExit, match="bad --hold regex"):
+            _run_main_until_watcher(["--hold", "("])
     finally:
         w.Watcher = orig
 
