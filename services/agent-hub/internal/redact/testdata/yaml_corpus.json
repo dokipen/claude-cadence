@@ -79,13 +79,13 @@
     "out": "# placeholder config\n# token: [REDACTED]\n"
   },
   {
-    "in": "base: &base\n  url: ws://hub\n  token: a1-anchored\nhub:\n  <<: *base\n  name: n\nshared: &tok a2-benign-anchor-ghp_abcdefghijklmnopqrstuvwxyz0123\nauth:\n  token: *tok\n",
+    "in": "base: \u0026base\n  url: ws://hub\n  token: a1-anchored\nhub:\n  \u003c\u003c: *base\n  name: n\nshared: \u0026tok a2-benign-anchor-ghp_abcdefghijklmnopqrstuvwxyz0123\nauth:\n  token: *tok\n",
     "leak": [
       "a1-anchored",
       "a2-benign-anchor"
     ],
     "name": "anchors aliases and merge",
-    "out": "base: &base\n  url: ws://hub\n  token: '[REDACTED]'\nhub:\n  <<: *base\n  name: n\nshared: &tok '[REDACTED]'\nauth:\n  token: '[REDACTED]'\n"
+    "out": "base: \u0026base\n  url: ws://hub\n  token: '[REDACTED]'\nhub:\n  \u003c\u003c: *base\n  name: n\nshared: \u0026tok '[REDACTED]'\nauth:\n  token: '[REDACTED]'\n"
   },
   {
     "in": "token: |\n  b1-block\nnotes: !vault b2-ghp_abcdefghijklmnopqrstuvwxyz0123\napi_key: !!binary YjMtYmluYXJ5\ncmd: run --api-key b4-flag\n",
@@ -105,5 +105,21 @@
     ],
     "name": "weak keys and non-strings",
     "out": "proxy_authorization: '[REDACTED]'\nauth:\n  mode: none\nratio: 0.5\nmax_sessions: 0\nenabled: true\ntoken_env_var: HUB_TOKEN\n"
+  },
+  {
+    "in": "# token: [f1-list, f2-list]\n# token: {a: f3-map}\n# a: {token: [f4-nested, f5-nested], b: 1}\n# tokens: [f6x, f7y]\n# token: [f8-unclosed, f9\na: 1\n",
+    "leak": [
+      "f1-list",
+      "f2-list",
+      "f3-map",
+      "f4-nested",
+      "f5-nested",
+      "f6x",
+      "f7y",
+      "f8-unclosed",
+      "f9"
+    ],
+    "name": "comment flow values under secret keys",
+    "out": "# token: [REDACTED]\n# token: [REDACTED]\n# a: {token: [REDACTED], b: 1}\n# tokens: [REDACTED]\n# token: [REDACTED]\na: 1\n"
   }
 ]

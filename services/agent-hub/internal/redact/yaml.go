@@ -225,9 +225,9 @@ func scrubComment(c string) string {
 	lines := strings.Split(c, "\n")
 	for i, line := range lines {
 		if m := commentEntryRe.FindStringSubmatch(line); m != nil {
-			val := strings.TrimSpace(m[4])
-			inline := strings.HasPrefix(val, "{") || strings.HasPrefix(val, "[")
-			if !inline && secretCommentValue(m[2], val, true) {
+			// The whole rest of the line goes, including a flow collection
+			// ("# token: [a, b]"), as a secret-keyed value does in the tree.
+			if secretCommentValue(m[2], strings.TrimSpace(m[4]), true) {
 				line = m[1] + m[2] + m[3] + Placeholder
 			}
 		}
@@ -237,9 +237,11 @@ func scrubComment(c string) string {
 }
 
 // scrubCommentPairs replaces the value after every secret key in line. After a
-// ':' or '=' separator any set value is replaced. After plain whitespace
-// ("# secret abc123") only a secret-looking value is, so prose such as
-// "# token for the hub" stays readable.
+// ':' or '=' separator any set value is replaced; a flow collection value
+// ("{token: [a, b]}") is replaced up to its closing bracket. After plain
+// whitespace ("# secret abc123") only a secret-looking value is, so prose such
+// as "# token for the hub" stays readable. The trade-off: an unassigned,
+// digit-free short word after a secret key ("# password hunter") is kept.
 func scrubCommentPairs(line string) string {
 	var b strings.Builder
 	last := 0
@@ -249,8 +251,11 @@ func scrubCommentPairs(line string) string {
 		}
 		key := line[m[4]:m[5]]
 		sep := line[m[8]:m[9]]
-		v := commentValueRe.FindString(line[m[1]:])
 		assigned := strings.ContainsAny(sep, ":=")
+		v := commentValueRe.FindString(line[m[1]:])
+		if assigned && v == "" {
+			v = flowValue(line[m[1]:])
+		}
 		if v == "" || !secretCommentValue(key, v, assigned) {
 			continue
 		}
@@ -263,6 +268,28 @@ func scrubCommentPairs(line string) string {
 	}
 	b.WriteString(line[last:])
 	return b.String()
+}
+
+// flowValue returns the flow collection at the start of s, up to and
+// including its matching closing bracket, or the rest of s when it is not
+// closed. It returns "" when s does not start with '[' or '{'.
+func flowValue(s string) string {
+	if s == "" || (s[0] != '[' && s[0] != '{') {
+		return ""
+	}
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[', '{':
+			depth++
+		case ']', '}':
+			depth--
+			if depth == 0 {
+				return s[:i+1]
+			}
+		}
+	}
+	return s
 }
 
 // secretCommentValue reports whether a commented-out value under key must be
