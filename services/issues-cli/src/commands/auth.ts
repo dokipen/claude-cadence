@@ -254,12 +254,12 @@ export function registerAuthCommand(program: Command): void {
   auth
     .command("whoami")
     .description("Show current authenticated user")
-    .option("--json", "Output raw JSON (includes the user id)")
+    .option("--json", "Output the full user profile (id, login, displayName, ...) as JSON")
     .action(whoamiAction);
 
   // Hidden alias for whoami (agents frequently guess "auth status")
   auth
     .command("status", { hidden: true })
-    .option("--json", "Output raw JSON (includes the user id)")
+    .option("--json", "Output the full user profile (id, login, displayName, ...) as JSON")
     .action(whoamiAction);
 }
