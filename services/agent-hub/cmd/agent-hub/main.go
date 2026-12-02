@@ -74,7 +74,7 @@ func main() {
 	// Open the config-write audit log when remote config writes are enabled.
 	var restOpts []rest.Option
 	if len(cfg.ConfigWrite.Principals) > 0 {
-		store, err := audit.Open(cfg.Audit.Path)
+		store, err := audit.Open(cfg.Audit.Path, audit.WithMaxBytes(cfg.Audit.MaxBytes), audit.WithMaxFiles(cfg.Audit.MaxFiles))
 		if err != nil {
 			slog.Error("failed to open audit log", "path", cfg.Audit.Path, "error", err)
 			os.Exit(1)

@@ -56,5 +56,15 @@ log:
 
 # Append-only JSONL audit log of config writes/reverts (mode 0600). Required
 # when config_write.principals is set. Records hold only redacted values.
+# The file is rotated to <path>.1 once it would exceed max_bytes; max_files
+# rotated files (<path>.1 newest .. <path>.N oldest) are kept, all mode 0600.
+# Retention is by size: older records, including completed changes, are
+# dropped once max_files rotations have passed. Denied requests (which any
+# read-token holder can cause) share this budget, so a flood of them shortens
+# how long change history is kept; size these for your threat model. An
+# in-flight change's "attempted" record is carried into each fresh file, so it
+# is never rotated out before its outcome is written.
 #audit:
 #  path: "/var/lib/agent-hub/config-audit.jsonl"
+#  max_bytes: 16777216   # default 16 MiB, minimum 65536
+#  max_files: 4          # default 4
