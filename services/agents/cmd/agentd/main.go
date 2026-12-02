@@ -276,16 +276,16 @@ func main() {
 	slog.Info("agentd stopped")
 }
 
-// bindTerminalListener binds the legacy direct-terminal listener on addr.
-// It returns the listener and the address that should be advertised to the
-// hub. If addr is empty, or the bind fails, it returns (nil, "") so the
-// caller uses relay mode; a failed bind is logged at ERROR.
 // startPluginSync warns about profiles whose plugin_dir is inside
 // root_dir/repos (a repo agents edit: auto mode then blocks their edits as
 // edits to their own plugin) and starts fast-forwarding the other plugin
 // checkouts. Returns nil when there is nothing to update or updates are off.
 func startPluginSync(cfg *config.Config) *pluginsync.Syncer {
-	dirs, inRepos := pluginsync.Dirs(cfg.Profiles, cfg.RootDir)
+	reposDir := ""
+	if cfg.RootDir != "" {
+		reposDir = filepath.Join(cfg.RootDir, "repos")
+	}
+	dirs, inRepos := pluginsync.Dirs(cfg.Profiles, reposDir)
 	for dir, profiles := range inRepos {
 		slog.Warn("plugin_dir is inside root_dir/repos, a repo agents edit: auto mode will block their edits there as edits to their own plugin. Point plugin_dir at a separate clone used only as the plugin; agentd does not update this one",
 			"plugin_dir", dir, "profiles", profiles)
@@ -298,11 +298,15 @@ func startPluginSync(cfg *config.Config) *pluginsync.Syncer {
 		return nil
 	}
 	slog.Info("plugin checkout updates enabled", "plugin_dirs", dirs, "interval", cfg.PluginSync.Interval)
-	s := pluginsync.New(dirs, cfg.PluginSync.Interval, cfg.CredentialEnvVars())
+	s := pluginsync.New(dirs, reposDir, cfg.PluginSync.Interval)
 	s.Start()
 	return s
 }
 
+// bindTerminalListener binds the legacy direct-terminal listener on addr.
+// It returns the listener and the address that should be advertised to the
+// hub. If addr is empty, or the bind fails, it returns (nil, "") so the
+// caller uses relay mode; a failed bind is logged at ERROR.
 func bindTerminalListener(addr string) (net.Listener, string) {
 	if addr == "" {
 		return nil, ""

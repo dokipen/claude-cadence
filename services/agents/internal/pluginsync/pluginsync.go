@@ -7,6 +7,12 @@
 // unless something pulls it, so agentd fast-forwards it on a timer. It never
 // discards anything: a dirty, diverged or ahead checkout is reported and left
 // alone.
+//
+// agentd runs these git commands outside any session sandbox, so it refuses
+// checkouts whose local git config or attributes could make git run programs
+// (filters, credential helpers, ssh commands, includes), disables hooks,
+// fsmonitor, auto gc and the ext:: transport, and gives git an allowlisted
+// environment.
 package pluginsync
 
 import (
@@ -17,9 +23,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/dokipen/claude-cadence/services/agents/internal/config"
@@ -32,6 +41,7 @@ const (
 	StatusUpdated    Status = "updated"     // fast-forwarded to upstream
 	StatusCurrent    Status = "current"     // already at upstream
 	StatusNotGit     Status = "not-git"     // plugin_dir is not in a git checkout; nothing to do
+	StatusUnsafe     Status = "unsafe"      // not a dedicated plugin clone agentd may run git in; not updated
 	StatusDirty      Status = "dirty"       // tracked files have local changes; not updated
 	StatusNoUpstream Status = "no-upstream" // detached HEAD or branch without upstream; not updated
 	StatusAhead      Status = "ahead"       // local commits not on upstream; not updated
@@ -47,15 +57,56 @@ type Result struct {
 	Detail string // human-readable reason for any status that is not updated/current
 }
 
-// DefaultTimeout bounds each git command a sync runs.
-const DefaultTimeout = 2 * time.Minute
+const (
+	// DefaultTimeout bounds each git command a sync runs.
+	DefaultTimeout = 2 * time.Minute
+	// waitDelay bounds how long a killed git's children may hold its output
+	// pipes open before Wait gives up on them.
+	waitDelay = 5 * time.Second
+	// maxDetail caps git output quoted in logs.
+	maxDetail = 500
+)
 
-// Dirs returns the distinct plugin_dir values of profiles that are safe to
-// update, sorted, and separately those that lie inside rootDir/repos (where
-// agentd clones the repos agents work in, and their worktrees), mapped to the
-// names of the profiles that use them. Those must not be loaded as a plugin
-// and are never updated. Paths are compared after resolving symlinks.
-func Dirs(profiles map[string]config.Profile, rootDir string) (safe []string, inRepos map[string][]string) {
+// gitOverrides are -c settings for every git command: no hooks, no
+// fsmonitor, no ext:: transport, no auto gc/maintenance (which would outlive
+// the command), no submodule recursion.
+var gitOverrides = []string{
+	"-c", "core.hooksPath=" + os.DevNull,
+	"-c", "core.fsmonitor=false",
+	"-c", "protocol.ext.allow=never",
+	"-c", "gc.auto=0",
+	"-c", "maintenance.auto=false",
+	"-c", "fetch.recurseSubmodules=no",
+	"-c", "submodule.recurse=false",
+}
+
+// envAllow are the environment variables git inherits from agentd. Anything
+// else (agentd's tokens, GIT_* overrides, askpass programs) is dropped.
+var envAllow = map[string]bool{
+	"PATH": true, "HOME": true, "USER": true, "LOGNAME": true, "TMPDIR": true,
+	"SSH_AUTH_SOCK": true,
+	"HTTP_PROXY":    true, "HTTPS_PROXY": true, "NO_PROXY": true, "ALL_PROXY": true,
+	"http_proxy": true, "https_proxy": true, "no_proxy": true, "all_proxy": true,
+}
+
+// localConfigAllow matches the keys of a checkout's local git config that
+// cannot make git run a program. A plain clone only has these; a checkout
+// with any other key is refused rather than run.
+var localConfigAllow = regexp.MustCompile(`^(` +
+	`core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks)` +
+	`|extensions\.objectformat` +
+	`|remote\..+\.(url|fetch|tagopt|prune)` +
+	`|branch\..+\.(remote|merge|rebase)` +
+	`|pull\.(rebase|ff)` +
+	`|fetch\.prune` +
+	`)$`)
+
+// Dirs returns the distinct plugin_dir values of profiles, sorted, except
+// those inside reposDir (root_dir/repos, where agentd clones the repos
+// agents work in, and their worktrees). Those are returned separately,
+// mapped to the names of the profiles that use them: they must not be loaded
+// as a plugin and are never updated. reposDir "" disables that check.
+func Dirs(profiles map[string]config.Profile, reposDir string) (safe []string, inRepos map[string][]string) {
 	inRepos = map[string][]string{}
 	seen := map[string]bool{}
 	names := make([]string, 0, len(profiles))
@@ -68,7 +119,7 @@ func Dirs(profiles map[string]config.Profile, rootDir string) (safe []string, in
 		if dir == "" {
 			continue
 		}
-		if rootDir != "" && isWithin(dir, filepath.Join(rootDir, "repos")) {
+		if reposDir != "" && IsWithin(dir, reposDir) {
 			inRepos[dir] = append(inRepos[dir], name)
 			continue
 		}
@@ -81,74 +132,97 @@ func Dirs(profiles map[string]config.Profile, rootDir string) (safe []string, in
 	return safe, inRepos
 }
 
-// resolve returns p made absolute and with symlinks resolved; when the path
-// cannot be resolved (it does not exist yet) the cleaned absolute path.
+// resolve returns p made absolute with symlinks resolved. When p does not
+// exist, its deepest existing ancestor is resolved and the rest appended.
 func resolve(p string) string {
 	if abs, err := filepath.Abs(p); err == nil {
 		p = abs
 	}
-	if r, err := filepath.EvalSymlinks(p); err == nil {
-		return r
+	p = filepath.Clean(p)
+	rest := ""
+	for {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(r, rest)
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return filepath.Join(p, rest)
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+		p = parent
 	}
-	return filepath.Clean(p)
 }
 
-// isWithin reports whether path is parent or lies below it.
-func isWithin(path, parent string) bool {
-	rel, err := filepath.Rel(resolve(parent), resolve(path))
-	if err != nil {
-		return false
+// IsWithin reports whether path is parent or lies below it. Both are
+// resolved first; a path component matches parent if it is the same file or
+// has the same name ignoring case (case-insensitive file systems), which
+// errs toward "within".
+func IsWithin(path, parent string) bool {
+	rp, pp := resolve(path), resolve(parent)
+	pi, perr := os.Stat(pp)
+	for p := rp; ; p = filepath.Dir(p) {
+		if strings.EqualFold(p, pp) {
+			return true
+		}
+		if perr == nil {
+			if fi, err := os.Stat(p); err == nil && os.SameFile(fi, pi) {
+				return true
+			}
+		}
+		if filepath.Dir(p) == p {
+			return false
+		}
 	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 // Syncer fast-forwards plugin checkouts on a timer.
 type Syncer struct {
 	dirs     []string
+	reposDir string
 	interval time.Duration
 	timeout  time.Duration
-	stripEnv map[string]bool
 
 	mu   sync.Mutex
-	last map[string]string // dir -> last reported problem ("" = none)
+	last map[string]string // dir -> key of the last reported problem ("" = none)
 
-	ctx    context.Context // cancelled by Stop, which aborts running git commands
-	cancel context.CancelFunc
-	doneCh chan struct{}
+	ctx     context.Context // cancelled by Stop
+	cancel  context.CancelFunc
+	started atomic.Bool
+	doneCh  chan struct{}
 }
 
-// New returns a Syncer for dirs that runs every interval. stripEnv names
-// environment variables (agentd's own credentials) that git must not inherit.
-func New(dirs []string, interval time.Duration, stripEnv []string) *Syncer {
+// New returns a Syncer for dirs that runs every interval. A dir that turns
+// out to be inside reposDir (root_dir/repos; "" disables the check) when a
+// sync runs is refused.
+func New(dirs []string, reposDir string, interval time.Duration) *Syncer {
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Syncer{
+	return &Syncer{
 		dirs:     dirs,
+		reposDir: reposDir,
 		interval: interval,
 		timeout:  DefaultTimeout,
-		stripEnv: map[string]bool{},
 		last:     map[string]string{},
 		ctx:      ctx,
 		cancel:   cancel,
 		doneCh:   make(chan struct{}),
 	}
-	for _, n := range stripEnv {
-		if n != "" {
-			s.stripEnv[n] = true
-		}
-	}
-	return s
 }
 
 // Start runs a sync pass immediately and then every interval until Stop.
 func (s *Syncer) Start() {
-	go s.run()
+	if s.started.CompareAndSwap(false, true) {
+		go s.run()
+	}
 }
 
-// Stop ends the loop, aborting any git command in flight, and waits for it
-// to exit. Safe to call more than once, but only after Start.
+// Stop ends the loop and waits for it to exit. A fetch in flight is
+// aborted; a fast-forward in flight is allowed to finish, so the work tree
+// is never left half updated. Safe to call more than once, and without Start.
 func (s *Syncer) Stop() {
 	s.cancel()
-	<-s.doneCh
+	if s.started.Load() {
+		<-s.doneCh
+	}
 }
 
 func (s *Syncer) run() {
@@ -173,15 +247,30 @@ func (s *Syncer) SyncAll() {
 			return
 		}
 		r := s.Sync(dir)
-		if s.ctx.Err() != nil {
+		if s.ctx.Err() != nil && r.Status == StatusError {
 			return // aborted by Stop; not a problem with the checkout
 		}
 		s.report(dir, r)
 	}
 }
 
-// report logs r. Problems are logged at warn once each time they change, so
-// a checkout that stays dirty does not repeat the warning every interval.
+// problemKey identifies a problem for log dedupe. It leaves out details that
+// change while the problem stays the same (commit ids, file lists), so a
+// diverged checkout whose upstream keeps moving is not reported again.
+func problemKey(r Result) string {
+	switch r.Status {
+	case StatusError:
+		step, _, _ := strings.Cut(r.Detail, ":")
+		return string(r.Status) + "\x00" + step
+	case StatusUnsafe:
+		return string(r.Status) + "\x00" + r.Detail
+	default:
+		return string(r.Status)
+	}
+}
+
+// report logs r. A problem is logged at warn when it first appears or
+// changes, not on every interval it persists.
 func (s *Syncer) report(dir string, r Result) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -196,15 +285,15 @@ func (s *Syncer) report(dir string, r Result) {
 		}
 		s.last[dir] = ""
 	case StatusNotGit:
-		key := string(r.Status)
+		key := problemKey(r)
 		if prev != key {
 			slog.Debug("plugin_dir is not a git checkout; not updating it", "plugin_dir", dir)
 		}
 		s.last[dir] = key
 	default:
-		key := string(r.Status) + "\x00" + r.Detail
+		key := problemKey(r)
 		if prev != key {
-			slog.Warn("plugin checkout NOT updated; leads keep running its current skills until it is fixed by hand",
+			slog.Warn("plugin checkout NOT updated; sessions keep loading its current skills until it is fixed by hand",
 				"plugin_dir", dir, "status", string(r.Status), "detail", r.Detail, "hint", hint(r.Status, dir))
 		}
 		s.last[dir] = key
@@ -213,6 +302,8 @@ func (s *Syncer) report(dir string, r Result) {
 
 func hint(st Status, dir string) string {
 	switch st {
+	case StatusUnsafe:
+		return "point plugin_dir at a plain clone of the plugin repo used only as the plugin (see the agent-service skill)"
 	case StatusDirty:
 		return fmt.Sprintf("commit, stash or discard the local changes in %s; agentd never discards them", dir)
 	case StatusNoUpstream:
@@ -227,15 +318,22 @@ func hint(st Status, dir string) string {
 // Sync brings one checkout up to date with its upstream if that is a pure
 // fast-forward, and otherwise reports why it did not.
 func (s *Syncer) Sync(dir string) Result {
-	out, err := s.git(dir, "rev-parse", "--show-toplevel")
+	if s.reposDir != "" && IsWithin(dir, s.reposDir) {
+		return Result{Status: StatusUnsafe, Detail: "plugin_dir is inside root_dir/repos, where agents work"}
+	}
+
+	out, err := s.git(s.ctx, dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir")
 	if err != nil {
 		if strings.Contains(out, "not a git repository") {
 			return Result{Status: StatusNotGit}
 		}
 		return Result{Status: StatusError, Detail: "rev-parse: " + describe(out, err)}
 	}
+	if r, ok := s.checkDedicated(dir, out); !ok {
+		return r
+	}
 
-	out, err = s.git(dir, "status", "--porcelain", "--untracked-files=no")
+	out, err = s.git(s.ctx, dir, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all")
 	if err != nil {
 		return Result{Status: StatusError, Detail: "status: " + describe(out, err)}
 	}
@@ -243,8 +341,8 @@ func (s *Syncer) Sync(dir string) Result {
 		return Result{Status: StatusDirty, Detail: "uncommitted changes to tracked files: " + firstLines(out, 5)}
 	}
 
-	if out, err = s.git(dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"); err != nil {
-		branch, _ := s.git(dir, "rev-parse", "--abbrev-ref", "HEAD")
+	if out, err = s.git(s.ctx, dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"); err != nil {
+		branch, _ := s.git(s.ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
 		branch = strings.TrimSpace(branch)
 		if branch == "HEAD" || branch == "" {
 			return Result{Status: StatusNoUpstream, Detail: "HEAD is detached"}
@@ -253,7 +351,7 @@ func (s *Syncer) Sync(dir string) Result {
 	}
 	upstream := strings.TrimSpace(out)
 
-	if out, err = s.git(dir, "fetch", "--quiet"); err != nil {
+	if out, err = s.git(s.ctx, dir, "fetch", "--quiet", "--no-recurse-submodules"); err != nil {
 		return Result{Status: StatusError, Detail: "fetch: " + describe(out, err)}
 	}
 
@@ -284,14 +382,58 @@ func (s *Syncer) Sync(dir string) Result {
 		return Result{Status: StatusDiverged, Detail: fmt.Sprintf("HEAD %s and %s %s have diverged", short(head), upstream, short(up))}
 	}
 
-	if out, err = s.git(dir, "merge", "--ff-only", "--quiet", "@{u}"); err != nil {
+	// Not cancelled by Stop: killing a merge midway could leave index.lock
+	// or a half-updated work tree. It is still bounded by the timeout.
+	if out, err = s.git(context.Background(), dir, "merge", "--ff-only", "--quiet", "@{u}"); err != nil {
 		return Result{Status: StatusError, Detail: "fast-forward: " + describe(out, err)}
 	}
 	return Result{Status: StatusUpdated, From: short(head), To: short(up)}
 }
 
+// checkDedicated refuses checkouts agentd should not run git in: plugin_dir
+// is not the checkout's root (git would update an enclosing repo), it is a
+// linked worktree (of a repo agents may work in), or its local config or
+// attributes could make git run a program. revParse is the output of
+// rev-parse --path-format=absolute --show-toplevel --git-dir --git-common-dir
+// (git 2.31+).
+func (s *Syncer) checkDedicated(dir, revParse string) (Result, bool) {
+	lines := strings.Split(strings.TrimSpace(revParse), "\n")
+	if len(lines) != 3 {
+		return Result{Status: StatusError, Detail: "rev-parse: unexpected output: " + firstLines(revParse, 3)}, false
+	}
+	top, gitDir, common := lines[0], lines[1], lines[2]
+	if resolve(top) != resolve(dir) {
+		return Result{Status: StatusUnsafe, Detail: fmt.Sprintf("plugin_dir is a subdirectory of the git checkout %s; agentd only updates a checkout whose root is plugin_dir", top)}, false
+	}
+	if resolve(common) != resolve(gitDir) {
+		return Result{Status: StatusUnsafe, Detail: fmt.Sprintf("plugin_dir is a linked worktree of %s; use a dedicated clone", filepath.Dir(resolve(common)))}, false
+	}
+	if s.reposDir != "" && IsWithin(gitDir, s.reposDir) {
+		return Result{Status: StatusUnsafe, Detail: "plugin_dir's git dir is inside root_dir/repos, where agents work"}, false
+	}
+	if _, err := os.Lstat(filepath.Join(gitDir, "info", "attributes")); err == nil {
+		return Result{Status: StatusUnsafe, Detail: ".git/info/attributes exists (it can enable filter programs)"}, false
+	}
+	out, err := s.git(s.ctx, dir, "config", "--local", "--null", "--list")
+	if err != nil {
+		return Result{Status: StatusError, Detail: "config: " + describe(out, err)}, false
+	}
+	var bad []string
+	for _, entry := range strings.Split(out, "\x00") {
+		key, _, _ := strings.Cut(entry, "\n")
+		if key != "" && !localConfigAllow.MatchString(strings.ToLower(key)) {
+			bad = append(bad, key)
+		}
+	}
+	if len(bad) > 0 {
+		sort.Strings(bad)
+		return Result{Status: StatusUnsafe, Detail: "local git config has keys agentd does not run git with: " + strings.Join(bad, ", ")}, false
+	}
+	return Result{}, true
+}
+
 func (s *Syncer) rev(dir, ref string) (string, error) {
-	out, err := s.git(dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	out, err := s.git(s.ctx, dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
 	if err != nil {
 		return "", fmt.Errorf("rev-parse %s: %s", ref, describe(out, err))
 	}
@@ -301,7 +443,7 @@ func (s *Syncer) rev(dir, ref string) (string, error) {
 // isAncestor reports whether a is an ancestor of b (git merge-base exits 1
 // for "no"; any other failure is an error).
 func (s *Syncer) isAncestor(dir, a, b string) (bool, error) {
-	out, err := s.git(dir, "merge-base", "--is-ancestor", a, b)
+	out, err := s.git(s.ctx, dir, "merge-base", "--is-ancestor", a, b)
 	if err == nil {
 		return true, nil
 	}
@@ -312,41 +454,61 @@ func (s *Syncer) isAncestor(dir, a, b string) (bool, error) {
 	return false, fmt.Errorf("merge-base %s %s: %s", a, b, describe(out, err))
 }
 
-// git runs git in dir with a timeout and returns its combined output. Hooks
-// and fsmonitor are disabled, prompts fail instead of waiting, and agentd's
-// own credential env vars are not passed on.
-func (s *Syncer) git(dir string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(s.ctx, s.timeout)
+// git runs git in dir with gitOverrides, an allowlisted environment and a
+// timeout, in its own process group so a timeout or cancel kills its
+// children (ssh, helpers) too. Returns the combined output.
+func (s *Syncer) git(parent context.Context, dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, s.timeout)
 	defer cancel()
-	full := append([]string{"-C", dir, "-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, args...)
+	full := append(append([]string{"-C", dir}, gitOverrides...), args...)
 	cmd := exec.CommandContext(ctx, "git", full...)
-	cmd.Env = s.env()
+	cmd.Env = gitEnv()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = waitDelay
 	out, err := cmd.CombinedOutput()
-	if ctx.Err() == context.DeadlineExceeded {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return string(out), fmt.Errorf("timed out after %s", s.timeout)
 	}
 	return string(out), err
 }
 
-func (s *Syncer) env() []string {
-	environ := os.Environ()
-	out := make([]string, 0, len(environ)+1)
-	for _, e := range environ {
+// gitEnv is agentd's environment reduced to envAllow, plus settings that
+// make git fail instead of prompting and print untranslated messages.
+func gitEnv() []string {
+	var out []string
+	for _, e := range os.Environ() {
 		k, _, _ := strings.Cut(e, "=")
-		if s.stripEnv[k] || k == "GIT_TERMINAL_PROMPT" {
-			continue
+		if envAllow[k] {
+			out = append(out, e)
 		}
-		out = append(out, e)
 	}
-	return append(out, "GIT_TERMINAL_PROMPT=0")
+	return append(out,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ALLOW_PROTOCOL=file:git:ssh:https",
+		"LC_ALL=C",
+	)
 }
+
+// urlUserinfo matches credentials embedded in a URL (scheme://user:pw@).
+var urlUserinfo = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@`)
 
 func describe(out string, err error) string {
 	out = strings.TrimSpace(out)
-	if out == "" {
-		return err.Error()
+	msg := err.Error()
+	if out != "" {
+		msg = fmt.Sprintf("%v: %s", err, firstLines(out, 3))
 	}
-	return fmt.Sprintf("%v: %s", err, firstLines(out, 3))
+	msg = urlUserinfo.ReplaceAllString(msg, "${1}***@")
+	if len(msg) > maxDetail {
+		msg = msg[:maxDetail] + "..."
+	}
+	return msg
 }
 
 func firstLines(s string, n int) string {

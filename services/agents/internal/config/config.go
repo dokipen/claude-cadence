@@ -191,6 +191,10 @@ type Config struct {
 // fast-forwarded when plugin_sync.interval is not set.
 const DefaultPluginSyncInterval = 5 * time.Minute
 
+// MinPluginSyncInterval is the shortest non-zero plugin_sync.interval, so a
+// typo cannot make agentd fetch in a tight loop.
+const MinPluginSyncInterval = 5 * time.Second
+
 // PluginSyncConfig holds plugin checkout update settings. Each profile's
 // plugin_dir that is a git checkout is fast-forwarded to its upstream at
 // startup and then every Interval; a dirty, ahead or diverged checkout is
@@ -505,8 +509,8 @@ func parseDurations(cfg *Config) error {
 		if err != nil {
 			return fmt.Errorf("plugin_sync.interval: %w", err)
 		}
-		if interval < 0 {
-			return fmt.Errorf("plugin_sync.interval must not be negative")
+		if interval != 0 && interval < MinPluginSyncInterval {
+			return fmt.Errorf("plugin_sync.interval must be 0 (off) or at least %s", MinPluginSyncInterval)
 		}
 		cfg.PluginSync.Interval = interval
 	}

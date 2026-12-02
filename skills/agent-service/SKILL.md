@@ -118,8 +118,14 @@ A profile's `plugin_dir` is the folder Claude Code loads as the cadence plugin (
 Point `plugin_dir` at a **separate clone used only as the plugin**, for example `<root_dir>/plugins/claude-cadence`, checked out on `main` with an upstream. agentd keeps it current:
 
 - At startup and then every `plugin_sync.interval` (default `5m`; `"0"` turns it off), agentd fetches each profile's `plugin_dir` checkout and fast-forwards it to its upstream (`merge --ff-only @{u}`). New merges reach new sessions within one interval, with no manual `git pull`. Each update is logged at info (`plugin checkout fast-forwarded`, with `from` and `to`).
-- agentd never discards anything. If tracked files have local changes, the checkout has commits its upstream lacks, it has diverged from its upstream, HEAD is detached or the branch has no upstream, the checkout is left alone and agentd logs a warning: `plugin checkout NOT updated` with `status` (`dirty`, `ahead`, `diverged`, `no-upstream` or `error`), `detail` and `hint`. The warning appears once each time the problem changes, and agentd retries every interval. Fix the checkout by hand. Untracked files do not block updates.
-- At startup agentd warns about any `plugin_dir` inside `<root_dir>/repos` (`plugin_dir is inside root_dir/repos`), and never updates it.
+- agentd never discards anything. If tracked files have local changes, the checkout has commits its upstream lacks, it has diverged from its upstream, HEAD is detached or the branch has no upstream, the checkout is left alone and agentd logs a warning: `plugin checkout NOT updated` with `status` (`dirty`, `ahead`, `diverged`, `no-upstream`, `unsafe` or `error`), `detail` and `hint`. The warning appears once each time the problem changes (a moving upstream or a different list of changed files does not count as a change), and agentd retries every interval. Fix the checkout by hand. Untracked files and submodules do not block updates, and submodules are never updated.
+- agentd runs these git commands outside any sandbox, so it only updates a **plain, dedicated clone**. It refuses (`unsafe`), and logs the reason, when:
+  - `plugin_dir` is inside `<root_dir>/repos`. Case variants and symlinks count. agentd also warns about this at startup.
+  - `plugin_dir` is a subdirectory of a larger checkout.
+  - `plugin_dir` is a linked worktree.
+  - `.git/info/attributes` exists.
+  - The clone's local git config has any key besides the ones a plain `git clone` writes (`core.*` basics, `remote.*.url`/`fetch`, `branch.*.remote`/`merge`/`rebase`, `pull.rebase`/`ff`, `fetch.prune`). Keys such as `credential.helper`, `core.sshCommand`, `filter.*` and `include.path` are refused.
+- Git runs with hooks, fsmonitor, auto gc and the `ext::` transport disabled, with `LC_ALL=C`, and with only `PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `SSH_AUTH_SOCK` and the proxy variables from agentd's environment. Your global git config still applies, for example a credential helper for a private plugin repo. Credentials in remote URLs are masked in the logs.
 - A `plugin_dir` that is not a git checkout (for example an installed copy) is not touched.
 
 ```yaml

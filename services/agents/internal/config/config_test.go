@@ -721,7 +721,9 @@ func TestPluginSyncInterval(t *testing.T) {
 		{"default", "", DefaultPluginSyncInterval, ""},
 		{"explicit", "plugin_sync:\n  interval: 1m", time.Minute, ""},
 		{"zero disables", "plugin_sync:\n  interval: \"0\"", 0, ""},
+		{"minimum", "plugin_sync:\n  interval: 5s", MinPluginSyncInterval, ""},
 		{"negative", "plugin_sync:\n  interval: -1m", 0, "plugin_sync.interval"},
+		{"too short", "plugin_sync:\n  interval: 1ms", 0, "at least 5s"},
 		{"invalid", "plugin_sync:\n  interval: often", 0, "plugin_sync.interval"},
 	}
 	for _, tt := range tests {

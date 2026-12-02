@@ -189,7 +189,9 @@ Use `{{if .PluginDir}}` conditionals to omit flags when the variable is unset.
 
 `plugin_dir` must be a checkout used **only** as the plugin. Never point it at a repo that agents edit, or at anything under `<root_dir>/repos`. Auto mode blocks edits inside the loaded plugin, so leads working in that repo could not edit it, and agentd warns about such a `plugin_dir` at startup. Use a separate clone, for example `<root_dir>/plugins/claude-cadence` on `main`.
 
-When `plugin_dir` is a git checkout, agentd fast-forwards it to its upstream at startup and then every `plugin_sync.interval` (default `5m`, `"0"` disables). It never discards local changes. A dirty, ahead or diverged checkout, or one with no upstream, is left alone and logged as `plugin checkout NOT updated`, with a hint for fixing it by hand.
+When `plugin_dir` is a git checkout, agentd fast-forwards it to its upstream at startup and then every `plugin_sync.interval` (default `5m`, `"0"` disables, otherwise at least `5s`). It never discards local changes. A checkout that is dirty, ahead, diverged or has no upstream is left alone and logged as `plugin checkout NOT updated`, with a hint for fixing it by hand.
+
+Only a plain, dedicated clone is updated. agentd refuses, and logs the reason, when `plugin_dir` is a subdirectory of a larger checkout, a linked worktree, or under `<root_dir>/repos`. It also refuses when the clone has `.git/info/attributes` or any local git config key that can run a program (`credential.helper`, `core.sshCommand`, `filter.*`, `include.path`, ...). Git runs with hooks disabled and a minimal environment. See the agent-service skill for details.
 
 ```yaml
 plugin_sync:
