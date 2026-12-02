@@ -98,8 +98,9 @@ type Record struct {
 	Diff       []Change `json:"redacted_diff,omitempty"`
 }
 
-// maxLineBytes bounds a single record when reading the log back.
-const maxLineBytes = 4 << 20
+// maxLineBytes bounds a single record when reading the log back. A variable
+// so tests can shrink it.
+var maxLineBytes = 4 << 20
 
 // Store is an append-only JSONL audit file.
 type Store struct {
@@ -162,12 +163,14 @@ func (s *Store) Append(rec Record) error {
 	return nil
 }
 
-// listChunkBytes is the read size when scanning the log backwards.
-const listChunkBytes = 64 << 10
-
-// maxListScanBytes bounds how much of the log tail one List call reads.
-// Records older than that are not returned.
-const maxListScanBytes = 64 << 20
+// listChunkBytes is the read size when scanning the log backwards, and
+// maxListScanBytes bounds how much of the log tail one List call reads:
+// records older than that are not returned. Variables so tests can shrink
+// them.
+var (
+	listChunkBytes         = 64 << 10
+	maxListScanBytes int64 = 64 << 20
+)
 
 // List returns up to limit most recent records, oldest first, optionally
 // filtered by agent name (empty = all). limit <= 0 means no limit (still
@@ -195,8 +198,17 @@ func (s *Store) List(agent string, limit int) ([]Record, error) {
 		if len(line) == 0 || len(line) > maxLineBytes {
 			return
 		}
+		if agent != "" {
+			// Cheap first pass: decode only the agent name.
+			var a struct {
+				Agent string `json:"agent"`
+			}
+			if json.Unmarshal(line, &a) != nil || a.Agent != agent {
+				return
+			}
+		}
 		var rec Record
-		if json.Unmarshal(line, &rec) == nil && (agent == "" || rec.Agent == agent) {
+		if json.Unmarshal(line, &rec) == nil {
 			newest = append(newest, rec)
 		}
 	}

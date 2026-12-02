@@ -1,7 +1,10 @@
 package audit
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -275,5 +278,135 @@ func TestConcurrentListAndAppend(t *testing.T) {
 	}
 	if got, _ := s.List("", 0); len(got) != writers*perWriter {
 		t.Fatalf("final count %d", len(got))
+	}
+}
+
+// naiveList is a forward reference reader mirroring List's contract.
+func naiveList(data []byte, floor int64, agent string, limit int) []string {
+	region := data[floor:]
+	if floor > 0 {
+		// The bytes before the first newline may be a fragment: dropped.
+		i := bytes.IndexByte(region, '\n')
+		if i < 0 {
+			return nil
+		}
+		region = region[i+1:]
+	}
+	// A trailing line without its newline is ignored.
+	if i := bytes.LastIndexByte(region, '\n'); i >= 0 {
+		region = region[:i+1]
+	} else {
+		region = nil
+	}
+	var ids []string
+	for _, line := range bytes.Split(region, []byte("\n")) {
+		if len(line) == 0 || len(line) > maxLineBytes {
+			continue
+		}
+		var r Record
+		if json.Unmarshal(line, &r) != nil || (agent != "" && r.Agent != agent) {
+			continue
+		}
+		ids = append(ids, r.ID)
+	}
+	if limit > 0 && len(ids) > limit {
+		ids = ids[len(ids)-limit:]
+	}
+	return ids
+}
+
+func TestListMatchesNaiveReader(t *testing.T) {
+	oldChunk, oldScan, oldLine := listChunkBytes, maxListScanBytes, maxLineBytes
+	t.Cleanup(func() { listChunkBytes, maxListScanBytes, maxLineBytes = oldChunk, oldScan, oldLine })
+	// Marshalled records here are ~150-210 bytes; case 1 lines sit exactly
+	// at or just over the bound.
+	maxLineBytes = 230
+
+	nonEmpty := 0
+	rng := rand.New(rand.NewSource(732))
+	for iter := 0; iter < 1000; iter++ {
+		var buf bytes.Buffer
+		n := rng.Intn(30)
+		for i := 0; i < n; i++ {
+			switch rng.Intn(8) {
+			case 0:
+				buf.WriteString("not json\n")
+			case 1:
+				// A valid record padded to exactly the bound, or just over.
+				line, _ := json.Marshal(Record{ID: fmt.Sprint(i), Agent: "a0"})
+				extra := maxLineBytes - len(line) + rng.Intn(3) // 0: fits, 1-2: oversized
+				rec := Record{ID: fmt.Sprint(i), Agent: "a0", Error: strings.Repeat("o", extra-len(`,"error":""`))}
+				line, _ = json.Marshal(rec)
+				buf.Write(line)
+				buf.WriteByte('\n')
+			case 2:
+				buf.WriteString("\n")
+			default:
+				pad := strings.Repeat("p", rng.Intn(60))
+				line, _ := json.Marshal(Record{ID: fmt.Sprint(i), Agent: fmt.Sprint("a", rng.Intn(3)), Error: pad})
+				buf.Write(line)
+				buf.WriteByte('\n')
+			}
+		}
+		if rng.Intn(3) == 0 {
+			// Append in progress: a complete record whose newline is not
+			// visible yet must still be ignored.
+			line, _ := json.Marshal(Record{ID: "partial", Agent: "a0"})
+			buf.Write(line)
+		}
+		data := buf.Bytes()
+		path := filepath.Join(t.TempDir(), "audit.jsonl")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		listChunkBytes = 1 + rng.Intn(100)
+		maxListScanBytes = int64(len(data)) + 1
+		if rng.Intn(3) == 0 && len(data) > 0 {
+			maxListScanBytes = int64(rng.Intn(len(data)) + 1)
+			if rng.Intn(2) == 0 {
+				// Put the floor exactly at a line start: the line there
+				// must still be treated as a possible fragment.
+				starts := []int{}
+				for i := 1; i < len(data); i++ {
+					if data[i-1] == '\n' {
+						starts = append(starts, i)
+					}
+				}
+				if len(starts) > 0 {
+					maxListScanBytes = int64(len(data) - starts[rng.Intn(len(starts))])
+				}
+			}
+		}
+		floor := int64(len(data)) - maxListScanBytes
+		if floor < 0 {
+			floor = 0
+		}
+		agent := []string{"", "a0", "a1", "zz"}[rng.Intn(4)]
+		limit := rng.Intn(6)
+
+		got, err := s.List(agent, limit)
+		s.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotIDs []string
+		for _, r := range got {
+			gotIDs = append(gotIDs, r.ID)
+		}
+		want := naiveList(data, floor, agent, limit)
+		if len(want) > 0 {
+			nonEmpty++
+		}
+		if strings.Join(gotIDs, ",") != strings.Join(want, ",") {
+			t.Fatalf("iter %d chunk=%d floor=%d agent=%q limit=%d:\n got %v\nwant %v\ndata %q",
+				iter, listChunkBytes, floor, agent, limit, gotIDs, want, data)
+		}
+	}
+	if nonEmpty < 300 {
+		t.Fatalf("only %d of 1000 cases returned records: generator is not exercising List", nonEmpty)
 	}
 }

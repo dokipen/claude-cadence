@@ -317,6 +317,19 @@ func TestConfigWrite_Authz(t *testing.T) {
 			t.Fatalf("denied record %d: %+v", i, r)
 		}
 	}
+	// The agent name on a 403 is unvalidated URL input: capped; the remote
+	// address is recorded without its port.
+	if recs[0].RemoteAddr != "127.0.0.1" {
+		t.Errorf("remote_addr = %q", recs[0].RemoteAddr)
+	}
+	long := strings.Repeat("n", 5000)
+	if code, _, _ := doJSON(t, "PUT", env.baseURL+"/api/v1/agents/"+long+"/config", cwAPIToken, body); code != 403 {
+		t.Fatalf("long name: %d", code)
+	}
+	recs = readAudit(t, env.audit)
+	if len(recs) != 3 || recs[2].Agent != strings.Repeat("n", 128) {
+		t.Fatalf("long agent name not capped: len=%d", len(recs[len(recs)-1].Agent))
+	}
 	if data, _ := os.ReadFile(env.audit); bytes.Contains(data, []byte("debug")) || bytes.Contains(data, []byte(`"`+cwAPIToken+`"`)) {
 		t.Fatalf("denied record leaked request body or token: %s", data)
 	}
@@ -543,6 +556,17 @@ func TestConfigWrite_WeakOrReusedTokenDisabled(t *testing.T) {
 			if code != tc.want || fa.writeCount() != 0 {
 				t.Fatalf("got %d %s", code, raw)
 			}
+			recs := readAudit(t, env.audit)
+			if tc.want == 401 {
+				if len(recs) != 0 {
+					t.Fatalf("401 must not be audited: %+v", recs)
+				}
+				return
+			}
+			if len(recs) != 1 || recs[0].Outcome != audit.OutcomeDenied || recs[0].Reason != audit.ReasonWritesNotEnabled ||
+				recs[0].Principal != audit.PrincipalReadToken || recs[0].Agent != "a1" {
+				t.Fatalf("writes-not-enabled should be audited as denied: %+v", recs)
+			}
 		})
 	}
 }
@@ -593,9 +617,18 @@ func TestConfigWrite_AgentStates(t *testing.T) {
 	if code != 409 || !strings.Contains(raw, "allow_config_write") {
 		t.Errorf("disabled: %d %s", code, raw)
 	}
-	if recs := readAudit(t, env.audit); len(recs) != 1 || recs[0].Outcome != audit.OutcomeDenied ||
-		recs[0].Reason != audit.ReasonAgentWritesOff || recs[0].Agent != "locked" || recs[0].Principal != "alice" {
-		t.Errorf("disabled should be audited as denied: %+v", recs)
+	if code, _, _ := doJSON(t, "POST", env.baseURL+"/api/v1/agents/locked/config/revert", cwAdminToken, nil); code != 409 {
+		t.Errorf("disabled revert: %d", code)
+	}
+	recs := readAudit(t, env.audit)
+	if len(recs) != 2 {
+		t.Fatalf("disabled write+revert should be audited as denied: %+v", recs)
+	}
+	for i, action := range []string{audit.ActionWrite, audit.ActionRevert} {
+		if r := recs[i]; r.Outcome != audit.OutcomeDenied || r.Reason != audit.ReasonAgentWritesOff ||
+			r.Action != action || r.Agent != "locked" || r.Principal != "alice" {
+			t.Errorf("denied record %d: %+v", i, r)
+		}
 	}
 
 	// Revert with no backup -> 404.
@@ -637,5 +670,35 @@ func TestConfigWrite_AuditUnavailableRefuses(t *testing.T) {
 	}
 	if fa.writeCount() != 0 {
 		t.Fatal("write proceeded without audit")
+	}
+}
+
+// With auth mode "none" any caller reaches the write tier's 403; those
+// refusals are logged but not audited, so anonymous callers cannot grow the
+// audit file.
+func TestConfigWrite_AuthNoneRefusalsNotAudited(t *testing.T) {
+	t.Setenv(cwAdminEnv, cwAdminToken)
+	cfg := testConfig(cwAPIToken, cwAgentToken)
+	cfg.Auth.Mode = "none"
+	cfg.ConfigWrite.Principals = []config.PrincipalConfig{{Name: "alice", TokenEnvVar: cwAdminEnv}}
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	store, err := audit.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	h := hub.New(cfg.Heartbeat.Interval, cfg.Heartbeat.Timeout, cfg.Heartbeat.KeepaliveInterval, cfg.AgentTTL, 0)
+	h.Start()
+	t.Cleanup(h.Stop)
+	srv := rest.New(h, cfg, rest.WithAuditStore(store))
+	go srv.Start()
+	t.Cleanup(srv.Stop)
+	base := waitForServer(t, srv)
+
+	if code, _, raw := doJSON(t, "PUT", base+"/api/v1/agents/a1/config", "anything", map[string]any{"config": editedConfig("debug")}); code != 403 {
+		t.Fatalf("got %d %s", code, raw)
+	}
+	if recs := readAudit(t, path); len(recs) != 0 {
+		t.Fatalf("unauthenticated refusal was audited: %+v", recs)
 	}
 }

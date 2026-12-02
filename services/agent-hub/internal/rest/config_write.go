@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -32,13 +33,16 @@ import (
 //	403 valid read token that is not on the write allow-list, or writes not enabled
 //	404 unknown agent, or (revert) no backup to restore
 //	409 live sessions without force, or writes disabled on the agentd
-//
-// 403 and 409 refusals append a "denied" audit record (when an audit store
-// exists) naming the principal, or "read-token"/"unauthenticated", with the
-// reason and remote address. 401s are not audited.
+
 //	400 invalid config or an unresolvable [REDACTED] placeholder
 //	503 agent offline, live-session probe failed without force, or audit unavailable
 //	502/504 agent communication error / timeout
+//
+// 403 and 409 refusals append a "denied" audit record (when an audit store
+// exists) naming the write principal or "read-token", with the reason and
+// remote host. The request body is never recorded. 401s, and refusals of
+// unauthenticated callers (auth mode "none"), are only logged: anyone can
+// trigger those, so recording them would let them grow the audit file.
 
 // minPrincipalTokenLen is the minimum write token length (e.g. 16 random
 // bytes hex-encoded).
@@ -178,23 +182,39 @@ func actionFor(r *http.Request) string {
 // records the request body. Append failures are logged, not surfaced: the
 // request is refused either way. No-op when there is no audit store.
 func (cw *configWriter) denied(r *http.Request, who, reason string, liveSessions int) {
-	if cw.store == nil {
+	if cw.store == nil || who == audit.PrincipalUnauthenticated {
+		slog.Warn("config write denied (not audited)", "principal", who, "reason", reason, "remote_addr", r.RemoteAddr)
 		return
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
 	}
 	rec := audit.Record{
 		ID:           uuid.NewString(),
 		Time:         time.Now().UTC(),
 		Principal:    who,
-		Agent:        r.PathValue("name"),
+		Agent:        capField(r.PathValue("name")),
 		Action:       actionFor(r),
 		Outcome:      audit.OutcomeDenied,
 		LiveSessions: liveSessions,
 		Reason:       reason,
-		RemoteAddr:   r.RemoteAddr,
+		RemoteAddr:   capField(host),
 	}
 	if err := cw.store.Append(rec); err != nil {
 		slog.Error("failed to write denied audit record", "agent", rec.Agent, "action", rec.Action, "reason", reason, "error", err)
 	}
+}
+
+// maxDeniedFieldBytes caps caller-controlled strings in denied records: on
+// a 403 the agent name comes straight from the URL, unvalidated.
+const maxDeniedFieldBytes = 128
+
+func capField(s string) string {
+	if len(s) > maxDeniedFieldBytes {
+		s = strings.ToValidUTF8(s[:maxDeniedFieldBytes], "")
+	}
+	return s
 }
 
 func principalFrom(r *http.Request) string {
