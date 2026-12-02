@@ -113,10 +113,12 @@ type CleanupConfig struct {
 	ReapInterval          time.Duration `yaml:"-"`
 	CreatingSessionTTL    time.Duration `yaml:"-"`
 	ErrorSessionTTL       time.Duration `yaml:"-"`
+	NoPTYHold             time.Duration `yaml:"-"`
 	RawTTL                string        `yaml:"stale_session_ttl"`
 	RawReapInterval       string        `yaml:"session_reap_interval"`
 	RawCreatingSessionTTL string        `yaml:"creating_session_ttl"`
 	RawErrorSessionTTL    string        `yaml:"error_session_ttl"`
+	RawNoPTYHold          string        `yaml:"no_pty_hold"`
 }
 
 // TtydConfig holds ttyd websocket terminal settings.
@@ -262,6 +264,15 @@ func parseDurations(cfg *Config) error {
 		cfg.Cleanup.ErrorSessionTTL = errorTTL
 	}
 
+	if cfg.Cleanup.RawNoPTYHold == "" {
+		cfg.Cleanup.RawNoPTYHold = "1h"
+	}
+	hold, err := time.ParseDuration(cfg.Cleanup.RawNoPTYHold)
+	if err != nil {
+		return fmt.Errorf("cleanup.no_pty_hold: %w", err)
+	}
+	cfg.Cleanup.NoPTYHold = hold
+
 	return nil
 }
 
@@ -340,6 +351,9 @@ func validate(cfg *Config) error {
 	}
 	if cfg.Cleanup.CreatingSessionTTL < 0 {
 		return fmt.Errorf("cleanup.creating_session_ttl must be >= 0 (0 means disabled)")
+	}
+	if cfg.Cleanup.NoPTYHold < 0 {
+		return fmt.Errorf("cleanup.no_pty_hold must be >= 0 (0 means unlimited)")
 	}
 	if cfg.Cleanup.ErrorSessionTTL < 0 {
 		return fmt.Errorf("cleanup.error_session_ttl must be >= 0 (0 means disabled)")

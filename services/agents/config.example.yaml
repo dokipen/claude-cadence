@@ -17,6 +17,7 @@ log:
 # Stale session cleanup
 cleanup:
   stale_session_ttl: "24h"   # Destroy stopped sessions after this duration
+  no_pty_hold: "1h"          # Stop Running sessions whose agent PID is alive but have no PTY handle for this long (0 = unlimited)
   check_interval: "5m"       # How often to check for stale sessions
 
 # Agent profiles

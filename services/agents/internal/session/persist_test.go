@@ -76,19 +76,19 @@ func TestPersister_RoundTrip(t *testing.T) {
 	now := time.Now().Truncate(time.Millisecond)
 	stoppedAt := now.Add(-1 * time.Minute)
 	sess := &Session{
-		ID:              uuid.New().String(),
-		Name:            "round-trip-test",
-		AgentProfile:    "my-profile",
-		State:           StateStopped,
-		CreatedAt:       now,
-		StoppedAt:       stoppedAt,
-		ErrorMessage:    "",
-		AgentPID:        1234,
-		WebsocketURL:    "ws://example.com/ws",
-		WorktreePath:    "/tmp/worktree",
-		RepoURL:         "https://github.com/example/repo",
-		BaseRef:         "main",
-		PTYSlavePath:    "/dev/pts/42",
+		ID:           uuid.New().String(),
+		Name:         "round-trip-test",
+		AgentProfile: "my-profile",
+		State:        StateStopped,
+		CreatedAt:    now,
+		StoppedAt:    stoppedAt,
+		ErrorMessage: "",
+		AgentPID:     1234,
+		WebsocketURL: "ws://example.com/ws",
+		WorktreePath: "/tmp/worktree",
+		RepoURL:      "https://github.com/example/repo",
+		BaseRef:      "main",
+		PTYSlavePath: "/dev/pts/42",
 		// Ephemeral fields — must NOT appear in JSON.
 		WaitingForInput: true,
 		IdleSince:       &now,
@@ -668,7 +668,6 @@ func TestRestoreFromPersister_DuplicateName(t *testing.T) {
 	}
 }
 
-
 func TestRestoreFromPersister_InvalidName(t *testing.T) {
 	dir := t.TempDir()
 
@@ -1013,6 +1012,7 @@ func TestRestoreFromPersister_Creating_NonZeroPID_KillsProcess(t *testing.T) {
 	// Write a StateCreating session with a non-zero PID (process may be alive).
 	sess := makeSession(StateCreating)
 	sess.AgentPID = 42
+	sess.AgentStartToken = "100"
 	writeSessionFile(t, dir, sess)
 
 	p, err := NewPersister(dir)
@@ -1022,9 +1022,11 @@ func TestRestoreFromPersister_Creating_NonZeroPID_KillsProcess(t *testing.T) {
 	defer p.Stop()
 
 	store := NewStore()
-	// PID 42 is alive.
+	// PID 42 is alive and its identity matches the recorded start token, so
+	// the strict orphan-kill guard confirms it.
 	alivePIDs := map[int]bool{42: true}
 	m := newManagerWithStore(store, map[string]bool{}, alivePIDs)
+	m.procIdentity = func(int) (ProcIdentity, error) { return ProcIdentity{StartToken: "100"}, nil }
 
 	// Track whether killProcess was called and with which PID.
 	var killedPID int

@@ -26,38 +26,40 @@ type writeOp struct {
 // sessionRecord is the private JSON representation of a Session.
 // Ephemeral fields (WaitingForInput, IdleSince, PromptContext, PromptType) are intentionally excluded.
 type sessionRecord struct {
-	ID           string       `json:"id"`
-	Name         string       `json:"name"`
-	AgentProfile string       `json:"agent_profile"`
-	State        SessionState `json:"state"`
-	CreatedAt    time.Time    `json:"created_at"`
-	StoppedAt    time.Time    `json:"stopped_at"`
-	ErrorMessage string       `json:"error_message,omitempty"`
-	AgentPID     int          `json:"agent_pid,omitempty"`
-	WebsocketURL string       `json:"websocket_url,omitempty"`
-	WorktreePath string       `json:"worktree_path,omitempty"`
-	RepoURL      string       `json:"repo_url,omitempty"`
-	BaseRef      string       `json:"base_ref,omitempty"`
-	PTYSlavePath string       `json:"pty_slave_path,omitempty"`
-	ProfileType  string       `json:"profile_type,omitempty"`
+	ID              string       `json:"id"`
+	Name            string       `json:"name"`
+	AgentProfile    string       `json:"agent_profile"`
+	State           SessionState `json:"state"`
+	CreatedAt       time.Time    `json:"created_at"`
+	StoppedAt       time.Time    `json:"stopped_at"`
+	ErrorMessage    string       `json:"error_message,omitempty"`
+	AgentPID        int          `json:"agent_pid,omitempty"`
+	AgentStartToken string       `json:"agent_start_token,omitempty"`
+	WebsocketURL    string       `json:"websocket_url,omitempty"`
+	WorktreePath    string       `json:"worktree_path,omitempty"`
+	RepoURL         string       `json:"repo_url,omitempty"`
+	BaseRef         string       `json:"base_ref,omitempty"`
+	PTYSlavePath    string       `json:"pty_slave_path,omitempty"`
+	ProfileType     string       `json:"profile_type,omitempty"`
 }
 
 func sessionToRecord(s Session) sessionRecord {
 	return sessionRecord{
-		ID:           s.ID,
-		Name:         s.Name,
-		AgentProfile: s.AgentProfile,
-		State:        s.State,
-		CreatedAt:    s.CreatedAt,
-		StoppedAt:    s.StoppedAt,
-		ErrorMessage: s.ErrorMessage,
-		AgentPID:     s.AgentPID,
-		WebsocketURL: s.WebsocketURL,
-		WorktreePath: s.WorktreePath,
-		RepoURL:      s.RepoURL,
-		BaseRef:      s.BaseRef,
-		PTYSlavePath: s.PTYSlavePath,
-		ProfileType:  s.ProfileType,
+		ID:              s.ID,
+		Name:            s.Name,
+		AgentProfile:    s.AgentProfile,
+		State:           s.State,
+		CreatedAt:       s.CreatedAt,
+		StoppedAt:       s.StoppedAt,
+		ErrorMessage:    s.ErrorMessage,
+		AgentPID:        s.AgentPID,
+		AgentStartToken: s.AgentStartToken,
+		WebsocketURL:    s.WebsocketURL,
+		WorktreePath:    s.WorktreePath,
+		RepoURL:         s.RepoURL,
+		BaseRef:         s.BaseRef,
+		PTYSlavePath:    s.PTYSlavePath,
+		ProfileType:     s.ProfileType,
 	}
 }
 
@@ -67,20 +69,21 @@ func recordToSession(r sessionRecord) *Session {
 		profileType = "agent" // default for unknown/empty values
 	}
 	return &Session{
-		ID:           r.ID,
-		Name:         r.Name,
-		AgentProfile: r.AgentProfile,
-		State:        r.State,
-		CreatedAt:    r.CreatedAt,
-		StoppedAt:    r.StoppedAt,
-		ErrorMessage: r.ErrorMessage,
-		AgentPID:     r.AgentPID,
-		WebsocketURL: r.WebsocketURL,
-		WorktreePath: r.WorktreePath,
-		RepoURL:      r.RepoURL,
-		BaseRef:      r.BaseRef,
-		PTYSlavePath: r.PTYSlavePath,
-		ProfileType:  profileType,
+		ID:              r.ID,
+		Name:            r.Name,
+		AgentProfile:    r.AgentProfile,
+		State:           r.State,
+		CreatedAt:       r.CreatedAt,
+		StoppedAt:       r.StoppedAt,
+		ErrorMessage:    r.ErrorMessage,
+		AgentPID:        r.AgentPID,
+		AgentStartToken: r.AgentStartToken,
+		WebsocketURL:    r.WebsocketURL,
+		WorktreePath:    r.WorktreePath,
+		RepoURL:         r.RepoURL,
+		BaseRef:         r.BaseRef,
+		PTYSlavePath:    r.PTYSlavePath,
+		ProfileType:     profileType,
 	}
 }
 
