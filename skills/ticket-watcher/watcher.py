@@ -27,15 +27,32 @@ def _clean_tail(ctx):
     return ctx.rstrip(_JUNK)
 
 
+# "✻ Brewed for 1m 21s · done 1:51 AM" with whitespace removed, lowercased.
+_DONE_LINE = re.compile(
+    r"✻[^\W\d_]+for(?:\d+[dhms])+·?done\d{1,2}:\d{2}(?:am|pm)?")
+
+
 def is_idle_box(ctx):
-    """True when the screen ends at Claude's input box (footer hint present,
-    possibly followed by a prompt-suggestion line)."""
+    """True when the screen ends at Claude's input box: a footer hint is
+    present (possibly followed by a prompt-suggestion line), or a finished
+    turn's completion line is followed only by a prefilled `❯ <suggestion>`
+    with no footer at all."""
     flat = re.sub(r"\s+", "", _clean_tail(ctx)[-300:]).lower()
     markers = ("automodeon", "?forshortcuts", "accepteditson", "planmodeon",
                "bypasspermissionson", "(shift+tabtocycle)")
     i = max(flat.rfind(m) for m in markers)
     if i < 0:
-        return False
+        done = list(_DONE_LINE.finditer(flat))
+        if not done:
+            return False
+        rest = flat[done[-1].end():].lstrip("─│")
+        # A prefilled suggestion, not a numbered menu/dialog option.
+        if not rest.startswith("❯") or re.match(r"❯\d+\.", rest):
+            return False
+        # Stale done line: more output/activity followed the suggestion.
+        if any(k in rest[1:] for k in ("❯", "⏺", "esctointerrupt")):
+            return False
+        i = done[-1].start()
     return not any(k in flat[i:] for k in ("entertoselect", "esctocancel"))
 
 
@@ -84,6 +101,13 @@ def idle_input_text(ctx):
     if not txt or txt.startswith('Try "') or re.match(r"\d+\.\s", txt):
         return ""
     return txt
+
+
+def _has_input_box(ctx):
+    """The idle screen shows a readable input line followed by the footer."""
+    t = _clean_tail(ctx or "").replace("\r\n", "\n").replace("\r", "\n")[-600:]
+    ms = list(_FOOTER.finditer(t))
+    return bool(ms) and bool(_INPUT_LINE.search(t[:ms[-1].start()]))
 
 
 def screen_is_dead(screen):
@@ -245,6 +269,31 @@ class IssuesError(RuntimeError):
 
 
 AUTH_MSG = 'AUTH EXPIRED: run "gh auth token | issues auth login --pat -"'
+NET_MSG = ("NETWORK DOWN: restart the watcher from the live session "
+           "(kill the saved PID, relaunch with the same --state-dir)")
+NET_RESTORED_MSG = "network restored"
+NET_DOWN_AFTER = 3  # consecutive ticks with a network error
+
+# Substrings (lowercased) that mark a connection-level failure, from the
+# `issues` CLI (node fetch) or urllib.
+_NET_MARKERS = (
+    "fetch failed", "econnrefused", "econnreset", "enotfound", "etimedout",
+    "eai_again", "enetunreach", "ehostunreach", "connection refused",
+    "connection reset", "network is unreachable", "no route to host",
+    "name or service not known", "nodename nor servname",
+    "temporary failure in name resolution",
+    "timed out after",  # subprocess.TimeoutExpired on the issues CLI
+)
+
+
+def is_network_error(e):
+    """True if `e` looks like a lost network/proxy rather than a bug."""
+    if isinstance(e, urllib.error.HTTPError):
+        return False
+    if isinstance(e, (urllib.error.URLError, ConnectionError, TimeoutError)):
+        return True
+    text = str(e).lower()
+    return any(m in text for m in _NET_MARKERS)
 
 
 def issues_json(args, opener=None):
@@ -366,6 +415,10 @@ class Watcher:
         self._log = log or self._file_log
         self.auth_logged = False
         self._auth_hit = False
+        self._net_hit = False
+        self._net_unknown = False
+        self._net_fails = 0
+        self.net_logged = False
         self._once = set()
         self._peeks = 0
         self.s = {"seen": [], "queue": [], "tracked": {}, "launches": {},
@@ -419,20 +472,50 @@ class Watcher:
     def tick(self):
         self._peeks = 0
         self._auth_hit = False
+        self._net_hit = False
+        self._net_unknown = False
         try:
             self._tick()
         except AuthExpired:
             self._log_auth()
         except Exception as e:  # never die
-            self.log_once(("tickerr", repr(e)), "tick error: %r" % (e,))
+            if self._note_net(e):
+                # One line per outage: error text may vary between ticks.
+                self.log_once(("tickerr", "net"), "tick error: %r" % (e,))
+            else:
+                self._net_unknown = True  # tick did not succeed
+                self.log_once(("tickerr", repr(e)), "tick error: %r" % (e,))
         else:
             if not self._auth_hit:
                 self.auth_logged = False
         finally:
+            self._update_net()
             try:
                 self.save()
             except Exception as e:
                 self.log("save error: %r" % (e,))
+
+    def _note_net(self, e):
+        """Record a network error seen anywhere in this tick."""
+        if is_network_error(e):
+            self._net_hit = True
+            return True
+        return False
+
+    def _update_net(self):
+        if self._net_hit:
+            self._net_fails += 1
+            if self._net_fails >= NET_DOWN_AFTER and not self.net_logged:
+                self.net_logged = True
+                self.log(NET_MSG)
+            return
+        if self._net_unknown:
+            return
+        self._net_fails = 0
+        self._once.discard(("tickerr", "net"))
+        if self.net_logged:
+            self.net_logged = False
+            self.log(NET_RESTORED_MSG)
 
     def _log_auth(self):
         self._auth_hit = True
@@ -485,6 +568,7 @@ class Watcher:
         except AuthExpired:
             raise
         except Exception as e:
+            self._note_net(e)
             self.log_once(("launchq", repr(e)), "launch error: %r" % (e,))
         self._service_tracked()
 
@@ -601,6 +685,7 @@ class Watcher:
             except AuthExpired:
                 raise
             except Exception as e:
+                self._note_net(e)
                 self.log_once(("launcherr", n, repr(e)),
                               "#%d launch error: %r" % (n, e))
 
@@ -713,6 +798,7 @@ class Watcher:
             except AuthExpired:
                 raise
             except Exception as e:
+                self._note_net(e)
                 self.log_once(("svcerr", key, repr(e)),
                               "#%s service error: %r" % (key, e))
 
@@ -768,15 +854,20 @@ class Watcher:
         if kind == PERMISSION and from_peek and not dialog_at_tail(ctx):
             kind = HUMAN if waiting else WORKING
         unsent = idle_input_text(ctx) if kind == IDLE else ""
-        if unsent and not from_peek:
+        # Idle via the done-line path (#716) has no footer, so the input box
+        # cannot be read: never nudge unless a peek shows a readable box.
+        nudge_ok = kind == IDLE and bool(
+            _FOOTER.search(_clean_tail(ctx)[-600:]))
+        due = (self.mode == "lead" and tr.get("idle_since") is not None
+               and now - tr["idle_since"] >= self.nudge_after * 60)
+        if kind == IDLE and not from_peek and (unsent or (due and not nudge_ok)):
             # Hub context is ANSI-stripped, so a dim prompt suggestion
             # (ghost text) looks typed. Confirm on a raw peek, ghost removed;
-            # if the peek is unavailable, keep treating it as unsent.
+            # if the peek is unavailable, keep the hub reading.
             raw = self._peek(tr)
-            if raw is not None and is_idle_box(raw) \
-                    and _INPUT_LINE.search(
-                        raw.replace("\r", "\n")[-600:]):
+            if raw is not None and is_idle_box(raw) and _has_input_box(raw):
                 unsent = idle_input_text(raw)
+                nudge_ok = True
         if kind == IDLE:
             if tr.get("idle_since") is None:
                 tr["idle_since"] = now
@@ -846,7 +937,8 @@ class Watcher:
         else:
             tr["done_since"] = None
             tr["stuck_since"] = None
-            self._maybe_nudge(n, tr, now, kind, unsent)
+            if nudge_ok:
+                self._maybe_nudge(n, tr, now, kind, unsent)
 
     def _maybe_nudge(self, n, tr, now, kind, unsent):
         if self.mode != "lead" or kind != IDLE or unsent:

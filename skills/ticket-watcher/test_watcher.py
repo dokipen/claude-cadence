@@ -1557,3 +1557,238 @@ def test_adopted_pruned_when_ticket_leaves_in_progress(tmp_path):
     iss.set(6, "CLOSED")
     wt.tick()
     assert wt.s["adopted"] == [5]
+
+
+# ------------------------------------- completion line + prefilled suggestion
+
+# Real tails from #713 / #714 (hub-flattened, spaces partly stripped).
+DONE_TAILS = [
+    "… ✻ Brewed for 21s · done 1:51 AM ❯ /refine 712",
+    "… ✻ Churned for 12s· done 1:53 AM ❯ /lead 714",
+]
+
+
+@pytest.mark.parametrize("ctx", DONE_TAILS)
+def test_done_line_with_prefilled_suggestion_is_idle(ctx):
+    assert w.is_idle_box(ctx)
+    assert not w.is_permission_dialog(ctx)
+    assert not w.is_permission_dialog(PERM + "\n" + ctx)
+
+
+@pytest.mark.parametrize("ctx", DONE_TAILS)
+def test_done_line_followed_by_menu_or_dialog_not_idle(ctx):
+    assert not w.is_idle_box(ctx + "\nEnter to select · ↑/↓ to navigate")
+    assert not w.is_idle_box(ctx + "\nEsc to cancel")
+    assert not w.is_idle_box(ctx + "\n" + PERM)
+    assert w.is_permission_dialog(ctx + "\n" + PERM)
+
+
+def test_done_line_without_suggestion_not_idle():
+    assert not w.is_idle_box("… ✻ Brewed for 21s · done 1:51 AM")
+    assert not w.is_idle_box("✻ Brewed for 21s · done 1:51 AM\nmore output")
+
+
+def test_done_line_multi_unit_duration():
+    assert w.is_idle_box("x\n✻ Cooked for 1m 5s · done 13:02 ❯ /lead 9")
+
+
+@pytest.mark.parametrize("ctx", [
+    "✻ Sautéed for 5s · done 1:51 AM ❯ /x",            # accented verb
+    "✻ Baked for 1h 2m 3s · done 1:51 pm ❯ /lead 3",   # hours, lowercase pm
+    "✻ Baked for 1d 2h · done 9:05 ❯ /lead 3",         # days, no AM/PM
+    "✻ Baked for 3s · done 9:05 AM\n────────\n❯ /lead 3",  # box border
+])
+def test_done_line_variants_idle(ctx):
+    assert w.is_idle_box(ctx)
+
+
+def test_done_line_followed_by_numbered_menu_not_idle():
+    ctx = "✻ Baked for 3s · done 1:51 AM ❯ 1. Yes 2. No"
+    assert not w.is_idle_box(ctx)
+
+
+def test_done_line_menu_marker_before_prompt_not_idle():
+    ctx = "✻ Baked for 3s · done 1:51 AM\n☐ Pick one\n❯ 1. A\n  2. B"
+    assert not w.is_idle_box(ctx)
+
+
+def test_stale_done_line_then_more_output_not_idle():
+    ctx = ("✻ Baked for 3s · done 1:51 AM ❯ /lead 3\n"
+           "⏺ Running more work…\n✶ Thinking… (esc to interrupt)")
+    assert not w.is_idle_box(ctx)
+
+
+def test_footer_path_takes_precedence_over_done_line():
+    ctx = "✻ Baked for 3s · done 1:51 AM\n❯ \n⏵⏵ auto mode on"
+    assert w.is_idle_box(ctx)
+    assert not w.is_idle_box(ctx + "\nEsc to cancel")
+# ------------------------------------------------------------- network down
+
+NET_ERR = ("issues ticket failed: - Fetching tickets...\n"
+           "✖ Failed to list tickets\nError: fetch failed\n")
+
+
+def _net_watcher(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.tick()  # baseline while healthy
+    real = iss.list_state
+    state = {"down": False, "n": 0}
+
+    def list_state(s):
+        if state["down"]:
+            state["n"] += 1
+            # vary the text per tick, like a spinner frame would
+            raise w.IssuesError(NET_ERR + " " * state["n"])
+        return real(s)
+    iss.list_state = list_state
+    return wt, state, logs
+
+
+def test_network_down_logged_once_after_three_ticks(tmp_path):
+    wt, state, logs = _net_watcher(tmp_path)
+    state["down"] = True
+    wt.tick()
+    wt.tick()
+    assert not any("NETWORK DOWN" in m for m in logs)
+    for _ in range(5):
+        wt.tick()
+    assert sum(m.startswith("NETWORK DOWN") for m in logs) == 1
+    assert sum("tick error" in m for m in logs) == 1
+
+
+def test_network_restored_logged_once_and_rearms(tmp_path):
+    wt, state, logs = _net_watcher(tmp_path)
+    state["down"] = True
+    for _ in range(3):
+        wt.tick()
+    state["down"] = False
+    wt.tick()
+    wt.tick()
+    assert sum(m == "network restored" for m in logs) == 1
+    # a second outage is reported again
+    state["down"] = True
+    for _ in range(3):
+        wt.tick()
+    assert sum(m.startswith("NETWORK DOWN") for m in logs) == 2
+    assert sum("tick error" in m for m in logs) == 2
+
+
+def test_short_network_blip_not_reported(tmp_path):
+    wt, state, logs = _net_watcher(tmp_path)
+    state["down"] = True
+    wt.tick()
+    wt.tick()
+    state["down"] = False
+    wt.tick()
+    state["down"] = True
+    wt.tick()
+    wt.tick()
+    assert not any("NETWORK DOWN" in m or "restored" in m for m in logs)
+
+
+def test_non_network_error_not_network_down(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+
+    def bad(state):
+        raise RuntimeError("x")
+    iss.list_state = bad
+    for _ in range(5):
+        wt.tick()
+    assert not any("NETWORK DOWN" in m for m in logs)
+
+
+def test_hub_network_error_in_service_counts(tmp_path):
+    import urllib.error
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+
+    def boom(*a, **k):
+        raise urllib.error.URLError(ConnectionRefusedError(61, "refused"))
+    hub.session = boom
+    hub.sessions = boom
+    for _ in range(3):
+        wt.tick()
+    assert sum(m.startswith("NETWORK DOWN") for m in logs) == 1
+
+
+@pytest.mark.parametrize("e,net", [
+    (w.IssuesError(NET_ERR), True),
+    (w.IssuesError("issues ticket: Command timed out after 60 seconds"), True),
+    (ConnectionRefusedError(), True),
+    (RuntimeError("ECONNREFUSED 127.0.0.1:443"), True),
+    (RuntimeError("KeyError 'state'"), False),
+    (w.IssuesError("bad JSON from `issues ticket`: x"), False),
+])
+def test_is_network_error(e, net):
+    assert w.is_network_error(e) is net
+
+
+def test_failed_non_network_tick_does_not_restore(tmp_path):
+    wt, state, logs = _net_watcher(tmp_path)
+    state["down"] = True
+    for _ in range(3):
+        wt.tick()
+    state["down"] = False
+    real = wt.issues.list_state
+
+    def bad(s):
+        raise RuntimeError("x")
+    wt.issues.list_state = bad
+    wt.tick()
+    assert not any(m == "network restored" for m in logs)
+    wt.issues.list_state = real
+    wt.tick()
+    assert sum(m == "network restored" for m in logs) == 1
+
+
+def test_peek_timeouts_do_not_mark_network_down(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context="")
+
+    def slow(host, s):
+        raise TimeoutError("timed out during opening handshake")
+    wt.peek = slow
+    for _ in range(4):
+        wt.tick()
+    assert not any("NETWORK DOWN" in m for m in logs)
+
+
+def test_timed_out_word_alone_not_network():
+    assert not w.is_network_error(RuntimeError("ticket 'job timed out' bad"))
+
+
+def _idle_lead_sid(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.tick()
+    iss.set(1, "REFINED")
+    wt.tick()
+    return mk, wt, iss, hub, clk, logs, wt.s["tracked"]["1"]["sid"]
+
+
+DONE_NO_FOOTER = "\u273b Brewed for 21s \u00b7 done 1:51 AM\n\u276f commit this"
+
+
+def test_done_line_idle_without_footer_not_nudged_blind(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _idle_lead_sid(tmp_path)
+    assert w.is_idle_box(DONE_NO_FOOTER)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=DONE_NO_FOOTER)
+    mk.peek.unavailable = True
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == []
+
+
+def test_done_line_idle_nudged_when_peek_shows_empty_box(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _idle_lead_sid(tmp_path)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=DONE_NO_FOOTER)
+    mk.peek.screens[sid] = RAW_GHOST
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]

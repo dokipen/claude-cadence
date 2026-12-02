@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"text/template"
 	"time"
@@ -26,17 +27,27 @@ var (
 
 // Manager orchestrates session lifecycle using Store and pty.PTYManager.
 type Manager struct {
-	store        *Store
-	pty          *pty.PTYManager
-	git          *git.Client
-	vault        *vault.Client
-	profiles     map[string]config.Profile
-	maxSessions  int
+	store         *Store
+	pty           *pty.PTYManager
+	git           *git.Client
+	vault         *vault.Client
+	profiles      map[string]config.Profile
+	maxSessions   int
 	ptyHasSession func(id string) bool // injectable for tests; defaults to checking pty.PID
 	processAlive  func(pid int) bool
-	killProcess   func(pid int) error // injectable for tests; defaults to sending SIGKILL
+	procIdentity  func(pid int) (ProcIdentity, error) // injectable; nil disables identity/zombie checks
+	noPTYHold     time.Duration                       // max time a live-PID session may lack a PTY handle; 0 = unlimited
+	noPTYMu       sync.Mutex
+	noPTYSince    map[string]time.Time // session ID -> first time seen live without a PTY handle
+	// identCacheTTL is how long a procIdentity result is reused per PID
+	// (0 disables caching; NewManager sets defaultIdentCacheTTL).
+	identCacheTTL time.Duration
+	identMu       sync.Mutex
+	identCache    map[int]identCacheEntry
+	identWarned   map[string]struct{}              // session ID + PID already warned about a lookup failure
+	killProcess   func(pid int) error              // injectable for tests; defaults to sending SIGKILL
 	ptyReconnect  func(id, slavePath string) error // injectable for tests; defaults to m.pty.Reattach
-	ptyDestroy    func(id string) error             // injectable for tests; defaults to m.pty.Destroy
+	ptyDestroy    func(id string) error            // injectable for tests; defaults to m.pty.Destroy
 }
 
 // NewManager creates a new session Manager.
@@ -61,6 +72,9 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 		m.ptyHasSession = func(id string) bool { return false }
 	}
 	m.processAlive = isProcessAlive
+	m.procIdentity = readProcIdentity
+	m.noPTYSince = make(map[string]time.Time)
+	m.identCacheTTL = defaultIdentCacheTTL
 	m.killProcess = killProcessDefault
 	if ptyManager != nil {
 		m.ptyReconnect = func(id, slavePath string) error {
@@ -391,8 +405,19 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 
 	slog.Debug("session command running", "session", sessionID, "name", req.SessionName, "pid", pid)
 
+	// Capture the start token and persist it together with the PID while the
+	// session is still Creating, so a daemon crash before the Running
+	// transition leaves a record that RestoreFromPersister can positively
+	// identify before killing the orphan.
+	startToken := m.captureStartToken(sessionID, pid)
+	_, _ = m.store.Update(sessionID, func(s *Session) {
+		s.AgentPID = pid
+		s.AgentStartToken = startToken
+		s.PTYSlavePath = ptySlavePath
+	})
 	if err := m.store.Transition(sessionID, StateRunning, func(s *Session) {
 		s.AgentPID = pid
+		s.AgentStartToken = startToken
 		s.WebsocketURL = ""
 		s.PTYSlavePath = ptySlavePath
 	}); err != nil {
@@ -478,6 +503,7 @@ func (m *Manager) Destroy(id string, force bool) error {
 	}
 
 	m.store.Delete(id)
+	m.forgetSession(sess)
 	return nil
 }
 
@@ -521,9 +547,31 @@ func (m *Manager) reconcile(sess *Session) {
 		// restart (restoredFromDisk) or a lost handle the agent process may
 		// still be alive. Only mark Stopped when the process is dead or has no
 		// PID (AgentPID == 0 means the process never started).
-		if sess.AgentPID > 0 && m.processAlive(sess.AgentPID) {
+		if m.agentAlive(sess) {
+			if !m.noPTYHoldExpired(sess, now) {
+				return
+			}
+			// Hold expired: move to Error (not Stopped) so recoverIfAlive,
+			// which only resurrects Stopped sessions, cannot flip it back to
+			// Running on the next tick. The process is deliberately not
+			// killed; the cleaner reaps the record under error_session_ttl.
+			slog.Warn("session held live without a PTY handle beyond max hold; marking error",
+				"id", sess.ID, "name", sess.Name, "pid", sess.AgentPID, "hold", m.noPTYHold)
+			m.clearNoPTY(sess.ID)
+			errMsg := fmt.Sprintf("agent process alive but no PTY handle for longer than %s", m.noPTYHold)
+			if err := m.store.Transition(sess.ID, StateError, func(s *Session) {
+				s.StoppedAt = now
+				s.ErrorMessage = errMsg
+			}); err == nil {
+				sess.State = StateError
+				sess.StoppedAt = now
+				sess.ErrorMessage = errMsg
+			} else {
+				slog.Warn("reconcile: unexpected transition rejection", "id", sess.ID, "error", err)
+			}
 			return
 		}
+		m.clearNoPTY(sess.ID)
 		if err := m.store.Transition(sess.ID, StateStopped, func(s *Session) {
 			s.StoppedAt = now
 		}); err == nil {
@@ -535,7 +583,8 @@ func (m *Manager) reconcile(sess *Session) {
 		return
 	}
 
-	if sess.AgentPID > 0 && !m.processAlive(sess.AgentPID) {
+	m.clearNoPTY(sess.ID)
+	if sess.AgentPID > 0 && !m.agentAlive(sess) {
 		if err := m.store.Transition(sess.ID, StateStopped, func(s *Session) {
 			s.StoppedAt = now
 		}); err == nil {
@@ -553,7 +602,7 @@ func (m *Manager) reconcile(sess *Session) {
 // back to Running, clears StoppedAt and updates sess in place. Returns true if
 // the session was recovered.
 func (m *Manager) recoverIfAlive(sess *Session) bool {
-	if sess.State != StateStopped || sess.AgentPID <= 0 || !m.processAlive(sess.AgentPID) {
+	if sess.State != StateStopped || !m.agentAlive(sess) {
 		return false
 	}
 	if err := m.store.Transition(sess.ID, StateRunning, func(s *Session) {
@@ -653,6 +702,36 @@ func shellJoinArgs(args []string) string {
 	return strings.Join(escaped, " ")
 }
 
+// noPTYHoldExpired records the first time a live-PID session was seen without a
+// PTY handle and reports whether it has been held longer than noPTYHold.
+//
+// The hold timer is in-memory only: a daemon restart resets it, so a session
+// may be held for up to noPTYHold after each restart.
+func (m *Manager) noPTYHoldExpired(sess *Session, now time.Time) bool {
+	m.noPTYMu.Lock()
+	defer m.noPTYMu.Unlock()
+	if m.noPTYSince == nil {
+		m.noPTYSince = make(map[string]time.Time)
+	}
+	since, ok := m.noPTYSince[sess.ID]
+	if !ok {
+		m.noPTYSince[sess.ID] = now
+		return false
+	}
+	return m.noPTYHold > 0 && now.Sub(since) >= m.noPTYHold
+}
+
+func (m *Manager) clearNoPTY(id string) {
+	m.noPTYMu.Lock()
+	delete(m.noPTYSince, id)
+	m.noPTYMu.Unlock()
+}
+
+// SetNoPTYHold sets how long a Running session whose agent PID is alive but
+// which has no PTY handle may be kept before reconcile marks it Error
+// (0 = unlimited). The hold timer is not persisted and restarts on daemon restart.
+func (m *Manager) SetNoPTYHold(d time.Duration) { m.noPTYHold = d }
+
 func isProcessAlive(pid int) bool {
 	return syscall.Kill(pid, 0) == nil
 }
@@ -675,6 +754,7 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 	}
 
 	for _, sess := range sessions {
+		m.clearNoPTY(sess.ID)
 		needsPersist := false
 		switch sess.State {
 		case StateDestroying:
@@ -697,9 +777,19 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 			//                  The process may or may not still be running, but
 			//                  we have no PTY handle to reconnect to it, so treat
 			//                  it as an error in both cases.
-			if sess.AgentPID != 0 && m.processAlive(sess.AgentPID) {
-				if err := m.killProcess(sess.AgentPID); err != nil {
-					slog.Warn("failed to kill orphaned process on restore", "pid", sess.AgentPID, "err", err)
+			//
+			// Only kill when the PID is positively confirmed to be the process
+			// we spawned (recorded start token matches, not a zombie). Any
+			// doubt (no token, legacy token, lookup failure) must not kill:
+			// the PID may have been recycled by an unrelated process.
+			if sess.AgentPID != 0 {
+				if m.agentIdentityConfirmed(sess) {
+					if err := m.killProcess(sess.AgentPID); err != nil {
+						slog.Warn("failed to kill orphaned process on restore", "pid", sess.AgentPID, "err", err)
+					}
+				} else if m.processAlive != nil && m.processAlive(sess.AgentPID) {
+					slog.Warn("not killing mid-create orphan on restore: process identity not confirmed",
+						"id", sess.ID, "pid", sess.AgentPID)
 				}
 			}
 			sess.State = StateError
@@ -708,7 +798,7 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 			slog.Info("marking mid-create session as error on restore", "id", sess.ID, "pid", sess.AgentPID)
 
 		case StateRunning:
-			if !m.processAlive(sess.AgentPID) {
+			if !m.agentAlive(sess) {
 				sess.State = StateStopped
 				if sess.StoppedAt.IsZero() {
 					sess.StoppedAt = time.Now()

@@ -3,7 +3,7 @@ import type { Project } from "../types";
 import { useSearchParams } from "react-router";
 import { useAgents, normalizeRepo } from "../hooks/useAgents";
 import { SessionList, sessionKey } from "./SessionList";
-import { TilingLayout } from "./TilingLayout";
+import { TilingLayout, MIN_COLUMNS, MAX_COLUMNS } from "./TilingLayout";
 import { AgentLaunchForm } from "./AgentLaunchForm";
 import { MobileSessionView } from "./MobileSessionView";
 import { useSessionsContext } from "../hooks/SessionsContext";
@@ -22,6 +22,20 @@ interface AgentManagerProps {
   sessions: AgentSession[];
   sessionsLoaded: boolean;
   selectedProject?: Project | null;
+}
+
+function columnsStorageKey(projectId?: string): string {
+  return projectId ? `cadence_columns:${projectId}` : "cadence_columns";
+}
+
+function readColumns(projectId?: string): number {
+  try {
+    const n = parseInt(localStorage.getItem(columnsStorageKey(projectId)) ?? "", 10);
+    if (Number.isFinite(n)) return Math.max(MIN_COLUMNS, Math.min(MAX_COLUMNS, n));
+  } catch {
+    // ignore storage errors
+  }
+  return MIN_COLUMNS;
 }
 
 export function AgentManager({ sessions, sessionsLoaded, selectedProject }: AgentManagerProps) {
@@ -57,6 +71,27 @@ export function AgentManager({ sessions, sessionsLoaded, selectedProject }: Agen
       return false;
     }
   });
+
+  const projectId = selectedProject?.id;
+  const [columns, setColumns] = useState<number>(() => readColumns(projectId));
+  const columnsProjectRef = useRef(projectId);
+  useEffect(() => {
+    // Project switched: load that project's saved column count.
+    if (columnsProjectRef.current === projectId) return;
+    columnsProjectRef.current = projectId;
+    setColumns(readColumns(projectId));
+  }, [projectId]);
+  const changeColumns = useCallback((delta: number) => {
+    setColumns((prev) => {
+      const next = Math.max(MIN_COLUMNS, Math.min(MAX_COLUMNS, prev + delta));
+      try {
+        localStorage.setItem(columnsStorageKey(columnsProjectRef.current), String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   // Deferred restore: sessions load asynchronously, so we can't restore from
   // sessionStorage in a lazy initializer (sessions would be [] at mount time,
@@ -351,6 +386,27 @@ export function AgentManager({ sessions, sessionsLoaded, selectedProject }: Agen
         />
         {!isMobile && (
           <div className={styles.tilingContainer}>
+            <div className={styles.columnControls} role="group" aria-label="Column controls">
+              <button
+                type="button"
+                aria-label="Remove column"
+                title="Remove column"
+                disabled={columns <= MIN_COLUMNS}
+                onClick={() => changeColumns(-1)}
+              >
+                −
+              </button>
+              <span data-testid="column-count" aria-live="polite">{columns} columns</span>
+              <button
+                type="button"
+                aria-label="Add column"
+                title="Add column"
+                disabled={columns >= MAX_COLUMNS}
+                onClick={() => changeColumns(1)}
+              >
+                +
+              </button>
+            </div>
             {loading && filteredSessions.length === 0 ? (
               <div className={styles.tilingEmpty} data-testid="tiling-area">
                 <p>Loading sessions…</p>
@@ -363,6 +419,7 @@ export function AgentManager({ sessions, sessionsLoaded, selectedProject }: Agen
               <TilingLayout
                 windows={openWindows}
                 projectId={selectedProject?.id}
+                columns={columns}
                 onMinimize={handleMinimize}
                 onTerminated={handleTerminated}
                 onReorder={handleReorder}

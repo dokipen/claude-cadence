@@ -626,3 +626,51 @@ pty:
 		t.Errorf("expected error to mention invalid value, got %q", err.Error())
 	}
 }
+
+func noPTYHoldConfig(extra string) string {
+	return `
+profiles:
+  p:
+    command: echo test
+auth:
+  mode: none
+cleanup:
+  stale_session_ttl: 1h
+  session_reap_interval: 30s
+` + extra + `
+pty:
+  websocket_scheme: ws
+`
+}
+
+func TestCleanup_NoPTYHold(t *testing.T) {
+	tests := []struct {
+		name    string
+		extra   string
+		want    time.Duration
+		wantErr string
+	}{
+		{"default", "", time.Hour, ""},
+		{"explicit", "  no_pty_hold: 15m", 15 * time.Minute, ""},
+		{"zero unlimited", "  no_pty_hold: \"0\"", 0, ""},
+		{"negative", "  no_pty_hold: -5m", 0, "no_pty_hold"},
+		{"invalid", "  no_pty_hold: banana", 0, "no_pty_hold"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := Load(writeConfigFile(t, noPTYHoldConfig(tt.extra)))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cfg.Cleanup.NoPTYHold != tt.want {
+				t.Errorf("NoPTYHold = %v, want %v", cfg.Cleanup.NoPTYHold, tt.want)
+			}
+		})
+	}
+}

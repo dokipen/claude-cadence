@@ -41,19 +41,27 @@ Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project
 **Warnings.**
 - Hub-reported `stopped` is unreliable (live sessions show as `stopped`). The watcher peeks the screen before acting; never delete or relaunch a `stopped` session yourself without peeking first (`python3 "$CADENCE_ROOT/skills/ticket-watcher/watcher.py" peek <session-id>`).
 - The `issues` CLI token expires independently of the MCP tools. Fix: `gh auth token | issues auth login --pat -`.
+- The watcher loses network access when the Claude Code session that started it exits or restarts (its sandbox network proxy dies with it), while its PID stays alive. **After your own session restarts, always restart the watcher**: kill it by its saved PID and relaunch it (step 5) with the same `--state-dir`:
+
+  ```bash
+  kill "$(cat "$BACKLOG/pid")" && rm "$BACKLOG/pid"
+  ```
+
+  State persists, so nothing is relaunched.
 
 ## Monitor (required after starting)
 
 Starting the watcher is not the end of the command. Immediately arm a `Monitor` on the log so you see events as they happen (re-arm each time it expires, until the user stops the watcher):
 
 ```bash
-tail -n 0 -F "$STATE/watcher.log" | cut -c1-300 | grep --line-buffered -E "launched|approved|needs human|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see"
+tail -n 0 -F "$STATE/watcher.log" | cut -c1-300 | grep --line-buffered -E "launched|approved|needs human|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored"
 ```
 
 React to events:
 
 - `needs human: ...` — the session is waiting on something that is not a permission prompt (question menu, free text). Tell the user what it asks and, if they answer, send it with the agent-hub input API. Never answer on their behalf.
 - `AUTH EXPIRED` — tell the user to run `gh auth token | issues auth login --pat -`; the watcher keeps polling.
+- `NETWORK DOWN` — the watcher has failed 3 ticks in a row on connection errors (`fetch failed`, connection refused, …), almost always because the session that launched it is gone. Restart it from this live session: kill the saved PID and relaunch with the same `--state-dir` (see Warnings). Tell the user if a restart does not log `network restored` or new events. `network restored` on its own means the outage cleared; no action needed.
 - `error` / `Traceback` — read the log, diagnose, and report. If the watcher died, restart it with the same `--state-dir` (state persists, so nothing is relaunched).
 - A launched ticket with no `done` after a long time — check its session and ticket state and say what is blocking it.
 

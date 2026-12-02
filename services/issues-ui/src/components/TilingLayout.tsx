@@ -14,6 +14,7 @@ export interface TiledWindow {
 interface TilingLayoutProps {
   windows: TiledWindow[];
   projectId?: string;
+  columns?: number;
   onMinimize: (key: string) => void;
   onTerminated: (key: string) => void;
   onReorder?: (dragKey: string, dropKey: string) => void;
@@ -43,22 +44,29 @@ interface LeafNode {
 
 type LayoutNode = SplitNode | LeafNode;
 
-// Master-stack layout: first window fills the left column (master),
-// all remaining windows stack vertically in the right column.
-function buildLayout(keys: string[]): LayoutNode | null {
+export const MIN_COLUMNS = 2;
+export const MAX_COLUMNS = 6;
+
+// Multi-column master-stack layout. The first (columns - 1) windows each get
+// their own column; all remaining windows stack vertically in the last column.
+// With columns = 2 this is the classic master-stack layout (master left, stack
+// right). Empty columns are never rendered: when there are fewer windows than
+// columns, only as many columns as windows are produced.
+export function buildLayout(keys: string[], columns: number = MIN_COLUMNS): LayoutNode | null {
   if (keys.length === 0) return null;
+  const cols = Math.max(MIN_COLUMNS, Math.min(MAX_COLUMNS, Math.floor(columns) || MIN_COLUMNS));
+  return buildColumns(keys, cols);
+}
+
+function buildColumns(keys: string[], cols: number): LayoutNode {
   if (keys.length === 1) return { type: "leaf", windowKey: keys[0] };
-
-  const master: LayoutNode = { type: "leaf", windowKey: keys[0] };
-  const stackKeys = keys.slice(1);
-  const stack = buildVerticalStack(stackKeys);
-
+  if (cols <= 1) return buildVerticalStack(keys);
   return {
     type: "split",
     direction: "horizontal",
-    ratio: 0.5,
-    first: master,
-    second: stack,
+    ratio: 1 / cols,
+    first: { type: "leaf", windowKey: keys[0] },
+    second: buildColumns(keys.slice(1), cols - 1),
   };
 }
 
@@ -84,7 +92,7 @@ function getNodeRatio(root: LayoutNode | null, path: string): number {
   return node.type === "split" ? node.ratio : 0.5;
 }
 
-export function TilingLayout({ windows, projectId, onMinimize, onTerminated, onReorder, onReorderAll }: TilingLayoutProps) {
+export function TilingLayout({ windows, projectId, columns = MIN_COLUMNS, onMinimize, onTerminated, onReorder, onReorderAll }: TilingLayoutProps) {
   // All hooks first
   const [maximizedKey, setMaximizedKey] = useState<string | null>(null);
   const currentProjectIdRef = useRef(projectId);
@@ -113,7 +121,7 @@ export function TilingLayout({ windows, projectId, onMinimize, onTerminated, onR
     : windows;
   const windowMap = new Map(windows.map((w) => [w.key, w]));
   const keys = visibleWindows.map((w) => w.key);
-  const layout = buildLayout(keys);
+  const layout = buildLayout(keys, columns);
 
   // Clear stale maximizedKey when its window is removed
   useEffect(() => {
@@ -132,8 +140,18 @@ export function TilingLayout({ windows, projectId, onMinimize, onTerminated, onR
     return () => document.removeEventListener("keydown", handleKeyDown);
   }, [maximizedKey]);
 
+  // Ratio keys are positional paths, so a path can survive a column-count
+  // change while meaning something else (e.g. vertical -> horizontal split).
+  // Reset ratios when the column count changes.
+  const prevColumnsRef = useRef(columns);
+  useEffect(() => {
+    if (prevColumnsRef.current === columns) return;
+    prevColumnsRef.current = columns;
+    setRatios((prev) => (prev.size === 0 ? prev : new Map()));
+  }, [columns]);
+
   // Prune stale ratio entries when layout changes
-  const keysJson = JSON.stringify(keys);
+  const keysJson = JSON.stringify([keys, columns]);
   useEffect(() => {
     setRatios((prev) => {
       if (prev.size === 0) return prev;

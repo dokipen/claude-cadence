@@ -89,10 +89,14 @@ vi.mock("./AgentLaunchForm", () => ({
 // Capture onMinimize and windows from TilingLayout so the tests can inspect them
 let capturedOnMinimize: ((key: string) => void) | undefined;
 let capturedWindows: { key: string }[] = [];
+let capturedColumns: number | undefined;
 vi.mock("./TilingLayout", () => ({
-  TilingLayout: ({ onMinimize, windows }: { onMinimize: (key: string) => void; windows: { key: string }[] }) => {
+  MIN_COLUMNS: 2,
+  MAX_COLUMNS: 6,
+  TilingLayout: ({ onMinimize, windows, columns }: { onMinimize: (key: string) => void; windows: { key: string }[]; columns?: number }) => {
     capturedOnMinimize = onMinimize;
     capturedWindows = windows;
+    capturedColumns = columns;
     return <div data-testid="tiling-layout" />;
   },
 }));
@@ -957,5 +961,74 @@ describe("per-project window state — #564", () => {
 
     expect(capturedWindows.map((w) => w.key)).toContain(keyGlobal);
     expect(capturedWindows.map((w) => w.key)).not.toContain(keyA);
+  });
+});
+
+describe("AgentManager — column controls (#703)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("localStorage", makeSessionStorageMock());
+    capturedColumns = undefined;
+  });
+
+  const renderManager = () =>
+    render(
+      <MemoryRouter><AgentManager sessions={[makeSession("s1", "a")]} sessionsLoaded={true} selectedProject={null} /></MemoryRouter>,
+    );
+
+  it("defaults to 2 columns with remove disabled", () => {
+    const { getByLabelText } = renderManager();
+    expect(capturedColumns).toBe(2);
+    expect((getByLabelText("Remove column") as HTMLButtonElement).disabled).toBe(true);
+    expect((getByLabelText("Add column") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("add increases and remove decreases the column count", () => {
+    const { getByLabelText } = renderManager();
+    fireEvent.click(getByLabelText("Add column"));
+    expect(capturedColumns).toBe(3);
+    fireEvent.click(getByLabelText("Add column"));
+    expect(capturedColumns).toBe(4);
+    fireEvent.click(getByLabelText("Remove column"));
+    expect(capturedColumns).toBe(3);
+  });
+
+  it("disables add at the maximum of 6 columns", () => {
+    const { getByLabelText } = renderManager();
+    for (let i = 0; i < 10; i++) fireEvent.click(getByLabelText("Add column"));
+    expect(capturedColumns).toBe(6);
+    expect((getByLabelText("Add column") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("persists the column count in localStorage across remounts", () => {
+    const first = renderManager();
+    fireEvent.click(first.getByLabelText("Add column"));
+    fireEvent.click(first.getByLabelText("Add column"));
+    first.unmount();
+    renderManager();
+    expect(capturedColumns).toBe(4);
+  });
+
+  it("falls back to 2 for invalid stored values and clamps out-of-range ones", () => {
+    localStorage.setItem("cadence_columns", "abc");
+    const a = renderManager();
+    expect(capturedColumns).toBe(2);
+    a.unmount();
+    localStorage.setItem("cadence_columns", "99");
+    renderManager();
+    expect(capturedColumns).toBe(6);
+  });
+
+  it("keeps a separate column count per project", () => {
+    const project = (id: string) => ({ id, name: id, repository: "https://github.com/example/repo" }) as never;
+    const ui = (id: string) => (
+      <MemoryRouter><AgentManager sessions={[makeSession("s1", "a")]} sessionsLoaded={true} selectedProject={project(id)} /></MemoryRouter>
+    );
+    const { getByLabelText, rerender } = render(ui("p1"));
+    fireEvent.click(getByLabelText("Add column"));
+    expect(capturedColumns).toBe(3);
+    rerender(ui("p2"));
+    expect(capturedColumns).toBe(2);
+    rerender(ui("p1"));
+    expect(capturedColumns).toBe(3);
   });
 });

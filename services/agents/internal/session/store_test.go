@@ -269,6 +269,7 @@ func TestStore_Transition_ValidPaths(t *testing.T) {
 		{StateCreating, StateError},
 		{StateCreating, StateDestroying},
 		{StateRunning, StateStopped},
+		{StateRunning, StateError},
 		{StateRunning, StateDestroying},
 		{StateStopped, StateDestroying},
 		{StateStopped, StateRunning},
@@ -295,7 +296,6 @@ func TestStore_Transition_InvalidPaths(t *testing.T) {
 		to   SessionState
 	}{
 		{StateRunning, StateCreating},
-		{StateRunning, StateError},
 		{StateStopped, StateCreating},
 		{StateStopped, StateError},
 		{StateError, StateCreating},

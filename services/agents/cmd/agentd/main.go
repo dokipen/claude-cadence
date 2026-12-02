@@ -101,6 +101,7 @@ func main() {
 		vaultClient = vc
 	}
 	manager := session.NewManager(store, ptyManager, gitClient, vaultClient, cfg.Profiles, cfg.PTY.MaxSessions)
+	manager.SetNoPTYHold(cfg.Cleanup.NoPTYHold)
 
 	// Restore persisted sessions from disk before starting background workers.
 	if persister != nil {
