@@ -77,6 +77,7 @@ When `provider: github` (or no config), use `gh` CLI commands.
 | Close ticket | `gh issue close N` |
 | Check blockers | `gh api repos/{owner}/{repo}/issues/N/dependencies/blocked_by` |
 | Check labels | `gh issue view N --json labels --jq '.labels[].name'` |
+| Assign to self | `gh issue edit N --add-assignee @me` |
 | Check assignee | `gh issue view N --json assignees --jq '.assignees[].login'` |
 | Check estimate | `gh issue view N --json labels --jq '.labels[].name \| select(startswith("estimate:"))'` |
 | Check state | `gh issue view N --json state --jq '.state'` |
@@ -103,6 +104,8 @@ The table below shows the CLI fallback commands. When `mcp__issues__*` tools are
 | Close ticket | `mcp__issues__ticket_transition` | `issues ticket transition TICKET_ID --to CLOSED --json` |
 | Check blockers | `mcp__issues__ticket_get` (read `blockedBy`) | `issues ticket view N --project $PROJECT --json` (read `blockedBy` array) |
 | Check state | `mcp__issues__ticket_get` (read `state`) | `issues ticket view N --project $PROJECT --json` (read `state` field) |
+| Assign to self | `mcp__issues__ticket_assign` (`userId` from `issues auth whoami --json`) | `issues assign N --project $PROJECT --user me --json` |
+| Who am I | — | `issues auth whoami --json` (read `id`, `login`) |
 | Check assignee | `mcp__issues__ticket_get` (read `assignee`) | `issues ticket view N --project $PROJECT --json` (read `assignee` field) |
 | Check estimate | `mcp__issues__ticket_get` (read `storyPoints`) | `issues ticket view N --project $PROJECT --json` (read `storyPoints` field) |
 
@@ -119,7 +122,7 @@ The two providers use different terminology in some areas:
 | Estimate | Label (`estimate:5`) | Story points field (`--points 5`) |
 | Priority | Not native (use labels) | Native field (`--priority HIGH`) |
 | Labels | By name | By ID (use `issues label list --json` to resolve) |
-| Claim/start work | Add `in-progress` label | Transition to `IN_PROGRESS` |
+| Claim/start work | Assign `@me` + add `in-progress` label | Assign yourself + transition to `IN_PROGRESS` |
 | Mark refined | Add `refined` label | Transition to `REFINED` |
 | Blocking | GitHub dependencies API | `issues block add/remove --blocker X --blocked Y --json` |
 
@@ -229,9 +232,17 @@ EOF
   --json
 ```
 
-### Claim Ticket (transition to IN_PROGRESS)
+### Claim Ticket (assign + transition to IN_PROGRESS)
 
-Check the ticket's current state first, then transition through required intermediate states:
+Claiming a ticket is two actions: **assign it to yourself** and **move it to in-progress**. Do both. This is what CLAUDE.md's **Claim Before Implementing** rule asks of any session that starts work on a ticket, inside or outside `/lead`.
+
+**Assign to yourself:**
+
+- **GitHub:** `gh issue edit [NUMBER] --add-assignee @me`
+- **Issues API (MCP preferred):** look up your user CUID once with `issues auth whoami --json | jq -r '.id'`, then call `mcp__issues__ticket_assign` with `ticketId: "<TICKET_CUID>"` and `userId: "<YOUR_USER_CUID>"`.
+- **Issues API (CLI fallback):** `issues assign [NUMBER] --project $PROJECT --user me --json`. `--user` takes `me`, your own login, or a user CUID; a ticket CUID works in place of the number and needs no `--project`.
+
+**Move to in-progress:** check the ticket's current state first, then transition through required intermediate states:
 
 - If `BACKLOG`: transition BACKLOG → REFINED → IN_PROGRESS
 - If `REFINED`: transition → IN_PROGRESS
