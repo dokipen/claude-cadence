@@ -41,7 +41,8 @@ func TestAppendRedactsAndListFilters(t *testing.T) {
 	for i, agent := range []string{"a", "b", "a", "a"} {
 		rec := Record{ID: string(rune('0' + i)), Time: now, Principal: "p", Agent: agent, Action: ActionWrite, Outcome: OutcomeSucceeded,
 			Error: "failed: --token ghp_abcdefghijklmnopqrstuvwxyz0123",
-			Diff:  []Change{{Path: []string{"hub"}, Op: OpAdded, New: map[string]any{"token": "RAWSECRET"}}}}
+			Diff: []Change{{Path: []string{"hub"}, Op: OpAdded, New: map[string]any{"token": "RAWSECRET"}},
+				{Path: []string{"profiles", "p", "args"}, Op: OpChanged, Old: []any{"--password", "OLDARGV"}, New: []any{"--password", "NEWARGV"}}}}
 		if err := s.Append(rec); err != nil {
 			t.Fatal(err)
 		}
@@ -52,7 +53,8 @@ func TestAppendRedactsAndListFilters(t *testing.T) {
 	f.Close()
 
 	data, _ := os.ReadFile(path)
-	if strings.Contains(string(data), "RAWSECRET") || strings.Contains(string(data), "ghp_abc") {
+	if strings.Contains(string(data), "RAWSECRET") || strings.Contains(string(data), "ghp_abc") ||
+		strings.Contains(string(data), "OLDARGV") || strings.Contains(string(data), "NEWARGV") {
 		t.Fatalf("raw secret in audit file")
 	}
 	got, err := s.List("a", 2)

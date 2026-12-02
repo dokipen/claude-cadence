@@ -4,7 +4,8 @@
 //
 // This package is AUTHORITATIVE. services/agents/internal/config/scrub.go keeps
 // a copy of the key/string rules so agentd redacts before sending; any change
-// here must be mirrored there.
+// here must be mirrored there. The argv list rule (argvValue) is not mirrored:
+// agentd's config report has no list-valued fields. Mirror it if one is added.
 package redact
 
 import (
@@ -127,6 +128,41 @@ func String(s string) string {
 	return s
 }
 
+// bareFlagRe matches an argv element that is only a flag name, with no value.
+var bareFlagRe = regexp.MustCompile(`^--?[A-Za-z0-9_.-]+$`)
+
+// argvValue redacts v when it is the value of the bare flag element preceding
+// it in an argv list, e.g. ["--password", "hunter2"]. It applies the same flag,
+// header and -u/--user rules as String. Like String, a value starting with '-'
+// is taken to be the next flag and left alone.
+func argvValue(flag, v string) (string, bool) {
+	if !bareFlagRe.MatchString(flag) || v == "" || strings.HasPrefix(v, "-") {
+		return "", false
+	}
+	switch flag {
+	case "-H", "--header":
+		i := strings.IndexByte(v, ':')
+		if i <= 0 || !secretHeaderRe.MatchString(strings.ToLower(strings.TrimSpace(v[:i]))) {
+			return "", false
+		}
+		if s := String(v); strings.Contains(s, Placeholder) {
+			return s, true // e.g. "Authorization: Bearer [REDACTED]"
+		}
+		rest := v[i+1:]
+		ws := rest[:len(rest)-len(strings.TrimLeft(rest, " \t"))]
+		return v[:i+1] + ws + Placeholder, true
+	case "-u", "--user":
+		if strings.Contains(v, ":") {
+			return Placeholder, true
+		}
+		return "", false
+	}
+	if sec, _ := keyClass(strings.TrimLeft(flag, "-")); sec {
+		return Placeholder, true
+	}
+	return "", false
+}
+
 // IsSecretKey reports whether a value under this key must be redacted.
 // Keys ending in _env_var or _env name environment variables and are kept.
 func IsSecretKey(key string) bool {
@@ -163,6 +199,19 @@ func tree(v any, depth int) any {
 		out := make([]any, len(t))
 		for i, val := range t {
 			out[i] = tree(val, depth+1)
+		}
+		// argv-style lists split a flag and its value into separate elements,
+		// which the per-string rules cannot connect.
+		for i := 0; i+1 < len(t); i++ {
+			flag, ok := t[i].(string)
+			if !ok {
+				continue
+			}
+			if v, ok := t[i+1].(string); ok {
+				if red, hit := argvValue(flag, v); hit {
+					out[i+1] = red
+				}
+			}
 		}
 		return out
 	case string:
