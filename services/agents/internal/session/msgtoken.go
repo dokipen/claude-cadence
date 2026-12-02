@@ -10,9 +10,11 @@ package session
 // token it does not hold. Only the hash crosses the hub connection, so an
 // agent answering the RPC never learns a token it could replay.
 //
-// Token format: "<session-id>.<base64url(32 random bytes)>". The session id
-// prefix lets the hub derive the sender from the token alone; agent-hub and
-// agent-hub-mcp both split it at the last ".".
+// Token format: "<session-id>.<base64url(agent-name)>.<base64url(32 random
+// bytes)>". The hub derives the sender's session id and its issuing agent
+// from the token alone, and asks that agent by name to verify it. An agent
+// that merely claims to host the session (a rogue, or a duplicate) is never
+// asked, however the fan-out goes.
 
 import (
 	"crypto/rand"
@@ -32,16 +34,19 @@ const (
 	messageTokenSecretBytes = 32
 )
 
-// newMessageToken returns a fresh token for sessionID and the hex SHA-256
-// hash of it to store. The secret is unpadded base64url, so it never
-// contains "."; senderFromToken (agent-hub) and sessionIdFromToken
-// (agent-hub-mcp) rely on that when they split at the last ".".
-func newMessageToken(sessionID string) (token, hash string, err error) {
+// newMessageToken returns a fresh token for sessionID, issued by the agent
+// registered with the hub as agentName, and the hex SHA-256 hash of it to
+// store. Format: "<session-id>.<base64url(agent-name)>.<base64url(secret)>",
+// both unpadded, so neither encoded part contains ".". The hub asks the
+// agent named in the token, and only that agent, to verify it; no other
+// agent can vouch for the session. senderFromToken (agent-hub) and
+// sessionIdFromToken (agent-hub-mcp) parse the same format from the right.
+func newMessageToken(sessionID, agentName string) (token, hash string, err error) {
 	b := make([]byte, messageTokenSecretBytes)
 	if _, err := rand.Read(b); err != nil {
 		return "", "", err
 	}
-	token = sessionID + "." + base64.RawURLEncoding.EncodeToString(b)
+	token = sessionID + "." + base64.RawURLEncoding.EncodeToString([]byte(agentName)) + "." + base64.RawURLEncoding.EncodeToString(b)
 	return token, hashMessageToken(token), nil
 }
 

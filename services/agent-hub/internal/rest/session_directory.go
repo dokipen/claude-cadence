@@ -134,7 +134,7 @@ func (d *sessionDirectory) discover(ctx context.Context) ([]agentSessionsResult,
 		// d.deadline (listAllSessionsDeadline).
 		start := d.now()
 		fo := fanOutListSessions(context.WithoutCancel(ctx), d.h, fanOutOptions{deadline: d.deadline})
-		d.record(fo.results)
+		d.record(fo.results, fo.complete())
 		c := &cachedDiscovery{at: start, stamp: stamp, results: fo.results, errs: fo.errs}
 		d.mu.Lock()
 		if fo.timedOut {
@@ -178,7 +178,7 @@ func (d *sessionDirectory) locate(ctx context.Context, deadline time.Duration, i
 	agents, ok := d.lookup(ids)
 	if ok {
 		fo := fanOutListSessions(ctx, d.h, fanOutOptions{deadline: deadline, agents: agents})
-		d.record(fo.results)
+		d.record(fo.results, false) // a subset of agents: never sets pins
 		if allFound(fo.results, ids) {
 			return fo.results, nil
 		}
@@ -193,11 +193,16 @@ func (d *sessionDirectory) locate(ctx context.Context, deadline time.Duration, i
 	// Never stop this fan-out early: an ID reported by more than one agent
 	// must be seen on all of them so the caller can refuse it, even when the
 	// duplicate answers last (#739). A rogue agent that wins the race would
-	// otherwise be asked to vouch for a sender it does not host. A hung
-	// agent costs at most one listAllSessionsTimeout here.
+	// otherwise receive a message meant for a session it does not host. A
+	// hung agent costs at most one listAllSessionsTimeout here.
 	fo := fanOutListSessions(ctx, d.h, fanOutOptions{deadline: deadline, exclude: asked})
-	d.record(fo.results)
-	return append(results, fo.results...), append(errs, fo.errs...)
+	all := append(results, fo.results...)
+	allErrs := append(errs, fo.errs...)
+	// Record the targeted and fallback answers together: between them every
+	// agent was asked once, so the batch is complete when neither part
+	// failed, and a duplicate split across the two is still seen as one.
+	d.record(all, len(allErrs) == 0 && !fo.timedOut)
+	return all, allErrs
 }
 
 // lookup returns the distinct agents the index holds for ids, or ok=false if
@@ -217,6 +222,14 @@ func (d *sessionDirectory) lookup(ids []string) (agents []string, ok bool) {
 			return nil, false
 		}
 		for name, conn := range owners {
+			// Only a pinned owner is trusted on an index hit. An unpinned
+			// entry was learned from an incomplete fan-out, where the real
+			// owner may not have been heard; it goes through the full
+			// fan-out, which sees any duplicate.
+			if d.pins[id] != name {
+				d.mu.Unlock()
+				return nil, false
+			}
 			hits = append(hits, hit{name, conn})
 		}
 	}
@@ -243,9 +256,12 @@ func (d *sessionDirectory) lookup(ids []string) (agents []string, ok bool) {
 //
 // It also maintains pins. Releases are applied before new pins, so a session
 // that its owner no longer reports can be claimed by another agent in the
-// same batch. An unpinned ID reported by several agents in one batch is
-// pinned to none of them.
-func (d *sessionDirectory) record(results []agentSessionsResult) {
+// same batch. New pins are set only when complete is true: every registered
+// agent answered (none offline, failed or timed out). Otherwise the real
+// owner may simply not have been heard, and the only reporter could be a
+// rogue. An unpinned ID reported by several agents in one batch is pinned to
+// none of them.
+func (d *sessionDirectory) record(results []agentSessionsResult, complete bool) {
 	live := d.stamp()
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -268,17 +284,19 @@ func (d *sessionDirectory) record(results []agentSessionsResult) {
 			}
 		}
 	}
-	// Pass 2: pin IDs reported by exactly one agent in this batch.
-	reporters := make(map[string]int)
-	for _, res := range valid {
-		for _, s := range res.sessions {
-			reporters[s.ID]++
+	// Pass 2: in a complete batch, pin IDs reported by exactly one agent.
+	if complete && len(valid) == len(results) {
+		reporters := make(map[string]int)
+		for _, res := range valid {
+			for _, s := range res.sessions {
+				reporters[s.ID]++
+			}
 		}
-	}
-	for _, res := range valid {
-		for _, s := range res.sessions {
-			if _, pinned := d.pins[s.ID]; !pinned && reporters[s.ID] == 1 {
-				d.pins[s.ID] = res.agentName
+		for _, res := range valid {
+			for _, s := range res.sessions {
+				if _, pinned := d.pins[s.ID]; !pinned && reporters[s.ID] == 1 {
+					d.pins[s.ID] = res.agentName
+				}
 			}
 		}
 	}

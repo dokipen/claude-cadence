@@ -34,6 +34,7 @@ type Manager struct {
 	profiles      map[string]config.Profile
 	maxSessions   int
 	hubAPIURL     string               // injected into sessions as AGENT_HUB_URL when non-empty
+	hubAgentName  string               // this agentd's hub name, bound into messaging tokens (#739)
 	ptyHasSession func(id string) bool // injectable for tests; defaults to checking pty.PID
 	processAlive  func(pid int) bool
 	procIdentity  func(pid int) (ProcIdentity, error) // injectable; nil disables identity/zombie checks
@@ -76,6 +77,14 @@ var reservedEnvKeys = map[string]bool{
 // AGENT_HUB_URL. An empty string disables injection.
 func (m *Manager) SetHubAPIURL(u string) {
 	m.hubAPIURL = u
+}
+
+// SetHubAgentName sets the name this agentd registers with the hub under.
+// It is bound into each new session's messaging token so the hub asks only
+// this agent to verify it (#739). A session created under a previous name
+// cannot send messages until it is recreated.
+func (m *Manager) SetHubAgentName(name string) {
+	m.hubAgentName = name
 }
 
 // NewManager creates a new session Manager.
@@ -202,7 +211,7 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	}
 	// Mint the session's messaging token (#739). Only its hash is stored;
 	// the token itself goes into the session's environment below.
-	messageToken, messageTokenHash, err := newMessageToken(sessionID)
+	messageToken, messageTokenHash, err := newMessageToken(sessionID, m.hubAgentName)
 	if err != nil {
 		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("failed to generate session token: %v", err)}
 	}

@@ -72,13 +72,18 @@ export function getSessionToken(): string | undefined {
 }
 
 /**
- * The session id a messaging token names ("<session-id>.<secret>").
- * Keep in step with senderFromToken in services/agent-hub/internal/rest/agent_messaging.go
- * and newMessageToken in services/agents/internal/session/msgtoken.go: all split at the last ".".
+ * The session id a messaging token names
+ * ("<session-id>.<base64url(agent-name)>.<secret>").
+ * Keep in step with parseSessionToken in services/agent-hub/internal/rest/agent_messaging.go
+ * and newMessageToken in services/agents/internal/session/msgtoken.go: all parse from the
+ * right; neither encoded part contains ".".
  */
 export function sessionIdFromToken(token: string): string | undefined {
-  const i = token.lastIndexOf(".");
-  return i > 0 && i < token.length - 1 ? token.slice(0, i) : undefined;
+  const j = token.lastIndexOf(".");
+  if (j <= 0 || j === token.length - 1) return undefined;
+  const i = token.lastIndexOf(".", j - 1);
+  if (i <= 0 || i === j - 1) return undefined;
+  return token.slice(0, i);
 }
 
 /** The calling agent's own session id (set by agentd), if any. */

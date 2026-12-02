@@ -3,6 +3,8 @@ import { callTool, listTools } from "./tools.js";
 
 const VARS = ["AGENT_HUB_URL", "CADENCE_API_URL", "HUB_API_TOKEN", "AGENTD_SESSION_ID", "AGENTD_SESSION_TOKEN"];
 const BASE = "https://hub.example.com/api/v1";
+// agentd's format: "<session-id>.<base64url(agent-name)>.<secret>" ("agent-1").
+const TOKEN = "me-123.YWdlbnQtMQ.s3cret";
 
 const fetchMock = vi.fn();
 
@@ -31,7 +33,7 @@ beforeEach(() => {
   process.env.AGENT_HUB_URL = BASE;
   // agent_session_send needs a session token; tests that check its absence
   // delete it.
-  process.env.AGENTD_SESSION_TOKEN = "me-123.s3cret";
+  process.env.AGENTD_SESSION_TOKEN = TOKEN;
   fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
 });
@@ -126,7 +128,7 @@ describe("agent_session_send", () => {
     expect(url).toBe(`${BASE}/sessions/s%2F1/messages`);
     expect(init.method).toBe("POST");
     expect(headersOf(init)["Content-Type"]).toBe("application/json");
-    expect(headersOf(init)["X-Agent-Session-Token"]).toBe("me-123.s3cret");
+    expect(headersOf(init)["X-Agent-Session-Token"]).toBe(TOKEN);
     expect(JSON.parse(init.body as string)).toEqual({ from: "me-123", text: "hello\nthere" });
     expect(JSON.parse(text(result)).status).toBe("delivered");
   });
@@ -135,6 +137,21 @@ describe("agent_session_send", () => {
     fetchMock.mockResolvedValue(jsonResponse(202, { status: "delivered" }));
     await callTool("agent_session_send", { session_id: "s1", text: "hi" });
     expect(JSON.parse(lastCall().init.body as string)).toEqual({ from: "me-123", text: "hi" });
+  });
+
+  it("parses the session id from the right, so it may contain dots", async () => {
+    process.env.AGENTD_SESSION_TOKEN = "a.b.YWdlbnQtMQ.s3cret";
+    fetchMock.mockResolvedValue(jsonResponse(202, { status: "delivered" }));
+    await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    expect(JSON.parse(lastCall().init.body as string)).toEqual({ from: "a.b", text: "hi" });
+  });
+
+  it("falls back to AGENTD_SESSION_ID for a token without an agent part", async () => {
+    process.env.AGENTD_SESSION_TOKEN = "me-123.s3cret";
+    process.env.AGENTD_SESSION_ID = "env-9";
+    fetchMock.mockResolvedValue(jsonResponse(202, { status: "delivered" }));
+    await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    expect(JSON.parse(lastCall().init.body as string)).toEqual({ from: "env-9", text: "hi" });
   });
 
   it("trusts the token over a mismatched AGENTD_SESSION_ID", async () => {
@@ -204,7 +221,7 @@ describe("agent_session_send", () => {
   });
 
   it("never includes the session token in error output, even if the hub echoes it", async () => {
-    fetchMock.mockResolvedValue(jsonResponse(403, { error: "session token me-123.s3cret is not valid" }));
+    fetchMock.mockResolvedValue(jsonResponse(403, { error: `session token ${TOKEN} is not valid` }));
     const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
     expect(result.isError).toBe(true);
     expect(text(result)).toMatch(/403/);

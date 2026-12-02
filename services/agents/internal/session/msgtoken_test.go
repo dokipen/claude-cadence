@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
@@ -13,30 +14,43 @@ import (
 	"github.com/dokipen/claude-cadence/services/agents/internal/pty"
 )
 
-// tokenSessionID splits a token at its last "." the way agent-hub does.
-func tokenSessionID(tok string) string {
-	i := strings.LastIndexByte(tok, '.')
-	if i <= 0 {
-		return ""
+// splitToken parses a token from the right, the way agent-hub and
+// agent-hub-mcp do: "<session-id>.<b64url(agent)>.<secret>".
+func splitToken(tok string) (sessionID, agent, secret string) {
+	j := strings.LastIndexByte(tok, '.')
+	if j <= 0 {
+		return "", "", ""
 	}
-	return tok[:i]
+	i := strings.LastIndexByte(tok[:j], '.')
+	if i <= 0 {
+		return "", "", ""
+	}
+	name, err := base64.RawURLEncoding.DecodeString(tok[i+1 : j])
+	if err != nil {
+		return "", "", ""
+	}
+	return tok[:i], string(name), tok[j+1:]
 }
 
 func TestNewMessageToken(t *testing.T) {
-	tok, hash, err := newMessageToken("sess-1")
+	tok, hash, err := newMessageToken("sess-1", "host.lan-1")
 	if err != nil {
 		t.Fatalf("newMessageToken: %v", err)
 	}
-	if tokenSessionID(tok) != "sess-1" {
-		t.Errorf("token %q does not carry the session id", tok)
+	id, agent, secret := splitToken(tok)
+	if id != "sess-1" || agent != "host.lan-1" {
+		t.Errorf("token %q parses to session %q agent %q", tok, id, agent)
 	}
-	if secret := tok[len("sess-1."):]; len(secret) != 43 || strings.ContainsAny(secret, ".+/=") {
+	if len(secret) != 43 || strings.ContainsAny(secret, ".+/=") {
 		t.Errorf("secret %q is not 32 bytes of unpadded base64url", secret)
+	}
+	if strings.Count(tok, ".") != 2 {
+		t.Errorf("token %q must have exactly two dots (agent name is encoded)", tok)
 	}
 	if hash == "" || strings.Contains(hash, tok) || hash != hashMessageToken(tok) {
 		t.Errorf("hash %q is not the token's SHA-256", hash)
 	}
-	tok2, _, _ := newMessageToken("sess-1")
+	tok2, _, _ := newMessageToken("sess-1", "host.lan-1")
 	if tok == tok2 {
 		t.Error("two tokens for the same session must differ")
 	}
@@ -44,8 +58,8 @@ func TestNewMessageToken(t *testing.T) {
 
 func TestVerifyMessageTokenHash(t *testing.T) {
 	m := newCreateTestManager(nil)
-	tokA, hashA, _ := newMessageToken("sess-a")
-	tokB, hashB, _ := newMessageToken("sess-b")
+	tokA, hashA, _ := newMessageToken("sess-a", "agent-1")
+	tokB, hashB, _ := newMessageToken("sess-b", "agent-1")
 	m.store.Add(&Session{ID: "sess-a", Name: "a", State: StateRunning, MessageTokenHash: hashA})
 	m.store.Add(&Session{ID: "sess-b", Name: "b", State: StateRunning, MessageTokenHash: hashB})
 	m.store.Add(&Session{ID: "legacy", Name: "legacy", State: StateRunning})
@@ -82,7 +96,7 @@ func TestRestore_MessageTokenStillVerifies(t *testing.T) {
 	dir := t.TempDir()
 
 	sess := makeSession(StateStopped)
-	tok, hash, _ := newMessageToken(sess.ID)
+	tok, hash, _ := newMessageToken(sess.ID, "agent-1")
 	sess.MessageTokenHash = hash
 	writeSessionFile(t, dir, sess)
 	legacy := makeSession(StateStopped) // created before tokens existed
@@ -159,6 +173,7 @@ func TestCreate_InjectsSessionToken(t *testing.T) {
 			`; exec sleep 3600`},
 	}
 	m := NewManager(NewStore(), ptyMgr, nil, nil, profiles, 0)
+	m.SetHubAgentName("agent-7.lan")
 
 	sess, err := m.Create(CreateRequest{AgentProfile: "sh", SessionName: "token-inject"})
 	if err != nil {
@@ -185,8 +200,8 @@ func TestCreate_InjectsSessionToken(t *testing.T) {
 	if tok == "inherited-from-agentd" {
 		t.Fatal("session inherited agentd's AGENTD_SESSION_TOKEN instead of its own")
 	}
-	if tokenSessionID(tok) != sess.ID {
-		t.Errorf("token %q does not carry session id %q", tok, sess.ID)
+	if gotID, gotAgent, _ := splitToken(tok); gotID != sess.ID || gotAgent != "agent-7.lan" {
+		t.Errorf("token %q carries session %q agent %q, want %q %q", tok, gotID, gotAgent, sess.ID, "agent-7.lan")
 	}
 	if !m.VerifyMessageTokenHash(sess.ID, hashMessageToken(tok)) {
 		t.Error("the injected token does not verify for its session")

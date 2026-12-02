@@ -83,11 +83,14 @@ describe("config", () => {
   });
 
   it("sessionIdFromToken extracts the session id", () => {
-    expect(sessionIdFromToken("sess-1.abc")).toBe("sess-1");
-    expect(sessionIdFromToken("a.b.c")).toBe("a.b");
+    // "<session-id>.<base64url(agent-name)>.<secret>", parsed from the right.
+    expect(sessionIdFromToken("sess-1.YWdlbnQtMQ.abc")).toBe("sess-1");
+    expect(sessionIdFromToken("a.b.YWdlbnQtMQ.abc")).toBe("a.b");
+    expect(sessionIdFromToken("sess-1.abc")).toBeUndefined(); // no agent part
     expect(sessionIdFromToken("nodot")).toBeUndefined();
-    expect(sessionIdFromToken(".abc")).toBeUndefined();
-    expect(sessionIdFromToken("sess-1.")).toBeUndefined();
+    expect(sessionIdFromToken(".YWdlbnQtMQ.abc")).toBeUndefined();
+    expect(sessionIdFromToken("sess-1..abc")).toBeUndefined(); // empty agent
+    expect(sessionIdFromToken("sess-1.YWdlbnQtMQ.")).toBeUndefined(); // empty secret
   });
 
   it("getHubConfig combines base URL and token", () => {
