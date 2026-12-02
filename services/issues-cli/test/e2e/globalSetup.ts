@@ -1,7 +1,9 @@
 import { execSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+
+import { buildChildEnv } from "./childEnv.js";
 
 const REPO_ROOT = resolve(__dirname, "../../../..");
 const ISSUES_SERVICE_DIR = join(REPO_ROOT, "services", "issues");
@@ -11,10 +13,10 @@ export async function setup({ provide }: { provide: (key: string, value: unknown
   const templateDbPath = join(templateDir, "template.db");
   const databaseUrl = `file:${templateDbPath}`;
 
-  const env = {
-    ...process.env,
-    DATABASE_URL: databaseUrl,
-  };
+  // Allowlisted env only (see childEnv.ts), with a throwaway HOME like the other children.
+  const home = join(templateDir, "home");
+  mkdirSync(home);
+  const env = buildChildEnv({ DATABASE_URL: databaseUrl, HOME: home, USERPROFILE: home });
 
   try {
     // Run migrations once for all test files
