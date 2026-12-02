@@ -253,6 +253,12 @@ func checkDestinations(in, stored *Config) error {
 	if storedHasHub != inHasHub || storedHub != inHub || storedHubAPI != inHubAPI {
 		return invalid("hub: the hub section, hub.api_url and hub.url cannot be changed remotely; edit the config on the agentd host")
 	}
+	// The identity key proves this agent's name to the hub (#798): pointing
+	// it at another key file (say, another agentd's on this host) would let a
+	// remote writer change which name this agentd can claim.
+	if inHasHub && stored != nil && in.HubIdentityFile() != stored.HubIdentityFile() {
+		return invalid("hub.identity_file: the hub identity key path (hub.identity_file, or session.dir when it is unset) cannot be changed remotely; edit the config on the agentd host")
+	}
 	if storedHasVault != inHasVault || storedVault != inVault {
 		return invalid("vault: the vault section and vault.address cannot be changed remotely; edit the config on the agentd host")
 	}

@@ -709,99 +709,15 @@ func handleAgentWebSocket(h *hub.Hub, agentToken string) http.HandlerFunc {
 			return
 		}
 
-		// Apply the agent-link read backstop before the first read. This is
-		// the same limit HandleAgentConnection uses for the connection's
-		// lifetime; message size is never a reason to drop an agent.
-		conn.SetReadLimit(hub.AgentMaxMessageSize)
-
-		// Read the first message, which must be a register request.
-		_, data, err := conn.Read(r.Context())
+		// Run the register handshake (validation, identity challenge/proof,
+		// identity policy, Register, ack). On failure it has already
+		// answered, closed the connection and logged the reason.
+		agent, err := h.AcceptRegistration(r.Context(), conn)
 		if err != nil {
-			slog.Error("failed to read register message", "error", err)
-			conn.Close(websocket.StatusProtocolError, "expected register message")
 			return
 		}
 
-		var req hub.Request
-		if err := json.Unmarshal(data, &req); err != nil || req.Method != "register" {
-			slog.Error("invalid register message", "error", err)
-			conn.Close(websocket.StatusProtocolError, "expected register message")
-			return
-		}
-
-		var params hub.RegisterParams
-		if err := json.Unmarshal(req.Params, &params); err != nil {
-			slog.Error("invalid register params", "error", err)
-			conn.Close(websocket.StatusProtocolError, "invalid register params")
-			return
-		}
-
-		if err := hub.ValidateAdvertiseAddress(params.Ttyd.AdvertiseAddress); err != nil {
-			slog.Warn("rejecting agent registration: invalid advertise address",
-				"agent", params.Name, "address", params.Ttyd.AdvertiseAddress, "error", err)
-			conn.Close(websocket.StatusPolicyViolation, err.Error())
-			return
-		}
-
-		for name, profile := range params.Profiles {
-			if err := hub.ValidateProfileRepo(profile.Repo); err != nil {
-				slog.Warn("rejecting agent registration: invalid profile repo",
-					"agent", params.Name, "profile", name, "error", err)
-				conn.Close(websocket.StatusPolicyViolation, err.Error())
-				return
-			}
-			if err := hub.ValidateProfileType(profile.Type); err != nil {
-				slog.Warn("rejecting agent registration: invalid profile type",
-					"agent", params.Name, "profile", name, "error", err)
-				conn.Close(websocket.StatusPolicyViolation, err.Error())
-				return
-			}
-		}
-
-		// Attempt registration before sending the acknowledgment so we can
-		// reject agents that try to change their AdvertiseAddress.
-		agent, regErr := h.Register(params.Name, conn, &params)
-
-		// Build the response based on whether registration succeeded.
-		var resp *hub.Response
-		if regErr != nil {
-			slog.Warn("agent registration rejected", "agent", params.Name, "error", regErr)
-			msg := "registration rejected"
-			if errors.Is(regErr, hub.ErrMaxAgentConnections) {
-				msg = "registration rejected: hub at maximum agent connections"
-			} else if errors.Is(regErr, hub.ErrAdvertiseAddressChanged) {
-				msg = "registration rejected: advertise address changed while agent name is held by an online connection"
-			}
-			resp = hub.NewErrorResponse(req.ID, hub.RPCErrFailedPrecondition, msg)
-		} else {
-			resp, err = hub.NewResponse(req.ID, &hub.RegisterResult{
-				Accepted:        true,
-				MaxMessageBytes: hub.AgentMaxMessageSize,
-			})
-			if err != nil {
-				slog.Error("failed to create register response", "error", err)
-				conn.Close(websocket.StatusInternalError, "internal error")
-				return
-			}
-		}
-
-		respData, err := json.Marshal(resp)
-		if err != nil {
-			slog.Error("failed to marshal register response", "error", err)
-			conn.Close(websocket.StatusInternalError, "internal error")
-			return
-		}
-		if err := conn.Write(r.Context(), websocket.MessageText, respData); err != nil {
-			slog.Error("failed to send register response", "error", err)
-			return
-		}
-
-		if regErr != nil {
-			conn.Close(websocket.StatusPolicyViolation, "registration rejected")
-			return
-		}
-
-		slog.Info("agent connected via websocket", "agent", params.Name)
+		slog.Info("agent connected via websocket", "agent", agent.Name)
 
 		// Block handling messages until the connection closes.
 		h.HandleAgentConnection(r.Context(), agent)

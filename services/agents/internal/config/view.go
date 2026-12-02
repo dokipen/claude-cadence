@@ -94,6 +94,7 @@ func (c *Config) Redacted() map[string]any {
 			"keepalive_interval": dur(c.Hub.KeepaliveInterval),
 			"allow_config_write": c.Hub.AllowConfigWrite,
 			"api_url":            scrubString(c.Hub.APIURL),
+			"identity_file":      c.Hub.IdentityFile,
 		}
 	}
 	return out

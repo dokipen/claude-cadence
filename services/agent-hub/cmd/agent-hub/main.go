@@ -13,6 +13,7 @@ import (
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/audit"
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/config"
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/hub"
+	"github.com/dokipen/claude-cadence/services/agent-hub/internal/identity"
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/metrics"
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/rest"
 )
@@ -21,6 +22,11 @@ import (
 var Version = "dev"
 
 func main() {
+	// Operator subcommands run before the server's flag parsing.
+	if len(os.Args) > 1 && os.Args[1] == "pins" {
+		os.Exit(runPins(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
 	configPath := flag.String("config", "", "path to config file")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
@@ -69,6 +75,10 @@ func main() {
 	// Create hub.
 	h := hub.New(cfg.Heartbeat.Interval, cfg.Heartbeat.Timeout, cfg.Heartbeat.KeepaliveInterval, cfg.AgentTTL, cfg.Terminal.MaxSessions)
 	h.SetMaxAgentConnections(cfg.MaxAgentConnections)
+	if err := setupAgentIdentity(slog.Default(), h, cfg.AgentIdentity); err != nil {
+		slog.Error("failed to set up agent identity", "error", err)
+		os.Exit(1)
+	}
 	h.Start()
 
 	// Open the config-write audit log when remote config writes are enabled.
@@ -123,6 +133,31 @@ func main() {
 	srv.Stop()
 	h.Stop()
 	slog.Info("agent-hub stopped")
+}
+
+// setupAgentIdentity applies the agent_identity config to h: it opens the pin
+// file (failing on a corrupt one) or, without a pin file, keeps pins in
+// memory and warns that they do not survive a restart.
+func setupAgentIdentity(logger *slog.Logger, h *hub.Hub, cfg config.AgentIdentityConfig) error {
+	mode := hub.IdentityMode(cfg.Mode)
+	if mode == "" {
+		mode = hub.IdentityModeTransitional
+	}
+	var pins *identity.Store
+	if cfg.PinFile != "" {
+		var err error
+		pins, err = identity.NewFileStore(cfg.PinFile)
+		if err != nil {
+			return fmt.Errorf("open agent identity pin file: %w", err)
+		}
+	} else {
+		pins = identity.NewMemoryStore()
+		logger.Warn("agent_identity.pin_file is not set: agent identity pins are kept in memory and do not survive a restart, "+
+			"so after a restart any agent token holder can claim an agent name again", "mode", mode)
+	}
+	h.SetIdentityPolicy(mode, pins)
+	logger.Info("agent identity configured", "mode", mode, "pin_file", cfg.PinFile)
+	return nil
 }
 
 // warnIfAuthDisabled logs a prominent warning when the hub is running with

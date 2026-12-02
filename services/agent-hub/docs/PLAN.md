@@ -81,6 +81,10 @@ auth:
 hub_auth:
   token_env_var: "HUB_AGENT_TOKEN"
 
+agent_identity:              # see "Agent Identity" below
+  mode: transitional         # or "required"
+  pin_file: "/var/lib/agent-hub/agent-pins.json"
+
 heartbeat:
   interval: "30s"
   timeout: "10s"
@@ -289,11 +293,71 @@ The browser never needs direct network access to agent machines.
 
 ## Security
 
-- **Two separate tokens**: REST client → hub (`auth.token`) and agentd → hub (`hub_auth.token`). Rotatable independently.
+- **Two separate tokens**: REST client → hub (`auth.token`) and agentd → hub (`hub_auth.token`). Rotatable independently. The agent token is shared by every agentd, so on its own it does not prove which agent is connecting; per-agent identity keys do (see below).
+- **Per-agent identity**: each agentd proves an Ed25519 key at registration and the hub pins the agent name to it. See [Agent Identity](#agent-identity).
 - **agentd initiates outbound**: No inbound ports needed on agent machines (except ttyd for terminal proxying, restrictable to hub IP via firewall).
 - **TLS via Caddy**: All external connections use `wss://` and `https://`.
 - **Terminal auth**: Browser terminal WebSocket goes through hub's REST auth middleware. No unauthenticated terminal access in `auth.mode: token`; with `auth.mode: none` the terminal WebSocket is unauthenticated, and the hub logs a startup warning saying so.
 - **Constant-time token comparison**: Same pattern as existing agentd auth.
+
+## Agent Identity
+
+Every agentd shares the `hub_auth` token, so the token alone does not say which agent is connecting. Per-agent identity (#798) binds each agent name to an Ed25519 key, so once a name is pinned no other token holder can register under it.
+
+### Protocol
+
+1. agentd loads (or creates on first start) its key at `hub.identity_file` (default `<session.dir>/hub-identity.key`, mode 0600) and sends the public key in its `register` request: `params.identity.public_key` (standard base64, 32 bytes).
+2. The hub answers with `accepted: false` and a `challenge` (random bytes, standard base64).
+3. agentd sends `register_proof` with `signature`: an Ed25519 signature over `"agent-hub-register-v1\n" + name + "\n" + public_key + "\n" + challenge`.
+4. The hub verifies the signature, then checks the pin for the name: no pin → pins this key (trust on first use); same key → accepted; different key → refused. The final acknowledgment carries `identity_verified: true`.
+
+A mismatched key is refused whether the name's current holder is online, offline, reaped, or the hub restarted since. A refused registration never disturbs the live holder's connection. An agentd that sends no identity skips steps 2-4 and is handled by the mode below.
+
+### Modes
+
+| `agent_identity.mode` | Agent sends identity | Agent sends no identity (older agentd) |
+|---|---|---|
+| `transitional` (default) | Verified and pinned as above | Accepted, with a warning, only if the name is not pinned |
+| `required` | Verified and pinned as above | Refused ("this hub requires agent identity; upgrade agentd") |
+
+A pinned name always needs its key, in either mode. `required` mode refuses to start without a `pin_file`.
+
+### Pin file
+
+`agent_identity.pin_file` is a JSON file of name → public key pins (file 0600, directory 0700), written atomically under a file lock. The systemd unit provides `/var/lib/agent-hub` via `StateDirectory=agent-hub`, so `/var/lib/agent-hub/agent-pins.json` works out of the box. The hub and the `agent-hub pins` CLI share the file, so CLI changes take effect on the running hub without a restart. An empty `pin_file` keeps pins in memory only: they are lost on restart, and the hub logs a startup warning.
+
+### Operator CLI
+
+Run as the hub's service user so the file keeps its owner and mode:
+
+```bash
+agent-hub pins --config /etc/agent-hub/config.yaml list                    # NAME, PUBLIC_KEY, PINNED_AT
+agent-hub pins --config /etc/agent-hub/config.yaml release NAME            # next registration with an identity pins anew
+agent-hub pins --config /etc/agent-hub/config.yaml pin NAME PUBKEY_B64     # pin (or replace) NAME's key
+agent-hub pins --pin-file /var/lib/agent-hub/agent-pins.json list         # without a config file
+```
+
+`--config` falls back to `AGENT_HUB_CONFIG`. On an agentd host, `agentd identity [--config PATH]` prints that agent's public key on stdout (and the key file's path on stderr), creating the key if it does not exist yet. Releasing or re-pinning a name does not disconnect an agent that is already connected; the change applies at its next registration.
+
+### Upgrade path
+
+1. Deploy the hub with `mode: transitional` and `pin_file` set. Existing agentds keep working (warning in the hub log for each one without identity).
+2. Upgrade the agentds. Each pins its key on its first connect. (A new agentd against an old hub still works; it logs that the hub does not verify identity.)
+3. Check that `agent-hub pins list` shows every agent.
+4. Set `mode: required` and restart the hub.
+
+Trust on first use means the first registration of a name wins. To leave no window in a mixed fleet, pre-pin each name before upgrading its agentd: run `agentd identity` on the host and `agent-hub pins pin NAME KEY` on the hub. Until `required` mode, a holder of the agent token can still register any name that is not yet pinned.
+
+### Re-keying a rebuilt host
+
+A host that lost its key file (rebuilt, or the session dir was wiped) generates a new key and is refused with "agent name NAME is bound to a different identity key". To let it back in:
+
+- run `agentd identity --config <path>` on the host and `agent-hub pins pin NAME KEY` on the hub; or
+- `agent-hub pins release NAME` and let its next registration pin the new key (anyone with the agent token who registers NAME first wins that pin, so prefer `pin`).
+
+### Scope
+
+Identity binds agent names to keys. Session-owner pins used by agent messaging (session id → agent) are separate and still live in hub memory. See the agent-service skill's "Trust roots" for what the shared agent token still grants.
 
 ## Disconnect/Reconnect Behavior
 
@@ -301,7 +365,7 @@ The browser never needs direct network access to agent machines.
 2. In-flight requests to that agent get HTTP 502
 3. `GET /api/v1/agents` shows the agent with `status: offline`
 4. agentd reconnects with exponential backoff (1s → 30s, with jitter), re-sends `register`
-5. Hub matches by name, transitions back to `online`
+5. Hub matches by name (a pinned name must prove its identity key again), transitions back to `online`
 6. PTY sessions survive the disconnect — queryable again after reconnection
 7. If agent stays offline past `agent_ttl` (default 5m), hub removes its entry
 

@@ -30,6 +30,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == pty.HolderArg {
 		os.Exit(pty.HolderMain())
 	}
+	if len(os.Args) > 1 && os.Args[1] == identityCmd {
+		os.Exit(runIdentity(os.Args[2:], os.Stdout, os.Stderr))
+	}
 
 	configPath := flag.String("config", "", "path to config file")
 	showVersion := flag.Bool("version", false, "print version and exit")
@@ -204,6 +207,11 @@ func main() {
 	// Start hub client if configured.
 	var hubClient *hub.Client
 	if cfg.Hub != nil {
+		hubIdentity, err := startupHubIdentity(cfg)
+		if err != nil {
+			slog.Error("cannot load the hub identity key", "error", err)
+			os.Exit(1)
+		}
 		dispatcher := hub.NewDispatcher(manager, advertiseAddr, cfg.PTY.WebSocketScheme, cfg.Log.Path, ptyManager)
 		if cfg.Hub.AllowConfigWrite {
 			dispatcher.SetConfigPath(*configPath)
@@ -211,6 +219,7 @@ func main() {
 		}
 		hubClient = hub.NewClient(*cfg.Hub, cfg.Profiles, ttydCfg, dispatcher, ptyManager)
 		hubClient.SetConfigReport(*configPath, cfg)
+		hubClient.SetIdentity(hubIdentity)
 		hubClient.Start()
 		slog.Info("hub client started", "url", cfg.Hub.URL, "name", cfg.Hub.Name)
 	}

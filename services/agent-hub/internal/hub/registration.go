@@ -1,0 +1,321 @@
+package hub
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/dokipen/claude-cadence/services/agent-hub/internal/identity"
+)
+
+// IdentityMode controls whether agents must present an identity at register.
+type IdentityMode string
+
+const (
+	// IdentityModeTransitional accepts agents without an identity unless
+	// their name is pinned. Identity-bearing agents are verified and pinned.
+	IdentityModeTransitional IdentityMode = "transitional"
+	// IdentityModeRequired refuses every registration without an identity.
+	IdentityModeRequired IdentityMode = "required"
+)
+
+// Register handshake protocol constants (issue #798). agentd builds the same
+// bytes; keep the two sides in lockstep.
+const (
+	// RegisterMethod is the method of the first frame on an agent connection.
+	RegisterMethod = "register"
+	// RegisterProofMethod is the method of the identity proof frame.
+	RegisterProofMethod = "register_proof"
+	// IdentityProofDomain prefixes every signed proof message.
+	IdentityProofDomain = "agent-hub-register-v1"
+	// IdentityChallengeSize is the number of random challenge bytes.
+	IdentityChallengeSize = 32
+	// RegisterProofTimeout bounds how long the hub waits for register_proof
+	// after sending a challenge, so a stalled client cannot hold the conn.
+	RegisterProofTimeout = 10 * time.Second
+)
+
+// Registration rejection reasons. AcceptRegistration's error wraps one of
+// these (or a Register error such as ErrMaxAgentConnections).
+var (
+	ErrAgentNameRequired     = errors.New("agent name is required")
+	ErrInvalidIdentityKey    = errors.New("invalid identity public key")
+	ErrIdentityProofInvalid  = errors.New("identity proof verification failed")
+	ErrIdentityRequired      = errors.New("hub requires agent identity")
+	ErrIdentityPinned        = errors.New("agent name is pinned but no identity was presented")
+	ErrIdentityStore         = errors.New("identity pin store unavailable")
+	ErrRegistrationProtocol  = errors.New("register protocol error")
+	ErrInvalidRegisterParams = errors.New("invalid register params")
+	// ErrIdentityMismatch matches identity.ErrIdentityMismatch.
+	ErrIdentityMismatch = identity.ErrIdentityMismatch
+)
+
+// IdentityProofMessage returns the exact bytes an agent signs to prove
+// possession of its identity key: the domain, name, base64 public key and
+// base64 challenge (all exactly as sent on the wire), newline separated.
+func IdentityProofMessage(name, pubB64, challengeB64 string) []byte {
+	return []byte(IdentityProofDomain + "\n" + name + "\n" + pubB64 + "\n" + challengeB64)
+}
+
+// SetIdentityPolicy sets the identity mode and pin store used by
+// AcceptRegistration. A nil store keeps the current one. Call before the hub
+// accepts connections. New defaults to transitional mode with an in-memory
+// store.
+func (h *Hub) SetIdentityPolicy(mode IdentityMode, pins *identity.Store) {
+	h.regMu.Lock()
+	defer h.regMu.Unlock()
+	h.identityMode = mode
+	if pins != nil {
+		h.pins = pins
+	}
+}
+
+// AcceptRegistration runs the agent register handshake on a freshly accepted
+// WebSocket connection: it reads the register request, validates it, runs the
+// identity challenge/proof when the agent presents an identity, applies the
+// identity policy, registers the agent, and sends the acknowledgment.
+//
+// On success the caller should hand the agent to HandleAgentConnection. On
+// failure the connection has already been answered (where the protocol
+// allows) and closed; the returned error describes why.
+//
+// The identity decision happens before Register touches any existing entry,
+// so a refused registration never replaces or closes a live connection.
+func (h *Hub) AcceptRegistration(ctx context.Context, conn *websocket.Conn) (*ConnectedAgent, error) {
+	// Apply the agent-link read backstop before the first read. This is the
+	// same limit HandleAgentConnection uses for the connection's lifetime.
+	conn.SetReadLimit(AgentMaxMessageSize)
+
+	_, data, err := conn.Read(ctx)
+	if err != nil {
+		slog.Error("failed to read register message", "error", err)
+		conn.Close(websocket.StatusProtocolError, "expected register message")
+		return nil, fmt.Errorf("%w: read register: %v", ErrRegistrationProtocol, err)
+	}
+
+	var req Request
+	if err := json.Unmarshal(data, &req); err != nil || req.Method != RegisterMethod {
+		slog.Error("invalid register message", "error", err)
+		conn.Close(websocket.StatusProtocolError, "expected register message")
+		return nil, fmt.Errorf("%w: expected register message", ErrRegistrationProtocol)
+	}
+
+	var params RegisterParams
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		slog.Error("invalid register params", "error", err)
+		conn.Close(websocket.StatusProtocolError, "invalid register params")
+		return nil, fmt.Errorf("%w: %v", ErrInvalidRegisterParams, err)
+	}
+
+	if params.Name == "" {
+		slog.Warn("rejecting agent registration: empty agent name")
+		return nil, rejectRegistration(ctx, conn, req.ID, "registration rejected: agent name is required", ErrAgentNameRequired)
+	}
+
+	if err := ValidateAdvertiseAddress(params.Ttyd.AdvertiseAddress); err != nil {
+		slog.Warn("rejecting agent registration: invalid advertise address",
+			"agent", params.Name, "address", params.Ttyd.AdvertiseAddress, "error", err)
+		conn.Close(websocket.StatusPolicyViolation, err.Error())
+		return nil, fmt.Errorf("%w: %v", ErrInvalidRegisterParams, err)
+	}
+
+	for name, profile := range params.Profiles {
+		if err := ValidateProfileRepo(profile.Repo); err != nil {
+			slog.Warn("rejecting agent registration: invalid profile repo",
+				"agent", params.Name, "profile", name, "error", err)
+			conn.Close(websocket.StatusPolicyViolation, err.Error())
+			return nil, fmt.Errorf("%w: %v", ErrInvalidRegisterParams, err)
+		}
+		if err := ValidateProfileType(profile.Type); err != nil {
+			slog.Warn("rejecting agent registration: invalid profile type",
+				"agent", params.Name, "profile", name, "error", err)
+			conn.Close(websocket.StatusPolicyViolation, err.Error())
+			return nil, fmt.Errorf("%w: %v", ErrInvalidRegisterParams, err)
+		}
+	}
+
+	// pendingID is the request the final acknowledgment (or error) answers:
+	// reg-1 without identity, the register_proof request with identity.
+	pendingID := req.ID
+	verified := false
+	if params.Identity != nil {
+		proofID, err := h.verifyIdentity(ctx, conn, req.ID, &params)
+		if err != nil {
+			return nil, err
+		}
+		pendingID = proofID
+		verified = true
+	}
+
+	agent, msg, regErr := h.decideAndRegister(conn, &params, verified)
+	if regErr != nil {
+		return nil, rejectRegistration(ctx, conn, pendingID, msg, regErr)
+	}
+
+	resp, err := NewResponse(pendingID, &RegisterResult{
+		Accepted:         true,
+		MaxMessageBytes:  AgentMaxMessageSize,
+		IdentityVerified: verified,
+	})
+	if err != nil {
+		slog.Error("failed to create register response", "error", err)
+		conn.Close(websocket.StatusInternalError, "internal error")
+		return nil, fmt.Errorf("create register response: %w", err)
+	}
+	if err := writeResponse(ctx, conn, resp); err != nil {
+		slog.Error("failed to send register response", "agent", params.Name, "error", err)
+		// The agent is registered but will never be served: take it offline
+		// (and close the conn) so the entry does not look live.
+		h.markOfflineIfCurrent(params.Name, agent)
+		return nil, fmt.Errorf("send register response: %w", err)
+	}
+	return agent, nil
+}
+
+// verifyIdentity validates the presented public key, sends the challenge in
+// reply to regID, reads the register_proof request and verifies its
+// signature. It returns the proof request's ID. On failure it has already
+// answered and closed the connection.
+func (h *Hub) verifyIdentity(ctx context.Context, conn *websocket.Conn, regID string, params *RegisterParams) (string, error) {
+	pubB64 := params.Identity.PublicKey
+	pub, err := identity.ValidatePublicKey(pubB64)
+	if err != nil {
+		slog.Warn("rejecting agent registration: invalid identity public key", "agent", params.Name, "error", err)
+		return "", rejectRegistration(ctx, conn, regID,
+			"registration rejected: invalid identity public key: "+err.Error(),
+			fmt.Errorf("%w: %v", ErrInvalidIdentityKey, err))
+	}
+
+	challenge := make([]byte, IdentityChallengeSize)
+	if _, err := rand.Read(challenge); err != nil {
+		slog.Error("failed to generate identity challenge", "error", err)
+		conn.Close(websocket.StatusInternalError, "internal error")
+		return "", fmt.Errorf("generate challenge: %w", err)
+	}
+	challengeB64 := base64.StdEncoding.EncodeToString(challenge)
+
+	resp, err := NewResponse(regID, &RegisterResult{Accepted: false, Challenge: challengeB64})
+	if err != nil {
+		conn.Close(websocket.StatusInternalError, "internal error")
+		return "", fmt.Errorf("create challenge response: %w", err)
+	}
+	if err := writeResponse(ctx, conn, resp); err != nil {
+		slog.Error("failed to send identity challenge", "agent", params.Name, "error", err)
+		return "", fmt.Errorf("send challenge: %w", err)
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, RegisterProofTimeout)
+	_, data, err := conn.Read(readCtx)
+	cancel()
+	if err != nil {
+		slog.Warn("rejecting agent registration: no identity proof", "agent", params.Name, "error", err)
+		conn.Close(websocket.StatusPolicyViolation, "expected register_proof")
+		return "", fmt.Errorf("%w: read register_proof: %v", ErrIdentityProofInvalid, err)
+	}
+
+	var proofReq Request
+	if err := json.Unmarshal(data, &proofReq); err != nil || proofReq.Method != RegisterProofMethod {
+		slog.Warn("rejecting agent registration: expected register_proof", "agent", params.Name, "error", err)
+		conn.Close(websocket.StatusProtocolError, "expected register_proof")
+		return "", fmt.Errorf("%w: expected register_proof", ErrRegistrationProtocol)
+	}
+
+	var proof RegisterProofParams
+	if err := json.Unmarshal(proofReq.Params, &proof); err != nil {
+		return "", rejectRegistration(ctx, conn, proofReq.ID, "registration rejected: invalid register_proof params",
+			fmt.Errorf("%w: %v", ErrIdentityProofInvalid, err))
+	}
+	sig, err := base64.StdEncoding.DecodeString(proof.Signature)
+	if err != nil || len(sig) != ed25519.SignatureSize ||
+		!ed25519.Verify(pub, IdentityProofMessage(params.Name, pubB64, challengeB64), sig) {
+		slog.Warn("rejecting agent registration: identity proof verification failed",
+			"agent", params.Name, "key_fingerprint", identity.Fingerprint(pubB64))
+		return "", rejectRegistration(ctx, conn, proofReq.ID, "registration rejected: identity proof verification failed", ErrIdentityProofInvalid)
+	}
+	return proofReq.ID, nil
+}
+
+// decideAndRegister applies the identity policy and, if it allows the
+// registration, calls Register. regMu serialises the decision with Register
+// so a pin taken by one registration cannot race an unverified registration
+// for the same name. On rejection it returns the client-facing message.
+func (h *Hub) decideAndRegister(conn *websocket.Conn, params *RegisterParams, verified bool) (*ConnectedAgent, string, error) {
+	h.regMu.Lock()
+	defer h.regMu.Unlock()
+
+	name := params.Name
+	releaseHint := fmt.Sprintf("an operator must release or re-pin it (agent-hub pins release %s)", name)
+
+	if verified {
+		pubB64 := params.Identity.PublicKey
+		pinnedNow, err := h.pins.CheckOrPin(name, pubB64)
+		var mismatch *identity.MismatchError
+		switch {
+		case errors.As(err, &mismatch):
+			slog.Warn("rejecting agent registration: identity key does not match pinned key",
+				"agent", name,
+				"pinned_key_fingerprint", identity.Fingerprint(mismatch.PinnedKey),
+				"presented_key_fingerprint", identity.Fingerprint(pubB64))
+			return nil, fmt.Sprintf("registration rejected: agent name %s is bound to a different identity key; %s", name, releaseHint), err
+		case err != nil:
+			slog.Error("rejecting agent registration: identity pin store error", "agent", name, "error", err)
+			return nil, "registration rejected: identity pin store unavailable", fmt.Errorf("%w: %v", ErrIdentityStore, err)
+		case pinnedNow:
+			slog.Info("pinned agent identity key", "agent", name, "key_fingerprint", identity.Fingerprint(pubB64))
+		}
+	} else {
+		if h.identityMode == IdentityModeRequired {
+			slog.Warn("rejecting agent registration: no identity (required mode)", "agent", name)
+			return nil, "registration rejected: this hub requires agent identity; upgrade agentd", ErrIdentityRequired
+		}
+		_, pinned, err := h.pins.Lookup(name)
+		if err != nil {
+			slog.Error("rejecting agent registration: identity pin store error", "agent", name, "error", err)
+			return nil, "registration rejected: identity pin store unavailable", fmt.Errorf("%w: %v", ErrIdentityStore, err)
+		}
+		if pinned {
+			slog.Warn("rejecting agent registration: name is pinned but no identity was presented", "agent", name)
+			return nil, fmt.Sprintf("registration rejected: agent name %s is bound to an identity key and this agentd sent no identity; upgrade agentd or %s", name, releaseHint), ErrIdentityPinned
+		}
+		slog.Warn("agent registered without identity (transitional mode)", "agent", name)
+	}
+
+	agent, err := h.Register(name, conn, params)
+	if err != nil {
+		msg := "registration rejected"
+		if errors.Is(err, ErrMaxAgentConnections) {
+			msg = "registration rejected: hub at maximum agent connections"
+		} else if errors.Is(err, ErrAdvertiseAddressChanged) {
+			msg = "registration rejected: advertise address changed while agent name is held by an online connection"
+		}
+		slog.Warn("agent registration rejected", "agent", name, "error", err)
+		return nil, msg, err
+	}
+	return agent, "", nil
+}
+
+// rejectRegistration answers request id with a failed-precondition error,
+// closes the connection with StatusPolicyViolation and returns cause.
+func rejectRegistration(ctx context.Context, conn *websocket.Conn, id, msg string, cause error) error {
+	if err := writeResponse(ctx, conn, NewErrorResponse(id, RPCErrFailedPrecondition, msg)); err != nil {
+		slog.Error("failed to send register rejection", "error", err)
+	}
+	conn.Close(websocket.StatusPolicyViolation, "registration rejected")
+	return cause
+}
+
+func writeResponse(ctx context.Context, conn *websocket.Conn, resp *Response) error {
+	data, err := json.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	return conn.Write(ctx, websocket.MessageText, data)
+}

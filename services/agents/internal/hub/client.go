@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/dokipen/claude-cadence/services/agents/internal/config"
+	"github.com/dokipen/claude-cadence/services/agents/internal/identity"
 	"github.com/dokipen/claude-cadence/services/agents/internal/pty"
 )
 
@@ -94,6 +96,10 @@ type Client struct {
 	// (config.RedactYAML). Empty when the file could not be read or parsed.
 	configYAML string
 
+	// identity is the key proven to the hub at register (#798); nil sends
+	// no identity. Set via SetIdentity before Start.
+	identity *identity.Key
+
 	mu      sync.Mutex
 	conn    *websocket.Conn
 	writeMu sync.Mutex // protects concurrent WebSocket writes
@@ -131,6 +137,13 @@ func NewClient(cfg config.HubConfig, profiles map[string]config.Profile, ttyd co
 		done:       make(chan struct{}),
 		relayCh:    make(map[string]chan []byte),
 	}
+}
+
+// SetIdentity sets the identity key register proves to the hub, so the hub
+// can bind this agent's name to it. Call before Start; nil (the default)
+// registers without an identity.
+func (c *Client) SetIdentity(k *identity.Key) {
+	c.identity = k
 }
 
 // maxConfigYAMLBytes caps the config file read for the YAML report. Matches
@@ -317,44 +330,42 @@ func (c *Client) register(ctx context.Context, conn *websocket.Conn) error {
 	if h, err := os.Hostname(); err == nil {
 		params.Hostname = h
 	}
+	if c.identity != nil {
+		params.Identity = &registerIdentity{PublicKey: c.identity.PublicKeyB64()}
+	}
 
-	req, err := newRequest("reg-1", "register", params)
+	result, err := c.registerCall(ctx, conn, "reg-1", "register", params)
 	if err != nil {
 		return err
 	}
 
-	data, err := json.Marshal(req)
-	if err != nil {
-		return err
-	}
-
-	if err := conn.Write(ctx, websocket.MessageText, data); err != nil {
-		return fmt.Errorf("send register: %w", err)
-	}
-
-	// Read registration acknowledgment.
-	_, respData, err := conn.Read(ctx)
-	if err != nil {
-		return fmt.Errorf("read register response: %w", err)
-	}
-
-	var resp response
-	if err := json.Unmarshal(respData, &resp); err != nil {
-		return fmt.Errorf("parse register response: %w", err)
-	}
-
-	if resp.Error != nil {
-		return fmt.Errorf("register rejected: %s", resp.Error.Message)
-	}
-
-	// Negotiate the RPC message limit. An older hub returns {accepted} only
-	// (or an empty object); fall back to defaultMaxMessageBytes in that case.
-	var result registerResult
-	if len(resp.Result) > 0 {
-		if err := json.Unmarshal(resp.Result, &result); err != nil {
-			return fmt.Errorf("parse register result: %w", err)
+	switch {
+	case result.Challenge != "":
+		// A hub that verifies identity (#798): prove we hold the key.
+		if c.identity == nil {
+			return fmt.Errorf("hub sent an identity challenge but this agentd has no identity key (set hub.identity_file or session.dir)")
 		}
+		sig, err := c.identity.SignRegister(c.cfg.Name, result.Challenge)
+		if err != nil {
+			return fmt.Errorf("answer register challenge: %w", err)
+		}
+		result, err = c.registerCall(ctx, conn, "reg-2", "register_proof", registerProofParams{Signature: sig})
+		if err != nil {
+			return err
+		}
+		if result.Accepted == nil || !*result.Accepted || result.Challenge != "" {
+			return fmt.Errorf("register rejected: hub did not accept the identity proof")
+		}
+		slog.Info("hub verified agent identity", "name", c.cfg.Name, "public_key", c.identity.PublicKeyB64(), "identity_verified", result.IdentityVerified)
+	case result.Accepted != nil && !*result.Accepted:
+		return fmt.Errorf("register rejected: hub did not accept the registration")
+	case c.identity != nil:
+		slog.Warn("hub does not verify agent identity: any holder of the hub token can register under this agent's name until the hub is upgraded", "name", c.cfg.Name)
 	}
+
+	// Negotiate the RPC message limit from the response that completed
+	// registration. An older hub returns {accepted} only (or an empty
+	// object); fall back to defaultMaxMessageBytes in that case.
 	limit := result.MaxMessageBytes
 	negotiated := limit > 0
 	if !negotiated {
@@ -364,6 +375,46 @@ func (c *Client) register(ctx context.Context, conn *websocket.Conn) error {
 	slog.Info("hub message limit", "max_message_bytes", limit, "negotiated", negotiated)
 
 	return nil
+}
+
+// registerCall sends one registration request and reads its response. An
+// error response becomes "register rejected: <hub message>"; when the message
+// is about identity, the log says how an operator resolves it.
+func (c *Client) registerCall(ctx context.Context, conn *websocket.Conn, id, method string, params any) (registerResult, error) {
+	var result registerResult
+	req, err := newRequest(id, method, params)
+	if err != nil {
+		return result, err
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return result, err
+	}
+	if err := conn.Write(ctx, websocket.MessageText, data); err != nil {
+		return result, fmt.Errorf("send %s: %w", method, err)
+	}
+
+	_, respData, err := conn.Read(ctx)
+	if err != nil {
+		return result, fmt.Errorf("read %s response: %w", method, err)
+	}
+	var resp response
+	if err := json.Unmarshal(respData, &resp); err != nil {
+		return result, fmt.Errorf("parse %s response: %w", method, err)
+	}
+	if resp.Error != nil {
+		if strings.Contains(strings.ToLower(resp.Error.Message), "identity") {
+			slog.Error("hub rejected this agent's identity. If this agentd's key changed on purpose (new host, lost key file), release the name's pin on the hub with `agent-hub pins release NAME`; `agentd identity --config <path>` prints this agent's public key",
+				"name", c.cfg.Name, "hub_message", resp.Error.Message)
+		}
+		return result, fmt.Errorf("register rejected: %s", resp.Error.Message)
+	}
+	if len(resp.Result) > 0 {
+		if err := json.Unmarshal(resp.Result, &result); err != nil {
+			return result, fmt.Errorf("parse %s result: %w", method, err)
+		}
+	}
+	return result, nil
 }
 
 // MaxMessageBytes returns the largest JSON-RPC response frame the hub accepts.
@@ -753,6 +804,19 @@ type registerParams struct {
 	// ConfigYAML is the config file as written (comments and key order
 	// preserved) with secrets redacted (issue #726).
 	ConfigYAML string `json:"config_yaml,omitempty"`
+	// Identity carries this agentd's identity public key (#798). Omitted
+	// when no identity key is configured.
+	Identity *registerIdentity `json:"identity,omitempty"`
+}
+
+// registerIdentity is the identity block of register params.
+type registerIdentity struct {
+	PublicKey string `json:"public_key"`
+}
+
+// registerProofParams answers the hub's register challenge (#798).
+type registerProofParams struct {
+	Signature string `json:"signature"`
 }
 
 type profileInfo struct {
@@ -773,9 +837,16 @@ type ttydInfo struct {
 // registerResult is the hub's acknowledgement of a register request.
 // MaxMessageBytes is the largest JSON-RPC text frame the hub will accept on
 // this connection; it is absent (zero) on hubs that predate issue #685.
+//
+// A hub that verifies agent identity (#798) answers the first register with
+// accepted false and a Challenge, and completes registration in its answer
+// to register_proof. Accepted is a pointer so an empty result (very old
+// hubs) still counts as accepted.
 type registerResult struct {
-	Accepted        bool  `json:"accepted"`
-	MaxMessageBytes int64 `json:"max_message_bytes,omitempty"`
+	Accepted         *bool  `json:"accepted,omitempty"`
+	MaxMessageBytes  int64  `json:"max_message_bytes,omitempty"`
+	Challenge        string `json:"challenge,omitempty"`
+	IdentityVerified bool   `json:"identity_verified,omitempty"`
 }
 
 type pongResult struct {

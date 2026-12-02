@@ -75,7 +75,14 @@ func startTestHubWithHeartbeat(t *testing.T, interval, timeout time.Duration) (*
 	h := New(interval, timeout, 15*time.Second, 5*time.Minute, 0)
 	h.Start()
 	t.Cleanup(h.Stop)
+	return h, serveAgents(t, h)
+}
 
+// serveAgents starts an HTTP server that accepts agent WebSocket connections
+// for h through the production register handshake (AcceptRegistration) and
+// returns its URL.
+func serveAgents(t *testing.T, h *Hub) string {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			InsecureSkipVerify: true,
@@ -84,39 +91,14 @@ func startTestHubWithHeartbeat(t *testing.T, interval, timeout time.Duration) (*
 			t.Errorf("accept ws: %v", err)
 			return
 		}
-
-		// Read register message.
-		_, data, err := conn.Read(r.Context())
+		agent, err := h.AcceptRegistration(r.Context(), conn)
 		if err != nil {
-			return
-		}
-		var req Request
-		json.Unmarshal(data, &req)
-
-		var params RegisterParams
-		json.Unmarshal(req.Params, &params)
-
-		// Register first, then send the appropriate ack (mirrors production handler).
-		agent, regErr := h.Register(params.Name, conn, &params)
-
-		var resp *Response
-		if regErr != nil {
-			resp = NewErrorResponse(req.ID, RPCErrFailedPrecondition, "registration rejected")
-		} else {
-			resp, _ = NewResponse(req.ID, &RegisterResult{Accepted: true})
-		}
-		respData, _ := json.Marshal(resp)
-		conn.Write(r.Context(), websocket.MessageText, respData)
-
-		if regErr != nil {
-			conn.Close(websocket.StatusPolicyViolation, "registration rejected")
 			return
 		}
 		h.HandleAgentConnection(r.Context(), agent)
 	}))
 	t.Cleanup(srv.Close)
-
-	return h, srv.URL
+	return srv.URL
 }
 
 // connectSilentAgent dials the test server, registers, then reads messages
@@ -171,46 +153,7 @@ func startTestHubWithKeepalive(t *testing.T, interval, timeout, keepalive time.D
 	h := New(interval, timeout, keepalive, 5*time.Minute, 0)
 	h.Start()
 	t.Cleanup(h.Stop)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-			InsecureSkipVerify: true,
-		})
-		if err != nil {
-			t.Errorf("accept ws: %v", err)
-			return
-		}
-
-		_, data, err := conn.Read(r.Context())
-		if err != nil {
-			return
-		}
-		var req Request
-		json.Unmarshal(data, &req)
-
-		var params RegisterParams
-		json.Unmarshal(req.Params, &params)
-
-		agent, regErr := h.Register(params.Name, conn, &params)
-
-		var resp *Response
-		if regErr != nil {
-			resp = NewErrorResponse(req.ID, RPCErrFailedPrecondition, "registration rejected")
-		} else {
-			resp, _ = NewResponse(req.ID, &RegisterResult{Accepted: true})
-		}
-		respData, _ := json.Marshal(resp)
-		conn.Write(r.Context(), websocket.MessageText, respData)
-
-		if regErr != nil {
-			conn.Close(websocket.StatusPolicyViolation, "registration rejected")
-			return
-		}
-		h.HandleAgentConnection(r.Context(), agent)
-	}))
-	t.Cleanup(srv.Close)
-
-	return h, srv.URL
+	return h, serveAgents(t, h)
 }
 
 func TestHeartbeatTimeout(t *testing.T) {

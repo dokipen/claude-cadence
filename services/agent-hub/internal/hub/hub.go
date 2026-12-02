@@ -12,6 +12,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
 
+	"github.com/dokipen/claude-cadence/services/agent-hub/internal/identity"
 	sharedrelay "github.com/dokipen/claude-cadence/services/shared/relay"
 )
 
@@ -72,6 +73,12 @@ type Hub struct {
 	keepaliveInterval time.Duration
 	agentTTL          time.Duration
 
+	// regMu serialises the identity policy decision with Register in
+	// AcceptRegistration, and guards identityMode and pins.
+	regMu        sync.Mutex
+	identityMode IdentityMode
+	pins         *identity.Store
+
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -87,6 +94,8 @@ func New(heartbeatInterval, heartbeatTimeout, keepaliveInterval, agentTTL time.D
 		heartbeatTimeout:    heartbeatTimeout,
 		keepaliveInterval:   keepaliveInterval,
 		agentTTL:            agentTTL,
+		identityMode:        IdentityModeTransitional,
+		pins:                identity.NewMemoryStore(),
 		done:                make(chan struct{}),
 	}
 }

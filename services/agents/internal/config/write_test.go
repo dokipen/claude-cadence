@@ -282,6 +282,16 @@ func TestWrite_RejectsAndWritesNothing(t *testing.T) {
 			wantErr: "hub.api_url",
 		},
 		{
+			name:    "hub identity_file added",
+			mutate:  func(m map[string]any) { sub(m, "hub")["identity_file"] = "/srv/other-agentd/hub-identity.key" },
+			wantErr: "hub.identity_file",
+		},
+		{
+			name:    "session dir moves the default identity key",
+			mutate:  func(m map[string]any) { sub(m, "session")["dir"] = "/srv/other-agentd/sessions" },
+			wantErr: "hub.identity_file",
+		},
+		{
 			name:    "vault address changed keeping credentials",
 			mutate:  func(m map[string]any) { sub(m, "vault")["address"] = "https://evil.example.com" },
 			wantErr: "vault.address cannot be changed remotely",

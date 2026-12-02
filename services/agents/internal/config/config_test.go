@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -780,6 +781,44 @@ func TestPluginSyncInterval(t *testing.T) {
 				t.Errorf("redacted interval = %v, want %v", got, tt.want.String())
 			}
 		})
+	}
+}
+
+func TestHubIdentityFile(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{"explicit wins", Config{Hub: &HubConfig{IdentityFile: "/etc/agentd/id.key"}, Session: SessionConfig{Dir: "/var/lib/agentd"}}, "/etc/agentd/id.key"},
+		{"default from session.dir", Config{Hub: &HubConfig{}, Session: SessionConfig{Dir: "/var/lib/agentd"}}, "/var/lib/agentd/hub-identity.key"},
+		{"no hub section uses session.dir", Config{Session: SessionConfig{Dir: "/var/lib/agentd"}}, "/var/lib/agentd/hub-identity.key"},
+		{"neither set", Config{Hub: &HubConfig{}}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.cfg.HubIdentityFile(); got != tt.want {
+				t.Errorf("HubIdentityFile() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+	// The default must never be picked up as a session record.
+	if strings.HasSuffix(hubIdentityFileName, ".json") {
+		t.Errorf("default identity file name %q ends in .json", hubIdentityFileName)
+	}
+}
+
+func TestParse_HubIdentityFile(t *testing.T) {
+	base := "hub:\n  url: wss://hub.example.com/ws/agent\n  name: a\n  token: t\n  identity_file: %s\nprofiles:\n  p:\n    command: claude\n"
+	cfg, err := Parse([]byte(fmt.Sprintf(base, "/etc/agentd/hub-identity.key")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Hub.IdentityFile != "/etc/agentd/hub-identity.key" {
+		t.Errorf("identity_file = %q", cfg.Hub.IdentityFile)
+	}
+	if _, err := Parse([]byte(fmt.Sprintf(base, "rel/hub-identity.key"))); err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Errorf("relative identity_file: err = %v, want absolute path error", err)
 	}
 }
 

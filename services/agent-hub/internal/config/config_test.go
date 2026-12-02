@@ -709,3 +709,46 @@ func TestLoad_AuditRotation(t *testing.T) {
 		}
 	}
 }
+
+func TestLoad_AgentIdentity(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AgentIdentity.Mode != AgentIdentityModeTransitional || cfg.AgentIdentity.PinFile != "" {
+		t.Fatalf("default agent_identity = %+v, want transitional with no pin file", cfg.AgentIdentity)
+	}
+
+	cases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+		mode    string
+		pinFile string
+	}{
+		{name: "transitional with pin file", yaml: "agent_identity:\n  mode: transitional\n  pin_file: /var/lib/agent-hub/agent-pins.json\n",
+			mode: "transitional", pinFile: "/var/lib/agent-hub/agent-pins.json"},
+		{name: "transitional without pin file", yaml: "agent_identity:\n  mode: transitional\n", mode: "transitional"},
+		{name: "required with pin file", yaml: "agent_identity:\n  mode: required\n  pin_file: /x/pins.json\n",
+			mode: "required", pinFile: "/x/pins.json"},
+		{name: "required without pin file", yaml: "agent_identity:\n  mode: required\n", wantErr: "agent_identity.pin_file required"},
+		{name: "unknown mode", yaml: "agent_identity:\n  mode: strict\n", wantErr: "invalid agent_identity.mode"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Load(writeConfig(t, validYAML()+tc.yaml))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.AgentIdentity.Mode != tc.mode || cfg.AgentIdentity.PinFile != tc.pinFile {
+				t.Fatalf("agent_identity = %+v", cfg.AgentIdentity)
+			}
+		})
+	}
+}
