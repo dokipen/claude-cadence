@@ -21,11 +21,19 @@ trap 'rm -rf "$WORK"' EXIT
 ROOT="$WORK/plugin"
 mkdir -p "$ROOT" "$WORK/project" "$WORK/home"
 
-# Copy the tracked files that exist in the working tree.
+if ! node --version >/dev/null 2>&1; then
+  echo "FAIL: node is required" >&2
+  exit 1
+fi
+
+# Copy the tracked regular files that exist in the working tree. Symlinks are
+# skipped so the copy can never reach outside the repo.
 (
   cd "$REPO"
   git ls-files -z | while IFS= read -r -d '' f; do
-    [[ -f "$f" ]] && printf '%s\0' "$f"
+    if [[ -f "$f" && ! -L "$f" ]]; then
+      printf '%s\0' "$f"
+    fi
   done | tar --null -T - -cf -
 ) | tar -xf - -C "$ROOT"
 
@@ -43,7 +51,16 @@ const fs = require("node:fs");
 
 const manifest = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const servers = Object.entries(manifest.mcpServers ?? {});
-const TIMEOUT_MS = 20_000;
+// Overridable so the self-test can exercise the timeout cheaply.
+const TIMEOUT_MS = Number(process.env.CHECK_PLUGIN_MCP_TIMEOUT_MS) || 20_000;
+const path = require("node:path");
+
+// A path a server is started from must not depend on the session's cwd.
+// Anything with a "/" or a script extension that is still relative after
+// expansion would resolve against the user's project, not the plugin.
+function relativePath(value) {
+  return !path.isAbsolute(value) && (value.includes("/") || /\.(c|m)?[jt]s$/.test(value));
+}
 
 // Claude Code's expansion: ${VAR} and ${VAR:-default}. Anything else that
 // still contains "$" reaches the server literally, which is the bug class.
@@ -68,25 +85,30 @@ function handshake(name, cfg) {
     const args = (cfg.args ?? []).map((a, i) => expand(a, `${name}.args[${i}]`, problems));
     const env = { PATH: process.env.PATH, HOME: process.env.HOME };
     for (const [k, v] of Object.entries(cfg.env ?? {})) env[k] = expand(v, `${name}.env.${k}`, problems);
-    for (const [i, a] of (cfg.args ?? []).entries()) {
-      if (/^\.{0,2}\//.test(a) || a.startsWith("services/")) {
-        problems.push(`${name}.args[${i}]: ${JSON.stringify(a)} is relative to the session cwd; use \${CLAUDE_PLUGIN_ROOT}/...`);
-      }
-    }
+    const relHint = "is relative to the session cwd; use ${CLAUDE_PLUGIN_ROOT}/...";
+    if (relativePath(command)) problems.push(`${name}.command: ${JSON.stringify(cfg.command)} ${relHint}`);
+    args.forEach((a, i) => {
+      if (relativePath(a)) problems.push(`${name}.args[${i}]: ${JSON.stringify(cfg.args[i])} ${relHint}`);
+    });
     if (problems.length) return resolve({ name, ok: false, problems });
 
     let stderr = "";
     let buf = "";
     let done = false;
-    const child = spawn(command, args, { env, stdio: ["pipe", "pipe", "pipe"] });
+    // detached: the server leads its own process group, so finish() can kill
+    // any children it started too.
+    const child = spawn(command, args, { env, stdio: ["pipe", "pipe", "pipe"], detached: true });
     const send = (msg) => child.stdin.write(JSON.stringify(msg) + "\n");
     const finish = (ok, problem) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      child.kill("SIGKILL");
+      try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
       resolve({ name, ok, problems: problem ? [problem] : [], stderr });
     };
+    // A server that exits mid-handshake makes writes fail with EPIPE; the
+    // exit handler reports it.
+    child.stdin.on("error", () => {});
     const timer = setTimeout(() => finish(false, `no initialize and tools/list response within ${TIMEOUT_MS} ms`), TIMEOUT_MS);
     child.on("error", (e) => finish(false, `spawn ${command}: ${e.message}`));
     child.on("exit", (code, sig) => finish(false, `exited (code ${code}, signal ${sig}) before answering initialize and tools/list`));
@@ -119,9 +141,11 @@ function handshake(name, cfg) {
 }
 
 (async () => {
+  // The plugin is meant to ship servers; a renamed or emptied key must not
+  // pass vacuously.
   if (servers.length === 0) {
-    console.log("No mcpServers in plugin.json; nothing to check.");
-    return;
+    console.log("FAIL: plugin.json has no mcpServers");
+    process.exit(1);
   }
   let failed = 0;
   for (const r of await Promise.all(servers.map(([n, c]) => handshake(n, c)))) {

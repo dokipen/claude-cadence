@@ -6,7 +6,7 @@ An MCP (Model Context Protocol) server that exposes the issues microservice API 
 
 `issues-mcp` lets agents interact with the issues tracker directly via MCP tools, without needing the `issues` CLI binary in PATH. This is especially useful in sandboxed or containerized environments where installing the CLI is inconvenient, or when you want agents to have structured, typed access to ticket operations.
 
-The server communicates over stdio and is registered in `.mcp.json` so Claude Code loads it automatically.
+The server communicates over stdio. It is registered in the Cadence plugin manifests (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`), so plugin users get it automatically. You can also add it to a project's `.mcp.json` yourself (see [Claude Code Integration](#claude-code-integration)).
 
 ## Prerequisites
 
@@ -21,7 +21,13 @@ npm ci
 npm run build
 ```
 
-`npm run build` bundles the server and its dependencies with esbuild into a single file, `dist/index.js`. That file is committed because the Cadence plugin manifests (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`) run it with `node`, so an installed plugin needs no `npm install` or build step. **After changing `src/` or dependencies, run `npm run build` and commit `dist/index.js`.** CI fails if the committed bundle does not match a fresh build, and `.github/scripts/check-plugin-mcp-servers.sh` checks that the plugin manifest starts it from an installed copy. Type-check with `npm run typecheck`.
+`npm run build` bundles the server and its dependencies with esbuild into a single ESM file, `dist/index.js`, for Node.js 20 or later. That file is committed because it is what the installed plugin runs, so an installed plugin needs no `npm install` or build step. **After changing `src/` or dependencies, run `npm run build` and commit `dist/index.js`.**
+
+- CI fails if the committed bundle does not match a fresh build, or if `npm audit --omit=dev` finds a high or critical advisory in the bundled dependencies.
+- `.github/scripts/check-plugin-mcp-servers.sh` checks that the plugin manifest starts the server from an installed copy.
+- When reviewing, read the `src/` and `package-lock.json` diffs, not the bundle: CI proves the bundle is built from them.
+
+Run the tests with `npm test` and the type check with `npm run typecheck`.
 
 ## Configuration
 
