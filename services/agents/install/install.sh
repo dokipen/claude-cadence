@@ -192,19 +192,88 @@ setup_hub() {
     fi
 }
 
-# Returns 0 if the URL points to a LAN/internal host (RFC 1918 range or internal TLD).
+# Returns 0 if the IP is private or link-local: RFC 1918, 169.254/16, IPv6
+# ULA (fc00::/7) or link-local (fe80::/10).
+is_lan_ip() {
+    local ip
+    ip="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    [[ "$ip" =~ ^10\.[0-9]+\.[0-9]+\.[0-9]+$ ]]                    && return 0
+    [[ "$ip" =~ ^172\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+$ ]]    && return 0
+    [[ "$ip" =~ ^192\.168\.[0-9]+\.[0-9]+$ ]]                      && return 0
+    [[ "$ip" =~ ^169\.254\.[0-9]+\.[0-9]+$ ]]                      && return 0
+    [[ "$ip" =~ ^f[cd][0-9a-f]{0,2}: ]]                            && return 0
+    [[ "$ip" =~ ^fe[89ab][0-9a-f]: ]]                              && return 0
+    return 1
+}
+
+# Print a host's addresses, one per line (nothing if it doesn't resolve).
+resolve_with_dscacheutil() { # macOS
+    dscacheutil -q host -a name "$1" 2>/dev/null |
+        awk '$1 == "ip_address:" || $1 == "ipv6_address:" { print $2 }'
+}
+resolve_with_getent() { # Linux
+    getent ahosts -- "$1" 2>/dev/null | awk '{ print $1 }' | sort -u
+}
+resolve_host_ips() {
+    local host="$1"
+    [[ "$host" != -* ]] || return 0
+    if command -v dscacheutil >/dev/null 2>&1; then
+        resolve_with_dscacheutil "$host"
+    elif command -v getent >/dev/null 2>&1; then
+        resolve_with_getent "$host"
+    fi
+}
+
+# Returns 0 if the URL points to a LAN/internal host: an internal TLD, or a
+# host that is or resolves to a private address. A public-looking hostname can
+# resolve to a LAN address on the home network (split DNS), and macOS still
+# blocks it without the Local Network permission (#801).
 is_lan_url() {
-    local url="$1"
-    # RFC 1918 address ranges
-    [[ "$url" =~ ://10\.[0-9]+\.[0-9]+\.[0-9]+ ]]          && return 0
-    [[ "$url" =~ ://172\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+ ]] && return 0
-    [[ "$url" =~ ://192\.168\.[0-9]+\.[0-9]+ ]]             && return 0
+    local url="$1" host
+    host="${url#*://}"
+    host="${host%%/*}"
+    host="${host##*@}"
+    if [[ "$host" == \[*\]* ]]; then
+        host="${host#\[}"
+        host="${host%%\]*}"
+    else
+        host="${host%%:*}"
+    fi
+    [[ -n "$host" ]] || return 1
     # Common internal/private TLD suffixes
-    [[ "$url" =~ \.(local|internal|lan|home|localdomain|corp)(/|:|$) ]] && return 0
+    [[ "$host" =~ \.(local|internal|lan|home|localdomain|corp)$ ]] && return 0
+    is_lan_ip "$host" && return 0
+    local ip
+    while IFS= read -r ip; do
+        [[ -n "$ip" ]] && is_lan_ip "$ip" && return 0
+    done < <(resolve_host_ips "$host")
     return 1
 }
 
 # --- Config generation ---
+
+DEFAULT_PROFILE_REPO="https://github.com/dokipen/claude-cadence.git"
+
+# The repo for the default profile, from a git remote URL: an https:// URL
+# with any user:token@ removed (config.yaml is not a secret store), else
+# upstream. SSH URLs fall back too: agentd clones over HTTPS without keys.
+profile_repo_url() {
+    local url="$1"
+    if [[ "$url" =~ ^https://[^[:space:][:cntrl:]\"\\]+$ ]]; then
+        url="$(printf '%s' "$url" | sed -E 's#^https://[^/@]*@#https://#')"
+        printf '%s' "$url"
+    else
+        printf '%s' "$DEFAULT_PROFILE_REPO"
+    fi
+}
+
+# The default profile's repo: the origin of the clone this installer runs from.
+default_profile_repo() {
+    local repo_root url
+    repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+    url="$(git -C "$repo_root" remote get-url origin 2>/dev/null || true)"
+    profile_repo_url "$url"
+}
 
 generate_config() {
     local os="$1"
@@ -214,6 +283,10 @@ generate_config() {
         warn "Config already exists at $config_path"
         if ! confirm "Overwrite?"; then
             info "Keeping existing config."
+            # Configs from older installers have no profiles (#801).
+            if grep -qE '^profiles:[[:space:]]*\{\}' "$config_path"; then
+                warn "$config_path has no profiles (profiles: {}). agentd will not start until you add one."
+            fi
             return
         fi
     fi
@@ -235,10 +308,22 @@ EOF
 EOF
     fi
 
+    # agentd refuses to start with no profiles, and launchd/systemd would then
+    # restart it forever (#801). Start with a shell profile on this clone's repo.
+    local repo_url
+    repo_url="$(default_profile_repo)"
     cat >> "$config_path" <<EOF
 
-# Add agent profiles below:
-profiles: {}
+# Agent profiles. agentd needs at least one; add your agent profiles here
+# (see config.example.yaml). The shell profile gives anyone who can start
+# sessions on this agentd (through the hub, if connected) a login shell as
+# this user. Remove it once you have another profile if you don't want that.
+profiles:
+  shell:
+    type: shell
+    repo: "$repo_url"
+    command: "bash -l"
+    description: "Login shell in a worktree of claude-cadence"
 EOF
 
     if [[ -n "$HUB_URL" ]]; then
@@ -255,6 +340,7 @@ EOF
     fi
 
     info "Config written to $config_path"
+    CONFIG_WRITTEN="true"
 }
 
 # --- Binary installation ---
@@ -294,9 +380,10 @@ install_binary() {
 
 install_cleanup_binary() {
     local script_dir
-    script_dir="$(cd "$(dirname "$0")" && pwd)"
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     local plugin_scripts_dir
-    local expected_scripts_dir="$script_dir/../../../../skills/project-ops/scripts"
+    # services/agents/install -> repo root is three levels up.
+    local expected_scripts_dir="$script_dir/../../../skills/project-ops/scripts"
     plugin_scripts_dir="$(cd "$expected_scripts_dir" && pwd)" || plugin_scripts_dir=""
     local src_script="${plugin_scripts_dir:+$plugin_scripts_dir/cleanup-worktrees-scheduled.sh}"
 
@@ -587,6 +674,10 @@ main() {
     echo
     info "Next steps:"
     info "  1. Edit $AGENTD_CONFIG_DIR/config.yaml to add agent profiles"
+    if [[ "${CONFIG_WRITTEN:-}" == "true" ]]; then
+        info "     The generated 'shell' profile gives anyone who can start sessions here"
+        info "     (via the hub, if connected) a login shell as $AGENTD_USER; remove it if unwanted."
+    fi
     local next_step=2
     if [[ -n "$HUB_URL" ]]; then
         if [[ "$os" == "darwin" ]]; then

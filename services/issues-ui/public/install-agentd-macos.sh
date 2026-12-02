@@ -30,9 +30,16 @@ error() { printf "\033[1;31mError:\033[0m %s\n" "$1" >&2; exit 1; }
 [[ "$(id -u)" -ne 0 ]] || error "Do not run as root; the script uses sudo where needed."
 
 # install.sh prompts need a terminal. Piping this script into bash (curl | bash)
-# takes over stdin, so require the bash -c form shown in the header.
+# takes over stdin, and non-interactive shells (Claude Code's `!` prefix, CI,
+# ssh without -t) have none, so require the bash -c form in a real terminal.
 if [[ ! -t 0 ]]; then
-    error "stdin is not a terminal. Run: bash -c \"\$(curl -fsSL https://cadence.whatisbackdoor.com/install-agentd-macos.sh)\""
+    printf "\033[1;31mError:\033[0m %s\n" "stdin is not a terminal; the installer asks questions and reads a hidden token." >&2
+    printf '%s\n' \
+        "Open Terminal.app (or another terminal window) and run:" \
+        "  bash -c \"\$(curl -fsSL https://cadence.whatisbackdoor.com/install-agentd-macos.sh)\"" \
+        "Don't pipe it into bash (curl | bash), and don't run it from a non-interactive shell" \
+        "such as Claude Code's ! prefix, CI, or ssh without -t." >&2
+    exit 1
 fi
 
 # --- Xcode Command Line Tools ---

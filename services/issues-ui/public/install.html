@@ -29,7 +29,9 @@
       <p class="note">
         Run it as your normal user, not root. The installer uses <code>sudo</code> (Homebrew
         and agentd setup), so expect password prompts. Use this form rather than <code>curl | bash</code>,
-        which breaks the interactive prompts.
+        which breaks the interactive prompts. Run it in a terminal window such as Terminal.app, not in a
+        non-interactive shell like Claude Code's <code>!</code> prefix, CI or <code>ssh</code> without
+        <code>-t</code>: the installer stops with &ldquo;stdin is not a terminal&rdquo; there.
       </p>
 
       <h2>2. What it does</h2>
