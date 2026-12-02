@@ -219,7 +219,6 @@ func fanOutListSessions(ctx context.Context, h *hub.Hub, deadline time.Duration,
 	eg, egCtx := errgroup.WithContext(fanOutCtx)
 	sem := make(chan struct{}, MaxAgentFanOut)
 
-	var online []hub.AgentInfo
 loop:
 	for _, info := range agents {
 		if info.Status != hub.StatusOnline {
@@ -230,7 +229,6 @@ loop:
 		if !ok {
 			continue
 		}
-		online = append(online, info)
 		select {
 		case sem <- struct{}{}:
 		case <-egCtx.Done():
@@ -275,9 +273,10 @@ loop:
 	}
 	eg.Wait() //nolint:errcheck // goroutines only return nil
 
-	// Online agents never reached because the overall deadline expired.
-	for _, info := range online {
-		if !done[info.Name] {
+	// Online agents that did not answer, or were never started because the
+	// deadline expired or the fan-out stopped early.
+	for _, info := range agents {
+		if info.Status == hub.StatusOnline && !done[info.Name] {
 			errs = append(errs, agentFanOutError{AgentName: info.Name, Error: "fan-out deadline exceeded"})
 		}
 	}
@@ -409,12 +408,16 @@ type messageLimiter struct {
 	now    func() time.Time
 }
 
-// newMessageLimiter returns the production limits: 60/min burst 20 per client
-// IP (all senders behind one IP share it, so rotating "from" cannot escape
-// it), 10/min burst 5 per sender, 20/min burst 10 per target session.
+// newMessageLimiter returns the production limits: 300/min burst 60 per
+// client IP, 10/min burst 5 per sender, 20/min burst 10 per target session.
+//
+// The IP limit is a coarse flood cap, not a per-caller limit: it keys on
+// RemoteAddr, so behind a reverse proxy every caller shares one bucket. It is
+// sized so normal multi-agent traffic stays well under it while a caller
+// rotating "from" values is still bounded.
 func newMessageLimiter() *messageLimiter {
 	return &messageLimiter{
-		ip:     newKeyedLimiter(rate.Every(time.Minute/60), 20, messageLimiterMaxEntries),
+		ip:     newKeyedLimiter(rate.Every(time.Minute/300), 60, messageLimiterMaxEntries),
 		sender: newKeyedLimiter(rate.Every(time.Minute/10), 5, messageLimiterMaxEntries),
 		target: newKeyedLimiter(rate.Every(time.Minute/20), 10, messageLimiterMaxEntries),
 		now:    time.Now,
@@ -574,7 +577,14 @@ func handleSendAgentMessage(h *hub.Hub, limits *messageLimiter) http.HandlerFunc
 			}
 		}
 
-		if t := res.profiles[target.AgentProfile].Type; t != "" && t != profileTypeAgent {
+		// Fail closed: a session whose profile the agent did not register
+		// (stale registration, renamed profile) could be a shell.
+		profile, ok := res.profiles[target.AgentProfile]
+		if !ok {
+			writeJSONError(w, http.StatusForbidden, "cannot determine session type: profile "+strconv.Quote(target.AgentProfile)+" is not registered by agent "+agentName)
+			return
+		}
+		if t := profile.Type; t != "" && t != profileTypeAgent {
 			writeJSONError(w, http.StatusForbidden, "target session is a "+t+" session; messages can only be sent to agent sessions")
 			return
 		}

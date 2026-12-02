@@ -188,7 +188,7 @@ Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `proj
 - Newlines and control characters are flattened to spaces; send one line.
 - Only `agent`-type sessions can receive messages. Sessions from `shell` profiles are refused (403), because a shell would run any metacharacters in the text.
 - The sender is `$AGENTD_SESSION_ID`. When given, it must be a session the hub currently knows about (403 otherwise); without it the sender shows as `unknown`. The hub does not verify that the caller *owns* that session id, so treat the sender as a hint, not a verified identity.
-- A 502 saying **partially delivered** means the text was typed into the target's input line but Enter was not sent. Do not resend; the target or a human may need to submit or clear the line. A 504 means the agent timed out and the message may or may not have arrived.
+- A 502 saying **partially delivered** means the text was typed into the target's input line but Enter was not sent. Do not resend; the target or a human may need to submit or clear the line. A 504 means the agent timed out and the message may or may not have arrived; resending may deliver it twice, so check with the recipient (or wait) rather than retrying immediately.
 
 ### Errors
 
@@ -196,11 +196,11 @@ Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `proj
 |--------|---------|
 | 400 | Empty text, self-send, bad JSON, invalid session id / `from`, or invalid `ticket` filter |
 | 401 | Missing/invalid `HUB_API_TOKEN` (when hub auth is enabled) |
-| 403 | Target is not an agent session (e.g. a shell), or `from` is not a known session |
+| 403 | Target is not an agent session (e.g. a shell) or its type cannot be determined, or `from` is not a known session |
 | 404 | Unknown session (every agent answered) |
 | 409 | Target session is not `running` |
 | 413 | Text exceeds 4 KiB |
-| 429 | Rate limited: per client IP 60/min (burst 20), per sender 10/min (burst 5), per target 20/min (burst 10) |
+| 429 | Rate limited: per sender 10/min (burst 5), per target 20/min (burst 10), plus a coarse per-client-IP flood cap of 300/min (burst 60; shared by all callers behind one proxy) |
 | 502 | Session not found but some agents were unreachable (named in the error), RPC failure, or partial delivery (see above) |
 | 504 | The target's agentd timed out |
 

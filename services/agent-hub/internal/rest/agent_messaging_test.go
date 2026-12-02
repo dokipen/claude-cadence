@@ -694,6 +694,7 @@ func TestSendAgentMessage_RefusesShellSession(t *testing.T) {
 	}, sessionsHandler([]wireSession{
 		{ID: "s-agent", Name: "a", AgentProfile: "cadence", State: "running"},
 		{ID: "s-shell", Name: "b", AgentProfile: "sh", State: "running"},
+		{ID: "s-orphan", Name: "c", AgentProfile: "unregistered", State: "running"},
 	}, nil))
 
 	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-shell", `{"from":"s-agent","text":"hi; rm -rf /"}`)
@@ -703,8 +704,17 @@ func TestSendAgentMessage_RefusesShellSession(t *testing.T) {
 	if msg := errorText(t, rw); !strings.Contains(msg, "shell session") {
 		t.Errorf("unexpected error %q", msg)
 	}
+
+	// A profile the agent never registered fails closed.
+	rw = doMessage(t, messagingMux(h, generousLimiter()), "s-orphan", `{"from":"s-agent","text":"hi"}`)
+	if rw.Code != http.StatusForbidden {
+		t.Fatalf("unregistered profile: expected 403, got %d: %s", rw.Code, rw.Body.String())
+	}
+	if msg := errorText(t, rw); !strings.Contains(msg, "cannot determine session type") {
+		t.Errorf("unexpected error %q", msg)
+	}
 	if sends := sendInputs(calls); len(sends) != 0 {
-		t.Fatalf("shell session must not receive input, got %+v", sends)
+		t.Fatalf("shell/unknown sessions must not receive input, got %+v", sends)
 	}
 }
 
