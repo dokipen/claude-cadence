@@ -133,7 +133,7 @@ Run **both** applicable sub-sections below. A PR that touches both agent-service
    - **Config:** edit `.qa-agents/agentd.yaml` or `.qa-agents/hub.yaml`, then run `qa-agent-services.sh restart "$WORKTREE_DIR"`. `restart` rebuilds both binaries and keeps the configs, tokens and sessions dir. `up` always starts from fresh state.
    - **Config writes and audit** (agent-hub `config_write`/`audit`, agentd `hub.allow_config_write`): start the pair with `qa-agent-services.sh up --config-write "$WORKTREE_DIR"`. The hub gets a `qa-writer` principal with its own generated token, and the config audit log goes in `.qa-agents/audit/`. agentd gets `hub.allow_config_write: true`. The write token is in `.qa-agents/write.cfg` (mode 600), so pass it with `curl -K` as you do with `curl.cfg`. `restart` keeps writes enabled. Don't relaunch the hub by hand to add tokens.
      ```bash
-     curl -K "$QA/curl.cfg" "$QA_HUB_URL/api/v1/agents/$QA_AGENT_NAME/config" | jq '{config: .config}' > "$QA/cfg.json"
+     (umask 077; curl -K "$QA/curl.cfg" "$QA_HUB_URL/api/v1/agents/$QA_AGENT_NAME/config" | jq '{config: .config}' > "$QA/cfg.json")
      # edit $QA/cfg.json, then:
      curl -K "$QA/write.cfg" -X PUT -H 'Content-Type: application/json' \
        --data @"$QA/cfg.json" "$QA_HUB_URL/api/v1/agents/$QA_AGENT_NAME/config"

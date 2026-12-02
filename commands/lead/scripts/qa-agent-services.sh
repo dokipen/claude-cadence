@@ -61,17 +61,27 @@ fi
 [[ $# -eq 2 ]] || usage
 CMD="$1"
 WORKTREE_DIR="$2"
+[[ "$WORKTREE_DIR" != -* ]] || usage
 
-# The path is interpolated into YAML and curl config, so keep it plain.
-if [[ "$WORKTREE_DIR" =~ (^|/)\.\.(/|$) || "$WORKTREE_DIR" == *[\"\\]* || "$WORKTREE_DIR" == *$'\n'* ]]; then
-    echo "ERROR: worktree dir must not contain '..' components, quotes, backslashes or newlines" >&2
+# The path is interpolated into YAML and curl config, and printed inside
+# double quotes for copy-paste, so keep it plain. Checked on the argument and
+# again once resolved, since "." can resolve to anything.
+plain_path() {
+    [[ ! "$1" =~ (^|/)\.\.(/|$) && "$1" != *[\"\\\$\`]* && "$1" != *$'\n'* && "$1" != *$'\r'* ]]
+}
+plain_path "$WORKTREE_DIR" || {
+    echo "ERROR: worktree dir must not contain '..' components, quotes, backslashes, \$, backticks or line breaks" >&2
     exit 1
-fi
+}
 [[ -d "$WORKTREE_DIR/services/agents" && -d "$WORKTREE_DIR/services/agent-hub" ]] || {
     echo "ERROR: $WORKTREE_DIR does not contain services/agents and services/agent-hub" >&2
     exit 1
 }
 WORKTREE_DIR="$(cd "$WORKTREE_DIR" && pwd)"
+plain_path "$WORKTREE_DIR" || {
+    echo "ERROR: resolved worktree dir must not contain quotes, backslashes, \$, backticks or line breaks" >&2
+    exit 1
+}
 QA="$WORKTREE_DIR/.qa-agents"
 
 for tool in go curl jq od; do
@@ -80,8 +90,6 @@ done
 
 port_in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
-# pid_is_ours <name>: prints the pid from $QA/<name>.pid if that process is
-# alive and was started from $QA/bin/<binary> (guards against pid reuse).
 pid_started_alive() {
     # pid_started_alive <name>: true while the pid just launched into
     # $QA/<name>.pid is alive. Use only during startup, before the binary
@@ -92,6 +100,8 @@ pid_started_alive() {
     [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
 }
 
+# pid_is_ours <name>: prints the pid from $QA/<name>.pid if that process is
+# alive and was started from $QA/bin/<binary> (guards against pid reuse).
 pid_is_ours() {
     local name="$1" bin pid cmdline
     case "$name" in
@@ -158,7 +168,9 @@ run_clean() { # logname binary args... -- VAR=value...
         # Exported shell functions travel in the environment too.
         for v in $(compgen -A function); do export -n -f "${v?}"; done
         for v in ${extra[@]+"${extra[@]}"}; do export "${v?}"; done
-        exec nohup "${args[@]}" >>"$QA/logs/$log.out" 2>&1 </dev/null
+        # SHELLOPTS and BASHOPTS are readonly, so unset above fails on them;
+        # env -u drops them if the caller exported them (no values in argv).
+        exec env -u SHELLOPTS -u BASHOPTS nohup "${args[@]}" >>"$QA/logs/$log.out" 2>&1 </dev/null
     ) &
     echo $!
 }
@@ -187,7 +199,7 @@ start_processes() {
     # The hub is up when it answers an authenticated request with our token,
     # which also proves the listener on this port is our hub. While waiting,
     # stop only if the launched pid has died. Right after launch its command
-    # line can still read "nohup ..." or the subshell's, before exec, so
+    # line can still read this script's, "env ..." or "nohup ...", before exec, so
     # pid_is_ours would wrongly fail. Seen on Linux.
     for _ in $(seq 1 50); do
         pid_started_alive hub || break
@@ -227,15 +239,15 @@ EOF
         cat <<EOF
 
 Config writes enabled (principal qa-writer; audit log in $QA/audit/):
-  curl -K "$QA/curl.cfg" "\$QA_HUB_URL/api/v1/agents/\$QA_AGENT_NAME/config" | jq '{config: .config}' > "$QA/cfg.json"
+  (umask 077; curl -K "$QA/curl.cfg" "\$QA_HUB_URL/api/v1/agents/\$QA_AGENT_NAME/config" | jq '{config: .config}' > "$QA/cfg.json")
   curl -K "$QA/write.cfg" -X PUT -H 'Content-Type: application/json' \\
     --data @"$QA/cfg.json" "\$QA_HUB_URL/api/v1/agents/\$QA_AGENT_NAME/config"
 EOF
     fi
     cat <<EOF
 
-Restart after edits/rebuild: $0 restart $WORKTREE_DIR
-Tear down with:              $0 down $WORKTREE_DIR
+Restart after edits/rebuild: "$0" restart "$WORKTREE_DIR"
+Tear down with:              "$0" down "$WORKTREE_DIR"
 EOF
 }
 
@@ -293,8 +305,8 @@ cmd_up() {
     fi
     [[ -d "$QA" ]] && remove_holder_dir
     rm -rf "$QA"
+    mkdir -m 700 "$QA"
     mkdir -p "$QA/bin" "$QA/root" "$QA/sessions" "$QA/logs"
-    chmod 700 "$QA"
     build
 
     local port="${QA_HUB_PORT:-14200}"
