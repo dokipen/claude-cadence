@@ -14,6 +14,36 @@ set -euo pipefail
 #   --hub-host   SSH host where agent-hub runs, for reading tokens (default: bootsy)
 #   --force      Proceed even if live agent sessions exist. Restarting agentd
 #                terminates all live sessions; without --force the deploy refuses.
+#   --detach     Run the deploy once, detached from the caller's process tree, and
+#                print the log path. Required when run from inside an agentd
+#                session ($AGENTD_SESSION_ID set): restarting agentd kills the
+#                caller's own session, and with it a non-detached deploy, which can
+#                leave agentd stopped. macOS: one-shot launchd job (no KeepAlive).
+#                Linux: systemd-run --user --collect.
+#                Never use `launchctl submit` for this: submitted jobs are
+#                KeepAlive and re-run the deploy (restarting agentd) until removed.
+#
+#                The self-kill guard keys off $AGENTD_SESSION_ID only: clearing
+#                it (env -i, sudo, ssh localhost) bypasses the refusal, leaving
+#                just the live-session check (which --force overrides).
+#
+# Sandbox overrides (testing only; defaults target the real install). Set all
+# five or none: a partial set is refused so a test deploy can never stop or
+# overwrite the installed agentd. With them set, the stale-process kill only
+# matches "<bin dir>/agentd --config".
+#   AGENTD_LABEL            launchd label of agentd (default com.cadence.agentd)
+#   AGENTD_BIN_DIR          binary dir (default ~/bin)
+#   AGENTD_CONFIG_DIR       config dir (default ~/.config/agentd)
+#   AGENTD_ROOT_DIR         root_dir (default ~/lib/agentd)
+#   AGENTD_PLIST_DIR        plist dir (default ~/Library/LaunchAgents)
+#   AGENTD_DEPLOY_LABEL     --detach launchd label / systemd unit prefix
+#                           (default com.cadence.agentd-deploy)
+#   AGENTD_DEPLOY_LOG_DIR   --detach log dir (default ~/.local/state/agentd-deploy)
+#   AGENTD_DEPLOY_OS        override `uname -s` for --detach (Darwin|Linux)
+#   AGENTD_DEPLOY_HUB_TOKEN if set, used instead of reading HUB_AGENT_TOKEN over
+#                           ssh (a dedicated name: sessions inherit HUB_AGENT_TOKEN
+#                           from agentd's env, which must not leak in). --detach
+#                           hands it to the child via a 0600 file, never argv/env.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SERVICE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -23,7 +53,12 @@ HOST=""
 HUB_URL=""
 HUB_HOST="bootsy"
 FORCE="false"
-LABEL="com.cadence.agentd"
+DETACH="false"
+LABEL="${AGENTD_LABEL:-com.cadence.agentd}"
+DEPLOY_LABEL="${AGENTD_DEPLOY_LABEL:-com.cadence.agentd-deploy}"
+# Session ID of the agent that started this deploy: set directly when run in a
+# session, or handed to the detached child (which runs outside any session).
+CALLER_SESSION="${AGENTD_DEPLOY_CALLER_SESSION:-${AGENTD_SESSION_ID:-}}"
 
 # --- Helpers ---
 
@@ -58,6 +93,66 @@ sed_escape() {
     printf '%s' "$1" | sed 's/[&/|\\]/\\&/g'
 }
 
+xml_escape() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
+}
+
+# mark_caller <live-sessions-output> — tag the line of the session that started
+# this deploy, so the --force listing shows that the caller dies too.
+mark_caller() {
+    local live="$1"
+    if [[ -z "$CALLER_SESSION" || -z "$live" ]]; then
+        printf '%s' "$live"
+        return 0
+    fi
+    printf '%s\n' "$live" | CALLER_ID="($CALLER_SESSION," awk '{
+        if (index($0, ENVIRON["CALLER_ID"])) print $0 "  <-- caller: the session running this deploy"; else print
+    }'
+}
+
+# warn_caller <marked-live-sessions-output> — only reached when the guard let
+# the deploy continue, i.e. no live sessions or --force.
+warn_caller() {
+    if [[ -n "$CALLER_SESSION" && "$1" == *"<-- caller"* ]]; then
+        warn "This includes the calling session $CALLER_SESSION: it will die when agentd stops."
+    fi
+}
+
+check_live_local() {
+    local config_file="$1" live status=0
+    info "Checking for live sessions..."
+    live="$(live_sessions "$config_file")" || status=$?
+    live="$(mark_caller "$live")"
+    guard_live_sessions "$FORCE" "localhost" "$live" "$status"
+    warn_caller "$live"
+}
+
+check_live_remote() {
+    local remote_config="$1" live status=0
+    info "Checking for live sessions on $HOST..."
+    live="$(printf '%s\nlive_sessions %q sudo\n' "$(declare -f live_sessions)" "$remote_config" | ssh -- "$HOST" bash -s)" || status=$?
+    live="$(mark_caller "$live")"
+    # ssh exit 255 means the connection itself failed: guard treats it as a probe failure.
+    if [[ "$DETACH" != "true" && -n "${AGENTD_SESSION_ID:-}" && "$live" == *"<-- caller"* ]]; then
+        error "This session ($AGENTD_SESSION_ID) runs on $HOST: restarting its agentd would kill this deploy midway. Re-run with --detach."
+    fi
+    guard_live_sessions "$FORCE" "$HOST" "$live" "$status"
+    warn_caller "$live"
+}
+
+# validate_token TOKEN — the token is written into env files that start.sh /
+# systemd read; reject anything that could break out of a KEY=value line.
+validate_token() {
+    if [[ ! "$1" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
+        error "Hub token contains unexpected characters; refusing to write it to env files."
+    fi
+}
+
+# ere_escape STRING — escape ERE metacharacters for pgrep/pkill -f.
+ere_escape() {
+    printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'
+}
+
 validate_yaml_string() {
     local value="$1" field="$2"
     if [[ "$value" == *'"'* || "$value" == *$'\n'* || "$value" == *$'\r'* || "$value" == *'\'* ]]; then
@@ -74,8 +169,9 @@ while [[ $# -gt 0 ]]; do
         --hub-url) HUB_URL="$2"; shift 2 ;;
         --hub-host) HUB_HOST="$2"; shift 2 ;;
         --force) FORCE="true"; shift ;;
+        --detach) DETACH="true"; shift ;;
         -h|--help)
-            echo "Usage: $(basename "$0") --name <agent-name> [--host <ssh-host>] [--hub-url <ws-url>] [--hub-host <ssh-host>] [--force]"
+            echo "Usage: $(basename "$0") --name <agent-name> [--host <ssh-host>] [--hub-url <ws-url>] [--hub-host <ssh-host>] [--force] [--detach]"
             exit 0
             ;;
         *) error "Unknown argument: $1" ;;
@@ -101,7 +197,213 @@ fi
 
 validate_yaml_string "$HUB_URL" "hub-url"
 
+# --- Refuse to kill our own caller ---
+# Restarting the local agentd terminates every session, including the one
+# running this script; a foreground deploy dies with it and can leave agentd
+# stopped. (Remote deploys are refused only if the caller lives on $HOST; see
+# check_live_remote.)
+if [[ "$MODE" == "local" && -n "${AGENTD_SESSION_ID:-}" && "$DETACH" != "true" ]]; then
+    error "Running inside agentd session $AGENTD_SESSION_ID. Restarting agentd kills every live session, including this one, and this deploy would die with it (possibly leaving agentd stopped). Re-run with --detach (plus --force to accept ending live sessions) and read the printed log path. Never use 'launchctl submit': its jobs are KeepAlive and re-run the deploy until removed."
+fi
+
+# --- Sandbox overrides: all or nothing; labels must be plain names ---
+SANDBOX="false"
+sandbox_set=0
+for v in AGENTD_LABEL AGENTD_BIN_DIR AGENTD_CONFIG_DIR AGENTD_ROOT_DIR AGENTD_PLIST_DIR; do
+    if [[ -n "${!v:-}" ]]; then sandbox_set=$((sandbox_set + 1)); fi
+done
+if [[ $sandbox_set -eq 5 ]]; then
+    SANDBOX="true"
+elif [[ $sandbox_set -ne 0 ]]; then
+    error "Partial sandbox override: set all of AGENTD_LABEL, AGENTD_BIN_DIR, AGENTD_CONFIG_DIR, AGENTD_ROOT_DIR, AGENTD_PLIST_DIR, or none."
+fi
+for v in LABEL DEPLOY_LABEL; do
+    if [[ ! "${!v}" =~ ^[A-Za-z0-9._-]+$ || "${!v}" == *..* ]]; then
+        error "Invalid $v '${!v}'. Must match [A-Za-z0-9._-]+ without '..'."
+    fi
+done
+
+# --- Local paths (overridable for sandbox testing; see header) ---
+
+BIN_DIR="${AGENTD_BIN_DIR:-$HOME/bin}"
+CONFIG_DIR="${AGENTD_CONFIG_DIR:-$HOME/.config/agentd}"
+ROOT_DIR="${AGENTD_ROOT_DIR:-$HOME/lib/agentd}"
+PLIST_DIR="${AGENTD_PLIST_DIR:-$HOME/Library/LaunchAgents}"
+REMOTE_CONFIG="/etc/agentd/config.yaml"
+
+# ===========================================================================
+# Detached deploy (--detach)
+# ===========================================================================
+
+# Re-runs this script without --detach, once, outside the caller's process
+# tree (and outside the agentd launchd job / systemd unit), logging to a file.
+DETACH_ARGS=()
+DETACH_ENV=()
+
+detach_launchd() {
+    local log="$1" plist="$2" domain target
+    domain="gui/$(id -u)"
+    target="$domain/$DEPLOY_LABEL"
+    if launchctl print "$target" >/dev/null 2>&1; then
+        if launchctl print "$target" 2>/dev/null | grep -qE '^[[:space:]]*pid = [0-9]+'; then
+            error "A detached deploy ($DEPLOY_LABEL) is still running; wait for it to finish (logs in $(dirname "$log"))."
+        fi
+        # A finished one-shot job stays loaded; remove it before reusing the label.
+        launchctl bootout "$target" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            launchctl print "$target" >/dev/null 2>&1 || break
+            sleep 0.5
+        done
+    fi
+
+    local a e
+    (
+        umask 077
+        {
+            cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$(xml_escape "$DEPLOY_LABEL")</string>
+  <key>ProgramArguments</key>
+  <array>
+PLIST
+            for a in "${DETACH_ARGS[@]}"; do
+                printf '    <string>%s</string>\n' "$(xml_escape "$a")"
+            done
+            printf '  </array>\n  <key>EnvironmentVariables</key>\n  <dict>\n'
+            for e in "${DETACH_ENV[@]}"; do
+                printf '    <key>%s</key>\n    <string>%s</string>\n' "$(xml_escape "${e%%=*}")" "$(xml_escape "${e#*=}")"
+            done
+            cat <<PLIST
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>LaunchOnlyOnce</key>
+  <true/>
+  <key>AbandonProcessGroup</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>$(xml_escape "$log")</string>
+  <key>StandardErrorPath</key>
+  <string>$(xml_escape "$log")</string>
+</dict>
+</plist>
+PLIST
+        } > "$plist"
+    )
+    if ! launchctl bootstrap "$domain" "$plist"; then
+        rm -f "$plist"
+        error "launchctl bootstrap of $DEPLOY_LABEL failed."
+    fi
+    rm -f "$plist"
+}
+
+detach_systemd() {
+    local log="$1" unit="$2" e
+    if [[ -n "$(systemctl --user list-units "${DEPLOY_LABEL}-*" --state=active --no-legend 2>/dev/null)" ]]; then
+        error "A detached deploy (${DEPLOY_LABEL}-*) is still running; wait for it to finish (logs in $(dirname "$log"))."
+    fi
+    local -a cmd=(systemd-run --user --quiet --collect "--unit=$unit"
+        "--property=StandardOutput=append:$log" "--property=StandardError=append:$log")
+    for e in "${DETACH_ENV[@]}"; do
+        cmd+=("--setenv=$e")
+    done
+    "${cmd[@]}" "${DETACH_ARGS[@]}" || \
+        error "systemd-run --user failed (no user systemd manager? try 'loginctl enable-linger')."
+}
+
+detach_deploy() {
+    local ts log_dir log os v
+    ts="$(date +%Y%m%d-%H%M%S)"
+    os="${AGENTD_DEPLOY_OS:-$(uname -s)}"
+    log_dir="${AGENTD_DEPLOY_LOG_DIR:-$HOME/.local/state/agentd-deploy}"
+    # shellcheck disable=SC2174  # -m on the deepest (log) dir is what we want
+    mkdir -p -m 700 "$log_dir"
+    # Tighten our default dir even if it pre-existed (not a user-chosen one).
+    [[ -n "${AGENTD_DEPLOY_LOG_DIR:-}" ]] || chmod 700 "$log_dir"
+    log="$log_dir/deploy-$ts-$$.log"
+    (umask 077 && : > "$log")
+
+    DETACH_ARGS=(/bin/bash "$SCRIPT_DIR/deploy.sh" --name "$NAME" --hub-url "$HUB_URL" --hub-host "$HUB_HOST")
+    if [[ -n "$HOST" ]]; then DETACH_ARGS+=(--host "$HOST"); fi
+    if [[ "$FORCE" == "true" ]]; then DETACH_ARGS+=(--force); fi
+
+    # The child runs outside any session: AGENTD_SESSION_ID is deliberately not
+    # forwarded; the caller's ID travels as AGENTD_DEPLOY_CALLER_SESSION.
+    DETACH_ENV=("HOME=$HOME" "PATH=$PATH")
+    if [[ -n "$CALLER_SESSION" ]]; then DETACH_ENV+=("AGENTD_DEPLOY_CALLER_SESSION=$CALLER_SESSION"); fi
+    for v in AGENTD_LABEL AGENTD_BIN_DIR AGENTD_CONFIG_DIR AGENTD_ROOT_DIR AGENTD_PLIST_DIR SSH_AUTH_SOCK \
+        GOPATH GOROOT GOFLAGS GOCACHE GOMODCACHE GOTOOLCHAIN; do
+        if [[ -n "${!v:-}" ]]; then DETACH_ENV+=("$v=${!v}"); fi
+    done
+    # Secrets never go in argv or the job environment: hand over a 0600 file
+    # that the child reads and deletes.
+    local token_file=""
+    if [[ -n "${AGENTD_DEPLOY_HUB_TOKEN:-}" ]]; then
+        validate_token "$AGENTD_DEPLOY_HUB_TOKEN"
+        token_file="$log_dir/hub-token-$ts-$$"
+        (umask 077 && printf '%s' "$AGENTD_DEPLOY_HUB_TOKEN" > "$token_file")
+        DETACH_ENV+=("AGENTD_DEPLOY_HUB_TOKEN_FILE=$token_file")
+        # shellcheck disable=SC2064  # expand now: token_file is local
+        trap "rm -f $(printf '%q' "$token_file")" EXIT
+    fi
+
+    case "$os" in
+        Darwin)
+            detach_launchd "$log" "$log_dir/$DEPLOY_LABEL.plist"
+            info "Started one-shot launchd job $DEPLOY_LABEL (no KeepAlive; runs once)."
+            ;;
+        Linux)
+            detach_systemd "$log" "$DEPLOY_LABEL-$ts"
+            info "Started transient systemd user unit $DEPLOY_LABEL-$ts (runs once)."
+            ;;
+        *) error "--detach is not supported on $os." ;;
+    esac
+    trap - EXIT   # the child owns (and deletes) the token file now
+    if [[ -n "$CALLER_SESSION" ]]; then
+        warn "If this deploy restarts the agentd hosting session $CALLER_SESSION, that session will end; the deploy keeps running."
+    fi
+    info "Log: $log"
+    printf 'DEPLOY_LOG=%s\n' "$log"
+}
+
+if [[ "$DETACH" == "true" ]]; then
+    # Fail fast in the caller instead of inside the detached log.
+    case "$MODE" in
+        local)  check_live_local "$CONFIG_DIR/config.yaml" ;;
+        remote) check_live_remote "$REMOTE_CONFIG" ;;
+    esac
+    detach_deploy
+    exit 0
+fi
+
 info "Deploying agentd '$NAME' ($MODE)..."
+
+# --- Read HUB_AGENT_TOKEN from hub's env file ---
+
+HUB_AGENT_TOKEN=""
+if [[ -n "${AGENTD_DEPLOY_HUB_TOKEN_FILE:-}" ]]; then
+    info "Using hub token handed over by --detach."
+    HUB_AGENT_TOKEN="$(cat "$AGENTD_DEPLOY_HUB_TOKEN_FILE" 2>/dev/null)" || true
+    rm -f "$AGENTD_DEPLOY_HUB_TOKEN_FILE"
+    [[ -n "$HUB_AGENT_TOKEN" ]] || error "Hub token file $AGENTD_DEPLOY_HUB_TOKEN_FILE was missing or empty."
+elif [[ -n "${AGENTD_DEPLOY_HUB_TOKEN:-}" ]]; then
+    info "Using AGENTD_DEPLOY_HUB_TOKEN from the environment."
+    HUB_AGENT_TOKEN="$AGENTD_DEPLOY_HUB_TOKEN"
+else
+    info "Reading HUB_AGENT_TOKEN from $HUB_HOST..."
+    HUB_AGENT_TOKEN="$(ssh -- "$HUB_HOST" "set -o pipefail; grep '^HUB_AGENT_TOKEN=' /etc/agent-hub/env | cut -d= -f2-")" || \
+        error "SSH to $HUB_HOST failed or env file not found. Deploy agent-hub first."
+    if [[ -z "$HUB_AGENT_TOKEN" ]]; then
+        error "Could not read HUB_AGENT_TOKEN from $HUB_HOST:/etc/agent-hub/env. Deploy agent-hub first."
+    fi
+fi
+validate_token "$HUB_AGENT_TOKEN"
 
 # --- Build from the current checkout ---
 # Always rebuild so a stale binary left in the service dir is never shipped
@@ -120,15 +422,6 @@ else
     build_binary build
 fi
 
-# --- Read HUB_AGENT_TOKEN from hub's env file ---
-
-info "Reading HUB_AGENT_TOKEN from $HUB_HOST..."
-HUB_AGENT_TOKEN="$(ssh "$HUB_HOST" "set -o pipefail; grep '^HUB_AGENT_TOKEN=' /etc/agent-hub/env | cut -d= -f2-")" || \
-    error "SSH to $HUB_HOST failed or env file not found. Deploy agent-hub first."
-if [[ -z "$HUB_AGENT_TOKEN" ]]; then
-    error "Could not read HUB_AGENT_TOKEN from $HUB_HOST:/etc/agent-hub/env. Deploy agent-hub first."
-fi
-
 # ===========================================================================
 # Remote deploy (Linux/systemd via SSH)
 # ===========================================================================
@@ -138,15 +431,11 @@ deploy_remote() {
 
     local remote_binary="/usr/local/bin/agentd"
     local remote_config_dir="/etc/agentd"
-    local remote_config="$remote_config_dir/config.yaml"
+    local remote_config="$REMOTE_CONFIG"
     local remote_env="$remote_config_dir/env"
 
     # Refuse to kill live sessions unless --force
-    info "Checking for live sessions on $HOST..."
-    local live status=0
-    live="$(printf '%s\nlive_sessions %q sudo\n' "$(declare -f live_sessions)" "$remote_config" | ssh -- "$HOST" bash -s)" || status=$?
-    # ssh exit 255 means the connection itself failed: guard treats it as a probe failure.
-    guard_live_sessions "$FORCE" "$HOST" "$live" "$status"
+    check_live_remote "$remote_config"
 
     # Stop service
     info "Stopping agentd on $HOST..."
@@ -220,32 +509,34 @@ EOF
 deploy_local() {
     local binary="$SERVICE_DIR/agentd"
 
-    local bin_dir="$HOME/bin"
-    local config_dir="$HOME/.config/agentd"
+    local bin_dir="$BIN_DIR"
+    local config_dir="$CONFIG_DIR"
     local config_file="$config_dir/config.yaml"
     local env_file="$config_dir/env"
     local start_script="$config_dir/start.sh"
-    local root_dir="$HOME/lib/agentd"
-    local plist_dir="$HOME/Library/LaunchAgents"
+    local root_dir="$ROOT_DIR"
+    local plist_dir="$PLIST_DIR"
     local plist_file="$plist_dir/$LABEL.plist"
+    # A sandbox deploy must never kill the real agentd.
+    local stale_pattern="agentd --config"
+    if [[ "$SANDBOX" == "true" ]]; then
+        stale_pattern="$(ere_escape "$bin_dir/agentd") --config"
+    fi
 
     # Create directories
     mkdir -p "$bin_dir" "$config_dir" "$root_dir" "$plist_dir"
 
     # Refuse to kill live sessions unless --force
-    info "Checking for live sessions..."
-    local live status=0
-    live="$(live_sessions "$config_file")" || status=$?
-    guard_live_sessions "$FORCE" "localhost" "$live" "$status"
+    check_live_local "$config_file"
 
     # Kill stale agentd processes (port conflict prevention)
     info "Checking for stale agentd processes..."
-    if pgrep -f "agentd" >/dev/null 2>&1; then
+    if pgrep -f "$stale_pattern" >/dev/null 2>&1 || launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
         info "Stopping existing agentd processes..."
         launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
         sleep 1
         # Kill any remaining agentd processes
-        pkill -f "agentd --config" 2>/dev/null || true
+        pkill -f "$stale_pattern" 2>/dev/null || true
         sleep 1
     fi
 
@@ -304,13 +595,12 @@ EOF
 
     # Write start script (launchd doesn't support EnvironmentFile)
     info "Writing start script..."
-    cat > "$start_script" <<SCRIPT
-#!/bin/bash
-set -a
-source "\$HOME/.config/agentd/env"
-set +a
-exec "\$HOME/bin/agentd" --config "\$HOME/.config/agentd/config.yaml"
-SCRIPT
+    {
+        printf '#!/bin/bash\nset -a\n'
+        printf 'source %q\n' "$env_file"
+        printf 'set +a\n'
+        printf 'exec %q --config %q\n' "$bin_dir/agentd" "$config_file"
+    } > "$start_script"
     chmod 755 "$start_script"
 
     # Write launchd plist
@@ -325,24 +615,24 @@ SCRIPT
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
-    <string>$start_script</string>
+    <string>$(xml_escape "$start_script")</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>WorkingDirectory</key>
-  <string>$root_dir</string>
+  <string>$(xml_escape "$root_dir")</string>
   <key>StandardOutPath</key>
-  <string>$root_dir/agentd.log</string>
+  <string>$(xml_escape "$root_dir/agentd.log")</string>
   <key>StandardErrorPath</key>
-  <string>$root_dir/agentd.log</string>
+  <string>$(xml_escape "$root_dir/agentd.log")</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/bin</string>
+    <string>/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:$(xml_escape "$HOME/.local/bin:$HOME/bin")</string>
     <key>HOME</key>
-    <string>$HOME</string>
+    <string>$(xml_escape "$HOME")</string>
     <key>LANG</key>
     <string>en_US.UTF-8</string>
   </dict>

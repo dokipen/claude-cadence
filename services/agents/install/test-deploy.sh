@@ -1,0 +1,311 @@
+#!/usr/bin/env bash
+# Tests for deploy.sh's --detach path, self-kill guard and sandbox overrides.
+# deploy.sh runs from a copy of the service tree under a temp dir; launchctl,
+# systemd-run, systemctl, ssh, scp, pgrep, pkill and make are stubbed on PATH
+# (a canary checks this first), so nothing touches a real agentd.
+# Run: bash install/test-deploy.sh
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+fails=0
+check() { # desc expected actual
+    if [[ "$2" == "$3" ]]; then echo "ok   - $1"; else echo "FAIL - $1: expected [$2] got [$3]"; fails=$((fails + 1)); fi
+}
+has() { # desc needle haystack
+    if [[ "$3" == *"$2"* ]]; then echo "ok   - $1"; else echo "FAIL - $1: [$2] not in:"; printf '%s\n' "$3" | sed 's/^/      /'; fails=$((fails + 1)); fi
+}
+lacks() { # desc needle haystack
+    if [[ "$3" != *"$2"* ]]; then echo "ok   - $1"; else echo "FAIL - $1: unexpected [$2]"; fails=$((fails + 1)); fi
+}
+mode() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
+exists() { if [[ -e "$1" ]]; then echo yes; else echo no; fi; }
+
+# --- service tree copy (SERVICE_DIR for the script under test) ---
+SVC="$TMP/svc"
+mkdir -p "$SVC/install"
+cp "$HERE/deploy.sh" "$HERE/lib-sessions.sh" "$SVC/install/"
+cp "$HERE/../config.example.yaml" "$SVC/"
+DEPLOY="$SVC/install/deploy.sh"
+
+# --- stubs ---
+STUBS="$TMP/stubs"
+CALLS="$TMP/calls"
+mkdir -p "$STUBS"
+cat > "$STUBS/launchctl" <<'EOF'
+#!/usr/bin/env bash
+echo "launchctl $*" >> "$CALLS"
+case "$1" in
+    print)
+        [[ "$2" == */com.cadence.agentd-deploy-test && -n "${STUB_PRINT:-}" ]] || exit 113
+        printf '%s\n' "$STUB_PRINT" ;;
+    bootstrap)
+        [[ "$3" == *agentd-deploy-test.plist ]] && cp "$3" "$CALLS.plist"
+        [[ -z "${STUB_BOOTSTRAP_FAIL:-}" ]] || exit 5 ;;
+esac
+exit 0
+EOF
+cat > "$STUBS/systemd-run" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "systemd-run" "$@" >> "$CALLS"
+EOF
+cat > "$STUBS/systemctl" <<'EOF'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$CALLS"
+printf '%s' "${STUB_ACTIVE_UNITS:-}"
+EOF
+cat > "$STUBS/ssh" <<'EOF'
+#!/usr/bin/env bash
+echo "ssh $*" >> "$CALLS"
+cat > /dev/null   # drain piped input (run() gives deploy.sh /dev/null as stdin)
+# the live-session probe arrives on stdin as "bash -s"
+if [[ "$*" == *"bash -s"* ]]; then printf '%s' "${STUB_SSH_LIVE:-}"; fi
+exit 0
+EOF
+cat > "$STUBS/scp" <<'EOF'
+#!/usr/bin/env bash
+echo "scp $*" >> "$CALLS"
+EOF
+cat > "$STUBS/pgrep" <<'EOF'
+#!/usr/bin/env bash
+echo "pgrep $*" >> "$CALLS"
+exit 0
+EOF
+cat > "$STUBS/pkill" <<'EOF'
+#!/usr/bin/env bash
+echo "pkill $*" >> "$CALLS"
+EOF
+cat > "$STUBS/make" <<'EOF'
+#!/usr/bin/env bash
+echo "make $*" >> "$CALLS"
+[[ -z "${STUB_MAKE_FAIL:-}" ]] || exit 2
+# make -C <dir> --no-print-directory <target>
+dir="$2"; target="${*: -1}"
+case "$target" in
+    build) printf 'fake' > "$dir/agentd" ;;
+    build-linux) printf 'fake' > "$dir/agentd-linux" ;;
+esac
+EOF
+chmod +x "$STUBS"/*
+
+# Canary: every external command that could reach the real system resolves to a stub.
+for c in launchctl systemd-run systemctl ssh scp pgrep pkill make; do
+    resolved="$(PATH="$STUBS:$PATH" command -v "$c")"
+    if [[ "$resolved" != "$STUBS/$c" ]]; then
+        echo "ABORT - stub for $c not first on PATH ($resolved)"; exit 1
+    fi
+done
+echo "ok   - canary: all stubs resolve first"
+
+CALLER="11111111-2222-3333-4444-555555555555"
+SB="$TMP/sand+box"   # '+' exercises ERE escaping of the stale-process pattern
+mkdir -p "$SB/config" "$SB/sessions"
+printf 'root_dir: "%s"\nsession:\n  dir: "%s"\nhub:\n  url: "ws://127.0.0.1:9/ws/agent"\n' "$SB/root" "$SB/sessions" > "$SB/config/config.yaml"
+
+reset() { rm -f "$CALLS" "$CALLS.plist" "$SB/sessions"/*.json "$SB/config/env" "$SB/config/start.sh"; rm -rf "$SB/logs"; }
+live_caller() { printf '{"id":"%s","name":"lead-722","state":2,"agent_pid":%s}' "$CALLER" "$$" > "$SB/sessions/caller.json"; }
+
+# run <env assignments...> -- <deploy args...>; sets rc and out
+run() {
+    local -a envs=()
+    while [[ "$1" != "--" ]]; do envs+=("$1"); shift; done
+    shift
+    rc=0
+    out="$(env -u AGENTD_SESSION_ID -u AGENTD_DEPLOY_CALLER_SESSION -u HUB_AGENT_TOKEN \
+        -u AGENTD_DEPLOY_HUB_TOKEN -u AGENTD_DEPLOY_HUB_TOKEN_FILE \
+        PATH="$STUBS:$PATH" CALLS="$CALLS" \
+        AGENTD_LABEL=com.cadence.agentd-test AGENTD_DEPLOY_LABEL=com.cadence.agentd-deploy-test \
+        AGENTD_BIN_DIR="$SB/bin" AGENTD_CONFIG_DIR="$SB/config" AGENTD_ROOT_DIR="$SB/root" \
+        AGENTD_PLIST_DIR="$SB/plists" AGENTD_DEPLOY_LOG_DIR="$SB/logs" \
+        ${envs[@]+"${envs[@]}"} bash "$DEPLOY" --name test "$@" 2>&1 < /dev/null)" || rc=$?
+}
+calls() { cat "$CALLS" 2>/dev/null || true; }
+logpath() { printf '%s\n' "$out" | sed -n 's/^DEPLOY_LOG=//p'; }
+
+# 1. Inside a session, local, without --detach: refuse before doing anything.
+reset
+run AGENTD_SESSION_ID="$CALLER" -- --force
+check "in-session foreground deploy refused" 1 "$rc"
+has "refusal explains --detach" "--detach" "$out"
+has "refusal names the session" "$CALLER" "$out"
+check "refusal runs no commands" "" "$(calls)"
+
+# 2. --detach on macOS: one-shot launchd job, no KeepAlive, never submit.
+reset
+run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_OS=Darwin -- --detach
+check "detach (darwin) exit" 0 "$rc"
+log="$(logpath)"
+has "prints log path" "DEPLOY_LOG=$SB/logs/deploy-" "$out"
+has "prints Log: line" "Log: $log" "$out"
+check "log readable" "yes" "$([[ -r "$log" ]] && echo yes || echo no)"
+check "log mode 600" "600" "$(mode "$log")"
+check "log dir mode 700" "700" "$(mode "$SB/logs")"
+plist="$(cat "$CALLS.plist" 2>/dev/null || true)"
+plist_flat="$(printf '%s' "$plist" | tr -d ' \n')"
+has "bootstrap called" "launchctl bootstrap gui/" "$(calls)"
+lacks "never launchctl submit" "launchctl submit" "$(calls)"
+has "plist label" "<string>com.cadence.agentd-deploy-test</string>" "$plist"
+has "plist KeepAlive false" "<key>KeepAlive</key><false/>" "$plist_flat"
+has "plist LaunchOnlyOnce" "<key>LaunchOnlyOnce</key><true/>" "$plist_flat"
+has "plist logs to log path" "<string>$log</string>" "$plist"
+has "child runs deploy.sh" "<string>$DEPLOY</string>" "$plist"
+lacks "child not re-detached" "<string>--detach</string>" "$plist"
+lacks "child has no --force when not given" "<string>--force</string>" "$plist"
+has "caller session forwarded" "<key>AGENTD_DEPLOY_CALLER_SESSION</key><string>$CALLER</string>" "$plist_flat"
+lacks "AGENTD_SESSION_ID not forwarded" "<key>AGENTD_SESSION_ID</key>" "$plist"
+has "sandbox overrides forwarded" "<key>AGENTD_BIN_DIR</key>" "$plist"
+check "plist file removed after bootstrap" "no" "$(exists "$SB/logs/com.cadence.agentd-deploy-test.plist")"
+if command -v plutil >/dev/null 2>&1; then
+    printf '%s' "$plist" > "$TMP/lint.plist"
+    check "plist lints" 0 "$(plutil -lint -s "$TMP/lint.plist" >/dev/null 2>&1; echo $?)"
+fi
+
+# 3. --detach with a hub token: handed over in a 0600 file, never in the plist.
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=s3cret-tok -- --detach
+check "detach with token exit" 0 "$rc"
+plist="$(cat "$CALLS.plist")"
+lacks "token value not in plist" "s3cret-tok" "$plist"
+has "token file path forwarded" "<key>AGENTD_DEPLOY_HUB_TOKEN_FILE</key>" "$plist"
+tf="$(printf '%s' "$plist" | tr -d ' \n' | sed -n 's|.*<key>AGENTD_DEPLOY_HUB_TOKEN_FILE</key><string>\([^<]*\)</string>.*|\1|p')"
+check "token file kept for the child" "yes" "$(exists "$tf")"
+check "token file mode 600" "600" "$(mode "$tf")"
+check "token file content" "s3cret-tok" "$(cat "$tf")"
+
+# 4. Bootstrap failure: no plist or token file left behind.
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=s3cret-tok STUB_BOOTSTRAP_FAIL=1 -- --detach
+check "bootstrap failure exits 1" 1 "$rc"
+check "no plist left on failure" "" "$(find "$SB/logs" -name '*.plist')"
+check "no token file left on failure" "" "$(find "$SB/logs" -name 'hub-token-*')"
+
+# 5. --detach, caller's session live, no --force: refuse in the caller.
+reset; live_caller
+run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_OS=Darwin -- --detach
+check "detach with live sessions and no --force refused" 1 "$rc"
+has "caller marked in listing" "($CALLER, pid $$)  <-- caller" "$out"
+lacks "nothing launched" "bootstrap" "$(calls)"
+
+# 6. Same with --force: proceeds and warns the caller will die.
+reset; live_caller
+run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_OS=Darwin -- --detach --force
+check "detach --force exit" 0 "$rc"
+has "--force listing marks caller" "<-- caller" "$out"
+has "warns caller session will die" "calling session $CALLER: it will die" "$out"
+has "child gets --force" "<string>--force</string>" "$(cat "$CALLS.plist")"
+
+# 7. A previous detached deploy still running: refuse.
+reset
+run AGENTD_DEPLOY_OS=Darwin STUB_PRINT="	pid = 4242" -- --detach
+check "running detached deploy refused" 1 "$rc"
+has "explains still running" "still running" "$out"
+lacks "no second bootstrap" "bootstrap" "$(calls)"
+
+# 8. A finished previous job is booted out, then replaced.
+reset
+run AGENTD_DEPLOY_OS=Darwin STUB_PRINT="	state = not running" -- --detach
+check "finished job replaced" 0 "$rc"
+has "old job booted out" "launchctl bootout gui/$(id -u)/com.cadence.agentd-deploy-test" "$(calls)"
+
+# 9. Linux: transient systemd user unit, collected, logging to file.
+reset
+run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_OS=Linux AGENTD_DEPLOY_HUB_TOKEN=s3cret-tok -- --detach --force --host remote1
+check "detach (linux) exit" 0 "$rc"
+c="$(calls)"
+log="$(logpath)"
+has "systemd-run --user" "--user" "$c"
+has "systemd-run --collect" "--collect" "$c"
+has "unit name" "--unit=com.cadence.agentd-deploy-test-" "$c"
+has "stdout to log" "--property=StandardOutput=append:$log" "$c"
+has "caller env" "--setenv=AGENTD_DEPLOY_CALLER_SESSION=$CALLER" "$c"
+lacks "no session id env" "--setenv=AGENTD_SESSION_ID" "$c"
+lacks "token value not in argv" "s3cret-tok" "$c"
+has "token file env" "--setenv=AGENTD_DEPLOY_HUB_TOKEN_FILE=" "$c"
+has "child runs deploy.sh" "$DEPLOY" "$c"
+has "child gets --force" $'\n--force' "$c"
+has "child gets --host" $'\n--host\nremote1' "$c"
+lacks "child not re-detached" "--detach" "$(printf '%s\n' "$c" | grep -v '^systemctl')"
+
+# 10. Linux: refuse while a previous unit is active.
+reset
+run AGENTD_DEPLOY_OS=Linux STUB_ACTIVE_UNITS="com.cadence.agentd-deploy-test-1.service loaded active running" -- --detach
+check "linux running deploy refused" 1 "$rc"
+lacks "no second systemd-run" "systemd-run" "$(calls)"
+
+# 11. Unsupported OS.
+reset
+run AGENTD_DEPLOY_OS=Plan9 -- --detach
+check "unsupported OS refused" 1 "$rc"
+
+# 12. Partial sandbox override and bad labels are refused before anything runs.
+reset
+run AGENTD_PLIST_DIR= -- --detach
+check "partial sandbox override refused" 1 "$rc"
+has "explains all-or-none" "Partial sandbox override" "$out"
+run AGENTD_LABEL=../evil -- --detach
+check "label with traversal refused" 1 "$rc"
+run AGENTD_DEPLOY_LABEL='a/b' -- --detach
+check "deploy label with slash refused" 1 "$rc"
+check "refusals run no commands" "" "$(calls)"
+
+# 13. The detached child (no AGENTD_SESSION_ID, caller ID handed over): full
+#     sandboxed local deploy with --force.
+reset; live_caller
+tokfile="$TMP/tok"; printf 'tok-123' > "$tokfile"
+run AGENTD_DEPLOY_CALLER_SESSION="$CALLER" AGENTD_DEPLOY_HUB_TOKEN_FILE="$tokfile" -- --force
+check "child deploy exit" 0 "$rc"
+has "child completes" "Deploy complete!" "$out"
+lacks "child not refused as in-session" "Running inside agentd session" "$out"
+has "child marks caller" "<-- caller" "$out"
+has "child warns caller dies" "calling session $CALLER: it will die" "$out"
+check "token file consumed" "no" "$(exists "$tokfile")"
+check "env file has token" "HUB_AGENT_TOKEN=tok-123" "$(cat "$SB/config/env")"
+check "env file mode 600" "600" "$(mode "$SB/config/env")"
+has "start.sh sources sandbox env" "source $(printf '%q' "$SB/config/env")" "$(cat "$SB/config/start.sh")"
+has "start.sh execs sandbox binary" "exec $(printf '%q' "$SB/bin/agentd") --config" "$(cat "$SB/config/start.sh")"
+c="$(calls)"
+sb_ere="$(printf '%s' "$SB" | sed 's/[][\.*^$+?(){}|]/\\&/g')"
+has "stale kill scoped and escaped" "pkill -f $sb_ere/bin/agentd --config" "$c"
+has "stale ERE escapes '+'" 'sand\+box' "$c"
+lacks "never the bare stale pattern" "pkill -f agentd --config" "$c"
+has "boots out only the sandbox label" "launchctl bootout gui/$(id -u)/com.cadence.agentd-test" "$c"
+check "never touches the real label" 0 "$(printf '%s\n' "$c" | grep -cE '/com\.cadence\.agentd($| )' || true)"
+has "agentd plist in sandbox" "launchctl bootstrap gui/$(id -u) $SB/plists/com.cadence.agentd-test.plist" "$c"
+lacks "no ssh token read" "ssh" "$c"
+
+# 14. Bad token characters are refused before anything is written.
+reset
+run AGENTD_DEPLOY_HUB_TOKEN='bad;$(touch x)' -- --force
+check "unsafe token refused" 1 "$rc"
+check "no env file written" "no" "$(exists "$SB/config/env")"
+
+# 14b. --detach validates the token in the caller (no file written).
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN='bad;$(touch x)' -- --detach
+check "unsafe token refused before detaching" 1 "$rc"
+check "no token file written" "" "$(find "$SB/logs" -name 'hub-token-*' 2>/dev/null)"
+lacks "nothing launched (bad token)" "bootstrap" "$(calls)"
+
+# 14c. The child consumes the token file even if the build then fails.
+reset
+tokfile="$TMP/tok2"; printf 'tok-123' > "$tokfile"
+run AGENTD_DEPLOY_HUB_TOKEN_FILE="$tokfile" STUB_MAKE_FAIL=1 -- --force
+check "build failure exits non-zero" 1 "$rc"
+check "token file deleted despite build failure" "no" "$(exists "$tokfile")"
+
+# 15. Remote, in-session, caller lives on the target host: refuse.
+reset
+run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_HUB_TOKEN=tok STUB_SSH_LIVE="lead-722 ($CALLER, pid 7)" -- --host remote1 --force
+check "remote deploy of caller's own host refused" 1 "$rc"
+has "explains caller runs there" "runs on remote1" "$out"
+lacks "nothing stopped" "systemctl stop" "$(calls)"
+
+# 16. Remote, in-session, caller elsewhere: allowed (no self-kill).
+reset
+run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1
+check "remote deploy from another host allowed" 0 "$rc"
+has "remote deploy completes" "Deploy complete!" "$out"
+
+if [[ $fails -eq 0 ]]; then echo "all passed"; else echo "$fails failed"; exit 1; fi
