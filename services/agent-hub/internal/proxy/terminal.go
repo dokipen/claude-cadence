@@ -21,9 +21,19 @@ const (
 	rpcCallTimeout = 30 * time.Second
 )
 
-// defaultPingInterval is how often the proxy sends keepalive pings to both
-// WebSocket connections to prevent idle connection drops by OS/NAT firewalls.
-const defaultPingInterval = 10 * time.Second
+// keepaliveConfig controls the proxy's WebSocket keepalive pings.
+type keepaliveConfig struct {
+	// interval is how often a ping is sent.
+	interval time.Duration
+	// pongTimeout is how long each ping waits for its pong before the
+	// connection is treated as dead.
+	pongTimeout time.Duration
+}
+
+// defaultKeepalive sends keepalive pings to both WebSocket connections every
+// 10s to prevent idle connection drops by OS/NAT firewalls. Each pong must
+// arrive before the next ping is due.
+var defaultKeepalive = keepaliveConfig{interval: 10 * time.Second, pongTimeout: 10 * time.Second}
 
 // HandleTerminalProxy returns an HTTP handler that proxies WebSocket connections
 // from the browser to an agentd's ttyd instance via the hub.
@@ -33,13 +43,14 @@ const defaultPingInterval = 10 * time.Second
 // control. When non-empty, only the listed origin patterns are allowed.
 // A zero idleTimeout disables idle timeout enforcement.
 func HandleTerminalProxy(h *hub.Hub, allowedOrigins []string, idleTimeout time.Duration, agentdToken string) http.HandlerFunc {
-	return handleTerminalProxy(h, allowedOrigins, defaultPingInterval, idleTimeout, agentdToken)
+	return handleTerminalProxy(h, allowedOrigins, defaultKeepalive, idleTimeout, agentdToken)
 }
 
 // handleTerminalProxy is the testable implementation that accepts an explicit
-// pingInterval and idleTimeout, avoiding the data race caused by tests mutating
-// a package-level var. A zero idleTimeout disables idle timeout enforcement.
-func handleTerminalProxy(h *hub.Hub, allowedOrigins []string, pingInterval time.Duration, idleTimeout time.Duration, agentdToken string) http.HandlerFunc {
+// keepalive config and idleTimeout, avoiding the data race caused by tests
+// mutating a package-level var. A zero idleTimeout disables idle timeout
+// enforcement.
+func handleTerminalProxy(h *hub.Hub, allowedOrigins []string, keepalive keepaliveConfig, idleTimeout time.Duration, agentdToken string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		agentName := r.PathValue("agent_name")
 		sessionID := r.PathValue("session_id")
@@ -162,7 +173,7 @@ func handleTerminalProxy(h *hub.Hub, allowedOrigins []string, pingInterval time.
 			// this goroutine is fire-and-forget: the deferred ctxCancel above
 			// unblocks pingKeepalive's ctx.Done select, guaranteeing cleanup.
 			go func() {
-				if err := pingKeepalive(ctx, browserConn, pingInterval); err != nil && ctx.Err() == nil {
+				if err := pingKeepalive(ctx, browserConn, keepalive); err != nil && ctx.Err() == nil {
 					ctxCancel()
 				}
 			}()
@@ -332,8 +343,8 @@ func handleTerminalProxy(h *hub.Hub, allowedOrigins []string, pingInterval time.
 		errc := make(chan error, 4)
 		go func() { errc <- relay(ctx, browserConn, ttydConn, activityFn) }()
 		go func() { errc <- relay(ctx, ttydConn, browserConn, activityFn) }()
-		go func() { errc <- pingKeepalive(ctx, browserConn, pingInterval) }()
-		go func() { errc <- pingKeepalive(ctx, ttydConn, pingInterval) }()
+		go func() { errc <- pingKeepalive(ctx, browserConn, keepalive) }()
+		go func() { errc <- pingKeepalive(ctx, ttydConn, keepalive) }()
 
 		// Wait for any goroutine to finish, then cancel the rest.
 		<-errc
@@ -370,10 +381,11 @@ func relay(ctx context.Context, dst, src *websocket.Conn, activityFn func()) err
 }
 
 // pingKeepalive sends periodic WebSocket pings on conn to prevent idle
-// OS/NAT firewalls from dropping the connection. It fires every pingInterval
-// and uses a per-ping context with the same timeout so a slow pong times out
-// before the next ping is due. It returns ctx.Err() when the context is
-// cancelled, or the ping error on failure.
+// OS/NAT firewalls from dropping the connection. It fires every cfg.interval
+// and uses a per-ping context bounded by cfg.pongTimeout (in production equal
+// to the interval, so a slow pong times out before the next ping is due). It
+// returns ctx.Err() when the context is cancelled, or the ping error on
+// failure.
 //
 // Ping requires that Read is being called concurrently on conn so that the
 // pong frame can be received and processed:
@@ -381,15 +393,15 @@ func relay(ctx context.Context, dst, src *websocket.Conn, activityFn func()) err
 //     calls browserConn.Read in a sibling goroutine.
 //   - pinging ttydConn is safe because relay(ctx, browserConn, ttydConn)
 //     calls ttydConn.Read in a sibling goroutine.
-func pingKeepalive(ctx context.Context, conn *websocket.Conn, pingInterval time.Duration) error {
-	ticker := time.NewTicker(pingInterval)
+func pingKeepalive(ctx context.Context, conn *websocket.Conn, cfg keepaliveConfig) error {
+	ticker := time.NewTicker(cfg.interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			pingCtx, cancel := context.WithTimeout(ctx, pingInterval)
+			pingCtx, cancel := context.WithTimeout(ctx, cfg.pongTimeout)
 			err := conn.Ping(pingCtx)
 			cancel()
 			if err != nil {
