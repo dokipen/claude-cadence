@@ -254,6 +254,41 @@ func TestValidate_Hub_MissingName(t *testing.T) {
 	}
 }
 
+// hub.name is bound into session messaging tokens; names the hub would
+// refuse there are refused at config load instead (#739).
+func TestValidate_Hub_Name(t *testing.T) {
+	tests := []struct {
+		name string
+		ok   bool
+	}{
+		{"agent-1", true},
+		{"bob's mac.lan", true},
+		{strings.Repeat("a", 128), true},
+		{strings.Repeat("a", 129), false},
+		{"bad\x1bname", false},
+		{"rtl‮name", false}, // bidi override (Cf)
+		{"line sep", false}, // Zl
+		{"bad\xffutf8", false},
+	}
+	for _, tt := range tests {
+		cfg := &Config{
+			Auth:     AuthConfig{Mode: "none"},
+			Profiles: validProfiles(),
+			Cleanup:  validCleanup(),
+			PTY:      validPTY(),
+			Hub: &HubConfig{
+				URL:               "wss://hub.example.com/ws/agent",
+				Name:              tt.name,
+				Token:             "secret",
+				ReconnectInterval: 5 * time.Second,
+			},
+		}
+		if err := validate(cfg); (err == nil) != tt.ok {
+			t.Errorf("hub.name %q: err = %v, want ok=%v", tt.name, err, tt.ok)
+		}
+	}
+}
+
 func TestValidate_Hub_MissingToken(t *testing.T) {
 	cfg := &Config{
 		Auth:     AuthConfig{Mode: "none"},
@@ -706,6 +741,43 @@ func TestCleanup_NoPTYHold(t *testing.T) {
 			}
 			if cfg.Cleanup.NoPTYHold != tt.want {
 				t.Errorf("NoPTYHold = %v, want %v", cfg.Cleanup.NoPTYHold, tt.want)
+			}
+		})
+	}
+}
+
+func TestPluginSyncInterval(t *testing.T) {
+	tests := []struct {
+		name    string
+		extra   string
+		want    time.Duration
+		wantErr string
+	}{
+		{"default", "", DefaultPluginSyncInterval, ""},
+		{"explicit", "plugin_sync:\n  interval: 1m", time.Minute, ""},
+		{"zero disables", "plugin_sync:\n  interval: \"0\"", 0, ""},
+		{"minimum", "plugin_sync:\n  interval: 5s", MinPluginSyncInterval, ""},
+		{"negative", "plugin_sync:\n  interval: -1m", 0, "plugin_sync.interval"},
+		{"too short", "plugin_sync:\n  interval: 1ms", 0, "at least 5s"},
+		{"invalid", "plugin_sync:\n  interval: often", 0, "plugin_sync.interval"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := Load(writeConfigFile(t, noPTYHoldConfig(tt.extra)))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cfg.PluginSync.Interval != tt.want {
+				t.Errorf("Interval = %v, want %v", cfg.PluginSync.Interval, tt.want)
+			}
+			if got := cfg.Redacted()["plugin_sync"].(map[string]any)["interval"]; got != tt.want.String() {
+				t.Errorf("redacted interval = %v, want %v", got, tt.want.String())
 			}
 		})
 	}

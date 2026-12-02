@@ -24,7 +24,10 @@
 #   holder_dir            only when <state>/sessions/holders is too long for
 #                         unix sockets: the short private /tmp/cqa.* dir used
 #                         as pty.holder_dir instead (removed on down)
-#   logs/                 hub and agentd logs
+#   logs/                 hub.out and agentd.out: each process's stderr, in
+#                         slog JSON. log.path in each config points at its
+#                         .out file because the diagnostics endpoints parse
+#                         log.path as JSON (the services log only to stderr)
 #
 # Env overrides:
 #   QA_HUB_PORT   first port to try for the hub (default 14200; scans upward)
@@ -277,8 +280,8 @@ heartbeat:
 agent_ttl: "5m"
 log:
   level: "info"
-  format: "text"
-  path: "$QA/logs/hub.log"
+  format: "json"
+  path: "$QA/logs/hub.out"
 EOF
 
     local holder_dir pty_yaml=""
@@ -292,8 +295,8 @@ session:
 $pty_yaml
 log:
   level: "debug"
-  format: "text"
-  path: "$QA/logs/agentd.log"
+  format: "json"
+  path: "$QA/logs/agentd.out"
 hub:
   url: "ws://127.0.0.1:$port/ws/agent"
   name: "$name"

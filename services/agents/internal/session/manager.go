@@ -34,6 +34,7 @@ type Manager struct {
 	profiles      map[string]config.Profile
 	maxSessions   int
 	hubAPIURL     string               // injected into sessions as AGENT_HUB_URL when non-empty
+	hubAgentName  string               // this agentd's hub name, bound into messaging tokens (#739)
 	credentialEnv map[string]bool      // agentd's own credential env vars, stripped from inherited session env
 	ptyHasSession func(id string) bool // injectable for tests; defaults to checking pty.PID
 	processAlive  func(pid int) bool
@@ -81,15 +82,24 @@ type Manager struct {
 // it when AGENT_HUB_URL is absent (#759). agentd never sets it; an inherited
 // or Vault-provided value still reaches the session.
 var reservedEnvKeys = map[string]bool{
-	"AGENTD_SESSION_ID": true,
-	"AGENT_HUB_URL":     true,
-	"CADENCE_API_URL":   true,
+	"AGENTD_SESSION_ID":    true,
+	"AGENT_HUB_URL":        true,
+	"CADENCE_API_URL":      true,
+	"AGENTD_SESSION_TOKEN": true, // SessionTokenEnv (#739)
 }
 
 // SetHubAPIURL sets the hub REST base URL injected into new sessions as
 // AGENT_HUB_URL. An empty string disables injection.
 func (m *Manager) SetHubAPIURL(u string) {
 	m.hubAPIURL = u
+}
+
+// SetHubAgentName sets the name this agentd registers with the hub under.
+// It is bound into each new session's messaging token so the hub asks only
+// this agent to verify it (#739). A session created under a previous name
+// cannot send messages until it is recreated.
+func (m *Manager) SetHubAgentName(name string) {
+	m.hubAgentName = name
 }
 
 // SetCredentialEnvVars sets the names of agentd's own credential env vars
@@ -253,13 +263,20 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	if profileType == "" {
 		profileType = "agent"
 	}
+	// Mint the session's messaging token (#739). Only its hash is stored;
+	// the token itself goes into the session's environment below.
+	messageToken, messageTokenHash, err := newMessageToken(sessionID, m.hubAgentName)
+	if err != nil {
+		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("failed to generate session token: %v", err)}
+	}
 	sess := &Session{
-		ID:           sessionID,
-		Name:         sessionName,
-		AgentProfile: req.AgentProfile,
-		ProfileType:  profileType,
-		State:        StateCreating,
-		CreatedAt:    time.Now(),
+		ID:               sessionID,
+		Name:             sessionName,
+		AgentProfile:     req.AgentProfile,
+		ProfileType:      profileType,
+		State:            StateCreating,
+		CreatedAt:        time.Now(),
+		MessageTokenHash: messageTokenHash,
 	}
 	if err := m.store.TryAdd(sess, m.maxSessions); err != nil {
 		return nil, err
@@ -451,6 +468,11 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	// Background jobs inherit it; reapSessionJobs relies on that to find a
 	// session's jobs once its leader has exited.
 	envSlice = append(envSlice, sessionMarkerEnv+"="+sessionID)
+
+	// Inject the session's messaging token (#739). agent-hub verifies it to
+	// bind agent-to-agent messages to this session. Appended last, like
+	// AGENTD_SESSION_ID, so an inherited or vault value cannot override it.
+	envSlice = append(envSlice, fmt.Sprintf("%s=%s", SessionTokenEnv, messageToken))
 
 	// Inject AGENT_HUB_URL (hub REST base) so agent-hub-mcp can reach the hub
 	// without per-profile config. Appended last so it overrides inherited and

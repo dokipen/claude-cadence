@@ -3,7 +3,8 @@ package rest
 // Agent-to-agent discovery and messaging (issue #723).
 //
 //   GET  /api/v1/agent-sessions?project=&ticket=&state=
-//   POST /api/v1/sessions/{id}/messages   {"from": "...", "text": "..."}
+//   POST /api/v1/sessions/{id}/messages   {"text": "...", "from"?: "..."}
+//        X-Agent-Session-Token: <the sender's AGENTD_SESSION_TOKEN>
 //
 // Discovery fans out listSessions to every online agent (shared and briefly
 // cached, see sessionDirectory) and flattens the result into one list
@@ -11,10 +12,21 @@ package rest
 // Messaging locates the target session through a session-to-agent index,
 // falling back to the same fan-out, and types a framed, sanitized line into
 // its PTY via sendInput, followed by a separate "\r" to submit it.
+//
+// The sender is not self-reported (issue #739). agentd gives every session a
+// token ("<session-id>.<base64url(agent-name)>.<secret>") in
+// AGENTD_SESSION_TOKEN. The hub takes the sender's session id and issuing
+// agent from the token and asks that agent, by name, to verify the token's
+// hash (verifySessionToken RPC) before delivering. No other agent is ever
+// asked, so an agent that merely claims to host the sender cannot vouch for
+// it. The optional body "from" must match the token's session.
 
 import (
 	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -44,8 +56,16 @@ const (
 	// while staying far below the generic REST body limit.
 	maxAgentMessageBodySize = 32 << 10
 
-	// defaultMessageSender is used when the request omits "from".
-	defaultMessageSender = "unknown"
+	// sessionTokenHeader carries the sender's AGENTD_SESSION_TOKEN.
+	sessionTokenHeader = "X-Agent-Session-Token"
+
+	// maxSessionTokenLen bounds the token header: a 128-byte session id, a
+	// 128-byte agent name (172 bytes of base64url), a 43-byte secret and two
+	// dots, with room to spare.
+	maxSessionTokenLen = 384
+
+	// maxAgentNameLen bounds the agent name carried in a token.
+	maxAgentNameLen = 128
 
 	// messageLimiterMaxEntries bounds each per-key limiter map.
 	messageLimiterMaxEntries = 1024
@@ -65,9 +85,10 @@ const (
 	// WriteTimeout, and before the MCP client's 30s timeout.
 	messageRequestDeadline = 25 * time.Second
 
-	// messageFanOutDeadline bounds locating the target and sender, leaving
-	// the rest of messageRequestDeadline for delivery.
-	messageFanOutDeadline = 15 * time.Second
+	// messageFanOutDeadline bounds locating the target, leaving the rest of
+	// messageRequestDeadline for the sender's verifySessionToken call (made
+	// first) and both sendInput calls (3 x messageSendTimeout = 15s).
+	messageFanOutDeadline = 10 * time.Second
 
 	// messageSendTimeout bounds each sendInput call.
 	messageSendTimeout = 5 * time.Second
@@ -213,10 +234,8 @@ type fanOutOptions struct {
 	// rawOnly skips decoding sessions into wireSession: results carry only
 	// raw, exactly as the agent sent it (GET /api/v1/sessions passthrough).
 	rawOnly bool
-	// stopOnIDs cancels the fan-out as soon as every one of these session
-	// IDs has been seen; agents not yet answered are then reported as
-	// errors, which callers that found what they wanted ignore.
-	stopOnIDs []string
+	// There is deliberately no early stop: messaging must see every agent
+	// that claims a session id (#739).
 }
 
 // fanOutResult is what fanOutListSessions gathered.
@@ -225,9 +244,14 @@ type fanOutResult struct {
 	// errs lists offline agents, failed calls and agents that did not
 	// answer before the fan-out ended.
 	errs []agentFanOutError
-	// timedOut is true when the fan-out deadline expired (not when it was
-	// stopped early by stopOnIDs).
+	// timedOut is true when the fan-out deadline expired.
 	timedOut bool
+}
+
+// complete reports whether every registered agent asked answered: none was
+// offline, failed or cut off by the deadline.
+func (f fanOutResult) complete() bool {
+	return len(f.errs) == 0 && !f.timedOut
 }
 
 // fanOutListSessions calls listSessions on every online agent (or the
@@ -268,11 +292,7 @@ func fanOutListSessions(ctx context.Context, h *hub.Hub, opts fanOutOptions) fan
 		results = make([]agentSessionsResult, 0, len(agents))
 		errs    = []agentFanOutError{}
 		done    = make(map[string]bool, len(agents))
-		pending = make(map[string]bool, len(opts.stopOnIDs))
 	)
-	for _, id := range opts.stopOnIDs {
-		pending[id] = true
-	}
 	addErr := func(name, msg string) {
 		mu.Lock()
 		errs = append(errs, agentFanOutError{AgentName: name, Error: msg})
@@ -338,14 +358,6 @@ loop:
 				raw:       parsed.Sessions,
 			})
 			done[info.Name] = true
-			if len(pending) > 0 {
-				for _, s := range sessions {
-					delete(pending, s.ID)
-				}
-				if len(pending) == 0 {
-					cancel() // everything wanted has been found
-				}
-			}
 			mu.Unlock()
 			return nil
 		})
@@ -353,7 +365,7 @@ loop:
 	eg.Wait() //nolint:errcheck // goroutines only return nil
 
 	// Online agents that did not answer, or were never started because the
-	// deadline expired or the fan-out stopped early.
+	// deadline expired.
 	for _, info := range agents {
 		if info.Status == hub.StatusOnline && !done[info.Name] {
 			errs = append(errs, agentFanOutError{AgentName: info.Name, Error: "fan-out deadline exceeded"})
@@ -544,14 +556,21 @@ func (k *keyedLimiter) len() int {
 // messageLimiter applies per-client-IP, per-sender and per-target rate
 // limits to agent messages. now is injectable for tests.
 type messageLimiter struct {
-	ip     *keyedLimiter
+	ip *keyedLimiter
+	// There is deliberately no limit keyed on the claimed (unverified)
+	// sender: anyone can forge a token naming any session, so such a bucket
+	// would let them drain the real session's budget, and behind a reverse
+	// proxy every caller shares one IP. An unverified request costs one
+	// verify RPC and is bounded by the IP flood cap; the secret is 256 bits,
+	// so guessing is hopeless.
 	sender *keyedLimiter
 	target *keyedLimiter
 	now    func() time.Time
 }
 
 // newMessageLimiter returns the production limits: 300/min burst 60 per
-// client IP, 10/min burst 5 per sender, 20/min burst 10 per target session.
+// client IP, 10/min burst 5 per verified sender, 20/min burst 10 per target
+// session.
 //
 // The IP limit is a coarse flood cap, not a per-caller limit: it keys on
 // RemoteAddr, so behind a reverse proxy every caller shares one bucket. It is
@@ -580,13 +599,95 @@ func clientIP(r *http.Request) string {
 	return ip
 }
 
-// senderKey identifies the sender for rate limiting: the declared sender, or
-// the client IP when the sender is anonymous.
-func senderKey(from string, r *http.Request) string {
-	if from != defaultMessageSender {
-		return "from:" + from
+// parseSessionToken returns the session id and issuing agent name a messaging
+// token claims, or ok=false when the token is not
+// "<session-id>.<base64url(agent-name)>.<secret>" with a safe session id and
+// a non-empty agent name free of control characters.
+//
+// Keep in step with the other two parsers of this format: newMessageToken in
+// services/agents/internal/session/msgtoken.go (which mints it) and
+// sessionIdFromToken in services/agent-hub-mcp/src/config.ts. All parse from
+// the right; neither encoded part contains ".".
+func parseSessionToken(token string) (sessionID, agentName string, ok bool) {
+	j := strings.LastIndexByte(token, '.')
+	if j <= 0 || j == len(token)-1 {
+		return "", "", false
 	}
-	return "ip:" + clientIP(r)
+	i := strings.LastIndexByte(token[:j], '.')
+	if i <= 0 {
+		return "", "", false
+	}
+	sessionID = token[:i]
+	if !safeIDPattern.MatchString(sessionID) {
+		return "", "", false
+	}
+	name, err := base64.RawURLEncoding.DecodeString(token[i+1 : j])
+	if err != nil || len(name) == 0 || len(name) > maxAgentNameLen ||
+		!utf8.Valid(name) || strings.IndexFunc(string(name), unsafeNameRune) >= 0 {
+		return "", "", false
+	}
+	return sessionID, string(name), true
+}
+
+// unsafeNameRune reports runes refused in an agent name taken from a token:
+// controls, format characters (bidi overrides, zero-width) and line or
+// paragraph separators, which could mislead in logs and error messages.
+// Keep in step with validateHubName in services/agents/internal/config.
+func unsafeNameRune(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+		unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r)
+}
+
+// tokenSHA256 is the hex SHA-256 of a messaging token, as agentd stores it.
+func tokenSHA256(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// invalidSessionToken is the single 403 message for any sender that fails
+// verification, so the response does not tell an unknown session apart from
+// a wrong secret.
+func invalidSessionToken(senderID string) string {
+	return "session token is not valid for session " + senderID
+}
+
+// verifySender asks the agent hosting session senderID whether token is that
+// session's messaging token. Only the token's SHA-256 is sent, so an agent
+// that answers (even one that falsely claims to host senderID) never learns a
+// token it could replay. It writes the error response and returns false when
+// the sender cannot be verified. The token must never be logged.
+func verifySender(ctx context.Context, w http.ResponseWriter, h *hub.Hub, agentName, senderID, token string) bool {
+	agent, ok := h.Get(agentName)
+	if !ok || agent.Status() != hub.StatusOnline {
+		writeJSONError(w, http.StatusBadGateway, "cannot verify sender: its agent "+strconv.Quote(agentName)+" is offline or not registered")
+		return false
+	}
+	callCtx, cancel := context.WithTimeout(ctx, messageSendTimeout)
+	defer cancel()
+	raw, err := h.Call(callCtx, agent, "verifySessionToken", map[string]any{"session_id": senderID, "token_sha256": tokenSHA256(token)})
+	if err != nil {
+		slog.Warn("agent message: sender verification failed", "agent", agentName, "sender", senderID, "error", err)
+		if errors.Is(err, context.DeadlineExceeded) {
+			// agentd before #739 ignores unknown methods, so it never answers.
+			writeJSONError(w, http.StatusBadGateway, "cannot verify sender: agent "+strconv.Quote(agentName)+" did not answer verifySessionToken; it probably predates verified messaging, so upgrade agentd on that host")
+			return false
+		}
+		writeJSONError(w, http.StatusBadGateway, "cannot verify sender: agent "+strconv.Quote(agentName)+" did not verify the session token (it may predate verified messaging)")
+		return false
+	}
+	var res struct {
+		Valid bool `json:"valid"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		writeJSONError(w, http.StatusBadGateway, "cannot verify sender: invalid verifySessionToken response")
+		return false
+	}
+	if !res.Valid {
+		slog.Warn("agent message rejected: invalid session token", "agent", agentName, "sender", senderID)
+		writeJSONError(w, http.StatusForbidden, invalidSessionToken(senderID))
+		return false
+	}
+	return true
 }
 
 // unreachableAgents formats fan-out errors for a client-facing message.
@@ -659,6 +760,22 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 			return
 		}
 
+		// The sender is the session named in the token (verified below).
+		token := strings.TrimSpace(r.Header.Get(sessionTokenHeader))
+		if token == "" {
+			writeJSONError(w, http.StatusUnauthorized, "missing "+sessionTokenHeader+": messages must be sent from an agentd session with its AGENTD_SESSION_TOKEN")
+			return
+		}
+		var from, senderAgent string
+		ok := false
+		if len(token) <= maxSessionTokenLen {
+			from, senderAgent, ok = parseSessionToken(token)
+		}
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "malformed "+sessionTokenHeader)
+			return
+		}
+
 		r.Body = http.MaxBytesReader(w, r.Body, maxAgentMessageBodySize)
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -689,11 +806,9 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 			return
 		}
 
-		from := req.From
-		if from == "" {
-			from = defaultMessageSender
-		} else if !safeIDPattern.MatchString(from) {
-			writeJSONError(w, http.StatusBadRequest, "invalid from: must be 1-128 characters of [A-Za-z0-9._:-]")
+		// "from" is optional; when given it must name the token's session.
+		if req.From != "" && req.From != from {
+			writeJSONError(w, http.StatusForbidden, "from does not match the session token's session")
 			return
 		}
 		if from == sessionID {
@@ -701,8 +816,10 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 			return
 		}
 
-		// Rate limits are checked before the fan-out so a flood costs no RPCs.
-		if !limits.allowIP(clientIP(r)) || !limits.allowSender(senderKey(from, r)) {
+		// The IP flood cap is checked before any RPC. The per-sender limit
+		// waits until the sender is verified, so a caller cannot drain
+		// another session's bucket by naming it.
+		if !limits.allowIP(clientIP(r)) {
 			writeJSONError(w, http.StatusTooManyRequests, "sender rate limit exceeded")
 			return
 		}
@@ -711,17 +828,48 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 		ctx, cancel := context.WithTimeout(r.Context(), messageRequestDeadline)
 		defer cancel()
 
-		// Locate the target (and the declared sender): via the index when it
-		// knows both, else across all online agents.
-		wanted := []string{sessionID}
-		if from != defaultMessageSender {
-			wanted = append(wanted, from)
+		// A token naming an agent other than the one the sender's session is
+		// pinned to is refused without asking anyone: otherwise an agent
+		// holding the hub agent token could mint a token for another agent's
+		// session, name itself, and vouch for it. (Unpinned sessions and an
+		// agent registering under the owner's own name are not covered: the
+		// hub agent token is the trust root, see the agent-service skill.)
+		if owner, pinned := dir.pinOwner(from); pinned && owner != senderAgent {
+			slog.Warn("agent message refused: token names an agent other than the sender's pinned owner", "session_id", from, "owner", owner, "token_agent", senderAgent)
+			writeJSONError(w, http.StatusForbidden, invalidSessionToken(from))
+			return
 		}
-		results, errs := dir.locate(ctx, messageFanOutDeadline, wanted...)
 
+		// Verify the sender first, with the agent named in its token and no
+		// other: an agent that merely claims to host the sender is never
+		// asked. An unverified caller costs one RPC and learns nothing about
+		// the target.
+		if !verifySender(ctx, w, h, senderAgent, from, token) {
+			return
+		}
+		if !limits.allowSender("from:" + from) {
+			writeJSONError(w, http.StatusTooManyRequests, "sender rate limit exceeded")
+			return
+		}
+
+		// Locate the target: via the index when it knows it, else across all
+		// online agents (see sessionDirectory.locate).
+		results, errs := dir.locate(ctx, messageFanOutDeadline, sessionID)
+
+		// Fail closed when an agent other than the target's pinned owner
+		// reports it, even if the owner is offline and the claimant is the
+		// only one heard from: the claimant must never receive the message.
+		if id, owner, claimant, found := dir.foreignClaim(results, sessionID); found {
+			slog.Warn("agent message refused: session claimed by an agent other than its owner", "session_id", id, "owner", owner, "claimant", claimant)
+			writeJSONError(w, http.StatusConflict, "session "+id+" belongs to agent "+strconv.Quote(owner)+" but is also reported by agent "+strconv.Quote(claimant)+"; refusing to deliver (if the owner was renamed, its pin clears once the old name is reaped or agent-hub restarts)")
+			return
+		}
+
+		// Fail closed when two agents report the target: the hub cannot tell
+		// which one should receive the message.
 		if countSession(results, sessionID) > 1 {
-			// Two agents claim the same session ID: refuse rather than guess.
-			writeJSONError(w, http.StatusConflict, "session id is reported by more than one agent")
+			slog.Warn("agent message refused: session id reported by multiple agents", "session_id", sessionID)
+			writeJSONError(w, http.StatusConflict, "session "+sessionID+" is reported by more than one agent; refusing to deliver")
 			return
 		}
 		res, target := findSession(results, sessionID)
@@ -735,17 +883,6 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 			return
 		}
 		agentName := res.agentName
-
-		if from != defaultMessageSender {
-			if _, sender := findSession(results, from); sender == nil {
-				if len(errs) > 0 {
-					writeJSONError(w, http.StatusBadGateway, "cannot verify sender; could not reach agent(s): "+unreachableAgents(errs))
-					return
-				}
-				writeJSONError(w, http.StatusForbidden, "from must be the id of a session known to the hub")
-				return
-			}
-		}
 
 		// Fail closed: a session whose profile the agent did not register
 		// (stale registration, renamed profile) could be a shell.

@@ -14,6 +14,7 @@ import itertools
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -33,13 +34,18 @@ def _clean_tail(ctx):
 # "✻ Brewed for 1m 21s · done 1:51 AM" with whitespace removed, lowercased.
 _DONE_LINE = re.compile(
     r"✻[^\W\d_]+for(?:\d+[dhms])+·?done\d{1,2}:\d{2}(?:am|pm)?")
+# A background-agent notice printed after the turn finished, flattened like
+# _DONE_LINE: '⏺ Agent "Refine ticket #776" finished · 32s' (#781).
+_AGENT_NOTICE = re.compile(
+    r'⏺agent"[^"]*"(?:finished|completed)(?:·[^❯⏺"]*)?')
 
 
 def is_idle_box(ctx):
     """True when the screen ends at Claude's input box: a footer hint is
     present (possibly followed by a prompt-suggestion line), or a finished
     turn's completion line is followed only by a prefilled `❯ <suggestion>`
-    with no footer at all."""
+    with no footer at all (background-agent "finished" notices may sit
+    between the two)."""
     flat = re.sub(r"\s+", "", _clean_tail(ctx)[-300:]).lower()
     markers = ("automodeon", "?forshortcuts", "accepteditson", "planmodeon",
                "bypasspermissionson", "(shift+tabtocycle)")
@@ -49,11 +55,18 @@ def is_idle_box(ctx):
         if not done:
             return False
         rest = flat[done[-1].end():].lstrip("─│")
+        m = _AGENT_NOTICE.match(rest)
+        while m:
+            rest = rest[m.end():].lstrip("─│")
+            m = _AGENT_NOTICE.match(rest)
         # A prefilled suggestion, not a numbered menu/dialog option.
         if not rest.startswith("❯") or re.match(r"❯\d+\.", rest):
             return False
         # Stale done line: more output/activity followed the suggestion.
         if any(k in rest[1:] for k in ("❯", "⏺", "esctointerrupt")):
+            return False
+        # A live spinner must not hide in a skipped notice's tail.
+        if "esctointerrupt" in flat[done[-1].end():]:
             return False
         i = done[-1].start()
     return not any(k in flat[i:] for k in ("entertoselect", "esctocancel"))
@@ -105,6 +118,17 @@ def idle_input_text(ctx):
     if not txt or txt.startswith('Try "') or re.match(r"\d+\.\s", txt):
         return ""
     return txt
+
+
+def is_workflow_suggestion(text, n):
+    """Input-box text that is exactly the next workflow command for ticket
+    `n` (`/lead N`, `/refine N`, optionally `cadence:`-prefixed). Claude
+    proposes it as its prompt suggestion when a watcher-launched turn ends.
+    The hub context is ANSI-stripped and a peek may carry no redraw (#781),
+    so the dim styling cannot always be checked: such text is treated as a
+    suggestion, never as unsent human text."""
+    return bool(re.fullmatch(r"/(?:cadence:)?(?:lead|refine)\s+#?%d" % n,
+                             (text or "").strip(" \t\xa0"), re.I))
 
 
 def _has_input_box(ctx):
@@ -850,6 +874,7 @@ class Issues:
 
 def _norm(t):
     return {"number": t["number"], "state": t["state"],
+            "priority": t.get("priority"),
             "assignee": (t.get("assignee") or {}).get("login"),
             "blockers": [{"number": b.get("number"), "state": b.get("state"),
                           "id": b.get("id"), "title": b.get("title")}
@@ -874,6 +899,15 @@ MAX_PEEKS_PER_TICK = 10
 WORK_PEEK_INTERVAL = 60
 NUDGE_INTERVAL = 10 * 60  # seconds between nudges to one session
 HOLD_REMIND = 30 * 60  # seconds between "launches still on hold" reminders
+# Launch order within a tick (#772): orphans, then by priority, then number.
+PRIORITY_RANK = {"HIGHEST": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "LOWEST": 4}
+# An orphan candidate of our own holds a slot for its grace plus this long.
+ORPHAN_RESERVE_SLACK = 5 * 60
+
+
+def is_live(sess):
+    """Hub session that holds a slot: anything not stopped/error."""
+    return sess.get("state") not in ("stopped", "error")
 NUDGE_TEXT = (
     "Follow the /lead skill prompt through every remaining phase without "
     "stopping for confirmation. You own CI and QA: check CI yourself "
@@ -891,6 +925,85 @@ def _is_nudge_text(unsent):
     return bool(flat) and re.sub(r"\s+", "", NUDGE_TEXT).startswith(flat)
 
 
+CODE_UPDATED_MSG = "CODE UPDATED on disk: restart the watcher to pick up changes"
+CODE_REMOVED_MSG = ("CODE UPDATED on disk (source removed): restart the "
+                    "watcher from the repo root to pick up changes")
+CWD_GONE_MSG = "CWD GONE: restart the watcher from the repo root"
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class StaleCheck:
+    """Notice when this running process no longer matches the disk (#773).
+
+    A long-running watcher keeps executing the code it started with, so
+    fixes merged later never reach it; and if it was started from a feature
+    worktree that is later removed, every subprocess inherits a deleted cwd.
+    check() returns the set of problems seen now: "code" (source changed or
+    removed), "cwd" (the start directory is gone or replaced)."""
+
+    def __init__(self, source, cwd=None):
+        self.source = os.path.abspath(source)
+        self.cwd = cwd if cwd is not None else os.getcwd()
+        st = os.stat(self.source)
+        self._stat = (st.st_mtime_ns, st.st_size)
+        self._hash = _sha256(self.source)
+        cst = os.stat(self.cwd)
+        self._cwd_id = (cst.st_dev, cst.st_ino)
+
+    def code_changed(self):
+        """'removed', 'changed' or None. A touch alone is not a change."""
+        try:
+            st = os.stat(self.source)
+        except FileNotFoundError:
+            return "removed"
+        if (st.st_mtime_ns, st.st_size) == self._stat:
+            return None
+        try:
+            h = _sha256(self.source)
+        except FileNotFoundError:
+            return "removed"
+        if h == self._hash:
+            self._stat = (st.st_mtime_ns, st.st_size)  # touched only
+            return None
+        return "changed"
+
+    def cwd_gone(self):
+        try:
+            st = os.stat(self.cwd)
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        # Same path, new directory (worktree removed and re-created): the
+        # process still sits in the deleted one.
+        return (st.st_dev, st.st_ino) != self._cwd_id
+
+    def check(self):
+        found = set()
+        if self.code_changed():
+            found.add("code")
+        if self.cwd_gone():
+            found.add("cwd")
+        return found
+
+    def reexec_ready(self):
+        """True when the new source is present, compiles and the cwd is
+        intact, so re-executing it is safe."""
+        if self.code_changed() != "changed" or self.cwd_gone():
+            return False
+        try:
+            with open(self.source, "rb") as f:
+                compile(f.read(), self.source, "exec")
+        except (OSError, SyntaxError, ValueError):
+            return False
+        return True
+
+
 class Watcher:
     def __init__(self, mode, hub, issues, host, profile, prefix, state_dir,
                  max_sessions=None, include=(), include_all=False,
@@ -898,7 +1011,12 @@ class Watcher:
                  nudge_after=10, sleep=time.sleep, refine_idle_reap=5,
                  orphan_grace=10, merged_pr=None, worked=None,
                  self_login=None, hold=DEFAULT_HOLD, local_work=None,
-                 activity_window=30, repo=None):
+                 activity_window=30, repo=None, selfcheck=None,
+                 reexec_on_update=False):
+        # selfcheck: StaleCheck (or None); logs CODE UPDATED / CWD GONE (#773)
+        self.selfcheck = selfcheck
+        self.reexec_on_update = reexec_on_update
+        self.reexec_failed = False
         if merged_pr is None and orphans and mode == "lead":
             merged_pr = gh_merged_pr
         if worked is None and mode == "lead":
@@ -946,6 +1064,10 @@ class Watcher:
         self._peeks = 0
         self._hold = False  # launches held: a session is BLOCKED (#736)
         self._hold_logged = 0.0
+        self._live_adopted = False  # startup adoption done (#772)
+        self._live_untracked = set()  # our-named live sessions not tracked
+        self._own_re = re.compile(r"^%s-%s-(\d+)$"
+                                  % (re.escape(prefix), re.escape(mode)))
         self.s = {"seen": [], "queue": [], "tracked": {}, "launches": {},
                   "baselined": False, "orphans": [],
                   "orphan_candidates": {}, "adopted": [],
@@ -994,12 +1116,33 @@ class Watcher:
             os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
             os.chmod(self.state_dir, 0o700)
         tmp = self.state_path + ".tmp"
-        with open(tmp, "w") as f:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)  # an older tmp may have been created 0644
+        with os.fdopen(fd, "w") as f:
             json.dump(self.s, f)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, self.state_path)
+
+    def persist(self):
+        """Save now (after a launch/untrack, #772): a watcher killed later in
+        the tick must not lose it. Errors are logged, never raised."""
+        try:
+            self.save()
+        except Exception as e:
+            self.log("save error: %r" % (e,))
+
+    def _untrack(self, key):
+        del self.s["tracked"][key]
+        self.persist()
 
     def name(self, n):
         return "%s-%s-%d" % (self.prefix, self.mode, n)
+
+    def own_number(self, name):
+        """Ticket number of a session named like ours (prefix-mode-N)."""
+        m = self._own_re.match(name or "")
+        return int(m.group(1)) if m else None
 
     # -- tick
     def tick(self):
@@ -1009,6 +1152,7 @@ class Watcher:
             if new_tick:
                 new_tick()
         self._all_sessions = None
+        self._live_untracked = set()
         self._auth_hit = False
         self._net_hit = False
         self._net_unknown = False
@@ -1028,10 +1172,41 @@ class Watcher:
                 self.auth_logged = False
         finally:
             self._update_net()
+            self._check_self()
             try:
                 self.save()
             except Exception as e:
                 self.log("save error: %r" % (e,))
+
+    def _check_self(self):
+        """Log once per process when the source or cwd changed (#773)."""
+        if not self.selfcheck:
+            return
+        try:
+            found = self.selfcheck.check()
+        except Exception as e:  # never die
+            self.log_once(("selfcheck", repr(e)),
+                          "self-check error: %r" % (e,))
+            return
+        if "code" in found and not self.will_reexec():
+            removed = not os.path.exists(self.selfcheck.source)
+            self.log_once(("selfcheck", "code"),
+                          CODE_REMOVED_MSG if removed else CODE_UPDATED_MSG)
+        if "cwd" in found:
+            self.log_once(("selfcheck", "cwd"),
+                          "%s (started in %s)" % (CWD_GONE_MSG,
+                                                  self.selfcheck.cwd))
+
+    def will_reexec(self):
+        """True when main() should re-exec now (--reexec-on-update). Then
+        the restart prompt is not logged: the watcher restarts itself, and
+        a human restart would race it. A failed exec is never retried."""
+        if not (self.reexec_on_update and self.selfcheck) or self.reexec_failed:
+            return False
+        try:
+            return self.selfcheck.reexec_ready()
+        except Exception:
+            return False
 
     def _note_net(self, e):
         """Record a network error seen anywhere in this tick."""
@@ -1062,6 +1237,17 @@ class Watcher:
             self.log(AUTH_MSG)
 
     def _tick(self):
+        if not self._live_adopted:
+            try:
+                self._adopt_live()
+                self._live_adopted = True
+            except AuthExpired:
+                raise
+            except Exception as e:  # retried next tick; the cap still counts
+                self._note_net(e)  # live sessions (_launch_queue)
+                self.log_once(("adopterr", repr(e)),
+                              "startup adoption skipped (hub sessions: %r), "
+                              "retrying next tick" % (e,))
         src = self.issues.list_state(self.source)
         nums = sorted(t["number"] for t in src)
         seen = set(self.s["seen"])
@@ -1364,7 +1550,92 @@ class Watcher:
             if st is not None and now - st >= 30 * 60:
                 continue
             c += 1
-        return c
+        # Live sessions named like ours that no tracked entry covers (e.g.
+        # launched by a watcher killed before it saved) hold slots too.
+        return c + len(self._live_untracked)
+
+    def _reserved(self):
+        """Slots held for our own orphan candidates (#772): a ticket this
+        watcher launched before whose session vanished (agentd restart) is
+        relaunched after the orphan grace; new tickets must not take its slot
+        meanwhile. Held for at most the grace plus ORPHAN_RESERVE_SLACK."""
+        if not self.orphans:
+            return 0
+        now = self.clock()
+        limit = self.orphan_grace * 60 + ORPHAN_RESERVE_SLACK
+        r = 0
+        for k, first in self.s["orphan_candidates"].items():
+            if 0 < self.s["launches"].get(k, 0) < 3 \
+                    and k not in self.s["tracked"] \
+                    and int(k) not in self.s["queue"] \
+                    and now - first <= limit:
+                r += 1
+        return r
+
+    def _track(self, n, sid, name, launched=None):
+        self.s["tracked"][str(n)] = {
+            "sid": sid, "name": name,
+            "launched": self.clock() if launched is None else launched,
+            "last_approve": 0, "human_since": None, "human_logged": False,
+            "done_since": None, "misses": 0, "idle_since": None,
+            "last_nudge": None}
+
+    def _adopt_live(self):
+        """Startup (#772): live hub sessions named like ours (prefix-mode-N)
+        that no tracked entry covers were most likely launched by an earlier
+        watcher killed before it saved. Track them, so they are serviced
+        (approvals, nudges, cleanup) and count toward --max. Only sessions
+        of our --profile whose ticket is in a state this mode works (lead: REFINED or
+        IN_PROGRESS; refine: BACKLOG) are adopted; others are left alone but
+        still count toward the cap. Tickets a human took over (renamed
+        sessions) are left alone."""
+        sessions = self.hub.sessions_strict(self.host)  # raises: retry later
+        sids = {t.get("sid") for t in self.s["tracked"].values()}
+        cands = []
+        for x in sorted(sessions, key=lambda x: str(x.get("name"))):
+            n = self.own_number(x.get("name"))
+            if n is None or not is_live(x) or not x.get("id") \
+                    or x["id"] in sids or str(n) in self.s["tracked"] \
+                    or n in self.s["adopted"]:
+                continue
+            if x.get("agent_profile") != self.profile:  # fail closed
+                self.log("live session %s: profile %r is not %s, not adopted"
+                         % (x["name"], x.get("agent_profile"), self.profile))
+                continue
+            cands.append((n, x))
+        if not cands:
+            return
+        states = ("REFINED", "IN_PROGRESS") if self.mode == "lead" \
+            else ("BACKLOG",)
+        workable = {t["number"] for st in states
+                    for t in self.issues.list_state(st)}
+        adopted = []
+        for n, x in cands:
+            if n not in workable:
+                self.log("live session %s: #%d is not %s, not adopted"
+                         % (x["name"], n, " or ".join(states)))
+                continue
+            # launched=0: age unknown, never taken for an early stop (#704)
+            self._track(n, x["id"], x["name"], launched=0)
+            if n in self.s["queue"]:
+                self.s["queue"].remove(n)
+            self._drop_orphan(n)
+            self.s["orphan_candidates"].pop(str(n), None)
+            self.log("adopted untracked live session %s (%s) for #%d"
+                     % (x["name"], x["id"], n))
+            adopted.append(n)
+        if adopted:
+            self.persist()
+
+    def _launch_order(self, by_num):
+        """Orphans first (they already have worktrees, PRs, review state),
+        then by ticket priority, then by number (#772)."""
+        def key(n):
+            t = by_num.get(n) or {}
+            return (n not in self.s["orphans"],
+                    PRIORITY_RANK.get(t.get("priority"), PRIORITY_RANK["MEDIUM"]),
+                    n)
+        return sorted(self.s["queue"], key=key)
 
     def _launch_hold(self):
         """Lead mode: while any tracked session is BLOCKED by the permission
@@ -1394,7 +1665,7 @@ class Watcher:
         by_num = dict(extra or {})
         by_num.update({t["number"]: t for t in src})
         existing = None
-        for n in list(sorted(self.s["queue"])):
+        for n in self._launch_order(by_num):
             try:
                 if existing is None:
                     if any(q in self.s["orphans"] for q in self.s["queue"]):
@@ -1402,6 +1673,7 @@ class Watcher:
                     else:
                         lst = self.hub.sessions(self.host)
                     existing = {x["name"] for x in lst}
+                    self._count_live_untracked(lst)
                 self._launch_one(n, by_num, existing)
             except AuthExpired:
                 raise
@@ -1409,6 +1681,20 @@ class Watcher:
                 self._note_net(e)
                 self.log_once(("launcherr", n, repr(e)),
                               "#%d launch error: %r" % (n, e))
+
+    def _count_live_untracked(self, lst):
+        # Any live session with our name pattern holds a slot, whoever made
+        # it: over-counting only delays launches; under-counting overruns.
+        names = {t.get("name") for t in self.s["tracked"].values()}
+        self._live_untracked = {
+            x["name"] for x in lst
+            if self.own_number(x.get("name")) is not None and is_live(x)
+            and x["name"] not in names}
+        if self._live_untracked:
+            self.log_once(("untracked-live", tuple(sorted(self._live_untracked))),
+                          "%d live untracked session(s) count toward the cap: "
+                          "%s" % (len(self._live_untracked),
+                                  ", ".join(sorted(self._live_untracked))))
 
     def _launch_one(self, n, by_num, existing):
         name = self.name(n)
@@ -1423,10 +1709,17 @@ class Watcher:
             self.s["queue"].remove(n)
             self._drop_orphan(n)
             return
-        if self._counted() >= self.max:
+        counted = self._counted()
+        if counted >= self.max:
             self.log_once(("cap", n), "#%d queued: cap of %d sessions reached"
                           % (n, self.max))
             return
+        if n not in self.s["orphans"]:
+            held = self._reserved()
+            if held and counted + held >= self.max:
+                self.log_once(("reserved", n), "#%d queued: %d slot(s) held "
+                              "for orphan relaunch" % (n, held))
+                return
         if self.mode == "lead":
             open_b = [blocker_label(b) for b in t["blockers"]
                       if b["state"] != "CLOSED"]
@@ -1452,12 +1745,9 @@ class Watcher:
             self.log("orphan #%d (IN_PROGRESS, no session): relaunching" % n)
             self._drop_orphan(n)
         self.s["launches"][str(n)] = self.s["launches"].get(str(n), 0) + 1
-        self.s["tracked"][str(n)] = {
-            "sid": sid, "name": name, "launched": self.clock(),
-            "last_approve": 0, "human_since": None, "human_logged": False,
-            "done_since": None, "misses": 0, "idle_since": None,
-            "last_nudge": None}
+        self._track(n, sid, name)
         existing.add(name)
+        self.persist()  # a kill later in this tick must not lose it (#772)
         self.log("launched #%d as %s (%s)" % (n, name, sid))
 
     def _being_worked(self, n, t):
@@ -1581,15 +1871,17 @@ class Watcher:
             tr["misses"] = tr.get("misses", 0) + 1
             if tr["misses"] >= 2:
                 self.log("#%d: session gone, untracking" % n)
-                del self.s["tracked"][key]
+                self._untrack(key)
             return
         tr["misses"] = 0
         if sess.get("name") not in (None, tr["name"]):
             self.log("#%d: session %s now named %r, untracking without touching"
                      % (n, tr["name"], sess.get("name")))
-            del self.s["tracked"][key]
+            # Mark human-owned before _untrack saves: a kill in between must
+            # not leave the ticket neither tracked nor adopted (an orphan).
             if n not in self.s["adopted"]:  # human-owned: never relaunch
                 self.s["adopted"].append(n)
+            self._untrack(key)
             return
         state = sess.get("state")
         hub_ctx = strip_ansi(drop_ghost(sess.get("prompt_context") or ""))
@@ -1673,6 +1965,9 @@ class Watcher:
         # nothing new is known, so keep its idle clock for the nudge.
         peek_missed = work_peek and not screen_check and tr.get("work_idle")
         unsent = idle_input_text(ctx) if kind == IDLE else ""
+        # Hub text equal to `/lead N` / `/refine N` is likely Claude's prompt
+        # suggestion (#781); a readable raw peek below still decides.
+        suggested = not from_peek and is_workflow_suggestion(unsent, n)
         # Idle via the done-line path (#716) has no footer, so the input box
         # cannot be read: never nudge unless a peek shows a readable box.
         nudge_ok = kind == IDLE and bool(
@@ -1689,8 +1984,14 @@ class Watcher:
             # if the peek is unavailable, keep the hub reading.
             raw = self._peek(tr)
             if raw is not None and is_idle_box(raw) and _has_input_box(raw):
+                # Dim-aware reading: ghost text was dropped, so what is left
+                # was typed, even if it reads `/lead N`.
                 unsent = idle_input_text(raw)
                 nudge_ok = True
+            elif suggested:
+                # No readable peek (unavailable, capped, or no redraw):
+                # styling cannot be checked, so trust the heuristic.
+                unsent = ""
         if kind == IDLE:
             if tr.get("idle_since") is None:
                 tr["idle_since"] = now
@@ -1823,7 +2124,7 @@ class Watcher:
             if idle_ok or (timed_out and state not in ("stopped", "error")) \
                     or (timed_out and kind == IDLE):
                 self.hub.delete(self.host, tr["sid"])
-                del self.s["tracked"][key]
+                self._untrack(key)
                 self.log("#%d done (%s), deleted %s" % (n, tstate, tr["name"]))
             elif timed_out and down:
                 if tr.get("stuck_since") is None:
@@ -1861,7 +2162,7 @@ class Watcher:
         if now - tr["idle_since"] < self.refine_idle_reap * 60:
             return False
         self.hub.delete(self.host, tr["sid"])
-        del self.s["tracked"][key]
+        self._untrack(key)
         self.log("#%d refine finished but ticket still BACKLOG: %s"
                  % (n, snippet(ctx)))
         self.log("#%d deleted %s (idle %d min), not relaunching"
@@ -1902,7 +2203,7 @@ class Watcher:
         if self.mode == "refine":
             if dead:
                 self.hub.delete(self.host, tr["sid"])
-                del self.s["tracked"][key]
+                self._untrack(key)
                 self.log("#%d session %s and screen is dead, deleted and "
                          "untracked" % (n, state))
                 return True
@@ -1912,12 +2213,12 @@ class Watcher:
         if state == "stopped" and now - tr["launched"] <= 120:
             if dead:
                 self.hub.delete(self.host, tr["sid"])
-                del self.s["tracked"][key]
                 if self.s["launches"].get(key, 0) < 3:
                     self.log("#%d stopped early (agentd #704), relaunching" % n)
                     self._enqueue(n)
                 else:
                     self.log("#%d stopped early 3 times, giving up" % n)
+                self._untrack(key)  # saves the queue change with it
                 return True
             return False
         self.log_once(("stop", key), "#%d %s (unreliable), left alone"
@@ -2401,6 +2702,10 @@ def main(argv=None):
     ap.add_argument("--no-default-hold", action="store_true",
                     help="drop the built-in hold list (sudo, rm -rf, "
                          "--force, kill, ...); only --hold patterns apply")
+    ap.add_argument("--reexec-on-update", action="store_true",
+                    help="re-exec with the same argv when watcher.py changes "
+                         "on disk and still compiles (state persists; the "
+                         "PID stays the same)")
     args = ap.parse_args(argv)
     if args.cmd == "peek":
         return cmd_peek(args)
@@ -2467,12 +2772,58 @@ def main(argv=None):
                 self_login=(args.self_login or issues_self_login())
                 if args.mode == "lead" else None,
                 hold=hold,
-                peek=lambda h, s: peek_screen(hub_url, h, s))
+                peek=lambda h, s: peek_screen(hub_url, h, s),
+                selfcheck=StaleCheck(__file__),
+                reexec_on_update=args.reexec_on_update)
     w.log("watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds"
           % (project, args.mode, host, profile, prefix, w.max, args.poll))
-    while True:
-        w.tick()
-        time.sleep(args.poll)
+    if "/.worktrees/" in os.getcwd() + "/":
+        w.log("warning: started from a worktree (%s); start the watcher from "
+              "the repo root so removing the worktree cannot strand it"
+              % os.getcwd())
+    install_stop_handlers()
+    run_forever(w, args.poll, argv=argv)
+
+
+def _stop(signum, frame):
+    # A second signal must not abort the final save in run_forever.
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
+def install_stop_handlers():
+    """SIGTERM/SIGINT end the watcher through SystemExit, so the tick's and
+    run_forever's `finally` save the state before exit (#772)."""
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, _stop)
+
+
+def run_forever(w, poll, sleep=time.sleep, argv=None):
+    try:
+        while True:
+            w.tick()
+            if w.will_reexec():
+                reexec(w, argv)  # tick() saved; returns only if exec failed
+            sleep(poll)
+    finally:
+        w.persist()
+        w.log("watcher stopped, state saved")
+
+
+def reexec(w, argv=None, execv=os.execv):
+    """Replace this process with the updated watcher.py, same argv (#773).
+    tick() has already saved state; the PID is unchanged. A failed exec
+    is logged once with the restart prompt and never retried."""
+    args = sys.argv[1:] if argv is None else list(argv)
+    cmd = [sys.executable, "-u", w.selfcheck.source] + args
+    w.log("CODE UPDATED on disk: re-executing %s" % w.selfcheck.source)
+    try:
+        execv(sys.executable, cmd)
+    except OSError as e:
+        w.reexec_failed = True
+        w._once.add(("selfcheck", "code"))  # this line carries the prompt
+        w.log("re-exec failed: %r; %s" % (e, CODE_UPDATED_MSG))
 
 
 if __name__ == "__main__":

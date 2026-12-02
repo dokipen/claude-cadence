@@ -49,6 +49,9 @@ func (s *stubDispatcher) GetDiagnostics(_ context.Context, _ json.RawMessage) (j
 func (s *stubDispatcher) SendInput(_ json.RawMessage) (json.RawMessage, *rpcError) {
 	return json.RawMessage(`{}`), nil
 }
+func (s *stubDispatcher) VerifySessionToken(_ json.RawMessage) (json.RawMessage, *rpcError) {
+	return json.RawMessage(`{"valid":false}`), nil
+}
 func (s *stubDispatcher) WriteConfig(_ json.RawMessage) (json.RawMessage, *rpcError) {
 	return json.RawMessage(`{}`), nil
 }
@@ -931,7 +934,13 @@ func TestConnectFailsOnStalledHandshake(t *testing.T) {
 	}, nil, config.TtydConfig{}, &stubDispatcher{})
 
 	errCh := make(chan error, 1)
-	go func() { errCh <- c.connect(context.Background()) }()
+	go func() {
+		connectedAt, err := c.connect(context.Background())
+		if !connectedAt.IsZero() {
+			t.Errorf("connect() connectedAt = %v, want zero for a failed dial", connectedAt)
+		}
+		errCh <- err
+	}()
 
 	select {
 	case err := <-errCh:
@@ -943,6 +952,181 @@ func TestConnectFailsOnStalledHandshake(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("connect() did not return after dial timeout")
+	}
+}
+
+// connFailRecord is a decoded "hub connection failed*" log record.
+type connFailRecord struct {
+	Msg     string `json:"msg"`
+	Error   string `json:"error"`
+	Attempt int    `json:"attempt"`
+}
+
+// connFailures returns the connectLoop failure records logged so far to a
+// JSON-handler lockedBuffer (see dispatch_config_test.go).
+func connFailures(t *testing.T, logs *lockedBuffer) []connFailRecord {
+	t.Helper()
+	var out []connFailRecord
+	for _, line := range bytes.Split([]byte(logs.String()), []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		var rec connFailRecord
+		if err := json.Unmarshal(line, &rec); err != nil {
+			t.Fatalf("decode log line %q: %v", line, err)
+		}
+		if strings.HasPrefix(rec.Msg, "hub connection failed") {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// captureConnectLoopLogs routes slog to a JSON buffer for the test's duration.
+func captureConnectLoopLogs(t *testing.T) *lockedBuffer {
+	t.Helper()
+	logs := &lockedBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return logs
+}
+
+// waitConnFailures polls until at least n failure records were logged.
+func waitConnFailures(t *testing.T, logs *lockedBuffer, n int, timeout time.Duration) []connFailRecord {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		recs := connFailures(t, logs)
+		if len(recs) >= n {
+			return recs
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("saw %d connection failure log(s) within %v, want >= %d: %+v", len(recs), timeout, n, recs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestConnectLoopSlowDialFailureDoesNotResetBackoff reproduces issue #775: a
+// dial that hangs longer than ReconnectInterval and then fails (frozen or
+// unreachable hub) was treated as a "stable" connection because the loop
+// timed the whole connect() call, dial included. No connection was ever made,
+// so every such failure must log the plain message and grow the backoff.
+func TestConnectLoopSlowDialFailureDoesNotResetBackoff(t *testing.T) {
+	orig := dialTimeout
+	dialTimeout = 150 * time.Millisecond // well above ReconnectInterval below
+	t.Cleanup(func() { dialTimeout = orig })
+
+	logs := captureConnectLoopLogs(t)
+
+	// Accept TCP but never complete the WebSocket upgrade, like a SIGSTOPped hub.
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		srv.Close()
+	})
+
+	client := NewClient(config.HubConfig{
+		URL:               "ws" + strings.TrimPrefix(srv.URL, "http"),
+		Name:              "slow-dial",
+		Token:             "tok",
+		ReconnectInterval: 20 * time.Millisecond,
+	}, map[string]config.Profile{}, config.TtydConfig{}, &stubDispatcher{})
+	client.Start()
+	t.Cleanup(client.Stop)
+
+	recs := waitConnFailures(t, logs, 3, 10*time.Second)
+	for i, rec := range recs[:3] {
+		if rec.Msg != "hub connection failed" {
+			t.Errorf("failure #%d msg = %q, want %q (a failed dial is never a stable connection); error=%q",
+				i+1, rec.Msg, "hub connection failed", rec.Error)
+		}
+		if rec.Attempt != i {
+			t.Errorf("failure #%d attempt = %d, want %d (backoff must grow across failed dials)", i+1, rec.Attempt, i)
+		}
+		if !strings.Contains(rec.Error, "dial hub") {
+			t.Errorf("failure #%d error = %q, want a dial error", i+1, rec.Error)
+		}
+	}
+}
+
+// TestConnectLoopStableConnectionLogsStableReset verifies the other side of
+// issue #775: a connection that was established (registered) and stayed up for
+// at least ReconnectInterval still logs the stable-period variant and resets
+// the backoff, even after earlier failures had grown the attempt counter.
+func TestConnectLoopStableConnectionLogsStableReset(t *testing.T) {
+	const reconnectInterval = 20 * time.Millisecond
+	const stableHold = 100 * time.Millisecond // 5x reconnectInterval
+
+	logs := captureConnectLoopLogs(t)
+
+	var connCount atomic.Int64
+	connHold := make(chan struct{})
+	t.Cleanup(func() { close(connHold) })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := connCount.Add(1)
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		if n == 1 {
+			// Fail before registration so the attempt counter grows to 1.
+			return
+		}
+		_, data, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(data, &req) != nil {
+			return
+		}
+		ack, _ := json.Marshal(map[string]interface{}{"jsonrpc": "2.0", "id": req.ID, "result": map[string]interface{}{}})
+		if conn.Write(r.Context(), websocket.MessageText, ack) != nil {
+			return
+		}
+		if n == 2 {
+			// Established and stable: stay up past the threshold, then drop.
+			time.Sleep(stableHold)
+			return
+		}
+		select {
+		case <-connHold:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := NewClient(config.HubConfig{
+		URL:               "ws" + strings.TrimPrefix(srv.URL, "http"),
+		Name:              "stable",
+		Token:             "tok",
+		ReconnectInterval: reconnectInterval,
+	}, map[string]config.Profile{}, config.TtydConfig{}, &stubDispatcher{})
+	client.Start()
+	t.Cleanup(client.Stop)
+
+	recs := waitConnFailures(t, logs, 2, 10*time.Second)
+	if recs[0].Msg != "hub connection failed" || recs[0].Attempt != 0 {
+		t.Errorf("failure #1 = %+v, want plain %q at attempt 0", recs[0], "hub connection failed")
+	}
+	const stableMsg = "hub connection failed after stable period, resetting backoff"
+	if recs[1].Msg != stableMsg {
+		t.Errorf("failure #2 msg = %q, want %q", recs[1].Msg, stableMsg)
+	}
+	if recs[1].Attempt != 1 {
+		t.Errorf("failure #2 attempt = %d, want 1 (logged before the reset)", recs[1].Attempt)
 	}
 }
 
@@ -988,7 +1172,13 @@ func TestConnectEnforcesHubReadLimit(t *testing.T) {
 	}, nil, config.TtydConfig{}, &stubDispatcher{})
 
 	errCh := make(chan error, 1)
-	go func() { errCh <- c.connect(context.Background()) }()
+	go func() {
+		connectedAt, err := c.connect(context.Background())
+		if connectedAt.IsZero() {
+			t.Errorf("connect() connectedAt is zero, want the registration time")
+		}
+		errCh <- err
+	}()
 
 	select {
 	case err := <-errCh:

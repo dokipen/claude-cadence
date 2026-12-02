@@ -13,7 +13,11 @@ Start a detached background watcher for this repo's issues-api cadence project. 
 
 ## Start
 
-1. `cd` to the repo root first (the watcher reads `CLAUDE.md` and the git origin from its cwd): `cd "$(git rev-parse --show-toplevel)"`. Resolve `$CADENCE_ROOT` (same steps as `/refine`).
+1. `cd` to the **main checkout's** root first, never a feature worktree (the watcher reads `CLAUDE.md` and the git origin from its cwd, and a worktree removed after its branch merges strands a running watcher in a deleted directory): `cd "$(git worktree list --porcelain | sed -n '1s/^worktree //p')"` (the first entry is always the main worktree; `--show-toplevel` would return the feature worktree). Resolve `$CADENCE_ROOT` (same steps as `/refine`) from there. If it lies under a `.worktrees/` directory (e.g. it was already set in the environment), stop and resolve it again from the main checkout root:
+
+```bash
+case "$CADENCE_ROOT" in */.worktrees/*) echo "ERROR: CADENCE_ROOT is a feature worktree; unset it and resolve it again from the main checkout root" >&2; exit 1 ;; esac
+```
 2. Use a state dir under your session scratchpad, e.g. `BACKLOG=<scratchpad>/refine-watch`; `mkdir -p "$BACKLOG"`. The watcher creates it mode 0700 if missing.
 3. If `"$BACKLOG/pid"` exists and that PID is alive, the watcher is already running — report that and stop.
 4. Optional but recommended, so the watcher can see prompts in sessions whose `prompt_context` is empty (and tell a dead `stopped` session from a live one): a `websockets` venv in the state dir. Never `pip install` globally.
@@ -33,7 +37,7 @@ nohup "$PY" -u "$CADENCE_ROOT/skills/ticket-watcher/watcher.py" --mode refine --
 echo $! > "$BACKLOG/pid"
 ```
 
-Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project`, `--hub`, `--refine-idle-reap MIN` (minutes a finished refine may sit idle with its ticket still BACKLOG before its session is deleted and not relaunched; default 5), `--include 733,734` (also launch these already-BACKLOG tickets) or `--include all` (launch every existing BACKLOG ticket; cap and blocker rules still apply). Pass through anything the user supplied.
+Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project`, `--hub`, `--refine-idle-reap MIN` (minutes a finished refine may sit idle with its ticket still BACKLOG before its session is deleted and not relaunched; default 5), `--include 733,734` (also launch these already-BACKLOG tickets) or `--include all` (launch every existing BACKLOG ticket; cap and blocker rules still apply), `--reexec-on-update` (re-exec itself on the same PID when `watcher.py` changes on disk and still compiles). Pass through anything the user supplied.
 
 **Baseline notice.** Tickets already in BACKLOG at first start are the baseline and are **not** launched unless listed in `--include`. After starting, read the first log lines and tell the user prominently: "N existing BACKLOG tickets were NOT launched; restart with `--include a,b,c` (or `--include all`) to work them." Restarting with the same `--state-dir` is safe: tracked tickets are never relaunched.
 
@@ -50,7 +54,7 @@ Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project
 
 ## Monitor (required after starting)
 
-Starting the watcher is not the end of the command. Immediately arm a `Monitor` that tails the log for events **and** checks every 2 minutes that the watcher is alive, so a quiet queue can be told apart from a dead or hung watcher (re-arm each time it expires, until the user stops the watcher):
+Starting the watcher is not the end of the command. Immediately arm a `Monitor` that tails the log for events **and** checks every 2 minutes that the watcher is alive, so a quiet queue can be told apart from a dead or hung watcher (re-arm each time it expires, until the user stops the watcher). After a plugin update, or a `CODE UPDATED` event, re-read this command file before re-arming, so the current Monitor command is used:
 
 ```bash
 ( mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
@@ -69,7 +73,7 @@ Starting the watcher is not the end of the command. Immediately arm a `Monitor` 
     else stale=0; fi
     sleep 120
   done ) &
-tail -n 0 -F "$STATE/watcher.log" | awk '/launched|approved|needs human|HELD|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored/ { gsub(/[[:cntrl:]]/, " "); print substr($0, 1, 300); fflush() }'
+tail -n 0 -F "$STATE/watcher.log" | awk '/launched|approved|needs human|HELD|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored|CODE UPDATED|CWD GONE/ { gsub(/[[:cntrl:]]/, " "); print substr($0, 1, 300); fflush() }'
 ```
 
 Every stage must flush per line: do not add `cut`, `head`, or `sed` without `-u` to this pipeline, since they buffer when writing to a pipe and the Monitor then receives nothing. `awk` qualifies because it calls `fflush()` after each match (it also strips control characters and truncates to 300 chars). This works as-is with BSD awk (macOS) and gawk. **mawk** (the default `awk` on Debian/Ubuntu) also buffers its *input*, so there use `mawk -W interactive` or install gawk.
@@ -85,6 +89,7 @@ React to events:
 - `#N HELD (dialog top not found): <visible text>` — the watcher could not read the whole command (too long for the hub's 15-line context and no full-screen peek), so it did not approve. Peek the session (`watcher.py peek <sid>`); approve it (`{"text":"\r"}`) only if the full command is a plainly harmless read-only refine step, otherwise handle it like a sensitive `HELD`.
 - `AUTH EXPIRED` — tell the user to run `gh auth token | issues auth login --pat -`; the watcher keeps polling.
 - `NETWORK DOWN` — the watcher has failed 3 ticks in a row on connection errors (`fetch failed`, connection refused, …), almost always because the session that launched it is gone. Restart it from this live session: kill the saved PID and relaunch with the same `--state-dir` (see Warnings). Tell the user if a restart does not log `network restored` or new events. `network restored` on its own means the outage cleared; no action needed.
+- `CODE UPDATED on disk` / `CWD GONE` — the running watcher is executing outdated code (a fix merged or the plugin updated since it started), or the directory it started in was removed. Restart it from this live session: re-read this command file first (it may have changed too), stop the old Monitor (`TaskStop`), confirm the saved PID is still `watcher.py`, kill it, and relaunch from step 1 (main checkout root) with the same `--state-dir`. Then arm the Monitor from the re-read command. With `--reexec-on-update`, a compiling change logs only `CODE UPDATED on disk: re-executing …`: the watcher restarts itself on the same PID, so do not kill it. Re-read this command file, and re-arm the Monitor only if it changed. A `WATCHER DEAD` right after it means the new code failed at startup (only compiling is checked); read `watcher.log` and restart by hand. `re-exec failed: …` means it could not restart itself; restart it as above.
 - `error` / `Traceback` — read the log, diagnose, and report. If the watcher died, restart it with the same `--state-dir` (state persists, so nothing is relaunched).
 - A launched ticket with no `done` after a long time — check its session and ticket state and say what is blocking it.
 

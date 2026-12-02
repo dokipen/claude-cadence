@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -544,5 +545,80 @@ func TestHolder_DisplacedClientRedials(t *testing.T) {
 	b, _ := m.ReadBuffer("d1")
 	if !strings.Contains(string(b), "UP") {
 		t.Error("ring buffer lost earlier output across the redial")
+	}
+}
+
+// unixConnPair returns the two ends of a connected Unix stream socket.
+func unixConnPair(t *testing.T) (server, client *net.UnixConn) {
+	t.Helper()
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: shortTempDir(t) + "/s", Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	client, err = net.DialUnix("unix", nil, ln.Addr().(*net.UnixAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err = ln.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
+	return server, client
+}
+
+// TestHolder_OverflowBeforeWriteLoopKeepsHello is the #778 race made
+// deterministic: under load the child's output can fill a just-accepted
+// client's queue before its write loop has run. Dropping the client then
+// must not discard the queued hello and snapshot (the dial saw "read hello:
+// EOF"); the client gets them and the queued output, then EOF, and redials.
+func TestHolder_OverflowBeforeWriteLoopKeepsHello(t *testing.T) {
+	server, client := unixConnPair(t)
+	h := &holder{collected: make(chan struct{})}
+	c := &holderClient{conn: server, out: make(chan clientFrame, clientQueueLen)}
+
+	h.mu.Lock()
+	c.out <- clientFrame{data: encodeFrame(frameHello, []byte(`{}`))}
+	c.out <- clientFrame{data: encodeFrame(frameSnapshot, []byte("snap"))}
+	h.client = c
+	for i := 0; i < clientQueueLen; i++ { // one more than fits
+		h.enqueueLocked(clientFrame{data: encodeFrame(frameOutput, []byte(strconv.Itoa(i)))})
+	}
+	dropped := h.client == nil
+	h.mu.Unlock()
+	if !dropped {
+		t.Fatal("client with a full queue was not dropped")
+	}
+
+	go h.writeLoop(c)
+
+	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+	r := bufio.NewReader(client)
+	for _, want := range []byte{frameHello, frameSnapshot} {
+		typ, _, err := readFrame(r)
+		if err != nil {
+			t.Fatalf("read frame %q: %v", want, err)
+		}
+		if typ != want {
+			t.Fatalf("frame = %q, want %q", typ, want)
+		}
+	}
+	outputs := 0
+	for {
+		typ, _, err := readFrame(r)
+		if err != nil {
+			if !errors.Is(err, io.EOF) { // clean EOF at a frame boundary, not a truncated frame
+				t.Fatalf("after the queued frames: %v, want EOF", err)
+			}
+			break
+		}
+		if typ != frameOutput {
+			t.Fatalf("frame = %q, want output", typ)
+		}
+		outputs++
+	}
+	if want := clientQueueLen - 2; outputs != want {
+		t.Errorf("got %d output frames before EOF, want the %d queued", outputs, want)
 	}
 }

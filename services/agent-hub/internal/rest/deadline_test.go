@@ -73,7 +73,14 @@ func TestBodyReadDeadline_SlowBodyTriggersDeadline(t *testing.T) {
 	const deadline = 50 * time.Millisecond
 	const margin = 100 * time.Millisecond
 
+	// started is closed once the handler is running, i.e. after the middleware
+	// has armed the read deadline. The test measures its stall from this point,
+	// not from when it wrote the headers: under load the server goroutine can
+	// be scheduled arbitrarily late, and a stall measured from the client write
+	// could end before the server even armed the deadline (the flake in #789).
+	started := make(chan struct{})
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
 		// Attempt to read the full body — should fail when deadline fires.
 		_, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -106,7 +113,12 @@ func TestBodyReadDeadline_SlowBodyTriggersDeadline(t *testing.T) {
 		t.Fatalf("write headers: %v", err)
 	}
 
-	// Sleep longer than the deadline so the server's read deadline fires.
+	// Wait until the server has armed the deadline, then stall past it.
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("handler never started")
+	}
 	time.Sleep(deadline + margin)
 
 	// Try to write the body — the connection may already be dead.

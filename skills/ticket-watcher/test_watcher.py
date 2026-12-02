@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -49,7 +50,7 @@ class FakeIssues:
         self.auth_get = False
         self.auth_nums = set()  # get(n) raises AuthExpired for these
 
-    def set(self, n, state, blockers=(), assignee=None):
+    def set(self, n, state, blockers=(), assignee=None, priority=None):
         bl = []
         for b in blockers:
             if isinstance(b, dict):
@@ -57,7 +58,7 @@ class FakeIssues:
             else:
                 bl.append({"number": b[0], "state": b[1]})
         self.tickets[n] = {"number": n, "state": state, "blockers": bl,
-                           "assignee": assignee}
+                           "assignee": assignee, "priority": priority}
 
     def list_state(self, state):
         if self.auth:
@@ -88,8 +89,9 @@ class FakeHub:
     def add(self, name, **kw):
         self.n += 1
         sid = "s%d" % self.n
-        self.sess[sid] = dict(id=sid, name=name, state="running",
-                              waiting_for_input=False, prompt_context="", **kw)
+        self.sess[sid] = dict(dict(id=sid, name=name, state="running",
+                                   waiting_for_input=False, prompt_context="",
+                                   agent_profile="p-claude"), **kw)
         return sid
 
     def sessions(self, host):
@@ -4440,3 +4442,648 @@ def test_refine_hub_working_permission_approved_and_idle_reaped(tmp_path):
     wt.tick()
     assert hub.deleted == [sid]
     assert any("refine finished but ticket still BACKLOG" in m for m in logs)
+
+
+# ------------------------------- #781: workflow-command prompt suggestion
+
+# Real hub tails from the #775 / #776 false alerts (2026-12-02).
+TAIL_775 = ("✻ Brewed for 1m 2s · done 12:47 PM\n──────\n❯ /lead 775\n"
+            "──────\n  ⏵⏵ auto mode on (shift+tab to cycle)")
+TAIL_776 = ("…✻ Cogitated for 1m 30s · done 12:47 PM ⏺ Agent \"Refine "
+            "ticket #776\" finished · 32s ❯ /lead 776")
+# What the read-only peek returned: mode-setting sequences, no redraw.
+NO_REDRAW = "\x1b[?1000h\x1b[?1006h\x1b[?25l"
+
+
+def test_suggestion_tails_classified_idle():
+    assert w.is_idle_box(TAIL_775) and w.is_idle_box(TAIL_776)
+    assert w.is_workflow_suggestion(w.idle_input_text(TAIL_775), 775)
+    assert w.idle_input_text(TAIL_776) == ""
+
+
+@pytest.mark.parametrize("text,n,ok", [
+    ("/lead 775", 775, True),
+    ("/refine 9", 9, True),
+    ("/cadence:lead 12", 12, True),
+    ("/LEAD #4\xa0", 4, True),
+    ("/lead 775", 776, False),      # another ticket
+    ("/lead 7750", 775, False),
+    ("/lead 775 and merge", 775, False),
+    ("please also check X", 775, False),
+    ("", 775, False),
+])
+def test_is_workflow_suggestion(text, n, ok):
+    assert w.is_workflow_suggestion(text, n) is ok
+
+
+def test_agent_notice_then_more_output_not_idle():
+    stale = TAIL_776 + "\n⏺ Reading the ticket\n❯ /lead 776"
+    assert not w.is_idle_box(stale)
+    assert not w.is_idle_box(TAIL_776.replace("❯ /lead 776", "more output"))
+
+
+@pytest.mark.parametrize("n,tail", [(775, TAIL_775), (776, TAIL_776)])
+def test_done_ticket_with_suggestion_reaped_at_idle(tmp_path, n, tail):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss, n=n)
+    iss.set(n, "REFINED")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=tail)
+    mk.peek.screens[sid] = NO_REDRAW
+    wt.tick()
+    assert hub.deleted == [sid]
+    assert not any("needs human" in m for m in logs)
+
+
+def test_typed_text_with_no_redraw_peek_still_needs_human(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss, n=775)
+    iss.set(775, "REFINED")
+    ctx = TAIL_775.replace("/lead 775", "please also check X")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    mk.peek.screens[sid] = NO_REDRAW
+    wt.tick()
+    wt.tick()
+    assert hub.deleted == []
+    assert sum("needs human: unsent text in input box: please also check X"
+               in m for m in logs) == 1
+
+
+def test_refine_backlog_with_suggestion_reaped_after_idle(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=TAIL_775.replace("775", "1"))
+    mk.peek.screens[sid] = NO_REDRAW
+    wt.tick()
+    clk.t += 6 * 60
+    wt.tick()
+    assert hub.deleted == [sid]
+    assert not any("needs human" in m for m in logs)
+
+
+def _raw_box(text, dim):
+    """A redrawn input box like RAW_GHOST holding `text`, dim or typed."""
+    return RAW_GHOST.replace(
+        "\x1b[2mkeep monitoring and let me know when they're refined",
+        ("\x1b[2m" if dim else "") + text)
+
+
+def _lead_tracked(mk, iss, n):
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.tick()
+    iss.set(n, "REFINED")
+    wt.tick()
+    return wt, wt.s["tracked"][str(n)]["sid"]
+
+
+def test_lead_suggestion_no_redraw_does_not_block_nudge(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt, sid = _lead_tracked(mk, iss, 775)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=TAIL_775)
+    mk.peek.screens[sid] = NO_REDRAW
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+    assert not any("needs human" in m for m in logs)
+
+
+def test_lead_footerless_suggestion_no_redraw_not_nudged(tmp_path):
+    # TAIL_776 has no footer: the box is unreadable without a redraw.
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt, sid = _lead_tracked(mk, iss, 776)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=TAIL_776)
+    mk.peek.screens[sid] = NO_REDRAW
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == []
+    assert not any("needs human" in m for m in logs)
+
+
+def test_redrawn_dim_suggestion_reaped(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss, n=775)
+    iss.set(775, "REFINED")
+    raw = _raw_box("/lead 775", dim=True)
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(raw))
+    mk.peek.screens[sid] = raw
+    wt.tick()
+    assert hub.deleted == [sid]
+
+
+def test_redrawn_typed_workflow_command_needs_human(tmp_path):
+    # A readable peek showing `/lead N` NOT dim: a human typed it.
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss, n=775)
+    iss.set(775, "REFINED")
+    raw = _raw_box("/lead 775", dim=False)
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(raw))
+    mk.peek.screens[sid] = raw
+    for _ in range(3):
+        wt.tick()
+    assert hub.deleted == []
+    assert sum("needs human: unsent text in input box: /lead 775" in m
+               for m in logs) == 1
+
+
+def test_other_ticket_command_needs_human(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss, n=775)
+    iss.set(775, "REFINED")
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=TAIL_775.replace("/lead 775",
+                                                         "/lead 776"))
+    mk.peek.screens[sid] = NO_REDRAW
+    wt.tick()
+    assert hub.deleted == []
+    assert any("needs human: unsent text in input box: /lead 776" in m
+               for m in logs)
+
+
+def test_refine_suggestion_in_refine_session_reaped(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(
+        waiting_for_input=True,
+        prompt_context=TAIL_775.replace("/lead 775", "/cadence:refine 1"))
+    mk.peek.screens[sid] = NO_REDRAW
+    wt.tick()
+    clk.t += 6 * 60
+    wt.tick()
+    assert hub.deleted == [sid]
+
+
+@pytest.mark.parametrize("ctx", [
+    "✻ Baked for 3s · done 9:05 AM ⏺ Agent \"x\" completed ❯ /lead 3",
+    "✻ Baked for 3s · done 9:05 AM ⏺ Agent \"x\" finished ❯ /lead 3",
+    "✻ Baked for 3s · done 9:05 AM ⏺ Agent \"a\" finished · 2s\n"
+    "⏺ Agent \"b\" completed · 1m 4s\n❯ /lead 3",
+])
+def test_agent_notice_variants_idle(ctx):
+    assert w.is_idle_box(ctx)
+
+
+@pytest.mark.parametrize("ctx", [
+    "✻ Baked for 3s · done 9:05 AM ⏺ Agent \"x\" failed ❯ /lead 3",
+    "✻ Baked for 3s · done 9:05 AM ⏺ Agent \"x\" finished · 2s "
+    "⎿ Enter to select ❯ 1. Yes",
+])
+def test_agent_notice_non_idle(ctx):
+    assert not w.is_idle_box(ctx)
+
+
+def test_footerless_text_after_notice_same_as_716_done_line():
+    # The notice skip only extends the #716 done-line path: what follows
+    # the `❯` is classified exactly as it would be without the notice.
+    typed = TAIL_776.replace("/lead 776", "please check X")
+    plain = typed.replace(" ⏺ Agent \"Refine ticket #776\" finished · 32s",
+                          "")
+    assert w.is_idle_box(typed) == w.is_idle_box(plain)
+    assert w.idle_input_text(typed) == w.idle_input_text(plain) == ""
+
+
+def test_agent_notice_with_extra_tail_idle_but_not_spinner():
+    base = "✻ Baked for 3s · done 9:05 AM ⏺ Agent \"x\" finished · 32s"
+    assert w.is_idle_box(base + " · 1.2k tokens ❯ /lead 3")
+    assert not w.is_idle_box(
+        base + " ✶ Thinking… (esc to interrupt) ❯ /lead 3")
+
+
+def test_typed_workflow_command_without_peek_is_suggestion(tmp_path):
+    # Documented trade-off (#781): with no readable peek, an exact
+    # same-ticket `/lead N` cannot be told from the suggestion.
+    mk, iss, hub, clk, logs = make(tmp_path)
+    mk.peek.unavailable = True
+    wt, sid = _tracked(mk, iss, n=775)
+    iss.set(775, "REFINED")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=TAIL_775)
+    wt.tick()
+    assert hub.deleted == [sid]
+
+# ------------------------------------------------- stale code / cwd (#773)
+
+@pytest.fixture
+def stale(tmp_path):
+    src = tmp_path / "watcher_src.py"
+    src.write_text("x = 1\n")
+    cwd = tmp_path / "wt"
+    cwd.mkdir()
+    old = os.getcwd()
+    os.chdir(cwd)
+    try:
+        yield src, cwd, w.StaleCheck(str(src), str(cwd))
+    finally:
+        os.chdir(old)
+
+
+def test_stale_fresh_is_clean(stale):
+    _, _, sc = stale
+    assert sc.check() == set()
+
+
+def test_stale_code_changed(stale):
+    src, _, sc = stale
+    src.write_text("x = 2  # merged fix\n")
+    assert sc.check() == {"code"}
+    assert sc.code_changed() == "changed"
+
+
+def test_stale_code_touch_only_is_not_change(stale):
+    src, _, sc = stale
+    st = os.stat(src)
+    os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    assert sc.check() == set()
+
+
+def test_stale_code_removed(stale):
+    src, _, sc = stale
+    src.unlink()
+    assert sc.code_changed() == "removed"
+    assert sc.check() == {"code"}
+
+
+def test_stale_cwd_removed(stale):
+    _, cwd, sc = stale
+    os.rmdir(cwd)
+    assert sc.check() == {"cwd"}
+
+
+def test_stale_cwd_recreated_same_path_still_gone(stale):
+    _, cwd, sc = stale
+    os.rmdir(cwd)
+    cwd.mkdir()
+    assert sc.cwd_gone()
+
+
+def test_stale_reexec_ready_only_when_changed_compiles_and_cwd_ok(stale):
+    src, cwd, sc = stale
+    assert not sc.reexec_ready()  # unchanged
+    src.write_text("def broken(:\n")
+    assert not sc.reexec_ready()  # mid-write / syntax error
+    src.write_text("x = 3\n")
+    assert sc.reexec_ready()
+    os.rmdir(cwd)
+    assert not sc.reexec_ready()  # cwd gone: new process could not start
+    src.unlink()
+    assert not sc.reexec_ready()
+
+
+def test_watcher_logs_code_updated_and_cwd_gone_once(tmp_path, stale):
+    src, cwd, sc = stale
+    mk, iss, hub, clk, logs = make(tmp_path / "state", selfcheck=sc)
+    wt = mk()
+    wt.tick()
+    assert not [m for m in logs if "CODE UPDATED" in m or "CWD GONE" in m]
+    src.write_text("x = 9\n")
+    wt.tick()
+    wt.tick()
+    assert [m for m in logs if "CODE UPDATED" in m] == [w.CODE_UPDATED_MSG]
+    os.rmdir(cwd)
+    wt.tick()
+    wt.tick()
+    gone = [m for m in logs if "CWD GONE" in m]
+    assert len(gone) == 1 and gone[0].startswith(w.CWD_GONE_MSG)
+    assert str(cwd) in gone[0]
+
+
+def test_watcher_logs_code_removed(tmp_path, stale):
+    src, _, sc = stale
+    mk, iss, hub, clk, logs = make(tmp_path / "state", selfcheck=sc)
+    wt = mk()
+    src.unlink()
+    wt.tick()
+    assert [m for m in logs if "CODE UPDATED" in m] == [w.CODE_REMOVED_MSG]
+
+
+def test_watcher_selfcheck_error_never_kills_tick(tmp_path):
+    class Boom:
+        source = "/nonexistent"
+
+        def check(self):
+            raise OSError("boom")
+    mk, iss, hub, clk, logs = make(tmp_path, selfcheck=Boom())
+    wt = mk()
+    wt.tick()
+    wt.tick()
+    assert len([m for m in logs if "self-check error" in m]) == 1
+    assert os.path.exists(os.path.join(str(tmp_path), "state.json"))
+
+
+def test_reexec_uses_same_argv_and_logs_failure(tmp_path, stale):
+    src, _, sc = stale
+    mk, iss, hub, clk, logs = make(tmp_path / "state", selfcheck=sc)
+    wt = mk()
+    calls = []
+    w.reexec(wt, ["--mode", "lead", "--state-dir", "S"],
+             execv=lambda p, a: calls.append((p, a)))
+    assert calls == [(sys.executable, [sys.executable, "-u", str(src),
+                                       "--mode", "lead", "--state-dir", "S"])]
+
+    def fail(p, a):
+        raise OSError("nope")
+    w.reexec(wt, [], execv=fail)
+    assert any("re-exec failed" in m and w.CODE_UPDATED_MSG in m
+               for m in logs)
+    assert wt.reexec_failed
+
+
+def test_reexec_on_update_suppresses_restart_prompt_and_never_retries(
+        tmp_path, stale):
+    src, _, sc = stale
+    mk, iss, hub, clk, logs = make(tmp_path / "state", selfcheck=sc,
+                                   reexec_on_update=True)
+    wt = mk()
+    assert not wt.will_reexec()  # nothing changed
+    src.write_text("def broken(:\n")
+    wt.tick()  # does not compile: no re-exec, so the prompt is logged
+    assert not wt.will_reexec()
+    assert [m for m in logs if "CODE UPDATED" in m] == [w.CODE_UPDATED_MSG]
+
+    logs.clear()
+    wt._once.clear()
+    src.write_text("x = 4\n")
+    wt.tick()  # compiles: main() re-execs; a human restart would race it
+    assert wt.will_reexec()
+    assert not [m for m in logs if "CODE UPDATED" in m]
+
+    def fail(p, a):
+        raise OSError("nope")
+    w.reexec(wt, [], execv=fail)
+    assert not wt.will_reexec()  # never retried
+    wt.tick()
+    wt.tick()
+    assert len([m for m in logs if "re-executing" in m]) == 1
+    assert len([m for m in logs if w.CODE_UPDATED_MSG in m]) == 1
+
+
+# ------------------------------------- #772: restart safety and launch order
+
+def _free_slot(iss, hub, wt, n):
+    """Close #n and idle its session so the next ticks delete it."""
+    sid = wt.s["tracked"][str(n)]["sid"]
+    iss.set(n, "CLOSED")
+    hub.sess[sid]["waiting_for_input"] = True
+    hub.sess[sid]["prompt_context"] = IDLE_BOX
+
+
+def test_launch_saved_before_rest_of_tick(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", include_all=True)
+    iss.set(1, "REFINED")
+    iss.set(2, "REFINED")
+    real, on_disk = hub.create, []
+
+    def create(host, profile, name, prompt):
+        if hub.created:  # 2nd launch: the 1st must already be on disk
+            with open(os.path.join(str(tmp_path), "state.json")) as f:
+                on_disk.append(set(json.load(f)["tracked"]))
+        return real(host, profile, name, prompt)
+    hub.create = create
+    mk().tick()
+    assert on_disk == [{"1"}]
+
+
+def test_kill_mid_tick_then_restart_no_extra_launches(tmp_path):
+    """The #772 incident: killed right after a launch (before it was
+    recorded), the next watcher adopts it instead of filling the cap."""
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", max_sessions=2,
+                                   include_all=True)
+    for n in (1, 2, 3):
+        iss.set(n, "REFINED")
+    real = hub.create
+
+    def create(host, profile, name, prompt):
+        r = real(host, profile, name, prompt)
+        if len(hub.created) == 2:
+            raise SystemExit(143)  # SIGTERM between create and tracking
+        return r
+    hub.create = create
+    with pytest.raises(SystemExit):
+        mk().tick()
+    hub.create = real
+    assert set(mk().s["tracked"]) == {"1"}  # #2 was never recorded
+    wt2 = mk()
+    wt2.tick()
+    wt2.tick()
+    assert len(hub.created) == 2  # no third launch
+    assert set(wt2.s["tracked"]) == {"1", "2"}
+    assert wt2.s["queue"] == [3]
+    assert any("adopted untracked live session PID-lead-2" in m for m in logs)
+
+
+def test_startup_adopts_only_live_sessions_of_workable_tickets(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", max_sessions=3)
+    iss.set(7, "IN_PROGRESS")
+    iss.set(8, "REFINED")
+    iss.set(9, "CLOSED")
+    s7 = hub.add("PID-lead-7")
+    s8 = hub.add("PID-lead-8")
+    hub.add("PID-lead-9")  # ticket closed: not adopted, still holds a slot
+    hub.sess[hub.add("PID-lead-10")]["state"] = "stopped"  # not live
+    hub.add("OTHER-lead-11")  # another project's prefix
+    wt = mk()
+    wt.tick()
+    assert {k: v["sid"] for k, v in wt.s["tracked"].items()} == \
+        {"7": s7, "8": s8}
+    assert sum("adopted untracked live session" in m for m in logs) == 2
+    assert any("PID-lead-9: #9 is not REFINED or IN_PROGRESS, not adopted"
+               in m for m in logs)
+    assert set(mk().s["tracked"]) == {"7", "8"}  # saved
+    iss.set(12, "REFINED")
+    wt.tick()
+    assert hub.created == []  # 2 adopted + live PID-lead-9 = cap of 3
+    assert any("cap of 3 sessions reached" in m for m in logs)
+
+
+def test_adoption_runs_once_and_retries_after_hub_error(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    iss.set(7, "IN_PROGRESS")
+    hub.strict_error = RuntimeError("hub down")
+    wt = mk()
+    wt.tick()
+    assert wt.s["tracked"] == {}
+    assert any("startup adoption skipped" in m for m in logs)
+    hub.strict_error = None
+    hub.add("PID-lead-7")
+    wt.tick()
+    assert "7" in wt.s["tracked"]
+    wt._untrack("7")
+    wt.tick()  # not re-adopted after startup
+    assert "7" not in wt.s["tracked"]
+
+
+def test_renamed_human_ticket_not_adopted(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    iss.set(7, "IN_PROGRESS")
+    wt = mk()
+    wt.s["adopted"] = [7]
+    wt.save()
+    hub.add("PID-lead-7")
+    wt = mk()
+    wt.tick()
+    assert "7" not in wt.s["tracked"]
+
+
+def test_cap_counts_live_untracked_sessions(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", max_sessions=2)
+    wt = mk()
+    wt.tick()  # baseline; adoption found nothing
+    hub.add("PID-lead-50")  # appears later, untracked (not adopted)
+    for n in (1, 2):
+        iss.set(n, "REFINED")
+    wt.tick()
+    assert [c[0] for c in hub.created] == ["PID-lead-1"]
+    assert any("1 live untracked session(s) count toward the cap" in m
+               for m in logs)
+
+
+def test_launch_order_orphans_then_priority_then_number(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, max_sessions=1)
+    iss.set(1, "REFINED")
+    wt.tick()
+    assert [c[0] for c in hub.created] == ["PID-lead-1"]
+    iss.set(2, "IN_PROGRESS")  # orphan
+    iss.set(3, "REFINED", priority="LOW")
+    iss.set(4, "REFINED", priority="HIGHEST")
+    iss.set(5, "REFINED")  # no priority: as MEDIUM
+    iss.set(6, "REFINED", priority="HIGH")
+    wt.tick()
+    wt.tick()  # orphan #2 confirmed and queued
+    assert sorted(wt.s["queue"]) == [2, 3, 4, 5, 6]
+    order = []
+    for n in (1, 2, 4, 6, 5):
+        _free_slot(iss, hub, wt, n)
+        wt.tick()
+        wt.tick()
+        order.append(hub.created[-1][0])
+    assert order == ["PID-lead-2", "PID-lead-4", "PID-lead-6", "PID-lead-5",
+                     "PID-lead-3"]
+
+
+def test_launch_order_unit(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.s["queue"] = [9, 3, 8, 4, 7]
+    wt.s["orphans"] = [9]
+    by_num = {3: {"priority": "LOW"}, 4: {"priority": None},
+              7: {"priority": "HIGHEST"}, 8: {"priority": "HIGHEST"},
+              9: {"priority": "LOWEST"}}
+    assert wt._launch_order(by_num) == [9, 7, 8, 4, 3]
+
+
+def _own_orphan(tmp_path, **kw):
+    """#5 launched by us, then its session vanished (agentd restart)."""
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, max_sessions=1,
+                                        orphan_grace=10, **kw)
+    iss.set(5, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["5"]["sid"]
+    iss.set(5, "IN_PROGRESS")
+    hub.sess.pop(sid)
+    wt.tick()
+    wt.tick()  # 2 misses: untracked
+    assert "5" not in wt.s["tracked"]
+    iss.set(6, "REFINED")
+    wt.tick()  # #5 orphan candidate; #6 queued
+    return mk, wt, iss, hub, clk, logs
+
+
+def test_new_ticket_waits_for_own_orphan_slot(tmp_path):
+    mk, wt, iss, hub, clk, logs = _own_orphan(tmp_path)
+    assert [c[0] for c in hub.created] == ["PID-lead-5"]
+    assert any("#6 queued: 1 slot(s) held for orphan relaunch" in m
+               for m in logs)
+    clk.t += 10 * 60
+    wt.tick()
+    assert [c[0] for c in hub.created] == ["PID-lead-5", "PID-lead-5"]
+    assert wt.s["queue"] == [6]
+
+
+def test_orphan_slot_hold_expires(tmp_path):
+    mk, wt, iss, hub, clk, logs = _own_orphan(tmp_path,
+                                              merged_pr=lambda n: 99)
+    clk.t += 10 * 60
+    wt.tick()  # merged PR: #5 is never relaunched
+    assert [c[0] for c in hub.created] == ["PID-lead-5"]
+    clk.t += w.ORPHAN_RESERVE_SLACK + 1
+    wt.tick()
+    assert [c[0] for c in hub.created] == ["PID-lead-5", "PID-lead-6"]
+
+
+def test_sigterm_saves_state_and_exits(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", include_all=True)
+    iss.set(1, "REFINED")
+    wt = mk()
+    old = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        w.install_stop_handlers()
+
+        def sleep(_):
+            wt.s["queue"].append(99)  # changed after the tick's own save
+            os.kill(os.getpid(), signal.SIGTERM)
+        with pytest.raises(SystemExit) as e:
+            w.run_forever(wt, 30, sleep=sleep)
+        assert e.value.code == 128 + signal.SIGTERM
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+    st = mk().s
+    assert "1" in st["tracked"] and 99 in st["queue"]
+    assert "watcher stopped, state saved" in logs
+
+
+def test_adoption_requires_our_profile(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    iss.set(7, "IN_PROGRESS")
+    iss.set(8, "IN_PROGRESS")
+    hub.sess[hub.add("PID-lead-7")]["agent_profile"] = "someone-else"
+    hub.sess[hub.add("PID-lead-8")].pop("agent_profile")
+    wt = mk()
+    wt.tick()
+    assert wt.s["tracked"] == {}
+    assert sum("not adopted" in m for m in logs) == 2
+
+
+def test_state_file_private(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    tmp = os.path.join(str(tmp_path), "state.json.tmp")
+    with open(tmp, "w") as f:
+        f.write("x")
+    os.chmod(tmp, 0o644)  # left over by an older watcher
+    mk().save()
+    assert os.stat(os.path.join(str(tmp_path), "state.json")).st_mode \
+        & 0o777 == 0o600
+
+
+def test_renamed_session_marked_human_owned_before_untrack_saves(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    iss.set(5, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["5"]["sid"]
+    iss.set(5, "IN_PROGRESS")
+    hub.sess[sid]["name"] = "bob-on-5"
+    real = wt.save
+
+    def save():
+        real()
+        if "5" not in wt.s["tracked"]:  # the save made by _untrack
+            raise SystemExit(143)
+    wt.save = save
+    with pytest.raises(SystemExit):
+        wt.tick()
+    assert 5 in mk().s["adopted"]
+
+
+def test_adopted_dead_session_not_taken_for_early_stop(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    iss.set(7, "IN_PROGRESS")
+    sid = hub.add("PID-lead-7")
+    wt = mk()
+    wt.tick()
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "user@host:~/repo $"
+    wt.tick()
+    wt.tick()
+    assert hub.created == []
+    assert not any("stopped early" in m for m in logs)

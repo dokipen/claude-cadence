@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -160,7 +161,31 @@ type holder struct {
 type holderClient struct {
 	conn      *net.UnixConn
 	out       chan clientFrame
+	stopOnce  sync.Once
 	closeOnce sync.Once
+	// flushBy is the UnixNano deadline for flushing the queue once stop has
+	// been called, or 0 while the client is live.
+	flushBy atomic.Int64
+}
+
+// stop ends c's queue without closing conn: writeLoop flushes the frames
+// already queued (always including the hello and snapshot), all within one
+// holderWriteTimeout, then closes conn. Dropping a lagging client this way,
+// rather than closing conn at once, means a client dropped before its write
+// loop ran still gets its hello, sees the drop as a lost connection and
+// redials, instead of failing the dial with "read hello: EOF". The flush
+// window is absolute from stop: a write loop not scheduled for a whole
+// holderWriteTimeout fails its writes, which is accepted as pathological.
+// serve's read loop deliberately outlives stop, until writeLoop closes conn.
+// Caller holds h.mu (it is the only sender on out).
+func (c *holderClient) stop() {
+	c.stopOnce.Do(func() {
+		by := time.Now().Add(holderWriteTimeout)
+		c.flushBy.Store(by.UnixNano())
+		// Also bound a write already in flight; this does not block.
+		_ = c.conn.SetWriteDeadline(by)
+		close(c.out)
+	})
 }
 
 type clientFrame struct {
@@ -172,10 +197,8 @@ type clientFrame struct {
 }
 
 func (c *holderClient) close() {
-	c.closeOnce.Do(func() {
-		close(c.out)
-		_ = c.conn.Close()
-	})
+	c.stopOnce.Do(func() { close(c.out) })
+	c.closeOnce.Do(func() { _ = c.conn.Close() })
 }
 
 // closeMaster closes the master once. masterClosed is set under mu first, so
@@ -214,8 +237,9 @@ func (h *holder) dupMasterLocked() int {
 	return dup
 }
 
-// enqueueLocked queues a frame for the current client, dropping the client
-// if its queue is full. Caller holds h.mu.
+// enqueueLocked queues a frame for the current client. If its queue is full
+// the client is dropped: it gets no more frames, and writeLoop closes it once
+// the queued ones are flushed (see holderClient.stop). Caller holds h.mu.
 func (h *holder) enqueueLocked(f clientFrame) {
 	c := h.client
 	if c == nil {
@@ -225,7 +249,7 @@ func (h *holder) enqueueLocked(f clientFrame) {
 	case c.out <- f:
 	default:
 		h.client = nil
-		c.close()
+		c.stop()
 		holderLogf("dropping client: output queue full")
 	}
 }
@@ -314,6 +338,9 @@ func (h *holder) serve(conn *net.UnixConn) {
 		HolderPID: os.Getpid(),
 		Exited:    fd < 0,
 	})
+	// The hello, the only frame with an fd, must be queued first: writeLoop
+	// closes each frame's fd as it writes it, and a client it gives up on
+	// (write error) leaves the rest of its queue unwritten.
 	c.out <- clientFrame{data: encodeFrame(frameHello, hello), hasFD: fd >= 0, fd: fd}
 	c.out <- clientFrame{data: encodeFrame(frameSnapshot, h.rb.Snapshot())}
 	if h.exited {
@@ -343,11 +370,17 @@ func (h *holder) serve(conn *net.UnixConn) {
 	c.close()
 }
 
-// writeLoop writes queued frames to c with a deadline per frame. A write
-// error drops the client.
+// writeLoop writes queued frames to c with a deadline per frame, or one
+// deadline for the whole flush once c is stopped. A write error drops the
+// client; so does the end of its queue, after the flush.
 func (h *holder) writeLoop(c *holderClient) {
+	defer c.close()
 	for f := range c.out {
-		_ = c.conn.SetWriteDeadline(time.Now().Add(holderWriteTimeout))
+		deadline := time.Now().Add(holderWriteTimeout)
+		if by := c.flushBy.Load(); by != 0 && by < deadline.UnixNano() {
+			deadline = time.Unix(0, by)
+		}
+		_ = c.conn.SetWriteDeadline(deadline)
 		var err error
 		if f.hasFD {
 			_, _, err = c.conn.WriteMsgUnix(f.data, syscall.UnixRights(f.fd), nil)
@@ -362,7 +395,6 @@ func (h *holder) writeLoop(c *holderClient) {
 				h.client = nil
 			}
 			h.mu.Unlock()
-			c.close()
 			if current {
 				holderLogf("dropping client: write: %v", err)
 			}

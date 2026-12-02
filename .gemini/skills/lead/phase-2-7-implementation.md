@@ -128,8 +128,9 @@ Run **both** applicable sub-sections below. A PR that touches both agent-service
    curl -K "$QA/curl.cfg" -X POST -H 'Content-Type: application/json' \
      -d '{"agent_profile":"shell","session_name":"qa-1"}' "$QA_HUB_URL/api/v1/agents/$QA_AGENT_NAME/sessions"
    ```
-   - **Logs** are in `.qa-agents/logs/`.
+   - **Logs** are in `.qa-agents/logs/` (`agentd.out`, `hub.out`, slog JSON). Each config's `log.path` points at its `.out` file, so `GET $QA_HUB_URL/api/v1/diagnostics` on the pair reports that pair's events.
    - **Restart or crash behaviour:** stop or kill only the QA pids, which `qa-agent-services.sh status` prints.
+   - **Hub outage or sleep/wake:** freeze the QA hub with `kill -STOP <hub pid>` and resume it with `kill -CONT`; don't kill it. A killed hub frees its port, another session's `up` can take it, and your `restart` then fails with "port already in use". To simulate a laptop sleep, freeze agentd the same way.
    - **Config:** edit `.qa-agents/agentd.yaml` or `.qa-agents/hub.yaml`, then run `qa-agent-services.sh restart "$WORKTREE_DIR"`. `restart` rebuilds both binaries and keeps the configs, tokens and sessions dir. `up` always starts from fresh state.
    - **UI:** if the UI needs to talk to the pair, point the `start-qa-env.sh` stack (below) at `$QA_HUB_URL` and the QA token. Never give it the production hub URL or production tokens.
 
