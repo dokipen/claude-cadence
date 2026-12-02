@@ -28,19 +28,13 @@
       "command": "node",
       "args": [
         "./services/issues-mcp/dist/index.js"
-      ],
-      "env": {
-        "PATH": "$PATH"
-      }
+      ]
     },
     "agent-hub-mcp": {
       "command": "node",
       "args": [
         "./services/agent-hub-mcp/dist/index.js"
-      ],
-      "env": {
-        "PATH": "$PATH"
-      }
+      ]
     }
   }
 }

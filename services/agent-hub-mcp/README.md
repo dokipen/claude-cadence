@@ -11,7 +11,7 @@ An MCP (Model Context Protocol) server that lets an agent running in an agentd s
 | `agent_session_find` | `GET /agent-sessions?project=&ticket=&state=` | List sessions across all online agents, optionally filtered |
 | `agent_session_send` | `POST /sessions/{id}/messages` | Type a one-line message into another running session's terminal |
 
-The server communicates over stdio. It is registered in the Cadence plugin manifests (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`), so plugin users get it automatically once it is built.
+The server communicates over stdio. It is registered in the Cadence plugin manifests (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`), so plugin users get it automatically. The plugin runs the committed bundle `dist/index.js` with `node`, so an installed plugin needs no `npm install` or build step.
 
 ## Prerequisites
 
@@ -26,7 +26,7 @@ npm ci
 npm run build
 ```
 
-The compiled output lands in `dist/index.js`. Run the tests with `npm test` and the type check with `npm run typecheck`.
+`npm run build` bundles the server and its dependencies with esbuild into a single file, `dist/index.js`. That file is committed because it is what the installed plugin runs: **after changing `src/` or dependencies, run `npm run build` and commit `dist/index.js`**. CI fails if the committed bundle does not match a fresh build, and `.github/scripts/check-plugin-mcp-servers.sh` checks that the plugin manifest starts it from an installed copy. Run the tests with `npm test` and the type check with `npm run typecheck`.
 
 ## Configuration
 

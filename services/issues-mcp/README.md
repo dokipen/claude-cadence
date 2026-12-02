@@ -17,11 +17,11 @@ The server communicates over stdio and is registered in `.mcp.json` so Claude Co
 
 ```bash
 cd services/issues-mcp
-npm install
+npm ci
 npm run build
 ```
 
-The compiled output lands in `dist/index.js`.
+`npm run build` bundles the server and its dependencies with esbuild into a single file, `dist/index.js`. That file is committed because the Cadence plugin manifests (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`) run it with `node`, so an installed plugin needs no `npm install` or build step. **After changing `src/` or dependencies, run `npm run build` and commit `dist/index.js`.** CI fails if the committed bundle does not match a fresh build, and `.github/scripts/check-plugin-mcp-servers.sh` checks that the plugin manifest starts it from an installed copy. Type-check with `npm run typecheck`.
 
 ## Configuration
 
