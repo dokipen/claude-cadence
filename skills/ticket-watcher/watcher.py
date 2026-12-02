@@ -34,13 +34,18 @@ def _clean_tail(ctx):
 # "✻ Brewed for 1m 21s · done 1:51 AM" with whitespace removed, lowercased.
 _DONE_LINE = re.compile(
     r"✻[^\W\d_]+for(?:\d+[dhms])+·?done\d{1,2}:\d{2}(?:am|pm)?")
+# A background-agent notice printed after the turn finished, flattened like
+# _DONE_LINE: '⏺ Agent "Refine ticket #776" finished · 32s' (#781).
+_AGENT_NOTICE = re.compile(
+    r'⏺agent"[^"]*"(?:finished|completed)(?:·[^❯⏺"]*)?')
 
 
 def is_idle_box(ctx):
     """True when the screen ends at Claude's input box: a footer hint is
     present (possibly followed by a prompt-suggestion line), or a finished
     turn's completion line is followed only by a prefilled `❯ <suggestion>`
-    with no footer at all."""
+    with no footer at all (background-agent "finished" notices may sit
+    between the two)."""
     flat = re.sub(r"\s+", "", _clean_tail(ctx)[-300:]).lower()
     markers = ("automodeon", "?forshortcuts", "accepteditson", "planmodeon",
                "bypasspermissionson", "(shift+tabtocycle)")
@@ -50,11 +55,18 @@ def is_idle_box(ctx):
         if not done:
             return False
         rest = flat[done[-1].end():].lstrip("─│")
+        m = _AGENT_NOTICE.match(rest)
+        while m:
+            rest = rest[m.end():].lstrip("─│")
+            m = _AGENT_NOTICE.match(rest)
         # A prefilled suggestion, not a numbered menu/dialog option.
         if not rest.startswith("❯") or re.match(r"❯\d+\.", rest):
             return False
         # Stale done line: more output/activity followed the suggestion.
         if any(k in rest[1:] for k in ("❯", "⏺", "esctointerrupt")):
+            return False
+        # A live spinner must not hide in a skipped notice's tail.
+        if "esctointerrupt" in flat[done[-1].end():]:
             return False
         i = done[-1].start()
     return not any(k in flat[i:] for k in ("entertoselect", "esctocancel"))
@@ -106,6 +118,17 @@ def idle_input_text(ctx):
     if not txt or txt.startswith('Try "') or re.match(r"\d+\.\s", txt):
         return ""
     return txt
+
+
+def is_workflow_suggestion(text, n):
+    """Input-box text that is exactly the next workflow command for ticket
+    `n` (`/lead N`, `/refine N`, optionally `cadence:`-prefixed). Claude
+    proposes it as its prompt suggestion when a watcher-launched turn ends.
+    The hub context is ANSI-stripped and a peek may carry no redraw (#781),
+    so the dim styling cannot always be checked: such text is treated as a
+    suggestion, never as unsent human text."""
+    return bool(re.fullmatch(r"/(?:cadence:)?(?:lead|refine)\s+#?%d" % n,
+                             (text or "").strip(" \t\xa0"), re.I))
 
 
 def _has_input_box(ctx):
@@ -1942,6 +1965,9 @@ class Watcher:
         # nothing new is known, so keep its idle clock for the nudge.
         peek_missed = work_peek and not screen_check and tr.get("work_idle")
         unsent = idle_input_text(ctx) if kind == IDLE else ""
+        # Hub text equal to `/lead N` / `/refine N` is likely Claude's prompt
+        # suggestion (#781); a readable raw peek below still decides.
+        suggested = not from_peek and is_workflow_suggestion(unsent, n)
         # Idle via the done-line path (#716) has no footer, so the input box
         # cannot be read: never nudge unless a peek shows a readable box.
         nudge_ok = kind == IDLE and bool(
@@ -1958,8 +1984,14 @@ class Watcher:
             # if the peek is unavailable, keep the hub reading.
             raw = self._peek(tr)
             if raw is not None and is_idle_box(raw) and _has_input_box(raw):
+                # Dim-aware reading: ghost text was dropped, so what is left
+                # was typed, even if it reads `/lead N`.
                 unsent = idle_input_text(raw)
                 nudge_ok = True
+            elif suggested:
+                # No readable peek (unavailable, capped, or no redraw):
+                # styling cannot be checked, so trust the heuristic.
+                unsent = ""
         if kind == IDLE:
             if tr.get("idle_since") is None:
                 tr["idle_since"] = now
