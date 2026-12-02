@@ -211,8 +211,7 @@ func (c *Client) connectLoop(ctx context.Context) {
 		default:
 		}
 
-		connStart := time.Now()
-		err := c.connect(ctx)
+		connectedAt, err := c.connect(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -224,7 +223,11 @@ func (c *Client) connectLoop(ctx context.Context) {
 				// "stable" and disable backoff entirely.
 				stableThreshold = time.Second
 			}
-			if time.Since(connStart) >= stableThreshold {
+			// Measure from when the connection was established, not from when
+			// connect began: a slow dial or registration that ultimately fails
+			// (e.g. a frozen hub) never made a connection and must keep backing
+			// off (issue #775). connectedAt is zero when no connection was made.
+			if !connectedAt.IsZero() && time.Since(connectedAt) >= stableThreshold {
 				// The connection stayed up long enough to be considered stable;
 				// treat this disconnect as fresh and reset the backoff.
 				slog.Warn("hub connection failed after stable period, resetting backoff", "error", err, "attempt", attempt)
@@ -247,7 +250,11 @@ func (c *Client) connectLoop(ctx context.Context) {
 	}
 }
 
-func (c *Client) connect(ctx context.Context) error {
+// connect dials the hub, registers, and serves the connection until it ends.
+// It always returns a non-nil error once the connection is over. connectedAt
+// is the time registration completed (the connection was established), or
+// the zero time if the dial or registration failed.
+func (c *Client) connect(ctx context.Context) (connectedAt time.Time, err error) {
 	token := c.cfg.ResolveToken()
 
 	headers := http.Header{}
@@ -263,7 +270,7 @@ func (c *Client) connect(ctx context.Context) error {
 	})
 	dialCancel()
 	if err != nil {
-		return fmt.Errorf("dial hub: %w", err)
+		return time.Time{}, fmt.Errorf("dial hub: %w", err)
 	}
 
 	conn.SetReadLimit(hubReadLimit)
@@ -275,9 +282,10 @@ func (c *Client) connect(ctx context.Context) error {
 	// Send register message.
 	if err := c.register(ctx, conn); err != nil {
 		conn.Close(websocket.StatusProtocolError, "register failed")
-		return fmt.Errorf("register: %w", err)
+		return time.Time{}, fmt.Errorf("register: %w", err)
 	}
 
+	connectedAt = time.Now()
 	slog.Info("connected to hub", "url", c.cfg.URL, "name", c.cfg.Name)
 
 	// Create a per-connection context that is cancelled when readLoop returns.
@@ -290,7 +298,7 @@ func (c *Client) connect(ctx context.Context) error {
 	go c.wsKeepaliveLoop(connCtx, conn, connCancel)
 
 	// Read messages until disconnected.
-	return c.readLoop(connCtx, conn)
+	return connectedAt, c.readLoop(connCtx, conn)
 }
 
 func (c *Client) register(ctx context.Context, conn *websocket.Conn) error {

@@ -74,7 +74,7 @@ Each value in the `agents` map has the following shape:
 | `fast_exit_count` | integer | Sessions that exited shortly after creation |
 | `stuck_creating_count` | integer | Sessions that stayed in `creating` past a threshold |
 | `stale_ttl_count` | integer | Sessions cleaned up after TTL expiry (not a failure) |
-| `hub_disconnect_count` | integer | Times this agent's WebSocket to the hub closed unexpectedly |
+| `hub_disconnect_count` | integer | Number of `hub_disconnect` events: the agent's WebSocket to the hub closed, or a dial to the hub failed. Counts both the stable-period and the plain variant |
 | `total_sessions` | integer | Total sessions seen within the window |
 | `running_count` | integer | Sessions currently in `running` state |
 | `error_count` | integer | Sessions currently in `error` state |
@@ -160,6 +160,7 @@ DiagnosticEvents share a common struct shape regardless of origin:
 | `exit_code` | int or null | pointer | `null` means no exit code |
 | `age` | string | omitempty | Human-readable duration, e.g. `"2m30s"` |
 | `error` | string | omitempty | Error message |
+| `stable_period` | bool | omitempty | `hub_disconnect` only: `true` when the connection had been up for at least `reconnect_interval` (minimum 1s) (sleep/wake, hub restart, network blip); absent for a dial failure or a connection that never stabilized |
 | `agent` | string | omitempty | Agent name (hub-side events only) |
 
 ### agentd-side events (appear in `diagnostics.events`)
@@ -170,7 +171,7 @@ DiagnosticEvents share a common struct shape regardless of origin:
 | `fast_exit` | Session exited within a short window after creation, indicating a bad config or environment |
 | `stuck_creating` | Session stayed in the `creating` state past a threshold |
 | `stale_ttl_destroy` | Session was cleaned up after its TTL expired — this is a normal lifecycle event, not a failure |
-| `hub_disconnect` | agentd's WebSocket connection to the hub was closed unexpectedly |
+| `hub_disconnect` | agentd's WebSocket connection to the hub was closed unexpectedly, or a dial to the hub failed. Produced from both `hub connection failed` and `hub connection failed after stable period, resetting backoff`; the latter sets `stable_period: true` |
 
 ### hub-side events (appear in `hub_events`)
 
