@@ -146,10 +146,22 @@ func scrubNode(n *yaml.Node, depth int) {
 			// merge key implicitly.
 			n.Tag = ""
 		}
-		if n.ShortTag() == "!!str" {
+		if scrubbableScalar(n) {
 			n.Value = String(n.Value)
 		}
 	}
+}
+
+// scrubbableScalar reports whether a scalar's value is scrubbed with String:
+// every scalar except plain numbers, booleans, nulls and timestamps, so
+// strings with a custom or binary tag ("!vault abc", "!!binary ...") are
+// scrubbed too.
+func scrubbableScalar(n *yaml.Node) bool {
+	switch n.ShortTag() {
+	case "!!int", "!!float", "!!bool", "!!null", "!!timestamp":
+		return false
+	}
+	return true
 }
 
 // nodeEmpty reports whether a value is unset (empty string or null), which is
@@ -185,16 +197,23 @@ func scrubComments(n *yaml.Node) {
 	n.FootComment = scrubComment(n.FootComment)
 }
 
-// commentEntryRe matches a commented-out block mapping entry such as
-// "# token: abc" or "#  - secret_id: xyz", and also prose ending in a key,
-// such as "# previous token: abc" or "# old hub token: abc". It captures
-// prefix (including any leading words), key, separator and value (the rest of
-// the line). Matching prose may over-redact a comment; that is the safe side.
-var commentEntryRe = regexp.MustCompile(`^(\s*#+\s*(?:-\s+)?(?:[^:#]*\s)?)("[^"]*"|'[^']*'|[A-Za-z0-9_.\-]+)(\s*:\s+)(.*)$`)
+// commentEntryRe matches a commented-out entry whose value runs to the end of
+// the line: "# token: abc", "#token:abc", "# password = abc",
+// "#  - secret_id: xyz", and prose ending in a key such as
+// "# previous token: abc". It captures prefix (including any leading words),
+// key, separator and value. Matching prose may over-redact a comment; that is
+// the safe side.
+var commentEntryRe = regexp.MustCompile(`^(\s*#+\s*(?:-\s+)?(?:[^:=#]*\s)?)("[^"]*"|'[^']*'|[A-Za-z0-9_.\-]+)(\s*[:=]\s*)(.*)$`)
 
-// commentFlowRe matches "key: value" pairs inside commented-out flow
-// collections, e.g. "# hub: {name: a, token: abc}".
-var commentFlowRe = regexp.MustCompile(`([{,]\s*)("[^"]*"|'[^']*'|[A-Za-z0-9_.\-]+)(\s*:\s+)("[^"]*"|'[^']*'|[^\s,{}\[\]][^,{}\[\]]*)`)
+// commentKeyRe finds every "key<sep>" in a comment line, where sep is ':' or
+// '=' (any spacing) or plain whitespace. It never consumes a value, so the
+// scan in scrubCommentPairs sees every key, including ones inside flow
+// collections ("# a: [token: x]", "# a: {b: 1, token:x}").
+var commentKeyRe = regexp.MustCompile(`(["']?)([A-Za-z0-9_.\-]+)(["']?)(\s*[:=]\s*|\s+)`)
+
+// commentValueRe reads one value: a quoted string or a run up to whitespace or
+// a flow delimiter.
+var commentValueRe = regexp.MustCompile(`^(?:"[^"]*"|'[^']*'|[^\s,{}\[\]]+)`)
 
 // scrubComment scrubs secrets from a (possibly multi-line) YAML comment:
 // values of commented-out secret entries are replaced, then each line goes
@@ -208,27 +227,59 @@ func scrubComment(c string) string {
 		if m := commentEntryRe.FindStringSubmatch(line); m != nil {
 			val := strings.TrimSpace(m[4])
 			inline := strings.HasPrefix(val, "{") || strings.HasPrefix(val, "[")
-			if !inline && secretCommentValue(m[2], val) {
+			if !inline && secretCommentValue(m[2], val, true) {
 				line = m[1] + m[2] + m[3] + Placeholder
 			}
 		}
-		line = commentFlowRe.ReplaceAllStringFunc(line, func(s string) string {
-			m := commentFlowRe.FindStringSubmatch(s)
-			if !secretCommentValue(m[2], strings.TrimSpace(m[4])) {
-				return s
-			}
-			return m[1] + m[2] + m[3] + Placeholder
-		})
-		lines[i] = String(line)
+		lines[i] = String(scrubCommentPairs(line))
 	}
 	return strings.Join(lines, "\n")
 }
 
+// scrubCommentPairs replaces the value after every secret key in line. After a
+// ':' or '=' separator any set value is replaced. After plain whitespace
+// ("# secret abc123") only a secret-looking value is, so prose such as
+// "# token for the hub" stays readable.
+func scrubCommentPairs(line string) string {
+	var b strings.Builder
+	last := 0
+	for _, m := range commentKeyRe.FindAllStringSubmatchIndex(line, -1) {
+		if m[0] < last {
+			continue // inside a value already replaced
+		}
+		key := line[m[4]:m[5]]
+		sep := line[m[8]:m[9]]
+		v := commentValueRe.FindString(line[m[1]:])
+		assigned := strings.ContainsAny(sep, ":=")
+		if v == "" || !secretCommentValue(key, v, assigned) {
+			continue
+		}
+		b.WriteString(line[last:m[1]])
+		b.WriteString(Placeholder)
+		last = m[1] + len(v)
+	}
+	if last == 0 {
+		return line
+	}
+	b.WriteString(line[last:])
+	return b.String()
+}
+
 // secretCommentValue reports whether a commented-out value under key must be
-// redacted: the key is secret and the value is set and not yet redacted.
-func secretCommentValue(key, val string) bool {
+// redacted: the key is secret and the value is set and not yet redacted. When
+// the value was not assigned with ':' or '=', it must also look like a secret.
+func secretCommentValue(key, val string, assigned bool) bool {
 	sec, _ := keyClass(strings.Trim(key, `"'`))
-	return sec && !commentValueEmpty(val) && !strings.HasPrefix(val, Placeholder)
+	if !sec || commentValueEmpty(val) || strings.HasPrefix(val, Placeholder) {
+		return false
+	}
+	return assigned || secretLooking(val)
+}
+
+// secretLooking reports whether an unassigned word in a comment could be a
+// secret: it contains a digit or is at least 16 characters long.
+func secretLooking(v string) bool {
+	return len(v) >= 16 || strings.ContainsAny(v, "0123456789")
 }
 
 func commentValueEmpty(v string) bool {

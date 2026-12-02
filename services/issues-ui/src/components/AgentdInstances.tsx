@@ -58,8 +58,8 @@ function ConfigView({ report }: { report: AgentConfigReport }) {
       <>
         {report.configSource === "parsed" && (
           <p className={styles.notice} data-testid="agentd-config-parsed-notice">
-            agentd is too old to report its config file — showing the parsed config (includes defaults, no comments).
-            Redeploy agentd to see the file as written.
+            agentd did not report its config file (an older agentd, or the file is unreadable, too large or invalid) —
+            showing the parsed config, which includes defaults and has no comments.
           </p>
         )}
         <RedactedText text={report.configYaml} marker={REDACTED} testId="agentd-config-yaml" />

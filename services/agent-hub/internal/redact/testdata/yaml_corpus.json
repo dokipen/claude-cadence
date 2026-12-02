@@ -1,0 +1,109 @@
+[
+  {
+    "in": "# agentd config\nroot_dir: /srv/agentd # where repos live\nlog:\n  level: info\nauth:\n  mode: token\n  token: s3cr3t-auth\n# trailing comment\n",
+    "leak": [
+      "s3cr3t-auth"
+    ],
+    "name": "comments and key order preserved",
+    "out": "# agentd config\nroot_dir: /srv/agentd # where repos live\nlog:\n  level: info\nauth:\n  mode: token\n  token: '[REDACTED]'\n# trailing comment\n"
+  },
+  {
+    "in": "hub:\n  # token: c1-old\n  # hub_token: \"c2-quoted\"\n  #   - secret_id: c3-list\n  # old: {name: a, token: c4-flow}\n  # token: \"\"\n  name: a1\n",
+    "leak": [
+      "c1-old",
+      "c2-quoted",
+      "c3-list",
+      "c4-flow"
+    ],
+    "name": "commented-out entry forms",
+    "out": "hub:\n  # token: [REDACTED]\n  # hub_token: [REDACTED]\n  #   - secret_id: [REDACTED]\n  # old: {name: a, token: [REDACTED]}\n  # token: \"\"\n  name: a1\n"
+  },
+  {
+    "in": "# token = c5-eq\n#token:c6-tight\n# token :c7-spacecolon\n# password=c8-assign\n# secret c9-bare\n# api_key  c10longvaluewithoutdigitsxx\na: 1\n",
+    "leak": [
+      "c5-eq",
+      "c6-tight",
+      "c7-spacecolon",
+      "c8-assign",
+      "c9-bare",
+      "c10longvalue"
+    ],
+    "name": "comment separators",
+    "out": "# token = [REDACTED]\n#token:[REDACTED]\n# token :[REDACTED]\n# password=[REDACTED]\n# secret [REDACTED]\n# api_key  [REDACTED]\na: 1\n"
+  },
+  {
+    "in": "# x: [token: c11-seq]\n# a: {k: 1, token:c12-tightflow}\n# b: {name: n, \"api_key\": c13-quoted}\na: 1\n",
+    "leak": [
+      "c11-seq",
+      "c12-tightflow",
+      "c13-quoted"
+    ],
+    "name": "comment flow collections",
+    "out": "# x: [token: [REDACTED]]\n# a: {k: 1, token:[REDACTED]}\n# b: {name: n, \"api_key\": [REDACTED]}\na: 1\n"
+  },
+  {
+    "in": "# previous token: c14-prose\n# old hub api_key: c15-prose\n# Shared token for hub auth\n# Note: see docs\na: 1 # was ghp_abcdefghijklmnopqrstuvwxyz0123\n",
+    "leak": [
+      "c14-prose",
+      "c15-prose",
+      "ghp_abcdefghijklmnopqrstuvwxyz0123"
+    ],
+    "name": "comment prose",
+    "out": "# previous token: [REDACTED]\n# old hub api_key: [REDACTED]\n# Shared token for hub auth\n# Note: see docs\na: 1 # was [REDACTED]\n"
+  },
+  {
+    "in": "# export GH_TOKEN=c16-env\nurl: https://admin:c17-pw@example.com/x # or https://u:c18-pw@h\n",
+    "leak": [
+      "c16-env",
+      "c17-pw",
+      "c18-pw"
+    ],
+    "name": "comment env and urls",
+    "out": "# export GH_TOKEN=[REDACTED]\nurl: https://[REDACTED]@example.com/x # or https://[REDACTED]@h\n"
+  },
+  {
+    "in": "# first\nhub:\n  token: d1-secret\n---\n# second\nauth:\n  token: d2-secret\n",
+    "leak": [
+      "d1-secret",
+      "d2-secret"
+    ],
+    "name": "multi-document",
+    "out": "# first\nhub:\n  token: '[REDACTED]'\n---\n# second\nauth:\n  token: '[REDACTED]'\n"
+  },
+  {
+    "in": "# placeholder config\n# token: d3-commentonly\n",
+    "leak": [
+      "d3-commentonly"
+    ],
+    "name": "comment-only file",
+    "out": "# placeholder config\n# token: [REDACTED]\n"
+  },
+  {
+    "in": "base: &base\n  url: ws://hub\n  token: a1-anchored\nhub:\n  <<: *base\n  name: n\nshared: &tok a2-benign-anchor-ghp_abcdefghijklmnopqrstuvwxyz0123\nauth:\n  token: *tok\n",
+    "leak": [
+      "a1-anchored",
+      "a2-benign-anchor"
+    ],
+    "name": "anchors aliases and merge",
+    "out": "base: &base\n  url: ws://hub\n  token: '[REDACTED]'\nhub:\n  <<: *base\n  name: n\nshared: &tok '[REDACTED]'\nauth:\n  token: '[REDACTED]'\n"
+  },
+  {
+    "in": "token: |\n  b1-block\nnotes: !vault b2-ghp_abcdefghijklmnopqrstuvwxyz0123\napi_key: !!binary YjMtYmluYXJ5\ncmd: run --api-key b4-flag\n",
+    "leak": [
+      "b1-block",
+      "ghp_abcdefghijklmnopqrstuvwxyz0123",
+      "YjMtYmluYXJ5",
+      "b4-flag"
+    ],
+    "name": "block and tagged scalars",
+    "out": "token: '[REDACTED]'\nnotes: !vault b2-[REDACTED]\napi_key: '[REDACTED]'\ncmd: run --api-key [REDACTED]\n"
+  },
+  {
+    "in": "proxy_authorization: w1-weak\nauth:\n  mode: none\nratio: 0.5\nmax_sessions: 0\nenabled: true\ntoken_env_var: HUB_TOKEN\n",
+    "leak": [
+      "w1-weak"
+    ],
+    "name": "weak keys and non-strings",
+    "out": "proxy_authorization: '[REDACTED]'\nauth:\n  mode: none\nratio: 0.5\nmax_sessions: 0\nenabled: true\ntoken_env_var: HUB_TOKEN\n"
+  }
+]

@@ -155,7 +155,7 @@ describe("AgentdInstances", () => {
       "# agentd config — edited by hand",
       "hub:",
       "  url: wss://hub",
-      '  token: "[REDACTED]"',
+      "  token: '[REDACTED]'",
       "repos:",
       "  - https://[REDACTED]@github.com/o/r.git",
       "",
@@ -178,7 +178,7 @@ describe("AgentdInstances", () => {
     render(<AgentdInstances sessions={sessions} />);
     fireEvent.click(screen.getByRole("button", { name: "a1" }));
     expect((await screen.findByTestId("agentd-config-parsed-notice")).textContent).toBe(
-      "agentd is too old to report its config file — showing the parsed config (includes defaults, no comments). Redeploy agentd to see the file as written.",
+      "agentd did not report its config file (an older agentd, or the file is unreadable, too large or invalid) — showing the parsed config, which includes defaults and has no comments.",
     );
     expect(screen.getByTestId("agentd-config-yaml").textContent).toBe("hub:\n  url: wss://hub\n");
   });
