@@ -46,14 +46,15 @@ class FakeIssues:
         self.auth = False
         self.auth_get = False
 
-    def set(self, n, state, blockers=()):
+    def set(self, n, state, blockers=(), assignee=None):
         bl = []
         for b in blockers:
             if isinstance(b, dict):
                 bl.append(b)
             else:
                 bl.append({"number": b[0], "state": b[1]})
-        self.tickets[n] = {"number": n, "state": state, "blockers": bl}
+        self.tickets[n] = {"number": n, "state": state, "blockers": bl,
+                           "assignee": assignee}
 
     def list_state(self, state):
         if self.auth:
@@ -130,6 +131,8 @@ class FakePeek:
 
 def make(tmp_path, mode="refine", **kw):
     kw.setdefault("merged_pr", lambda n: None)  # never call the real gh
+    kw.setdefault("worked", lambda n: None)  # nor real git/gh for #719
+    kw.setdefault("self_login", "me")
     iss, hub, clk, logs = FakeIssues(), FakeHub(), Clock(), []
     peek = FakePeek()
 
@@ -2237,6 +2240,7 @@ def test_orphan_cli_flags():
             assert seen["orphan_grace"] == grace
             assert seen["orphans"] is orphans
             assert seen["merged_pr"] is w.gh_merged_pr
+            assert seen["self_login"] == "me"
     finally:
         w.Watcher = orig
 
@@ -2254,15 +2258,16 @@ def _run_main_until_watcher(extra):
 
         def all_sessions(self):
             return []
-    orig_hub, orig_ij = w.Hub, w.issues_json
+    orig_hub, orig_ij, orig_sl = w.Hub, w.issues_json, w.issues_self_login
     w.Hub = H
     w.issues_json = lambda args, opener=None: [{"id": "PID", "name": "proj"}]
+    w.issues_self_login = lambda: "me"
     try:
         w.main(["--mode", "lead", "--state-dir", d, "--project", "proj",
                 "--hub", "http://h/api/v1", "--host", "mac",
                 "--profile", "p-claude"] + extra)
     finally:
-        w.Hub, w.issues_json = orig_hub, orig_ij
+        w.Hub, w.issues_json, w.issues_self_login = orig_hub, orig_ij, orig_sl
 
 
 def test_pr_matches_ticket():
@@ -2405,3 +2410,245 @@ def test_exited_frame_without_cue_directly_above_prompt_not_dead():
     # No exit cue and Claude UI within the last 3 lines: fail closed.
     scr = "│ ❯   │\n  ? for shortcuts\nnote\nbob@mac:~/repo$ "
     assert not w.screen_is_shell_prompt(scr)
+
+
+# ------------------------------------------- #719 already-being-worked guard
+
+class Worked:
+    """Stub for the branch/PR check: reasons by ticket number."""
+
+    def __init__(self):
+        self.reasons = {}
+        self.error = None
+        self.calls = []
+        self.ticks = 0
+
+    def new_tick(self):
+        self.ticks += 1
+
+    def __call__(self, n):
+        self.calls.append(n)
+        if self.error:
+            raise self.error
+        return self.reasons.get(n)
+
+
+@pytest.mark.parametrize("reason", [
+    "remote branch 5-foo exists", "open PR #806 references it"])
+def test_lead_not_launched_while_branch_or_pr_then_launches(tmp_path, reason):
+    wk = Worked()
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk)
+    wt = mk()
+    wt.tick()
+    wk.reasons[5] = reason
+    iss.set(5, "REFINED")
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == []
+    assert wt.s["queue"] == [5]
+    assert sum("#5 already being worked: %s" % reason in m
+               for m in logs) == 1
+    del wk.reasons[5]
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    assert any("#5 no longer being worked" in m for m in logs)
+    assert wk.ticks == 5
+
+
+def test_lead_not_launched_when_assigned_to_someone_else(tmp_path):
+    wk = Worked()
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED", assignee="alice")
+    wt.tick()
+    wt.tick()
+    assert hub.created == []
+    assert sum("#5 already being worked: assigned to alice" in m
+               for m in logs) == 1
+    assert wk.calls == []  # assignee decides before git/gh calls
+    iss.set(5, "REFINED", assignee="me")  # ourselves: fine
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+
+
+def test_lead_assignee_check_skipped_when_own_login_unknown(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", self_login=None)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED", assignee="alice")
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    assert sum("own issues login unknown" in m for m in logs) == 1
+
+
+def test_lead_worked_check_error_fails_closed(tmp_path):
+    wk = Worked()
+    wk.error = RuntimeError("gh pr list failed: auth")
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED")
+    wt.tick()
+    wt.tick()
+    assert hub.created == []
+    assert sum("#5: already-worked check failed" in m for m in logs) == 1
+    wk.error = None
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+
+
+def test_orphan_relaunch_guarded_by_worked_check(tmp_path):
+    wk = Worked()
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk,
+                                   orphan_grace=0)
+    wt = mk()
+    wk.reasons[5] = "remote branch 5-x exists"
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(4):
+        wt.tick()
+    assert hub.created == []
+    assert sum("#5 already being worked: remote branch 5-x exists" in m
+               for m in logs) == 1
+    assert not any("relaunching" in m for m in logs)
+    del wk.reasons[5]
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+
+
+def test_orphan_relaunch_guarded_by_assignee(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", orphan_grace=0)
+    wt = mk()
+    iss.set(5, "IN_PROGRESS", assignee="alice")
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == []
+    assert any("#5 already being worked: assigned to alice" in m
+               for m in logs)
+
+
+def test_refine_mode_has_no_worked_check(tmp_path):
+    wt = w.Watcher("refine", FakeHub(), FakeIssues(), "mac", "p", "PID",
+                   str(tmp_path), log=lambda m: None)
+    assert wt.worked is None
+
+
+def test_norm_keeps_assignee_login():
+    t = w._norm({"number": 1, "state": "REFINED",
+                 "assignee": {"login": "bob"}})
+    assert t["assignee"] == "bob"
+    assert w._norm({"number": 1, "state": "REFINED",
+                    "assignee": None})["assignee"] is None
+
+
+def test_pr_references():
+    r = w.pr_references
+    assert r({"headRefName": "719-guard"}, 719)
+    assert not r({"headRefName": "7190-guard"}, 719)
+    assert r({"title": "feat(#719): x"}, 719)
+    assert r({"body": "Ref #719"}, 719)
+    assert r({"body": "Closes #719."}, 719)
+    assert not r({"body": "Closes #7190"}, 719)
+    assert not r({"body": "see ##719 and abc#719 &#719;"}, 719)
+    assert not r({}, 719)
+
+
+class _R:
+    def __init__(self, rc=0, out="", err=""):
+        self.returncode, self.stdout, self.stderr = rc, out, err
+
+
+def test_work_signals_branch_pr_and_per_tick_cache():
+    calls = []
+    heads = ("abc\trefs/heads/main\n"
+             "def\trefs/heads/719-guard\n"
+             "123\trefs/heads/7190-other\n")
+    prs = json.dumps([{"number": 806, "title": "x", "body": "Ref #708",
+                       "headRefName": "foo"}])
+
+    def run(argv, **k):
+        calls.append(argv[0])
+        return _R(out=heads if argv[0] == "git" else prs)
+    ws = w.WorkSignals(run=run)
+    assert ws(719) == "remote branch 719-guard exists"
+    assert ws(708) == "open PR #806 references it"
+    assert ws(5) is None
+    assert ws(7190) == "remote branch 7190-other exists"
+    assert calls == ["git", "gh"]  # cached within a tick
+    ws.new_tick()
+    ws(5)
+    assert calls == ["git", "gh", "git", "gh"]
+
+
+def test_work_signals_raise_on_failure():
+    ws = w.WorkSignals(run=lambda a, **k: _R(rc=128, err="no remote"))
+    with pytest.raises(RuntimeError):
+        ws(5)
+    ws = w.WorkSignals(run=lambda a, **k: _R(
+        out="" if a[0] == "git" else "", rc=0 if a[0] == "git" else 1,
+        err="gh auth"))
+    with pytest.raises(RuntimeError):
+        ws(5)
+
+
+def test_issues_self_login_parses_whoami():
+    out = ("- Fetching user info...\nAuthenticated as:\n"
+           "  Login:        dokipen\n  Name:         X\n")
+    assert w.issues_self_login(run=lambda a, **k: _R(out=out)) == "dokipen"
+    assert w.issues_self_login(run=lambda a, **k: _R(rc=1)) is None
+
+    def boom(a, **k):
+        raise OSError("no issues")
+    assert w.issues_self_login(run=boom) is None
+
+
+def test_worked_ticket_never_burns_a_launch(tmp_path):
+    wk = Worked()
+    wk.reasons[5] = "remote branch 5-x exists"
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED")
+    for _ in range(5):
+        wt.tick()
+    assert wt.s["launches"].get("5", 0) == 0
+    assert wt.s["queue"] == [5]
+
+
+def test_own_orphan_skips_branch_pr_check_but_not_assignee(tmp_path):
+    wk = Worked()
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk,
+                                   orphan_grace=0)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED")
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    # our lead pushed a branch, moved the ticket on, then died
+    wk.reasons[5] = "remote branch 5-x exists"
+    wk.calls.clear()
+    iss.set(5, "IN_PROGRESS")
+    hub.sess.clear()
+    for _ in range(4):
+        wt.tick()
+    assert len(hub.created) == 2  # relaunched despite its own branch
+    assert 5 not in wk.calls
+    iss.set(5, "IN_PROGRESS", assignee="alice")
+    hub.sess.clear()
+    for _ in range(4):
+        wt.tick()
+    assert len(hub.created) == 2  # assignee still guards our own orphans
+    assert any("#5 already being worked: assigned to alice" in m
+               for m in logs)
+
+
+def test_worked_check_error_is_not_network_loss(tmp_path):
+    wk = Worked()
+    wk.error = RuntimeError("fetch failed")
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED")
+    for _ in range(5):
+        wt.tick()
+    assert not any(m.startswith("NETWORK DOWN") for m in logs)
