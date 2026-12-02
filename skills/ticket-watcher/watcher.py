@@ -755,6 +755,10 @@ AUTH_MSG = 'AUTH EXPIRED: run "gh auth token | issues auth login --pat -"'
 NET_MSG = ("NETWORK DOWN: restart the watcher from the live session "
            "(kill the saved PID, relaunch with the same --state-dir)")
 NET_RESTORED_MSG = "network restored"
+# The issues CLI's auth-error line (services/issues-cli/src/errors.ts), at
+# the start of a stderr line, possibly wrapped in chalk colour codes.
+_AUTH_ERR_RE = re.compile(
+    r"^(?:\x1b\[[0-9;]*m)*(?:Error: )?Authentication required", re.M)
 NET_DOWN_AFTER = 3  # consecutive ticks with a network error
 
 # Substrings (lowercased) that mark a connection-level failure, from the
@@ -788,11 +792,15 @@ def issues_json(args, opener=None):
                            timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise IssuesError("issues %s: %s" % (args[0], e))
-    out = (p.stdout or "") + (p.stderr or "")
-    if "Authentication required" in out:
+    # Only a failed call's stderr can mean expired auth: a successful
+    # `ticket get` prints ticket text, which may quote the error (#769).
+    if p.returncode != 0 and _AUTH_ERR_RE.search(p.stderr or ""):
         raise AuthExpired()
     if p.returncode != 0:
-        raise IssuesError("issues %s failed: %s" % (" ".join(args[:2]), out[-300:]))
+        # stderr only: is_network_error scans this text, and stdout can
+        # hold ticket text (#769).
+        raise IssuesError("issues %s failed: %s"
+                          % (" ".join(args[:2]), (p.stderr or "")[-300:]))
     stdout = p.stdout or ""
     if opener:
         i = stdout.find(opener)
@@ -1557,7 +1565,9 @@ class Watcher:
             try:
                 self._service_one(key, tr)
             except AuthExpired:
-                raise
+                # Log once and keep servicing the other sessions: one
+                # ticket's failure must not wedge them all (#769).
+                self._log_auth()
             except Exception as e:
                 self._note_net(e)
                 self.log_once(("svcerr", key, repr(e)),
