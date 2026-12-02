@@ -597,8 +597,16 @@ func callAgent(ctx context.Context, h *hub.Hub, agent *hub.ConnectedAgent, metho
 	result, err := h.Call(callCtx, agent, method, params)
 	if err != nil {
 		// The client gets a fixed message (writeRPCError); the agent's own
-		// error text is recorded here only.
-		slog.Warn("agent RPC failed", append([]any{"agent", agent.Name, "method", method}, agentErrorLogAttrs(err)...)...)
+		// error text is recorded here only. Client-caused outcomes (4xx:
+		// not found, invalid argument, ...) log at Info so routine misses
+		// do not flood Warn; agent failures, timeouts and transport errors
+		// stay at Warn.
+		level := slog.LevelWarn
+		var callErr *hub.CallError
+		if errors.As(err, &callErr) && callErr.RPCError != nil && rpcCodeToHTTPStatus(callErr.RPCError.Code) < http.StatusInternalServerError {
+			level = slog.LevelInfo
+		}
+		slog.Log(ctx, level, "agent RPC failed", append([]any{"agent", agent.Name, "method", method}, agentErrorLogAttrs(err)...)...)
 		writeRPCError(w, err)
 		return nil, err
 	}

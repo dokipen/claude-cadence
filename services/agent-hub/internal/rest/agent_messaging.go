@@ -631,7 +631,7 @@ func countSession(results []agentSessionsResult, id string) int {
 // caller logs it.
 func writeDeliveryError(w http.ResponseWriter, err error) {
 	var callErr *hub.CallError
-	if errors.As(err, &callErr) {
+	if errors.As(err, &callErr) && callErr.RPCError != nil {
 		switch callErr.RPCError.Code {
 		case hub.RPCErrNotFound:
 			writeJSONError(w, http.StatusNotFound, "session not found by agent")

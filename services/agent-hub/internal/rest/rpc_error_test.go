@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/hub"
 )
@@ -104,5 +105,81 @@ func TestCallAgent_LogsAgentErrorAndReturnsGeneric(t *testing.T) {
 	}
 	if code, _ := rec["rpc_code"].(float64); int(code) != hub.RPCErrInvalidArgument {
 		t.Errorf("rpc_code = %v, want %d", rec["rpc_code"], hub.RPCErrInvalidArgument)
+	}
+}
+
+// A CallError without an RPCError must not panic and maps to a fixed 502.
+func TestWriteRPCError_NilRPCError(t *testing.T) {
+	for name, write := range map[string]func(http.ResponseWriter, error){
+		"writeRPCError":      writeRPCError,
+		"writeDeliveryError": writeDeliveryError,
+	} {
+		rw := httptest.NewRecorder()
+		write(rw, &hub.CallError{})
+		if rw.Code != http.StatusBadGateway {
+			t.Errorf("%s: expected 502, got %d", name, rw.Code)
+		}
+	}
+}
+
+// Client-caused outcomes log at Info, agent failures at Warn, and oversized
+// agent text is truncated in the log.
+func TestCallAgent_LogLevelAndTruncation(t *testing.T) {
+	cases := []struct {
+		code  int
+		level string
+	}{
+		{hub.RPCErrNotFound, "INFO"},
+		{hub.RPCErrInvalidArgument, "INFO"},
+		{hub.RPCErrInternal, "WARN"},
+	}
+	long := strings.Repeat("x", maxLoggedAgentErrorLen+100)
+	for _, tc := range cases {
+		logs := captureSlog(t)
+		h, wsURL := newMessagingTestHub(t)
+		connectFakeAgent(t, h, wsURL, "agent-a", map[string]hub.ProfileInfo{"cadence": {Type: "agent"}},
+			func(string, json.RawMessage) (any, *hub.RPCError) {
+				return nil, &hub.RPCError{Code: tc.code, Message: long}
+			})
+		agent, _ := h.Get("agent-a")
+		_, _ = callAgent(context.Background(), h, agent, "getSession", nil, httptest.NewRecorder())
+
+		rec := findLogRecord(t, logs, "agent RPC failed")
+		if rec["level"] != tc.level {
+			t.Errorf("rpc code %d: level = %v, want %s", tc.code, rec["level"], tc.level)
+		}
+		if rec["error_truncated"] != true {
+			t.Errorf("rpc code %d: expected error_truncated, got %v", tc.code, rec)
+		}
+		if e, _ := rec["error"].(string); len(e) > maxLoggedAgentErrorLen {
+			t.Errorf("rpc code %d: logged error is %d bytes", tc.code, len(e))
+		}
+	}
+}
+
+// agentd's config validation text is passed through, but bounded and
+// stripped of control characters.
+func TestWriteConfigRPCError_BoundsAgentText(t *testing.T) {
+	msg := "field ttl must be positive\n\x1b[31mINJECTED\x1b[0m " + strings.Repeat("é", maxClientConfigErrorLen)
+	rw := httptest.NewRecorder()
+	writeConfigRPCError(rw, &hub.CallError{RPCError: &hub.RPCError{Code: hub.RPCErrInvalidArgument, Message: msg}}, "write")
+	if rw.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", rw.Code)
+	}
+	got := errorText(t, rw)
+	if !strings.HasPrefix(got, "field ttl must be positive ") {
+		t.Errorf("validation text not passed through: %q", got)
+	}
+	if strings.ContainsAny(got, "\n\x1b") {
+		t.Errorf("control characters not stripped: %q", got)
+	}
+	if !strings.HasSuffix(got, "…") || len(got) > maxClientConfigErrorLen+len("…") || !utf8.ValidString(got) {
+		t.Errorf("text not capped on a rune boundary (%d bytes): %q", len(got), got)
+	}
+
+	rw = httptest.NewRecorder()
+	writeConfigRPCError(rw, &hub.CallError{}, "write")
+	if rw.Code != http.StatusBadGateway {
+		t.Errorf("nil RPCError: expected 502, got %d", rw.Code)
 	}
 }
