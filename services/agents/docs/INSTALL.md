@@ -551,7 +551,9 @@ killed, and stale holder sockets are removed.
 persisted session files under `session.dir` before they stop agentd:
 
 - Live sessions **with** a live holder are listed as "will keep running across
-  the restart" and do not block.
+  the restart" and do not block. A holder counts as live only if its persisted
+  `holder_pid` is alive and runs `agentd __pty-holder`, and its
+  `holder_socket` exists.
 - Live sessions **without** a holder make the script refuse, unless `--force`
   is given. With `--force` they are listed and then lose their terminal, as
   described above.
@@ -564,7 +566,10 @@ service user differs from the invoker.
 
 When agentd receives a shutdown signal, it logs holder sessions at INFO
 (`detaching from live sessions; their PTY holders keep them running`) and any
-others at WARN (`… no PTY holder; their terminal closes …`).
+others at WARN (`… no PTY holder; their terminal closes …`). agentd decides
+from the session record alone (a holder socket is recorded). It does not probe
+the holder, so a session whose holder has died is still logged at INFO. The
+deploy/install guard checks liveness and is the stricter of the two.
 
 `uninstall.sh` stops the service, which no longer ends sessions. Before
 stopping, it lists live sessions and asks whether to terminate them: TERM to

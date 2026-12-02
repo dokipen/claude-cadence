@@ -39,6 +39,9 @@ cat > "$STUBS/launchctl" <<'EOF'
 echo "launchctl $*" >> "$CALLS"
 case "$1" in
     print)
+        if [[ "$2" == */com.cadence.agentd-test && -n "${STUB_AGENTD_PRINT:-}" ]]; then
+            printf '%s\n' "$STUB_AGENTD_PRINT"; exit 0
+        fi
         [[ "$2" == */com.cadence.agentd-deploy-test && -n "${STUB_PRINT:-}" ]] || exit 113
         printf '%s\n' "$STUB_PRINT" ;;
     bootstrap)
@@ -200,7 +203,14 @@ has "child gets --force" "<string>--force</string>" "$(cat "$CALLS.plist")"
 
 # 6b. Caller has a live PTY holder (#700): no refusal, no "will die" warning.
 reset
-printf '{"id":"%s","name":"lead-722","state":2,"agent_pid":%s,"holder_socket":"/x/c.sock","holder_pid":%s}' "$CALLER" "$$" "$$" > "$SB/sessions/caller.json"
+bash -c 'exec -a "agentd __pty-holder" sleep 300' & FAKE_HOLDER=$!
+trap 'kill "$FAKE_HOLDER" 2>/dev/null; rm -rf "$TMP"' EXIT
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$TMP/c.sock"
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [[ "$(ps -o command= -p "$FAKE_HOLDER" 2>/dev/null)" == *"agentd __pty-holder"* ]] && break
+    sleep 0.1
+done
+printf '{"id":"%s","name":"lead-722","state":2,"agent_pid":%s,"holder_socket":"%s","holder_pid":%s}' "$CALLER" "$$" "$TMP/c.sock" "$FAKE_HOLDER" > "$SB/sessions/caller.json"
 run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_OS=Darwin -- --detach
 check "holder caller without --force proceeds" 0 "$rc"
 has "holder caller listed as surviving" "keep running across the restart" "$out"
@@ -290,6 +300,24 @@ if command -v plutil >/dev/null 2>&1; then
     check "agentd plist lints" 0 "$(plutil -lint -s "$SB/plists/com.cadence.agentd-test.plist" >/dev/null 2>&1; echo $?)"
 fi
 lacks "no ssh token read" "ssh" "$c"
+has "job without pid: not reported running" "agentd is not running" "$out"
+
+# 13b. Redeploy over an existing binary (#702): replaced by rename, never
+#      rewritten in place (running PTY holders execute the old file); no temp
+#      file left; "running" only when launchd shows a pid.
+reset
+printf 'old' > "$SB/bin/agentd"
+exec 9< "$SB/bin/agentd"   # a "running holder" keeps the old inode open
+old_ino="$(ls -i "$SB/bin/agentd" | awk '{print $1}')"
+run AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_AGENTD_PRINT=$'\tstate = running\n\tpid = 4242' -- --force
+check "redeploy exit" 0 "$rc"
+check "new binary content installed" "fake" "$(cat "$SB/bin/agentd")"
+check "old inode untouched (holder still sees old bytes)" "old" "$(cat <&9)"
+exec 9<&-
+lacks "binary inode replaced" "$old_ino" "$(ls -i "$SB/bin/agentd" | awk '{print $1}')"
+check "no temp binary left" "" "$(find "$SB/bin" -name '.agentd.new.*')"
+check "binary mode 755" "755" "$(mode "$SB/bin/agentd")"
+has "job with pid: reported running" "agentd is running locally." "$out"
 
 # 14. Bad token characters are refused before anything is written.
 reset

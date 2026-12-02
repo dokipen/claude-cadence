@@ -101,6 +101,10 @@ curl -s -m 8 https://cadence.whatisbackdoor.com/api/v1/agents \
 > ```bash
 > grep -L '"holder_pid"' <session.dir>/*.json   # files without a holder
 > ```
+> This is a rough check: it also lists stopped sessions, and it cannot see a
+> holder that has died. `deploy.sh` runs the exact check (live agent pid, live
+> `agentd __pty-holder` pid, existing socket) and lists the result before it
+> stops anything.
 > See INSTALL.md section 11 for the full restart behavior.
 
 ---

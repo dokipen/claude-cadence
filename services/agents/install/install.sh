@@ -280,10 +280,15 @@ install_binary() {
     # The running agentd and its PTY holders (`agentd __pty-holder`) execute
     # it. Linux refuses the write (ETXTBSY), and on macOS it invalidates the
     # code signature, so the next exec of that inode is SIGKILLed.
-    local tmp_bin="$INSTALL_DIR/.$BINARY_NAME.new.$$"
-    sudo cp "$service_dir/agentd" "$tmp_bin"
-    sudo chmod 755 "$tmp_bin"
-    sudo mv -f "$tmp_bin" "$INSTALL_DIR/$BINARY_NAME"
+    # mktemp: an unpredictable name, so a planted symlink can't redirect the
+    # root-owned copy when $INSTALL_DIR is writable by others.
+    local tmp_bin
+    tmp_bin="$(sudo mktemp "$INSTALL_DIR/.$BINARY_NAME.new.XXXXXX")" || error "Cannot create a temp file in $INSTALL_DIR."
+    if ! { sudo cp "$service_dir/agentd" "$tmp_bin" && sudo chmod 755 "$tmp_bin" &&
+        sudo mv -f "$tmp_bin" "$INSTALL_DIR/$BINARY_NAME"; }; then
+        sudo rm -f "$tmp_bin"
+        error "Failed to install $INSTALL_DIR/$BINARY_NAME."
+    fi
     info "Binary installed to $INSTALL_DIR/$BINARY_NAME"
 }
 

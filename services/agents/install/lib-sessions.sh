@@ -12,9 +12,10 @@
 #   "<name> (<id>, pid <pid>)"                    no PTY holder
 #   "<name> (<id>, holder <holder-pid>, pid <pid>)" PTY holder alive (#700)
 # The line always ends in ", pid <pid>)" (uninstall.sh parses that). A session
-# is tagged with a holder only if its persisted holder_pid is alive: such a
-# session survives an agentd restart, the others end with it. Pass "sudo" as
-# the second argument to read/probe as root.
+# is tagged with a holder only if its persisted holder_pid is alive and runs
+# `agentd __pty-holder` and its holder_socket exists: such a session survives
+# an agentd restart, the others lose their terminal. Pass "sudo" as the second
+# argument to read/probe as root.
 #
 # session.dir should be an absolute path. A leading "~/" is only expanded when
 # not using sudo (the invoker is then the service user); with sudo it is
@@ -58,7 +59,7 @@ live_sessions() {
     fi
     _run test -d "$dir" 2>/dev/null || return 2
 
-    local f content state pid hpid holder name id files
+    local f content state pid hpid hsock holder name id files
     files="$(_run find "$dir" -maxdepth 1 -type f -name '*.json' 2>/dev/null)" || return 3
     while IFS= read -r f; do
         [[ -z "$f" ]] && continue
@@ -70,9 +71,16 @@ live_sessions() {
         _run kill -0 "$pid" 2>/dev/null || continue
         id="$(printf '%s' "$content" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p' | tr -d '[:cntrl:]')"
         name="$(printf '%s' "$content" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p' | tr -d '[:cntrl:]')"
+        # Holder-backed only if the holder pid is alive, its socket exists,
+        # and the pid really runs `agentd __pty-holder` (a reused pid must
+        # not make the guard fail open).
         holder=""
         hpid="$(printf '%s' "$content" | sed -n 's/.*"holder_pid":\([0-9][0-9]*\).*/\1/p')"
-        if [[ -n "$hpid" && "$hpid" -gt 1 ]] && _run kill -0 "$hpid" 2>/dev/null; then
+        hsock="$(printf '%s' "$content" | sed -n 's/.*"holder_socket":"\([^"]*\)".*/\1/p')"
+        if [[ -n "$hpid" && "$hpid" -gt 1 && -n "$hsock" ]] &&
+            _run kill -0 "$hpid" 2>/dev/null &&
+            _run test -S "$hsock" 2>/dev/null &&
+            [[ "$(ps -o command= -p "$hpid" 2>/dev/null)" == *"agentd __pty-holder"* ]]; then
             holder="holder $hpid, "
         fi
         printf '%s (%s, %spid %s)\n' "${name:-unnamed}" "${id:-$(basename "$f" .json)}" "$holder" "$pid"

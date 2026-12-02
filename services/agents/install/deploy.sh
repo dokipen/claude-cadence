@@ -577,9 +577,12 @@ deploy_local() {
     # A rename gives the new binary its own inode; running holders keep the
     # old one.
     info "Installing binary to $bin_dir/agentd..."
-    cp "$binary" "$bin_dir/agentd.new.$$"
-    chmod 755 "$bin_dir/agentd.new.$$"
-    mv -f "$bin_dir/agentd.new.$$" "$bin_dir/agentd"
+    local tmp_bin
+    tmp_bin="$(mktemp "$bin_dir/.agentd.new.XXXXXX")"
+    if ! { cp "$binary" "$tmp_bin" && chmod 755 "$tmp_bin" && mv -f "$tmp_bin" "$bin_dir/agentd"; }; then
+        rm -f "$tmp_bin"
+        error "Failed to install $bin_dir/agentd."
+    fi
 
     # Write env file - preserve existing values, only update HUB_AGENT_TOKEN
     info "Writing env file..."
@@ -686,7 +689,10 @@ PLIST
     sleep 2
     # A loaded label is not enough: a job that dies at exec stays loaded
     # ("spawn scheduled"). Require a pid.
-    if launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -qE '^[[:space:]]*pid = [0-9]+'; then
+    # Capture first: `grep -q` can SIGPIPE launchctl, which fails under pipefail.
+    local job
+    job="$(launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null || true)"
+    if grep -qE '^[[:space:]]*pid = [0-9]+' <<< "$job"; then
         info "agentd is running locally."
     else
         warn "agentd is not running (launchd job has no pid). Check: launchctl print gui/$(id -u)/$LABEL and $root_dir/agentd.log"
