@@ -43,7 +43,7 @@ func TestWarnIfAuthDisabled(t *testing.T) {
 				t.Errorf("level = %v, want WARN", rec["level"])
 			}
 			msg, _ := rec["msg"].(string)
-			for _, want := range []string{"/api/v1", "unauthenticated"} {
+			for _, want := range []string{"/api/v1 endpoints and the terminal WebSocket are unauthenticated"} {
 				if !strings.Contains(msg, want) {
 					t.Errorf("msg %q does not mention %q", msg, want)
 				}
