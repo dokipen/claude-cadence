@@ -49,6 +49,7 @@ jobs:
               - 'services/agents/**'
             agent-hub:
               - 'services/agent-hub/**'
+            # The MCP filters also match ci.yml so that workflow edits exercise these jobs.
             issues-mcp:
               - 'services/issues-mcp/**'
               - '.github/workflows/ci.yml'
