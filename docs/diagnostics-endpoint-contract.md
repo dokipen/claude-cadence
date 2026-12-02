@@ -160,6 +160,7 @@ DiagnosticEvents share a common struct shape regardless of origin:
 | `exit_code` | int or null | pointer | `null` means no exit code |
 | `age` | string | omitempty | Human-readable duration, e.g. `"2m30s"` |
 | `error` | string | omitempty | Error message |
+| `stable_period` | bool | omitempty | `hub_disconnect` only: `true` when the connection had been up for at least `reconnect_interval` (sleep/wake, hub restart, network blip); absent for a dial failure or a connection that never stabilized |
 | `agent` | string | omitempty | Agent name (hub-side events only) |
 
 ### agentd-side events (appear in `diagnostics.events`)
@@ -170,7 +171,7 @@ DiagnosticEvents share a common struct shape regardless of origin:
 | `fast_exit` | Session exited within a short window after creation, indicating a bad config or environment |
 | `stuck_creating` | Session stayed in the `creating` state past a threshold |
 | `stale_ttl_destroy` | Session was cleaned up after its TTL expired — this is a normal lifecycle event, not a failure |
-| `hub_disconnect` | agentd's WebSocket connection to the hub was closed unexpectedly |
+| `hub_disconnect` | agentd's WebSocket connection to the hub was closed unexpectedly, or a dial to the hub failed. Produced from both `hub connection failed` and `hub connection failed after stable period, resetting backoff`; the latter sets `stable_period: true` |
 
 ### hub-side events (appear in `hub_events`)
 

@@ -20,6 +20,10 @@ import (
 // journaldUnit is the systemd unit name used for agentd log queries.
 const journaldUnit = "agentd"
 
+// hubDisconnectStableMsg is logged by hub.Client.connectLoop when a connection
+// that had been up for at least reconnect_interval ends.
+const hubDisconnectStableMsg = "hub connection failed after stable period, resetting backoff"
+
 // EventType identifies the category of a diagnostic event.
 type EventType string
 
@@ -47,6 +51,10 @@ type DiagnosticEvent struct {
 	ExitCode    *int      `json:"exit_code,omitempty"`
 	Age         string    `json:"age,omitempty"`
 	Error       string    `json:"error,omitempty"`
+	// StablePeriod marks a hub_disconnect from a connection that had been up
+	// for at least reconnect_interval (sleep/wake, hub restart, network blip),
+	// as opposed to a dial failure or a connection that never stabilized.
+	StablePeriod bool `json:"stable_period,omitempty"`
 }
 
 // ParseLogs reads log entries since `since` and returns matching diagnostic events.
@@ -274,9 +282,12 @@ func parseLine(data []byte, since time.Time) (DiagnosticEvent, bool) {
 		// age is logged with .String() so it's already a string.
 		ev.Age, _ = entry["age"].(string)
 
-	case "hub connection failed":
+	// hub.Client.connectLoop logs one of these two when a connection ends;
+	// keep both in step with internal/hub/client.go.
+	case "hub connection failed", hubDisconnectStableMsg:
 		ev.Type = EventHubDisconnect
 		ev.Error, _ = entry["error"].(string)
+		ev.StablePeriod = msgStr == hubDisconnectStableMsg
 
 	default:
 		return DiagnosticEvent{}, false

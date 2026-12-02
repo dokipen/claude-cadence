@@ -168,6 +168,82 @@ func TestParseLineHubDisconnect(t *testing.T) {
 	}
 }
 
+// TestParseLineHubDisconnectVariants covers both messages hub.Client.connectLoop
+// logs when a connection ends (#755): the plain one for a connection that never
+// stabilized, and the stable-period one for a connection that had been up for at
+// least reconnect_interval (sleep/wake, hub restart, network blip).
+func TestParseLineHubDisconnectVariants(t *testing.T) {
+	tests := []struct {
+		name         string
+		msg          string
+		stablePeriod bool
+	}{
+		{"flap or dial failure", "hub connection failed", false},
+		{"after stable period", "hub connection failed after stable period, resetting backoff", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			line := makeLine(tt.msg,
+				"error", "write tcp: broken pipe",
+				"attempt", float64(0),
+			)
+			ev, ok := parseLine(line, since)
+			if !ok {
+				t.Fatalf("expected parseLine to return ok=true for %q", tt.msg)
+			}
+			if ev.Type != EventHubDisconnect {
+				t.Errorf("type = %q, want %q", ev.Type, EventHubDisconnect)
+			}
+			if ev.Error != "write tcp: broken pipe" {
+				t.Errorf("error = %q, want %q", ev.Error, "write tcp: broken pipe")
+			}
+			if ev.StablePeriod != tt.stablePeriod {
+				t.Errorf("stable_period = %v, want %v", ev.StablePeriod, tt.stablePeriod)
+			}
+		})
+	}
+}
+
+func TestParseLineIgnoresUnrelatedHubMessages(t *testing.T) {
+	for _, msg := range []string{"reconnecting to hub", "connected to hub", "hub connection"} {
+		if _, ok := parseLine(makeLine(msg, "error", "x"), since); ok {
+			t.Errorf("expected parseLine to ignore %q", msg)
+		}
+	}
+}
+
+func TestParseLogsCountsBothHubDisconnectVariants(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "agentd-*.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range [][]byte{
+		makeLine("hub connection failed", "error", "dial tcp: connection refused", "attempt", float64(1)),
+		makeLine("reconnecting to hub", "delay", "1s"),
+		makeLine("hub connection failed after stable period, resetting backoff", "error", "broken pipe", "attempt", float64(0)),
+	} {
+		f.Write(l)
+		f.Write([]byte("\n"))
+	}
+	f.Close()
+
+	events, err := ParseLogs(context.Background(), f.Name(), since)
+	if err != nil {
+		t.Fatalf("ParseLogs returned error: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("got %d events, want 2", len(events))
+	}
+	for i, ev := range events {
+		if ev.Type != EventHubDisconnect {
+			t.Errorf("events[%d].Type = %q, want %q", i, ev.Type, EventHubDisconnect)
+		}
+	}
+	if events[0].StablePeriod || !events[1].StablePeriod {
+		t.Errorf("stable_period = [%v %v], want [false true]", events[0].StablePeriod, events[1].StablePeriod)
+	}
+}
+
 func TestParseLineUnknownMessage(t *testing.T) {
 	line := makeLine("some unrecognised log message", "key", "value")
 	_, ok := parseLine(line, since)
