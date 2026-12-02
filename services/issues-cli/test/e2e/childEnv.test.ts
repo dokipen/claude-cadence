@@ -111,7 +111,11 @@ describe("e2e harness sources", () => {
         .replace(/(^|[^:])\/\/.*$/gm, "$1"),
     }));
 
-  /** Argument text of every child_process call, found by balancing parentheses. */
+  /**
+   * Argument text of every child_process call, found by balancing parentheses.
+   * A lexical scan, not a parser: it ignores string/regex literals and aliased
+   * calls (e.g. promisify(exec)). Mis-parses fail the test loudly, never silently.
+   */
   function childProcessCalls(code: string): string[] {
     const calls: string[] = [];
     for (const match of code.matchAll(/\b(?:execSync|execFileSync|spawnSync|spawn|exec|execFile|fork)\(/g)) {
@@ -142,7 +146,8 @@ describe("e2e harness sources", () => {
 
   it.each(sources.map((s) => [s.name, s.code]))("%s passes an explicit env to every child process", (_name, code) => {
     for (const call of childProcessCalls(code)) {
-      expect(call).toMatch(/\benv\b/);
+      // An `env` option key or shorthand, e.g. `{ env: x }` or `{ cwd, env, stdio }`.
+      expect(call).toMatch(/\benv\s*[:,}]/);
     }
   });
 });
