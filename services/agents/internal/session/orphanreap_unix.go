@@ -82,6 +82,36 @@ func (m *Manager) reapSessionJobs(sess *Session, reason string, leaderConfirmed 
 	// killed holds PIDs already signalled: a SIGKILLed job can still be
 	// listed until it exits, and must not be counted (or logged) twice.
 	killed := make(map[int]bool)
+	kill := func(mem sessionMember) bool {
+		err := m.killVerified(mem.PID, func() bool { return m.verifySessionJob(sess, mem) })
+		if errors.Is(err, errNotVerified) {
+			return false
+		}
+		if err != nil {
+			slog.Warn("failed to kill session job",
+				"id", sess.ID, "pid", mem.PID, "leader", leader, "reason", reason, "error", err)
+			return false
+		}
+		killed[mem.PID] = true
+		slog.Info("killed session job",
+			"id", sess.ID, "pid", mem.PID, "leader", leader, "reason", reason)
+		return true
+	}
+	// Where jobs are proven through job anchors (macOS), a proof needs a
+	// live anchor. Every candidate is proven (and so becomes an anchor)
+	// before any is killed, and one proven job, the witness, is kept alive
+	// until a pass finds nothing new. Jobs forked by the ones being killed
+	// can then still be proven in the next pass. See jobanchors_unix.go.
+	anchored := m.jobAnchors != nil
+	if anchored {
+		m.sealJobAnchors(sess.ID)
+	}
+	var witness *sessionMember
+	defer func() {
+		if witness != nil {
+			kill(*witness)
+		}
+	}()
 	for pass := 0; pass < orphanReapPasses; pass++ {
 		members, err := m.listSessionMembers(leader)
 		if err != nil {
@@ -91,24 +121,32 @@ func (m *Manager) reapSessionJobs(sess *Session, reason string, leaderConfirmed 
 			}
 			return
 		}
-		newKills := 0
+		candidates := members[:0:0]
 		for _, mem := range members {
 			if killed[mem.PID] || mem.PID == leader || !m.prefilterSessionJob(sess, mem) {
 				continue
 			}
-			err := m.killVerified(mem.PID, func() bool { return m.verifySessionJob(sess, mem) })
-			if errors.Is(err, errNotVerified) {
+			if witness != nil && mem.PID == witness.PID {
 				continue
 			}
-			if err != nil {
-				slog.Warn("failed to kill session job",
-					"id", sess.ID, "pid", mem.PID, "leader", leader, "reason", reason, "error", err)
+			candidates = append(candidates, mem)
+		}
+		if anchored {
+			for _, mem := range candidates {
+				_, _ = m.sessionMarker(mem.PID, sess.ID)
+			}
+		}
+		newKills := 0
+		for _, mem := range candidates {
+			if anchored && witness == nil && m.verifySessionJob(sess, mem) {
+				w := mem
+				witness = &w
+				newKills++ // a newly found job: scan again
 				continue
 			}
-			killed[mem.PID] = true
-			newKills++
-			slog.Info("killed session job",
-				"id", sess.ID, "pid", mem.PID, "leader", leader, "reason", reason)
+			if kill(mem) {
+				newKills++
+			}
 		}
 		if newKills == 0 {
 			return

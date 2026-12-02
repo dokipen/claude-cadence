@@ -98,10 +98,8 @@ func cidrKey(ip string) string {
 }
 
 // rateLimiter returns per-IP rate limiting middleware.
-// IP is extracted from RemoteAddr only — X-Forwarded-For is not trusted
-// because the hub may receive direct connections. When deployed behind
-// a trusted reverse proxy (Caddy), the proxy's own rate limiting should
-// be used for client-IP-based throttling.
+// The key is the resolved client IP (see clientIP): the TCP peer, or the
+// forwarded client address when the peer is listed in trusted_proxies.
 func rateLimiter(cfg config.RateLimitConfig) func(http.Handler) http.Handler {
 	_, _, handler := rateLimiterInternal(cfg, time.Now)
 	return handler
@@ -196,12 +194,7 @@ func rateLimiterInternal(cfg config.RateLimitConfig, nowFn func() time.Time) (le
 
 	handler = func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ip, _, err := net.SplitHostPort(r.RemoteAddr)
-			if err != nil {
-				ip = r.RemoteAddr
-			}
-
-			key := cidrKey(ip)
+			key := cidrKey(clientIP(r))
 			if !getLimiter(key).Allow() {
 				markDenied(key)
 				writeJSONError(w, http.StatusTooManyRequests, "rate limit exceeded")

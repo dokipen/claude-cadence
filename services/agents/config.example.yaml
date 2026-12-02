@@ -20,6 +20,15 @@ cleanup:
   no_pty_hold: "1h"          # Stop Running sessions whose agent PID is alive but have no PTY handle for this long (0 = unlimited)
   check_interval: "5m"       # How often to check for stale sessions
 
+# Plugin checkouts: agentd fast-forwards each profile's plugin_dir that is a
+# git checkout to its upstream, at startup and then every interval. Local
+# changes and diverged history are never discarded; they are logged as
+# warnings. plugin_dir must be a clone used only as the plugin, never a repo
+# agents edit or anything under root_dir/repos (auto mode blocks edits to the
+# loaded plugin).
+plugin_sync:
+  interval: "5m"             # "0" disables updates
+
 # Agent profiles
 profiles:
   claude-reviewer:
@@ -53,6 +62,12 @@ profiles:
 #   # Hub REST base injected into sessions as AGENT_HUB_URL (for agent-hub-mcp).
 #   # Optional: derived from url when omitted (wss://h/ws/agent -> https://h/api/v1).
 #   # api_url: "https://hub.example.com/api/v1"
+#   # Ed25519 key this agentd proves at register so the hub can bind (pin)
+#   # its name to it. Created (mode 0600) on first start if missing.
+#   # Optional: defaults to <session.dir>/hub-identity.key; with neither set,
+#   # no identity is sent. `agentd identity --config <path>` prints the
+#   # public key. Must be an absolute path; cannot be changed remotely.
+#   # identity_file: "/var/lib/agentd/hub-identity.key"
 #   # Let the hub replace this config remotely (writeConfig/revertConfig RPCs).
 #   # The config controls the commands agentd runs, so this is off by default.
 #   # Changes take effect on the next agentd restart; the previous config is

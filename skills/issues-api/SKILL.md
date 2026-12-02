@@ -157,6 +157,14 @@ mcp__issues__ticket_assign
   userId: "<USER_ID>"          # Required
 ```
 
+The MCP tool needs a user CUID. To assign yourself (the **Claim Before Implementing** step), get your own CUID with `issues auth whoami --json | jq -r '.id'`. The CLI fallback resolves it for you:
+
+```bash
+issues assign <N> --project <PROJECT> --user me --json   # or a ticket CUID, without --project
+```
+
+`--user` takes `me`, your own login, or a user CUID.
+
 #### Unassign a ticket
 
 ```

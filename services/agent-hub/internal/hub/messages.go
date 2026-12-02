@@ -44,6 +44,25 @@ type RegisterParams struct {
 	// ConfigYAML is the config file as written (issue #726), scrubbed by
 	// agentd. The hub re-redacts it before storage; it must never be logged.
 	ConfigYAML string `json:"config_yaml,omitempty"`
+
+	// Identity is the agent's ed25519 identity (issue #798). Absent for
+	// agentds that predate per-agent identity. When present the hub answers
+	// with a challenge that the agent must sign (register_proof).
+	Identity *RegisterIdentity `json:"identity,omitempty"`
+}
+
+// RegisterIdentity carries the agent's identity public key.
+type RegisterIdentity struct {
+	// PublicKey is the standard-base64 encoding of a 32-byte ed25519 public key.
+	PublicKey string `json:"public_key"`
+}
+
+// RegisterProofParams is sent by agentd in the register_proof request that
+// answers the hub's identity challenge.
+type RegisterProofParams struct {
+	// Signature is the standard-base64 ed25519 signature over
+	// IdentityProofMessage(name, public_key, challenge).
+	Signature string `json:"signature"`
 }
 
 // ProfileInfo describes an agent profile.
@@ -70,6 +89,13 @@ type RegisterResult struct {
 	// (AgentMaxMessageSize) so agentd can size outgoing messages against the
 	// hub it is actually talking to instead of a compiled-in constant.
 	MaxMessageBytes int64 `json:"max_message_bytes,omitempty"`
+	// Challenge is set (with Accepted false) when the agent sent an identity:
+	// the standard-base64 encoding of IdentityChallengeSize random bytes that
+	// the agent must sign in its register_proof request.
+	Challenge string `json:"challenge,omitempty"`
+	// IdentityVerified is true in the final acknowledgment when the agent
+	// proved possession of its identity key.
+	IdentityVerified bool `json:"identity_verified,omitempty"`
 }
 
 // PongResult is returned by agentd in response to a ping.

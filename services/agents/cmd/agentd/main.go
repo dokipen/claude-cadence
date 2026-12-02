@@ -17,6 +17,7 @@ import (
 	"github.com/dokipen/claude-cadence/services/agents/internal/config"
 	"github.com/dokipen/claude-cadence/services/agents/internal/git"
 	"github.com/dokipen/claude-cadence/services/agents/internal/hub"
+	"github.com/dokipen/claude-cadence/services/agents/internal/pluginsync"
 	"github.com/dokipen/claude-cadence/services/agents/internal/pty"
 	"github.com/dokipen/claude-cadence/services/agents/internal/session"
 	"github.com/dokipen/claude-cadence/services/agents/internal/vault"
@@ -28,6 +29,9 @@ func main() {
 	// Dispatch before any daemon setup: the holder takes no flags or config.
 	if len(os.Args) > 1 && os.Args[1] == pty.HolderArg {
 		os.Exit(pty.HolderMain())
+	}
+	if len(os.Args) > 1 && os.Args[1] == identityCmd {
+		os.Exit(runIdentity(os.Args[2:], os.Stdout, os.Stderr))
 	}
 
 	configPath := flag.String("config", "", "path to config file")
@@ -164,10 +168,34 @@ func main() {
 	manager.SetNoPTYHold(cfg.Cleanup.NoPTYHold)
 	manager.SetCredentialEnvVars(cfg.CredentialEnvVars())
 	if cfg.Hub != nil {
+		manager.SetHubAgentName(cfg.Hub.Name)
 		if hubAPIURL, err := cfg.Hub.ResolveAPIURL(); err != nil {
 			slog.Warn("not injecting AGENT_HUB_URL into sessions", "error", err)
 		} else {
 			manager.SetHubAPIURL(hubAPIURL)
+		}
+	}
+
+	// Serve session messaging tokens over a unix socket rather than the
+	// session env, where other sessions could read them (#788). Started
+	// before restore and the hub client, so no session asks before it exists.
+	var stopTokenSocket func()
+	if cfg.Hub != nil {
+		path, tmpDir, err := tokenSocketPath(cfg.Session.Dir, holderDir)
+		if err == nil {
+			stopTokenSocket, err = manager.ServeTokenSocket(path)
+		}
+		if err != nil {
+			slog.Error("token socket disabled: sessions cannot send agent messages", "error", err)
+			if tmpDir != "" {
+				_ = os.RemoveAll(tmpDir)
+			}
+		} else {
+			slog.Info("serving session messaging tokens", "socket", path)
+			if tmpDir != "" {
+				stop := stopTokenSocket
+				stopTokenSocket = func() { stop(); _ = os.RemoveAll(tmpDir) }
+			}
 		}
 	}
 
@@ -189,6 +217,9 @@ func main() {
 	monitor := session.NewMonitor(manager, ptyManager, 5*time.Second)
 	monitor.Start()
 
+	// Keep plugin_dir checkouts current with their upstream.
+	pluginSyncer := startPluginSync(cfg)
+
 	// Bind the legacy direct-terminal listener (if configured) before the hub
 	// client starts, so a failed bind falls back to relay mode instead of
 	// advertising an endpoint nothing serves.
@@ -199,6 +230,11 @@ func main() {
 	// Start hub client if configured.
 	var hubClient *hub.Client
 	if cfg.Hub != nil {
+		hubIdentity, err := startupHubIdentity(cfg)
+		if err != nil {
+			slog.Error("cannot load the hub identity key", "error", err)
+			os.Exit(1)
+		}
 		dispatcher := hub.NewDispatcher(manager, advertiseAddr, cfg.PTY.WebSocketScheme, cfg.Log.Path, ptyManager)
 		if cfg.Hub.AllowConfigWrite {
 			dispatcher.SetConfigPath(*configPath)
@@ -206,6 +242,7 @@ func main() {
 		}
 		hubClient = hub.NewClient(*cfg.Hub, cfg.Profiles, ttydCfg, dispatcher, ptyManager)
 		hubClient.SetConfigReport(*configPath, cfg)
+		hubClient.SetIdentity(hubIdentity)
 		hubClient.Start()
 		slog.Info("hub client started", "url", cfg.Hub.URL, "name", cfg.Hub.Name)
 	}
@@ -278,12 +315,75 @@ func main() {
 	}
 	monitor.Stop()
 	cleaner.Stop()
+	if pluginSyncer != nil {
+		pluginSyncer.Stop()
+	}
+	if stopTokenSocket != nil {
+		stopTokenSocket()
+	}
 	// Let go of holder-backed sessions; they keep running for the next start.
 	ptyManager.Detach()
 	if persister != nil {
 		persister.Stop()
 	}
 	slog.Info("agentd stopped")
+}
+
+// tokenSocketPath picks where the token socket lives. Sessions keep the path
+// in their env across agentd restarts, so it must be stable whenever
+// sessions can survive one: <session.dir>/token.sock, or token.sock in the
+// holder dir (which always fits sun_path) when session.dir is too long.
+// Without either, sessions do not survive a restart, and a fresh temporary
+// dir is used; it is returned as tmpDir for removal at shutdown.
+func tokenSocketPath(sessionDir, holderDir string) (path, tmpDir string, err error) {
+	for _, dir := range []string{sessionDir, holderDir} {
+		if dir == "" {
+			continue
+		}
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return "", "", err
+		}
+		if p := filepath.Join(abs, "token.sock"); len(p) <= session.MaxTokenSocketPath {
+			return p, "", nil
+		}
+	}
+	tmpDir, err = os.MkdirTemp("", "agentd-")
+	if err != nil {
+		return "", "", err
+	}
+	p := filepath.Join(tmpDir, "token.sock")
+	if len(p) > session.MaxTokenSocketPath {
+		return "", tmpDir, fmt.Errorf("token socket path %q is too long; set session.dir to a shorter path", p)
+	}
+	return p, tmpDir, nil
+}
+
+// startPluginSync warns about profiles whose plugin_dir is inside
+// root_dir/repos (a repo agents edit: auto mode then blocks their edits as
+// edits to their own plugin) and starts fast-forwarding the other plugin
+// checkouts. Returns nil when there is nothing to update or updates are off.
+func startPluginSync(cfg *config.Config) *pluginsync.Syncer {
+	reposDir := ""
+	if cfg.RootDir != "" {
+		reposDir = filepath.Join(cfg.RootDir, "repos")
+	}
+	dirs, inRepos := pluginsync.Dirs(cfg.Profiles, reposDir)
+	for dir, profiles := range inRepos {
+		slog.Warn("plugin_dir is inside root_dir/repos, a repo agents edit: auto mode will block their edits there as edits to their own plugin. Point plugin_dir at a separate clone used only as the plugin; agentd does not update this one",
+			"plugin_dir", dir, "profiles", profiles)
+	}
+	if len(dirs) == 0 {
+		return nil
+	}
+	if cfg.PluginSync.Interval == 0 {
+		slog.Info("plugin checkout updates disabled (plugin_sync.interval is 0)", "plugin_dirs", dirs)
+		return nil
+	}
+	slog.Info("plugin checkout updates enabled", "plugin_dirs", dirs, "interval", cfg.PluginSync.Interval)
+	s := pluginsync.New(dirs, reposDir, cfg.PluginSync.Interval)
+	s.Start()
+	return s
 }
 
 // bindTerminalListener binds the legacy direct-terminal listener on addr.

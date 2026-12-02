@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { ConfigError, getBaseUrl, getHubConfig, getOwnSessionId, getToken } from "./config.js";
+import { ConfigError, getBaseUrl, getHubConfig, getToken, sessionIdFromToken } from "./config.js";
 
-const VARS = ["AGENT_HUB_URL", "CADENCE_API_URL", "HUB_API_TOKEN", "AGENTD_SESSION_ID"];
+const VARS = ["AGENT_HUB_URL", "CADENCE_API_URL", "HUB_API_TOKEN"];
 
 describe("config", () => {
   beforeEach(() => {
@@ -53,17 +53,23 @@ describe("config", () => {
     }
   });
 
-  it("returns token and own session id only when non-blank", () => {
+  it("returns the hub token only when non-blank", () => {
     expect(getToken()).toBeUndefined();
-    expect(getOwnSessionId()).toBeUndefined();
     process.env.HUB_API_TOKEN = " ";
-    process.env.AGENTD_SESSION_ID = "";
     expect(getToken()).toBeUndefined();
-    expect(getOwnSessionId()).toBeUndefined();
     process.env.HUB_API_TOKEN = "tok";
-    process.env.AGENTD_SESSION_ID = "sess-1";
     expect(getToken()).toBe("tok");
-    expect(getOwnSessionId()).toBe("sess-1");
+  });
+
+  it("sessionIdFromToken extracts the session id", () => {
+    // "<session-id>.<base64url(agent-name)>.<secret>", parsed from the right.
+    expect(sessionIdFromToken("sess-1.YWdlbnQtMQ.abc")).toBe("sess-1");
+    expect(sessionIdFromToken("a.b.YWdlbnQtMQ.abc")).toBe("a.b");
+    expect(sessionIdFromToken("sess-1.abc")).toBeUndefined(); // no agent part
+    expect(sessionIdFromToken("nodot")).toBeUndefined();
+    expect(sessionIdFromToken(".YWdlbnQtMQ.abc")).toBeUndefined();
+    expect(sessionIdFromToken("sess-1..abc")).toBeUndefined(); // empty agent
+    expect(sessionIdFromToken("sess-1.YWdlbnQtMQ.")).toBeUndefined(); // empty secret
   });
 
   it("getHubConfig combines base URL and token", () => {

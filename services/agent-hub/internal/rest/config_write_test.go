@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -179,9 +181,18 @@ func startConfigWriteServer(t *testing.T, withPrincipals bool) *cwEnv {
 }
 
 func startConfigWriteServerTok(t *testing.T, withPrincipals bool, adminToken string) *cwEnv {
+	return startConfigWriteServerCfg(t, withPrincipals, adminToken, nil)
+}
+
+// startConfigWriteServerCfg is startConfigWriteServerTok with a hook to
+// adjust the hub config before the server starts.
+func startConfigWriteServerCfg(t *testing.T, withPrincipals bool, adminToken string, mutate func(*config.Config)) *cwEnv {
 	t.Helper()
 	t.Setenv(cwAdminEnv, adminToken)
 	cfg := testConfig(cwAPIToken, cwAgentToken)
+	if mutate != nil {
+		mutate(cfg)
+	}
 	env := &cwEnv{audit: filepath.Join(t.TempDir(), "audit", "config-writes.jsonl")}
 	var opts []rest.Option
 	if withPrincipals {
@@ -248,26 +259,34 @@ func doJSON(t *testing.T, method, url, token string, body any) (int, map[string]
 	return resp.StatusCode, m, string(raw)
 }
 
+// readAudit reads the change log and the denied log raw and returns their
+// records merged in time order.
 func readAudit(t *testing.T, path string) []audit.Record {
 	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(data, []byte(rawSecret)) || bytes.Contains(data, []byte("NEW-ROTATED-SECRET")) {
-		t.Fatalf("audit log contains raw secret: %s", data)
-	}
 	var out []audit.Record
-	for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
-		if len(line) == 0 {
+	for _, p := range []string{path, path + audit.DeniedSuffix} {
+		data, err := os.ReadFile(p)
+		if errors.Is(err, os.ErrNotExist) && p != path {
 			continue
 		}
-		var r audit.Record
-		if err := json.Unmarshal(line, &r); err != nil {
-			t.Fatalf("bad audit line %q: %v", line, err)
+		if err != nil {
+			t.Fatal(err)
 		}
-		out = append(out, r)
+		if bytes.Contains(data, []byte(rawSecret)) || bytes.Contains(data, []byte("NEW-ROTATED-SECRET")) {
+			t.Fatalf("audit log contains raw secret: %s", data)
+		}
+		for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+			if len(line) == 0 {
+				continue
+			}
+			var r audit.Record
+			if err := json.Unmarshal(line, &r); err != nil {
+				t.Fatalf("bad audit line %q: %v", line, err)
+			}
+			out = append(out, r)
+		}
 	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
 	return out
 }
 
@@ -277,6 +296,45 @@ func editedConfig(level string) map[string]any {
 		"hub":      map[string]any{"url": "wss://hub.example/ws/agent", "token": redact.Placeholder, "allow_config_write": true},
 		"log":      map[string]any{"level": level},
 		"profiles": map[string]any{"p": map[string]any{"command": "claude"}},
+	}
+}
+
+// A denied write records the resolved client IP: the forwarded address when
+// the peer (127.0.0.1 here) is a trusted proxy, the peer itself otherwise.
+func TestConfigWrite_DeniedAuditRecordsClientIP(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		trusted []string
+		want    string
+	}{
+		{"trusted proxy", []string{"127.0.0.1"}, "203.0.113.9"},
+		{"untrusted peer", nil, "127.0.0.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := startConfigWriteServerCfg(t, true, cwAdminToken, func(c *config.Config) {
+				nets, err := config.ParseTrustedProxies(tc.trusted)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.TrustedProxyNets = nets
+			})
+			buf, _ := json.Marshal(map[string]any{"config": editedConfig("debug")})
+			req, _ := http.NewRequest("PUT", env.baseURL+"/api/v1/agents/a1/config", bytes.NewReader(buf))
+			req.Header.Set("Authorization", "Bearer "+cwAPIToken)
+			req.Header.Set("X-Forwarded-For", "1.2.3.4, 203.0.113.9")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("status %d, want 403", resp.StatusCode)
+			}
+			recs := readAudit(t, env.audit)
+			if len(recs) != 1 || recs[0].RemoteAddr != tc.want {
+				t.Fatalf("records %+v, want one with remote_addr %q", recs, tc.want)
+			}
+		})
 	}
 }
 
@@ -330,8 +388,16 @@ func TestConfigWrite_Authz(t *testing.T) {
 	if len(recs) != 3 || recs[2].Agent != strings.Repeat("n", 128) {
 		t.Fatalf("long agent name not capped: len=%d", len(recs[len(recs)-1].Agent))
 	}
-	if data, _ := os.ReadFile(env.audit); bytes.Contains(data, []byte("debug")) || bytes.Contains(data, []byte(`"`+cwAPIToken+`"`)) {
+	// Denied records go to the denied log only; the change log stays empty.
+	data, err := os.ReadFile(env.audit + audit.DeniedSuffix)
+	if err != nil || bytes.Count(data, []byte("\n")) != 3 {
+		t.Fatalf("denied log: %v %q", err, data)
+	}
+	if bytes.Contains(data, []byte("debug")) || bytes.Contains(data, []byte(`"`+cwAPIToken+`"`)) {
 		t.Fatalf("denied record leaked request body or token: %s", data)
+	}
+	if chg, err := os.ReadFile(env.audit); err != nil || len(chg) != 0 {
+		t.Fatalf("denied records reached the change log: %v %q", err, chg)
 	}
 	// Write principal tokens do not grant read access (separate tier).
 	if code, _, _ := doJSON(t, "GET", url, cwAdminToken, nil); code != 401 {

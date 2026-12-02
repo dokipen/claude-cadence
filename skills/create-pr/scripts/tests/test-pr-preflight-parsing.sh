@@ -459,6 +459,33 @@ EOF
 expect_cmd "Test22: <placeholder> line is not a command" "$CLAUDE_T22" ""
 
 # ---------------------------------------------------------------------------
+# Tests 26-32 — prose, comments and env-prefixed commands in bare sections
+# ---------------------------------------------------------------------------
+echo "--- Tests 26-32: prose, comments, env prefixes ---"
+
+CLAUDE_T26="$(printf '%s\n' '## Verification' 'Run the tests before every PR:' 'make test' | make_claude_md)"
+expect_cmd "Test26: prose lead-in before a bare command is skipped" "$CLAUDE_T26" "make test"
+
+CLAUDE_T27="$(printf '%s\n' '## Verification' 'Run the tests before PR.' '' '## Build' 'make' | make_claude_md)"
+expect_cmd "Test27: prose-only section is empty (prose is never run)" "$CLAUDE_T27" ""
+
+# shellcheck disable=SC2016  # backticks are literal markdown, not substitution
+CLAUDE_T28="$(printf '%s\n' '## Verification' 'Run `make test` before a PR.' 'make test' | make_claude_md)"
+expect_cmd "Test28: prose with backticks is skipped" "$CLAUDE_T28" "make test"
+
+CLAUDE_T29="$(printf '%s\n' '## Verification' 'GOFLAGS=-mod=vendor go test ./...' | make_claude_md)"
+expect_cmd "Test29: env-prefixed command ending in ./... is kept" "$CLAUDE_T29" "GOFLAGS=-mod=vendor go test ./..."
+
+CLAUDE_T30="$(printf '%s\n' '## Verification' 'PYTHONPATH=. pytest .' | make_claude_md)"
+expect_cmd "Test30: env-prefixed command ending in . is kept" "$CLAUDE_T30" "PYTHONPATH=. pytest ."
+
+CLAUDE_T31="$(printf '%s\n' '## Verification' '<!--' 'foo' '-->' 'make lint' | make_claude_md)"
+expect_cmd "Test31: multi-line HTML comment is skipped" "$CLAUDE_T31" "make lint"
+
+CLAUDE_T32="$(printf '%s\n' '## Verification' 'make <!-- runs everything -->' | make_claude_md)"
+expect_cmd "Test32: trailing HTML comment is stripped" "$CLAUDE_T32" "make"
+
+# ---------------------------------------------------------------------------
 # Test 14 — Missing CLAUDE.md: empty, exit 0
 # ---------------------------------------------------------------------------
 echo "--- Test 14: Missing file ---"

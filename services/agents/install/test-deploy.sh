@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for deploy.sh's --detach path, self-kill guard and sandbox overrides.
 # deploy.sh runs from a copy of the service tree under a temp dir; launchctl,
-# systemd-run, systemctl, ssh, scp, pgrep, pkill and make are stubbed on PATH
+# systemd-run, systemctl, ssh, sudo, scp, pgrep, pkill and make are stubbed on PATH
 # (a canary checks this first), so nothing touches a real agentd.
 # Run: bash install/test-deploy.sh
 set -euo pipefail
@@ -20,7 +20,8 @@ has() { # desc needle haystack
 lacks() { # desc needle haystack
     if [[ "$3" != *"$2"* ]]; then echo "ok   - $1"; else echo "FAIL - $1: unexpected [$2]"; fails=$((fails + 1)); fi
 }
-mode() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
+# GNU first: GNU `stat -f` succeeds (it prints filesystem info), BSD `stat -c` fails.
+mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 exists() { if [[ -e "$1" ]]; then echo yes; else echo no; fi; }
 
 # --- service tree copy (SERVICE_DIR for the script under test) ---
@@ -62,12 +63,30 @@ EOF
 cat > "$STUBS/ssh" <<'EOF'
 #!/usr/bin/env bash
 echo "ssh $*" >> "$CALLS"
-# drain piped input (run() gives deploy.sh /dev/null as stdin); keep what the
-# KillMode drop-in step pipes to tee, so tests can check the content.
-if [[ "$*" == *10-killmode.conf* ]]; then cat >> "$CALLS.dropin"; else cat > /dev/null; fi
+# Commands on the agentd unit or its drop-ins really run, against a fake remote
+# root ($REMOTE_ROOT/etc/systemd/system) with sudo stubbed, so tests see the
+# files a re-run leaves behind (#799). The remote command is the last argument.
+# Any command naming those paths runs here, so keep that the only remote use
+# of them. Without REMOTE_ROOT the rewrite would be a no-op: refuse instead.
+if [[ "${*: -1}" == *"/etc/systemd/system/agentd.service"* ]]; then
+    : "${REMOTE_ROOT:?ssh stub: REMOTE_ROOT unset}"
+    cmd="${*: -1}"
+    exec bash -c "${cmd//\/etc\/systemd\/system/$REMOTE_ROOT/etc/systemd/system}"
+fi
+# drain piped input (run() gives deploy.sh /dev/null as stdin)
+cat > /dev/null
 # the live-session probe arrives on stdin as "bash -s"
 if [[ "$*" == *"bash -s"* ]]; then printf '%s' "${STUB_SSH_LIVE:-}"; fi
 exit 0
+EOF
+cat > "$STUBS/sudo" <<'EOF'
+#!/usr/bin/env bash
+echo "sudo $*" >> "$CALLS"
+# Only ever reached from the ssh stub's fake-root branch.
+: "${REMOTE_ROOT:?sudo stub: REMOTE_ROOT unset}"
+[[ -z "${STUB_SUDO_FAIL:-}" ]] || exit 1   # e.g. sudo -n needing a password
+[[ "$1" != -n ]] || shift
+exec "$@"
 EOF
 cat > "$STUBS/scp" <<'EOF'
 #!/usr/bin/env bash
@@ -96,7 +115,7 @@ EOF
 chmod +x "$STUBS"/*
 
 # Canary: every external command that could reach the real system resolves to a stub.
-for c in launchctl systemd-run systemctl ssh scp pgrep pkill make; do
+for c in launchctl systemd-run systemctl ssh sudo scp pgrep pkill make; do
     resolved="$(PATH="$STUBS:$PATH" command -v "$c")"
     if [[ "$resolved" != "$STUBS/$c" ]]; then
         echo "ABORT - stub for $c not first on PATH ($resolved)"; exit 1
@@ -109,7 +128,17 @@ SB="$TMP/sand+box"   # '+' exercises ERE escaping of the stale-process pattern
 mkdir -p "$SB/config" "$SB/sessions"
 printf 'root_dir: "%s"\nsession:\n  dir: "%s"\nhub:\n  url: "ws://127.0.0.1:9/ws/agent"\n' "$SB/root" "$SB/sessions" > "$SB/config/config.yaml"
 
-reset() { rm -f "$CALLS" "$CALLS.plist" "$CALLS.dropin" "$SB/sessions"/*.json "$SB/config/env" "$SB/config/start.sh"; rm -rf "$SB/logs"; }
+# Fake remote systemd dir (see the ssh stub): reset gives every test a readable
+# unit with no EnvironmentFile line and no drop-ins.
+REMOTE="$TMP/remote"
+UNITDIR="$REMOTE/etc/systemd/system"
+UNIT="$UNITDIR/agentd.service"
+DROPINS="$UNITDIR/agentd.service.d"
+reset() {
+    rm -f "$CALLS" "$CALLS.plist" "$SB/sessions"/*.json "$SB/config/env" "$SB/config/start.sh"; rm -rf "$SB/logs"
+    rm -rf "$REMOTE"; mkdir -p "$UNITDIR"
+    printf '%s\n' "[Service]" "ExecStart=/usr/local/bin/agentd --config /etc/agentd/config.yaml" > "$UNIT"
+}
 live_caller() { printf '{"id":"%s","name":"lead-722","state":2,"agent_pid":%s}' "$CALLER" "$$" > "$SB/sessions/caller.json"; }
 
 # run <env assignments...> -- <deploy args...>; sets rc and out
@@ -120,7 +149,7 @@ run() {
     rc=0
     out="$(env -u AGENTD_SESSION_ID -u AGENTD_DEPLOY_CALLER_SESSION -u HUB_AGENT_TOKEN \
         -u AGENTD_DEPLOY_HUB_TOKEN -u AGENTD_DEPLOY_HUB_TOKEN_FILE \
-        PATH="$STUBS:$PATH" CALLS="$CALLS" \
+        PATH="$STUBS:$PATH" CALLS="$CALLS" REMOTE_ROOT="$REMOTE" \
         AGENTD_LABEL=com.cadence.agentd-test AGENTD_DEPLOY_LABEL=com.cadence.agentd-deploy-test \
         AGENTD_BIN_DIR="$SB/bin" AGENTD_CONFIG_DIR="$SB/config" AGENTD_ROOT_DIR="$SB/root" \
         AGENTD_PLIST_DIR="$SB/plists" AGENTD_DEPLOY_LOG_DIR="$SB/logs" \
@@ -367,7 +396,7 @@ has "drop-in step reloads systemd" "10-killmode.conf\" > /dev/null && sudo syste
 check "drop-in + reload before stop" "yes" "$([[ -n "$dropin_line" && -n "$stop_line" && "$dropin_line" -lt "$stop_line" ]] && echo yes || echo no)"
 
 # 18. The drop-in content that actually reaches the host (ssh stdin).
-check "drop-in content piped to tee" "$expected_dropin" "$(cat "$CALLS.dropin" 2>/dev/null)"
+check "drop-in content written" "$expected_dropin" "$(cat "$DROPINS/10-killmode.conf" 2>/dev/null)"
 
 # 18b. Re-run: same command, same content, so the file is overwritten in place.
 first_cmd="$(printf '%s\n' "$c" | grep '10-killmode.conf')"
@@ -375,7 +404,7 @@ reset
 run AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1 --force
 check "remote deploy re-run exit" 0 "$rc"
 check "re-run issues the identical drop-in command" "$first_cmd" "$(calls | grep '10-killmode.conf')"
-check "re-run pipes identical content" "$expected_dropin" "$(cat "$CALLS.dropin" 2>/dev/null)"
+check "re-run writes identical content" "$expected_dropin" "$(cat "$DROPINS/10-killmode.conf" 2>/dev/null)"
 
 # 18c. The template carries the same setting for fresh install.sh renders.
 check "agentd.service.tmpl has KillMode=process" 1 "$(grep -c '^KillMode=process$' "$HERE/agentd.service.tmpl")"
@@ -386,6 +415,79 @@ run AGENTD_DEPLOY_HUB_TOKEN=tok STUB_SSH_LIVE="lead-1 (abc, pid 7)" -- --host re
 check "remote deploy with live sessions refused" 1 "$rc"
 lacks "refusal writes no drop-in" "10-killmode.conf" "$(calls)"
 lacks "refusal stops nothing" "systemctl stop" "$(calls)"
+
+# 18e. EnvironmentFile (#799): owned by the 20-env.conf drop-in. Lines earlier
+#      deploys appended to the unit (25 on bootsy), the template's '-' form and
+#      an unrendered __ENV_PATH__ are stripped; other EnvironmentFile lines stay.
+#      A second run changes nothing: exactly one setting either way.
+expected_env_dropin=$'# Managed by deploy.sh (#799): agentd\'s env file (HUB_AGENT_TOKEN).\n[Service]\nEnvironmentFile=/etc/agentd/env'
+envfile_count() { cat "$UNIT" "$DROPINS"/*.conf 2>/dev/null | grep -c '^EnvironmentFile=-\{0,1\}/etc/agentd/env$' || true; }
+reset
+{
+    echo "[Service]"
+    for _ in $(seq 25); do echo "EnvironmentFile=/etc/agentd/env"; done
+    echo "EnvironmentFile=-/etc/agentd/env"
+    echo "EnvironmentFile=-__ENV_PATH__"
+    echo "EnvironmentFile=/etc/agentd/other"
+    echo "ExecStart=/usr/local/bin/agentd --config /etc/agentd/config.yaml"
+} > "$UNIT"
+run AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1 --force
+check "duplicates: deploy exit" 0 "$rc"
+check "duplicates: unit has no env-file lines left" 0 "$(grep -c '/etc/agentd/env\|__ENV_PATH__' "$UNIT" || true)"
+check "duplicates: unrelated EnvironmentFile kept" 1 "$(grep -cx 'EnvironmentFile=/etc/agentd/other' "$UNIT" || true)"
+check "duplicates: rest of unit kept" 1 "$(grep -c '^ExecStart=' "$UNIT" || true)"
+check "env drop-in content" "$expected_env_dropin" "$(cat "$DROPINS/20-env.conf" 2>/dev/null)"
+check "first run: exactly one EnvironmentFile setting" 1 "$(envfile_count)"
+c="$(calls)"
+has "unit checked under sudo" "sudo -n grep -Eq ^EnvironmentFile=" "$c"
+env_line="$(printf '%s\n' "$c" | grep -n 'agentd.service.d/20-env.conf' | head -1 | cut -d: -f1)"
+strip_line="$(printf '%s\n' "$c" | grep -n 'sed -E -i' | head -1 | cut -d: -f1)"
+check "drop-in written before the unit is stripped" "yes" "$([[ -n "$env_line" && -n "$strip_line" && "$env_line" -lt "$strip_line" ]] && echo yes || echo no)"
+reload_line="$(printf '%s\n' "$c" | grep -n 'systemctl daemon-reload' | head -1 | cut -d: -f1)"
+stop_line="$(printf '%s\n' "$c" | grep -n 'systemctl stop agentd' | head -1 | cut -d: -f1)"
+check "env drop-in before first reload and stop" "yes" "$([[ -n "$env_line" && "$env_line" -lt "$reload_line" && "$reload_line" -lt "$stop_line" ]] && echo yes || echo no)"
+rm -f "$CALLS"
+run AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1 --force
+check "re-run: deploy exit" 0 "$rc"
+check "re-run: exactly one EnvironmentFile setting" 1 "$(envfile_count)"
+check "re-run: env drop-in unchanged" "$expected_env_dropin" "$(cat "$DROPINS/20-env.conf" 2>/dev/null)"
+check "no sed backup left" "no" "$(exists "$UNIT.deploy-bak")"
+lacks "re-run: unit not edited" "sed -E -i" "$(calls)"
+lacks "never appends to the unit" "/a EnvironmentFile" "$(calls)"
+
+# 18f. A unit the check cannot read fails the deploy before anything changes,
+#      instead of passing for "not present" (#799). Missing unit: same.
+if [[ "$(id -u)" -ne 0 ]]; then
+    reset
+    chmod 000 "$UNIT"
+    run AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1 --force
+    chmod 644 "$UNIT"
+    check "unreadable unit: deploy fails" 1 "$rc"
+    has "unreadable unit: explains" "Could not read remote1:/etc/systemd/system/agentd.service" "$out"
+    check "unreadable unit: no drop-ins written" "no" "$(exists "$DROPINS")"
+    lacks "unreadable unit: nothing stopped" "systemctl stop" "$(calls)"
+fi
+reset
+rm -f "$UNIT"
+run AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1 --force
+check "missing unit: deploy fails" 1 "$rc"
+has "missing unit: explains" "Could not read remote1:" "$out"
+lacks "missing unit: nothing stopped" "systemctl stop" "$(calls)"
+
+# 18g. sudo itself failing exits 1 like grep's "no match"; the probe keeps it
+#      from passing for "not present" (#799).
+reset
+run AGENTD_DEPLOY_HUB_TOKEN=tok STUB_SUDO_FAIL=1 -- --host remote1 --force
+check "no sudo: deploy fails" 1 "$rc"
+has "no sudo: explains" "Could not read remote1:/etc/systemd/system/agentd.service (exit 3)" "$out"
+check "no sudo: no drop-ins written" "no" "$(exists "$DROPINS")"
+lacks "no sudo: nothing stopped" "systemctl stop" "$(calls)"
+
+# 18h. Every ssh/scp ends options before the host (a --host starting with '-'
+#      is never an option).
+reset
+run AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1 --force
+check "all ssh/scp calls use --" "" "$(calls | grep -E '^(ssh|scp) ' | grep -vE '^(ssh|scp) -- ' || true)"
 
 # 19. The real (non-sandbox) stale pattern, as pgrep/pkill -f apply it (an ERE
 #     over the space-joined command line): matches agentd on this deploy's

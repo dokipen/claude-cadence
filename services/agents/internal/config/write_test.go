@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -281,6 +282,16 @@ func TestWrite_RejectsAndWritesNothing(t *testing.T) {
 			wantErr: "hub.api_url",
 		},
 		{
+			name:    "hub identity_file added",
+			mutate:  func(m map[string]any) { sub(m, "hub")["identity_file"] = "/srv/other-agentd/hub-identity.key" },
+			wantErr: "hub.identity_file",
+		},
+		{
+			name:    "session dir moves the default identity key",
+			mutate:  func(m map[string]any) { sub(m, "session")["dir"] = "/srv/other-agentd/sessions" },
+			wantErr: "hub.identity_file",
+		},
+		{
 			name:    "vault address changed keeping credentials",
 			mutate:  func(m map[string]any) { sub(m, "vault")["address"] = "https://evil.example.com" },
 			wantErr: "vault.address cannot be changed remotely",
@@ -369,6 +380,45 @@ func TestWrite_NewFileNoBackup(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	assertOnlyFiles(t, filepath.Dir(path), "agentd.yaml")
+}
+
+// The hub's config editor submits the Redacted view back; plugin_sync must
+// survive that round trip, both at its default and when changed.
+func TestWrite_PluginSyncRoundTrip(t *testing.T) {
+	path := setupConfig(t, storedYAML)
+
+	if _, err := Write(path, redactedDoc(t, path, nil)); err != nil {
+		t.Fatalf("Write default: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.PluginSync.Interval != DefaultPluginSyncInterval {
+		t.Fatalf("Interval = %v, want default %v", cfg.PluginSync.Interval, DefaultPluginSyncInterval)
+	}
+
+	doc := redactedDoc(t, path, func(m map[string]any) { sub(m, "plugin_sync")["interval"] = "1m" })
+	if _, err := Write(path, doc); err != nil {
+		t.Fatalf("Write 1m: %v", err)
+	}
+	if cfg, err = Load(path); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.PluginSync.Interval != time.Minute {
+		t.Fatalf("Interval = %v, want 1m", cfg.PluginSync.Interval)
+	}
+
+	doc = redactedDoc(t, path, func(m map[string]any) { sub(m, "plugin_sync")["interval"] = "0s" })
+	if _, err := Write(path, doc); err != nil {
+		t.Fatalf("Write 0s: %v", err)
+	}
+	if cfg, err = Load(path); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.PluginSync.Interval != 0 {
+		t.Fatalf("Interval = %v, want 0 (disabled)", cfg.PluginSync.Interval)
+	}
 }
 
 func TestWrite_FollowsSymlink(t *testing.T) {

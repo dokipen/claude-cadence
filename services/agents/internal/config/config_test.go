@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -251,6 +252,41 @@ func TestValidate_Hub_MissingName(t *testing.T) {
 	want := "hub.name is required when hub is configured"
 	if err.Error() != want {
 		t.Errorf("expected %q, got %q", want, err.Error())
+	}
+}
+
+// hub.name is bound into session messaging tokens; names the hub would
+// refuse there are refused at config load instead (#739).
+func TestValidate_Hub_Name(t *testing.T) {
+	tests := []struct {
+		name string
+		ok   bool
+	}{
+		{"agent-1", true},
+		{"bob's mac.lan", true},
+		{strings.Repeat("a", 128), true},
+		{strings.Repeat("a", 129), false},
+		{"bad\x1bname", false},
+		{"rtl‮name", false}, // bidi override (Cf)
+		{"line sep", false}, // Zl
+		{"bad\xffutf8", false},
+	}
+	for _, tt := range tests {
+		cfg := &Config{
+			Auth:     AuthConfig{Mode: "none"},
+			Profiles: validProfiles(),
+			Cleanup:  validCleanup(),
+			PTY:      validPTY(),
+			Hub: &HubConfig{
+				URL:               "wss://hub.example.com/ws/agent",
+				Name:              tt.name,
+				Token:             "secret",
+				ReconnectInterval: 5 * time.Second,
+			},
+		}
+		if err := validate(cfg); (err == nil) != tt.ok {
+			t.Errorf("hub.name %q: err = %v, want ok=%v", tt.name, err, tt.ok)
+		}
 	}
 }
 
@@ -708,6 +744,81 @@ func TestCleanup_NoPTYHold(t *testing.T) {
 				t.Errorf("NoPTYHold = %v, want %v", cfg.Cleanup.NoPTYHold, tt.want)
 			}
 		})
+	}
+}
+
+func TestPluginSyncInterval(t *testing.T) {
+	tests := []struct {
+		name    string
+		extra   string
+		want    time.Duration
+		wantErr string
+	}{
+		{"default", "", DefaultPluginSyncInterval, ""},
+		{"explicit", "plugin_sync:\n  interval: 1m", time.Minute, ""},
+		{"zero disables", "plugin_sync:\n  interval: \"0\"", 0, ""},
+		{"minimum", "plugin_sync:\n  interval: 5s", MinPluginSyncInterval, ""},
+		{"negative", "plugin_sync:\n  interval: -1m", 0, "plugin_sync.interval"},
+		{"too short", "plugin_sync:\n  interval: 1ms", 0, "at least 5s"},
+		{"invalid", "plugin_sync:\n  interval: often", 0, "plugin_sync.interval"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := Load(writeConfigFile(t, noPTYHoldConfig(tt.extra)))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cfg.PluginSync.Interval != tt.want {
+				t.Errorf("Interval = %v, want %v", cfg.PluginSync.Interval, tt.want)
+			}
+			if got := cfg.Redacted()["plugin_sync"].(map[string]any)["interval"]; got != tt.want.String() {
+				t.Errorf("redacted interval = %v, want %v", got, tt.want.String())
+			}
+		})
+	}
+}
+
+func TestHubIdentityFile(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{"explicit wins", Config{Hub: &HubConfig{IdentityFile: "/etc/agentd/id.key"}, Session: SessionConfig{Dir: "/var/lib/agentd"}}, "/etc/agentd/id.key"},
+		{"default from session.dir", Config{Hub: &HubConfig{}, Session: SessionConfig{Dir: "/var/lib/agentd"}}, "/var/lib/agentd/hub-identity.key"},
+		{"no hub section uses session.dir", Config{Session: SessionConfig{Dir: "/var/lib/agentd"}}, "/var/lib/agentd/hub-identity.key"},
+		{"neither set", Config{Hub: &HubConfig{}}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.cfg.HubIdentityFile(); got != tt.want {
+				t.Errorf("HubIdentityFile() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+	// The default must never be picked up as a session record.
+	if strings.HasSuffix(hubIdentityFileName, ".json") {
+		t.Errorf("default identity file name %q ends in .json", hubIdentityFileName)
+	}
+}
+
+func TestParse_HubIdentityFile(t *testing.T) {
+	base := "hub:\n  url: wss://hub.example.com/ws/agent\n  name: a\n  token: t\n  identity_file: %s\nprofiles:\n  p:\n    command: claude\n"
+	cfg, err := Parse([]byte(fmt.Sprintf(base, "/etc/agentd/hub-identity.key")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Hub.IdentityFile != "/etc/agentd/hub-identity.key" {
+		t.Errorf("identity_file = %q", cfg.Hub.IdentityFile)
+	}
+	if _, err := Parse([]byte(fmt.Sprintf(base, "rel/hub-identity.key"))); err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Errorf("relative identity_file: err = %v, want absolute path error", err)
 	}
 }
 

@@ -22,12 +22,7 @@ Creates an isolated worktree for feature development, keeping the default branch
 
 Example: `/new-work 42-add-sound-effects`
 
-If you don't have an issue number yet, create one first:
-```bash
-gh issue create --title "Description of the work" --label "enhancement" --body "..."
-```
-
-**Shell safety:** The `--title` argument is inline — avoid backticks in the title. Use the `issues-api` skill for guidance on safe patterns.
+If you don't have an issue number yet, use the `/create-ticket` command or the `ticket-provider` skill to create one first — the correct backend (GitHub Issues or Issues API) is selected automatically based on the project's `CLAUDE.md` configuration.
 
 ## What It Does
 
@@ -38,7 +33,35 @@ gh issue create --title "Description of the work" --label "enhancement" --body "
 
 ## Command
 
-Run the `create-worktree.sh` script from the `project-ops` skill.
+First resolve the cadence plugin root if `$CADENCE_ROOT` is not already set, then run the `create-worktree.sh` script:
+
+```bash
+# Check if $CADENCE_ROOT is already set
+echo "${CADENCE_ROOT:-}"
+```
+
+If empty, resolve it:
+
+```bash
+if [ -f ".claude-plugin/plugin.json" ]; then
+  CADENCE_ROOT="$(pwd)"
+elif [ -d ".claude/plugins/cadence" ]; then
+  CADENCE_ROOT="$(pwd)/.claude/plugins/cadence"
+else
+  echo "ERROR: cadence plugin root not found. Set CADENCE_ROOT env var to the plugin directory." >&2
+  exit 1
+fi
+```
+
+```bash
+case "$CADENCE_ROOT" in
+  *..*)
+    echo "ERROR: CADENCE_ROOT must not contain path traversal (..)." >&2
+    exit 1
+    ;;
+esac
+bash "$CADENCE_ROOT/skills/project-ops/scripts/create-worktree.sh" "${BRANCH_NAME}"
+```
 
 The script handles:
 - Pre-flight orphan check
@@ -56,9 +79,8 @@ cd .worktrees/${BRANCH_NAME} && git branch --show-current
 
 ## After Setup
 
-1. Confirm the worktree was created: `ls .worktrees/<branch-name>`
-2. Confirm branch: `cd .worktrees/<branch-name> && git branch --show-current`
-3. Begin work using the `/lead` workflow or direct implementation
+1. Confirm branch: `cd .worktrees/<branch-name> && git branch --show-current`
+2. Begin work using the `/lead` workflow or direct implementation
 
 ## Cleanup (after PR merged)
 

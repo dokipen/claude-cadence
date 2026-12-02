@@ -63,9 +63,19 @@ export function getToken(): string | undefined {
   return nonEmpty(process.env.HUB_API_TOKEN);
 }
 
-/** The calling agent's own session id (set by agentd), if any. */
-export function getOwnSessionId(): string | undefined {
-  return nonEmpty(process.env.AGENTD_SESSION_ID);
+/**
+ * The session id a messaging token names
+ * ("<session-id>.<base64url(agent-name)>.<secret>").
+ * Keep in step with parseSessionToken in services/agent-hub/internal/rest/agent_messaging.go
+ * and newMessageToken in services/agents/internal/session/msgtoken.go: all parse from the
+ * right; neither encoded part contains ".".
+ */
+export function sessionIdFromToken(token: string): string | undefined {
+  const j = token.lastIndexOf(".");
+  if (j <= 0 || j === token.length - 1) return undefined;
+  const i = token.lastIndexOf(".", j - 1);
+  if (i <= 0 || i === j - 1) return undefined;
+  return token.slice(0, i);
 }
 
 export function getHubConfig(): HubConfig {

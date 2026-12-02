@@ -1,10 +1,13 @@
 package session
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -700,6 +703,227 @@ func TestLoadAll_DuplicateIDWithoutCanonicalFileKeepsFirst(t *testing.T) {
 	}
 	if got[0].Name != "first" {
 		t.Errorf("LoadAll kept %q, want \"first\"", got[0].Name)
+	}
+	// The kept copy becomes <id>.json, the file the persister deletes on
+	// destroy; the dropped copy is set aside where LoadAll ignores it.
+	assertDirFiles(t, dir, sess.ID+".json", "b-copy.json.dup")
+}
+
+// assertDirFiles fails unless dir holds exactly the named files.
+func assertDirFiles(t *testing.T, dir string, want ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.Name())
+	}
+	sort.Strings(got)
+	sort.Strings(want)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("dir files = %v, want %v", got, want)
+	}
+}
+
+// captureLogs routes slog to a buffer for the rest of the test.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &buf
+}
+
+// writeRecord writes sess as a session file named file in dir.
+func writeRecord(t *testing.T, dir, file string, sess Session) {
+	t.Helper()
+	data, err := json.Marshal(sessionToRecord(sess))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, file), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLoadAll_DestroyThenRestartWithBackup covers #782: a backup copy of a
+// session file must not bring the session back after it is destroyed, and its
+// duplicate warning must not repeat on every restart.
+func TestLoadAll_DestroyThenRestartWithBackup(t *testing.T) {
+	dir := t.TempDir()
+	sess := makeSession(StateRunning)
+
+	// First run: the persister writes <id>.json; someone leaves a backup.
+	p1, err := NewPersister(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1.queue(*sess)
+	p1.Stop()
+	stale := *sess
+	stale.AgentPID = 99999
+	writeRecord(t, dir, "backup.json", stale)
+
+	// Restart: the backup is dropped, warned about once, and set aside.
+	logs := captureLogs(t)
+	p2, err := NewPersister(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := p2.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	if len(got) != 1 || got[0].AgentPID != sess.AgentPID {
+		t.Fatalf("LoadAll = %d sessions, want only the live record", len(got))
+	}
+	if !strings.Contains(logs.String(), "duplicates another file's session ID") ||
+		!strings.Contains(logs.String(), "set_aside_as=backup.json.dup") {
+		t.Errorf("want a duplicate warning naming the set-aside file, logs:\n%s", logs)
+	}
+	assertDirFiles(t, dir, sess.ID+".json", "backup.json.dup")
+
+	// Another restart with the session still alive: no repeated warning.
+	logs.Reset()
+	if got, err = p2.LoadAll(); err != nil || len(got) != 1 {
+		t.Fatalf("LoadAll again = %d sessions, %v; want 1", len(got), err)
+	}
+	if strings.Contains(logs.String(), "duplicates another file's session ID") {
+		t.Errorf("duplicate warning repeated on restart, logs:\n%s", logs)
+	}
+
+	// Destroy, then restart: the session stays gone; the backup is kept aside.
+	p2.queueDelete(sess.ID)
+	p2.Stop()
+	p3, err := NewPersister(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p3.Stop()
+	if got, err = p3.LoadAll(); err != nil || len(got) != 0 {
+		t.Fatalf("LoadAll after destroy = %d sessions, %v; want 0 (backup resurrected the session)", len(got), err)
+	}
+	assertDirFiles(t, dir, "backup.json.dup")
+}
+
+// TestLoadAll_LoneCopyIsAdoptedSoDestroyRemovesIt covers a session whose only
+// file is a copy under another name: it is restored, renamed to <id>.json, and
+// so deleted by a later destroy instead of restoring again on the next start.
+func TestLoadAll_LoneCopyIsAdoptedSoDestroyRemovesIt(t *testing.T) {
+	dir := t.TempDir()
+	sess := makeSession(StateStopped)
+	writeRecord(t, dir, "restored-from-backup.json", *sess)
+
+	p1, err := NewPersister(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := p1.LoadAll()
+	if err != nil || len(got) != 1 {
+		t.Fatalf("LoadAll = %d sessions, %v; want 1", len(got), err)
+	}
+	assertDirFiles(t, dir, sess.ID+".json")
+	p1.queueDelete(sess.ID)
+	p1.Stop()
+
+	p2, err := NewPersister(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Stop()
+	if got, err = p2.LoadAll(); err != nil || len(got) != 0 {
+		t.Fatalf("LoadAll after destroy = %d sessions, %v; want 0", len(got), err)
+	}
+}
+
+// TestLoadAll_AdoptDoesNotOverwriteAnotherSessionsRecord covers misnamed
+// files whose canonical names chain: A.json holds B's record and B.json holds
+// C's. Renaming A.json to B.json would destroy C's record, so it stays put.
+func TestLoadAll_AdoptDoesNotOverwriteAnotherSessionsRecord(t *testing.T) {
+	dir := t.TempDir()
+	a, b, c := makeSession(StateStopped), makeSession(StateStopped), makeSession(StateStopped)
+	// Fixed IDs so A.json sorts (and is processed) before B.json, the order
+	// in which an unguarded rename would overwrite C's record.
+	a.ID = "00000000-0000-4000-8000-00000000000a"
+	b.ID = "00000000-0000-4000-8000-00000000000b"
+	c.ID = "00000000-0000-4000-8000-00000000000c"
+	writeRecord(t, dir, a.ID+".json", *b)
+	writeRecord(t, dir, b.ID+".json", *c)
+
+	p, err := NewPersister(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	if got, err := p.LoadAll(); err != nil || len(got) != 2 {
+		t.Fatalf("LoadAll = %d sessions, %v; want 2", len(got), err)
+	}
+	// Whatever is renamed, each record is still on disk exactly once.
+	again, err := p.LoadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]bool{}
+	for _, s := range again {
+		ids[s.ID] = true
+	}
+	if len(again) != 2 || !ids[b.ID] || !ids[c.ID] {
+		t.Errorf("records after rename = %v, want both %s and %s", ids, b.ID, c.ID)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, c.ID+".json")); err != nil || !strings.Contains(string(data), c.ID) {
+		t.Errorf("C's record should be adopted as %s.json: %v", c.ID, err)
+	}
+}
+
+// TestLoadAll_AdoptSetsAsideCorruptCanonical: a lone readable copy replaces a
+// corrupt <id>.json, but the corrupt file is set aside, not overwritten.
+func TestLoadAll_AdoptSetsAsideCorruptCanonical(t *testing.T) {
+	dir := t.TempDir()
+	sess := makeSession(StateStopped)
+	if err := os.WriteFile(filepath.Join(dir, sess.ID+".json"), []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeRecord(t, dir, "backup.json", *sess)
+
+	p, err := NewPersister(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	if got, err := p.LoadAll(); err != nil || len(got) != 1 {
+		t.Fatalf("LoadAll = %d sessions, %v; want 1", len(got), err)
+	}
+	assertDirFiles(t, dir, sess.ID+".json", sess.ID+".json.dup")
+	if data, _ := os.ReadFile(filepath.Join(dir, sess.ID+".json.dup")); string(data) != "{corrupt" {
+		t.Errorf("corrupt canonical file not preserved: %q", data)
+	}
+}
+
+// TestLoadAll_SetAsideDoesNotOverwrite keeps an earlier set-aside copy when a
+// second copy is set aside under the same name.
+func TestLoadAll_SetAsideDoesNotOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	sess := makeSession(StateStopped)
+	writeRecord(t, dir, sess.ID+".json", *sess)
+	writeRecord(t, dir, "backup.json", *sess)
+	if err := os.WriteFile(filepath.Join(dir, "backup.json.dup"), []byte("earlier"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := NewPersister(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	if got, err := p.LoadAll(); err != nil || len(got) != 1 {
+		t.Fatalf("LoadAll = %d sessions, %v; want 1", len(got), err)
+	}
+	assertDirFiles(t, dir, sess.ID+".json", "backup.json.dup", "backup.json.dup.1")
+	if data, _ := os.ReadFile(filepath.Join(dir, "backup.json.dup")); string(data) != "earlier" {
+		t.Errorf("earlier set-aside file was overwritten: %q", data)
 	}
 }
 

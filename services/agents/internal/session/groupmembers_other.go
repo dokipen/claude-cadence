@@ -1,14 +1,17 @@
-//go:build !linux
+//go:build !linux && !darwin
 
 package session
 
 import "syscall"
 
-// listSessionMembersDefault is unsupported off Linux. On macOS a session
-// leader's exit revokes the terminal for its surviving jobs and other
-// processes' environments are not readable, so there is no reliable way to
-// tell this session's jobs from a process that reused the group or session
-// ID. Such jobs are therefore left alone (fail safe).
+// useJobAnchors is false: this platform has no session member scan.
+const useJobAnchors = false
+
+// listMembersOfDefault is unused without job anchors.
+var listMembersOfDefault func(leaders []int) (map[int][]sessionMember, error)
+
+// listSessionMembersDefault is unsupported on this platform, so session jobs
+// are left alone (fail safe).
 func listSessionMembersDefault(int) ([]sessionMember, error) {
 	return nil, errGroupScanUnsupported
 }

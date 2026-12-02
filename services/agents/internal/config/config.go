@@ -14,6 +14,8 @@ import (
 	"strings"
 	"text/template"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -93,6 +95,29 @@ type HubConfig struct {
 	// agentd injects into sessions as AGENT_HUB_URL. Optional: when empty it
 	// is derived from URL (see ResolveAPIURL).
 	APIURL string `yaml:"api_url,omitempty"`
+	// IdentityFile is the absolute path of this agentd's hub identity key
+	// (#798), proven at register so the hub can bind the agent name to it.
+	// Optional: defaults to <session.dir>/hub-identity.key (see
+	// Config.HubIdentityFile). The file holds a private key; the path is not
+	// secret.
+	IdentityFile string `yaml:"identity_file,omitempty"`
+}
+
+// hubIdentityFileName is the default identity key file name in session.dir.
+// It must not end in .json: the session persister loads every *.json there.
+const hubIdentityFileName = "hub-identity.key"
+
+// HubIdentityFile returns the hub identity key path: hub.identity_file when
+// set, else hub-identity.key in session.dir, else "" (no identity: the hub
+// cannot bind this agent's name to a key).
+func (c *Config) HubIdentityFile() string {
+	if c.Hub != nil && c.Hub.IdentityFile != "" {
+		return c.Hub.IdentityFile
+	}
+	if c.Session.Dir != "" {
+		return filepath.Join(c.Session.Dir, hubIdentityFileName)
+	}
+	return ""
 }
 
 // hubAgentWSPath is the agent WebSocket endpoint path on the hub; it is
@@ -182,6 +207,27 @@ type Config struct {
 	Cleanup  CleanupConfig      `yaml:"cleanup,omitempty"`
 	Hub      *HubConfig         `yaml:"hub,omitempty"`
 	Session  SessionConfig      `yaml:"session,omitempty"`
+	// PluginSync controls how often agentd fast-forwards the git checkouts
+	// that profiles load as plugins (plugin_dir).
+	PluginSync PluginSyncConfig `yaml:"plugin_sync,omitempty"`
+}
+
+// DefaultPluginSyncInterval is how often plugin_dir checkouts are
+// fast-forwarded when plugin_sync.interval is not set.
+const DefaultPluginSyncInterval = 5 * time.Minute
+
+// MinPluginSyncInterval is the shortest non-zero plugin_sync.interval, so a
+// typo cannot make agentd fetch in a tight loop.
+const MinPluginSyncInterval = 5 * time.Second
+
+// PluginSyncConfig holds plugin checkout update settings. Each profile's
+// plugin_dir that is a git checkout is fast-forwarded to its upstream at
+// startup and then every Interval; a dirty, ahead or diverged checkout is
+// reported and left alone. plugin_dir must be a checkout used only as the
+// plugin, never a repo agents edit (see the agent-service skill).
+type PluginSyncConfig struct {
+	Interval    time.Duration `yaml:"-"`                  // 0 disables updates
+	RawInterval string        `yaml:"interval,omitempty"` // default 5m; "0" disables
 }
 
 // CleanupConfig holds stale session cleanup settings.
@@ -480,6 +526,20 @@ func parseDurations(cfg *Config) error {
 	}
 	cfg.Cleanup.NoPTYHold = hold
 
+	// The default is applied here rather than to RawInterval, so Write does
+	// not add plugin_sync to configs that never set it.
+	cfg.PluginSync.Interval = DefaultPluginSyncInterval
+	if cfg.PluginSync.RawInterval != "" {
+		interval, err := time.ParseDuration(cfg.PluginSync.RawInterval)
+		if err != nil {
+			return fmt.Errorf("plugin_sync.interval: %w", err)
+		}
+		if interval != 0 && interval < MinPluginSyncInterval {
+			return fmt.Errorf("plugin_sync.interval must be 0 (off) or at least %s", MinPluginSyncInterval)
+		}
+		cfg.PluginSync.Interval = interval
+	}
+
 	return nil
 }
 
@@ -588,6 +648,9 @@ func validate(cfg *Config) error {
 		if cfg.Hub.Name == "" {
 			return fmt.Errorf("hub.name is required when hub is configured")
 		}
+		if err := validateHubName(cfg.Hub.Name); err != nil {
+			return err
+		}
 		if cfg.Hub.Token == "" && cfg.Hub.TokenEnvVar == "" {
 			return fmt.Errorf("hub.token or hub.token_env_var required when hub is configured")
 		}
@@ -598,6 +661,9 @@ func validate(cfg *Config) error {
 			if _, err := cfg.Hub.ResolveAPIURL(); err != nil {
 				return err
 			}
+		}
+		if cfg.Hub.IdentityFile != "" && !filepath.IsAbs(cfg.Hub.IdentityFile) {
+			return fmt.Errorf("hub.identity_file %q must be an absolute path", cfg.Hub.IdentityFile)
 		}
 	}
 
@@ -622,4 +688,27 @@ func (c *Config) LogDeprecations(log *slog.Logger) {
 	if c.Ttyd.AdvertiseAddress != "" {
 		log.Warn("config key ttyd.advertise_address is deprecated; terminal connections use the hub relay by default. Remove it from your config")
 	}
+}
+
+// maxHubNameLen matches the agent-hub's limit on the agent name carried in a
+// session messaging token (maxAgentNameLen in agent-hub internal/rest).
+const maxHubNameLen = 128
+
+// validateHubName refuses a hub.name the hub would reject inside a session
+// messaging token (#739), which would otherwise surface only as a 401
+// "malformed" on every message the sessions send. Keep in step with
+// parseSessionToken and unsafeNameRune in agent-hub internal/rest.
+func validateHubName(name string) error {
+	if len(name) > maxHubNameLen {
+		return fmt.Errorf("hub.name must be at most %d bytes, got %d", maxHubNameLen, len(name))
+	}
+	if !utf8.ValidString(name) {
+		return fmt.Errorf("hub.name must be valid UTF-8")
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			return fmt.Errorf("hub.name %q contains a control, format or separator character", name)
+		}
+	}
+	return nil
 }

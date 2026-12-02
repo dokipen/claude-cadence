@@ -129,7 +129,7 @@ func New(h *hub.Hub, cfg *config.Config, opts ...Option) *Server {
 	s := &Server{
 		httpServer: &http.Server{
 			Addr:              addr,
-			Handler:           mux,
+			Handler:           clientIPMiddleware(cfg.TrustedProxyNets)(mux),
 			ReadHeaderTimeout: 10 * time.Second,
 			// ReadTimeout is intentionally not set. Go's ReadTimeout applies to
 			// the full net.Conn lifetime: setting it would kill long-lived

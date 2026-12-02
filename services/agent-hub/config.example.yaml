@@ -32,6 +32,20 @@ rate_limit:
   requests_per_second: 100  # token replenishment rate (default: 100)
   burst: 200                 # maximum burst size (default: 200)
 
+# Reverse proxies (bare IPs or CIDRs) whose X-Forwarded-For / X-Real-IP headers
+# are trusted. When the TCP peer is listed, the client IP used for rate
+# limiting and the config write audit remote_addr is the rightmost
+# X-Forwarded-For hop that is not itself a trusted proxy. Headers from any
+# other peer are ignored. Default: empty (the TCP peer is the client).
+# Only list proxies that set X-Forwarded-For themselves (append the peer, or
+# overwrite the header) on every request: X-Forwarded-For is preferred over
+# X-Real-IP, so a proxy that only sets X-Real-IP would pass a client-written
+# X-Forwarded-For through. Caddy's reverse_proxy does this by default. /0
+# entries are refused.
+# trusted_proxies:
+#   - 127.0.0.1        # Caddy on the same host
+#   - 172.18.0.0/16    # proxy on a container network
+
 log:
   level: "info"
   format: "json"
@@ -56,15 +70,53 @@ log:
 
 # Append-only JSONL audit log of config writes/reverts (mode 0600). Required
 # when config_write.principals is set. Records hold only redacted values.
-# The file is rotated to <path>.1 once it would exceed max_bytes; max_files
-# rotated files (<path>.1 newest .. <path>.N oldest) are kept, all mode 0600.
-# Retention is by size: older records, including completed changes, are
-# dropped once max_files rotations have passed. Denied requests (which any
-# read-token holder can cause) share this budget, so a flood of them shortens
-# how long change history is kept; size these for your threat model. An
-# in-flight change's "attempted" record is carried into each fresh file, so it
-# is never rotated out before its outcome is written.
+# Change records live in <path>; denied (refused) requests, which any
+# read-token holder can cause, live in <path>.denied, so a flood of them
+# cannot evict change history. Each log is rotated to <name>.1 once it would
+# exceed max_bytes and keeps max_files rotated files (<name>.1 newest ..
+# <name>.N oldest), all mode 0600, so total disk use is at most about
+# 2 x max_bytes x (max_files + 1). If rotation fails (e.g. a full disk),
+# change records keep being written past the cap, while the denied log stops
+# at 2 x max_bytes and drops further denials (counted in the hub log).
+# Denied records are not fsynced one by one. The names <name>.1 .. <name>.100
+# belong to the hub: those beyond max_files (after lowering it) are removed
+# at startup; other files beside the log are never touched. max_files is at
+# most 100. The audit files themselves must not be symlinks (they are
+# refused); the directory may be one. Keep the directory private (0700). Retention is by size: the oldest
+# records are dropped once max_files rotations have passed. An in-flight
+# change's "attempted" record is carried into each fresh file, so it is never
+# rotated out before its outcome is written; one left without an outcome by a
+# hub restart gets an "unknown" outcome at startup.
 #audit:
 #  path: "/var/lib/agent-hub/config-audit.jsonl"
 #  max_bytes: 16777216   # default 16 MiB, minimum 65536
 #  max_files: 4          # default 4
+
+# Per-agent identity. Every agentd shares the hub_auth token, so the token alone
+# does not prove which agent is connecting. An agentd that sends an ed25519
+# identity proves possession of its key at register; the first verified key for
+# an agent name is pinned to it (trust on first use), and from then on only that
+# key can register the name, whether the current holder is online, offline, or
+# reaped. Pins survive a hub restart only when pin_file is set; without it they
+# are kept in memory only and every name is unpinned again after a restart. A
+# pinned name also refuses agentds that send no identity.
+#
+#   mode: transitional (default) accepts agentds without an identity for
+#         unpinned names, with a warning; required refuses them.
+#   pin_file: JSON file of name -> key pins (mode 0600, directory 0700). Empty
+#         keeps pins in memory only, lost on restart (startup warning).
+#         Required when mode is required. The systemd unit provides
+#         /var/lib/agent-hub (StateDirectory).
+#
+# Upgrade path: deploy the hub with mode transitional -> upgrade every agentd
+# -> check `agent-hub pins list` shows every agent -> set mode: required.
+#
+# Manage pins with the agent-hub binary (run as the service user):
+#   agent-hub pins --config /etc/agent-hub/config.yaml list
+#   agent-hub pins --config /etc/agent-hub/config.yaml release NAME   # next registration pins anew (e.g. after an agentd re-key)
+#   agent-hub pins --config /etc/agent-hub/config.yaml pin NAME PUBKEY_B64
+# Changes apply to the running hub immediately; an already connected agent stays
+# connected until it reconnects.
+agent_identity:
+  mode: transitional
+  pin_file: "/var/lib/agent-hub/agent-pins.json"

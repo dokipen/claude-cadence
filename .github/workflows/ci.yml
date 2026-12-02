@@ -320,6 +320,16 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      # The installed plugin runs the committed bundle (#802), so it must match the source.
+      - name: Check committed bundle is up to date
+        run: |
+          git diff --exit-code -- dist/index.js || {
+            echo "::error::services/issues-mcp/dist/index.js is stale: run npm run build and commit it"
+            exit 1
+          }
+      # Production dependencies are inlined into the shipped bundle.
+      - name: Audit bundled dependencies
+        run: npm audit --omit=dev --audit-level=moderate
       - name: Cleanup workspace
         if: always()
         run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
@@ -345,6 +355,16 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      # The installed plugin runs the committed bundle (#802), so it must match the source.
+      - name: Check committed bundle is up to date
+        run: |
+          git diff --exit-code -- dist/index.js || {
+            echo "::error::services/agent-hub-mcp/dist/index.js is stale: run npm run build and commit it"
+            exit 1
+          }
+      # Production dependencies are inlined into the shipped bundle.
+      - name: Audit bundled dependencies
+        run: npm audit --omit=dev --audit-level=moderate
       - name: Cleanup workspace
         if: always()
         run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
@@ -356,6 +376,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           clean: true
+      # For the plugin MCP server check and its self-test below.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
       - name: Run shellcheck
         run: |
           shopt -s globstar
@@ -364,8 +388,22 @@ jobs:
         run: bash .github/scripts/check-runs-on.sh .github/workflows/ci.yml
       - name: Test fork-safe runs-on check
         run: bash .github/scripts/tests/test-check-runs-on.sh
-      - name: Test pr-preflight verify-command parsing
-        run: bash skills/create-pr/scripts/tests/test-pr-preflight-parsing.sh
+      # Runs on every PR (no path filter): plugin.json, the bundles and their
+      # gitignore rules all decide whether an installed plugin's MCP servers start.
+      - name: Check plugin MCP servers start from an installed copy
+        run: bash .github/scripts/check-plugin-mcp-servers.sh
+      - name: Test plugin MCP server check
+        run: bash .github/scripts/tests/test-check-plugin-mcp-servers.sh
+      - name: Run script test suites
+        run: |
+          shopt -s globstar nullglob
+          status=0
+          for t in commands/**/scripts/tests/test-*.sh skills/**/scripts/tests/test-*.sh; do
+            echo "::group::$t"
+            bash "$t" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
       - name: Cleanup workspace
         if: always()
         run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete

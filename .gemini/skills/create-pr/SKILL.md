@@ -14,7 +14,35 @@ Creates a PR for the current branch after verification checks pass.
 
 ## Pre-flight Checks
 
-Run the `pr-preflight.sh` script in this skill's `scripts/` directory.
+Run the `pr-preflight.sh` script. First, check if `$CADENCE_ROOT` is already set:
+
+```bash
+# Check if $CADENCE_ROOT is already set
+echo "${CADENCE_ROOT:-}"
+```
+
+If empty, resolve it:
+
+```bash
+if [ -f ".claude-plugin/plugin.json" ]; then
+  CADENCE_ROOT="$(pwd)"
+elif [ -d ".claude/plugins/cadence" ]; then
+  CADENCE_ROOT="$(pwd)/.claude/plugins/cadence"
+else
+  echo "ERROR: cadence plugin root not found. Set CADENCE_ROOT env var to the plugin directory." >&2
+  exit 1
+fi
+```
+
+```bash
+case "$CADENCE_ROOT" in
+  *..*)
+    echo "ERROR: CADENCE_ROOT must not contain path traversal (..)." >&2
+    exit 1
+    ;;
+esac
+bash "$CADENCE_ROOT/skills/create-pr/scripts/pr-preflight.sh"
+```
 
 This script:
 1. Verifies you're not on the default branch
@@ -22,18 +50,31 @@ This script:
 3. Shows uncommitted changes
 4. Checks if a PR already exists
 
+The verification command is parsed by `scripts/extract-verify-cmd.sh` from the `## Verification` section of `CLAUDE.md`, which ends at the next heading of any level. A `## Verification` heading inside a fenced example is ignored. If the section has a fenced code block, the first non-blank line inside it is used. Otherwise the first non-blank bare line is used, skipping HTML comments, `<placeholder>` lines and prose or list lines (starting with `-`, `*`, `+`, `>` or `1.`, or ending in `:` or `.`). So a bare line such as `shellcheck commands/**/*.sh` works, and a prose-only section runs nothing. If no command is found, verification is skipped with a message. To see what will run without running any checks: `bash "$CADENCE_ROOT/skills/create-pr/scripts/extract-verify-cmd.sh" [path/to/CLAUDE.md]`.
+
 ## Commit and Push
+
+**Commit message format:** Check `CLAUDE.md` for project-specific commit message conventions first. If none are configured, use conventional commits:
+
+```
+type(#issue): brief description
+```
+
+Common types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`.
 
 ```bash
 # Stage all changes
 git add -A
 
 # Commit with descriptive message
-git commit -m "<description>
+git commit -m "$(cat <<'EOF'
+type(#issue): brief description
 
-<optional body>
+Optional longer explanation if needed.
 
-Co-Authored-By: Claude <noreply@anthropic.com>"
+Co-Authored-By: Claude <noreply@anthropic.com>
+EOF
+)"
 
 # Push with upstream tracking
 git push -u origin HEAD
@@ -41,7 +82,7 @@ git push -u origin HEAD
 
 ## Create PR
 
-**If `.github/PULL_REQUEST_TEMPLATE.md` exists:** Read it first to understand the expected PR body structure, then create the PR using that template's sections filled in.
+**If `.github/PULL_REQUEST_TEMPLATE.md` exists:** read_file it first to understand the expected PR body structure, then create the PR using that template's sections filled in.
 
 **If no project PR template exists (use the following fallback ONLY in this case):**
 

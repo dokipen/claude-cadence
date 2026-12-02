@@ -31,7 +31,8 @@ export const TOOLS: Tool[] = [
     name: "agent_session_send",
     description:
       "Send a short text message into another running agentd session's terminal. The recipient sees " +
-      "`[agent message from <your session id>] <text>` as a new prompt. Newlines and control characters are " +
+      "`[agent message from <your session id>] <text>` as a new prompt; the hub verifies your session id " +
+      "from a token agentd gives only to processes inside your session, so this only works from inside an agentd session. Newlines and control characters are " +
       "flattened to spaces. Delivery is fire-and-forget: no reply is returned. Rate limited per sender and per target. " +
       "Use agent_session_find to discover session ids. You cannot message your own session.",
     inputSchema: {

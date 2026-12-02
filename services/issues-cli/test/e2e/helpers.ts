@@ -7,6 +7,8 @@ import jwt from "jsonwebtoken";
 import { randomBytes } from "node:crypto";
 import { inject } from "vitest";
 
+import { buildChildEnv } from "./childEnv.js";
+
 // Resolve paths relative to repo root (two levels up from issues-cli/)
 const REPO_ROOT = resolve(__dirname, "../../../..");
 const ISSUES_SERVICE_DIR = join(REPO_ROOT, "services", "issues");
@@ -28,24 +30,22 @@ export function createIsolatedHome(): string {
 }
 
 /**
- * process.env with HOME (and USERPROFILE on Windows) pointed at `home`, and
- * without ISSUES_AUTH_TOKEN / ISSUES_REFRESH_TOKEN. src/config.ts reads those
- * env vars ahead of the auth file, so ambient tokens from the developer's shell
- * would make `unauthenticatedCli` authenticated and send the real token to the
- * test server. Callers that want auth set ISSUES_AUTH_TOKEN explicitly.
+ * Child env from the allowlist in childEnv.ts, with HOME (and USERPROFILE on
+ * Windows) pointed at `home`, plus `extra`. ISSUES_AUTH_TOKEN /
+ * ISSUES_REFRESH_TOKEN are not on the allowlist: src/config.ts reads them ahead
+ * of the auth file, so ambient tokens from the developer's shell would make
+ * `unauthenticatedCli` authenticated and send the real token to the test
+ * server. Callers that want auth set ISSUES_AUTH_TOKEN explicitly.
  */
-function isolatedEnv(home: string): Record<string, string> {
-  const {
-    ISSUES_AUTH_TOKEN: _authToken,
-    ISSUES_REFRESH_TOKEN: _refreshToken,
-    ...rest
-  } = process.env as Record<string, string>;
-  return { ...rest, HOME: home, USERPROFILE: home };
+export function isolatedEnv(home: string, extra: Record<string, string>): Record<string, string> {
+  return buildChildEnv({ ...extra, HOME: home, USERPROFILE: home });
 }
 
 export interface TestServer {
   url: string;
   authToken: string;
+  /** A valid, unrevoked refresh token for the test user (seeded in the DB). */
+  refreshToken: string;
   cleanup: () => void;
 }
 
@@ -72,19 +72,21 @@ export async function createTestServer(): Promise<TestServer> {
     }
   }
 
-  const env = {
-    ...isolatedEnv(home),
+  const env = isolatedEnv(home, {
     DATABASE_URL: databaseUrl,
     PORT: "0",
     JWT_SECRET: TEST_JWT_SECRET,
-  };
+  });
 
   // Create a test user directly via SQL
   const sqlFile = join(tmpDir, "create-test-user.sql");
   const now = new Date().toISOString();
+  const refreshToken = randomBytes(32).toString("hex");
+  const refreshExpires = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
   writeFileSync(sqlFile, [
     `INSERT INTO User (id, githubId, login, displayName, avatarUrl, createdAt, updatedAt) VALUES ('${TEST_USER_ID}', 12345, 'testuser', 'Test User', NULL, '${now}', '${now}');`,
     `INSERT INTO Project (id, name, repository, createdAt, updatedAt) VALUES ('${TEST_PROJECT_ID}', '${TEST_PROJECT_NAME}', '${TEST_PROJECT_REPO}', '${now}', '${now}');`,
+    `INSERT INTO RefreshToken (id, token, userId, expiresAt, revoked, createdAt) VALUES ('test-refresh-token-0', '${refreshToken}', '${TEST_USER_ID}', '${refreshExpires}', 0, '${now}');`,
   ].join("\n"));
 
   execSync(`npx prisma db execute --file ${sqlFile} --schema prisma/schema.prisma`, {
@@ -151,7 +153,7 @@ export async function createTestServer(): Promise<TestServer> {
     }
   };
 
-  return { url, authToken, cleanup };
+  return { url, authToken, refreshToken, cleanup };
 }
 
 export interface CliResult {
@@ -199,16 +201,12 @@ export interface ExecCliOptions {
 function execCliProcess(serverUrl: string, args: string[], opts: ExecCliOptions): ChildProcess {
 
   // Disable chalk colors and ora spinners for predictable output
-  const env: Record<string, string> = {
-    ...isolatedEnv(opts.home),
+  const env = isolatedEnv(opts.home, {
     ISSUES_API_URL: serverUrl,
     FORCE_COLOR: "0",
     NO_COLOR: "1",
-  };
-
-  if (opts.authToken) {
-    env.ISSUES_AUTH_TOKEN = opts.authToken;
-  }
+    ...(opts.authToken ? { ISSUES_AUTH_TOKEN: opts.authToken } : {}),
+  });
 
   return spawn(
     "npx",
@@ -260,6 +258,8 @@ export function runCliWithStdin(
 export interface TestSuite {
   url: string;
   authToken: string;
+  /** Valid refresh token for the test user; see TestServer.refreshToken. */
+  refreshToken: string;
   /** Temp HOME every CLI call in this suite runs with. */
   home: string;
   cleanup: () => void;
@@ -279,7 +279,7 @@ export interface TestSuite {
  */
 export async function setupTestSuite(): Promise<TestSuite> {
   const server = await createTestServer();
-  const { url, authToken } = server;
+  const { url, authToken, refreshToken } = server;
   const home = createIsolatedHome();
   const cli = (...args: string[]) => runCli(url, args, { home, authToken });
   const cliInDir = (cwd: string, ...args: string[]) => runCli(url, args, { home, authToken, cwd });
@@ -290,5 +290,5 @@ export async function setupTestSuite(): Promise<TestSuite> {
     server.cleanup();
     rmSync(home, { recursive: true, force: true });
   };
-  return { url, authToken, home, cleanup, cli, cliInDir, unauthenticatedCli, cliWithStdin };
+  return { url, authToken, refreshToken, home, cleanup, cli, cliInDir, unauthenticatedCli, cliWithStdin };
 }

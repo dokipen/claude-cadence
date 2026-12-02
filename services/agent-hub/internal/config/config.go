@@ -32,6 +32,64 @@ type Config struct {
 	ConfigWrite ConfigWriteConfig `yaml:"config_write"`
 	// Audit configures the persistent audit log for config writes.
 	Audit AuditConfig `yaml:"audit"`
+	// AgentIdentity configures per-agent identity pinning (issue #798).
+	AgentIdentity AgentIdentityConfig `yaml:"agent_identity"`
+	// TrustedProxies lists reverse proxy addresses (bare IPs or CIDRs) whose
+	// X-Forwarded-For / X-Real-IP headers are honoured when resolving the
+	// client IP for rate limiting and audit records. Empty: headers are
+	// ignored and the TCP peer address is the client IP.
+	TrustedProxies []string `yaml:"trusted_proxies"`
+	// TrustedProxyNets is TrustedProxies parsed by Load.
+	TrustedProxyNets []*net.IPNet `yaml:"-"`
+}
+
+// Agent identity modes.
+const (
+	// AgentIdentityModeTransitional accepts agentds without an identity unless
+	// their name is pinned.
+	AgentIdentityModeTransitional = "transitional"
+	// AgentIdentityModeRequired refuses agentds without an identity.
+	AgentIdentityModeRequired = "required"
+)
+
+// AgentIdentityConfig holds per-agent identity settings.
+type AgentIdentityConfig struct {
+	// Mode is "transitional" (default) or "required".
+	Mode string `yaml:"mode"`
+	// PinFile is the JSON file holding agent name -> public key pins. Empty
+	// keeps pins in memory only (lost on restart). Required in required mode.
+	PinFile string `yaml:"pin_file"`
+}
+
+// ParseTrustedProxies parses bare IPs and CIDRs into networks. A bare IP
+// becomes a single-address network (/32 or /128). A /0 prefix is refused:
+// it would trust every peer, letting any caller spoof its client IP.
+func ParseTrustedProxies(entries []string) ([]*net.IPNet, error) {
+	nets := make([]*net.IPNet, 0, len(entries))
+	for i, e := range entries {
+		e = strings.TrimSpace(e)
+		if strings.Contains(e, "/") {
+			_, n, err := net.ParseCIDR(e)
+			if err != nil {
+				return nil, fmt.Errorf("trusted_proxies[%d]: invalid CIDR %q", i, e)
+			}
+			if ones, _ := n.Mask.Size(); ones == 0 {
+				return nil, fmt.Errorf("trusted_proxies[%d]: %q trusts every address", i, e)
+			}
+			nets = append(nets, n)
+			continue
+		}
+		ip := net.ParseIP(e)
+		if ip == nil {
+			return nil, fmt.Errorf("trusted_proxies[%d]: invalid IP %q", i, e)
+		}
+		if v4 := ip.To4(); v4 != nil {
+			nets = append(nets, &net.IPNet{IP: v4, Mask: net.CIDRMask(32, 32)})
+		} else {
+			nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)})
+		}
+	}
+	return nets, nil
 }
 
 // ConfigWriteConfig is the allow-list for agentd config writes.
@@ -49,19 +107,24 @@ type PrincipalConfig struct {
 
 // AuditConfig holds audit log settings.
 type AuditConfig struct {
-	// Path is the append-only JSONL audit file (created with mode 0600).
-	// Required when config_write.principals is non-empty.
+	// Path is the append-only JSONL audit file for change records (created
+	// with mode 0600); denied records go to Path+".denied". Required when
+	// config_write.principals is non-empty.
 	Path string `yaml:"path"`
-	// MaxBytes is the size at which the audit file is rotated to path.1.
+	// MaxBytes is the size at which each audit log is rotated to <name>.1.
 	// Default 16 MiB.
 	MaxBytes int64 `yaml:"max_bytes"`
-	// MaxFiles is how many rotated files (path.1 .. path.N) are kept; older
-	// ones are removed. Default 4.
+	// MaxFiles is how many rotated files (<name>.1 .. <name>.N) each log
+	// keeps; older ones are removed. Default 4.
 	MaxFiles int `yaml:"max_files"`
 }
 
 // minAuditMaxBytes keeps rotation from churning on every record.
 const minAuditMaxBytes = 64 << 10
+
+// maxAuditMaxFiles matches audit.MaxMaxFiles: <path>.1 .. <path>.100 are the
+// names the hub manages (and prunes beyond max_files).
+const maxAuditMaxFiles = 100
 
 // principalNameRe restricts principal names to a safe, log-friendly charset.
 var principalNameRe = regexp.MustCompile(`^[A-Za-z0-9._@-]{1,64}$`)
@@ -209,6 +272,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.Audit.MaxFiles == 0 {
 		cfg.Audit.MaxFiles = 4
 	}
+	if cfg.AgentIdentity.Mode == "" {
+		cfg.AgentIdentity.Mode = AgentIdentityModeTransitional
+	}
 }
 
 func parseDurations(cfg *Config) error {
@@ -341,6 +407,26 @@ func validate(cfg *Config) error {
 	if cfg.Audit.MaxFiles < 0 {
 		return fmt.Errorf("audit.max_files must be at least 1")
 	}
+	if cfg.Audit.MaxFiles > maxAuditMaxFiles {
+		return fmt.Errorf("audit.max_files must be at most %d", maxAuditMaxFiles)
+	}
+
+	switch cfg.AgentIdentity.Mode {
+	case "", AgentIdentityModeTransitional: // "" is defaulted to transitional
+	case AgentIdentityModeRequired:
+		if cfg.AgentIdentity.PinFile == "" {
+			return fmt.Errorf("agent_identity.pin_file required when agent_identity.mode is %q", AgentIdentityModeRequired)
+		}
+	default:
+		return fmt.Errorf("invalid agent_identity.mode %q: must be %q or %q",
+			cfg.AgentIdentity.Mode, AgentIdentityModeTransitional, AgentIdentityModeRequired)
+	}
+
+	nets, err := ParseTrustedProxies(cfg.TrustedProxies)
+	if err != nil {
+		return err
+	}
+	cfg.TrustedProxyNets = nets
 
 	return nil
 }

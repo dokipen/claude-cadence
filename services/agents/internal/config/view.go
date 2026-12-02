@@ -68,6 +68,9 @@ func (c *Config) Redacted() map[string]any {
 		"session": map[string]any{
 			"dir": c.Session.Dir,
 		},
+		"plugin_sync": map[string]any{
+			"interval": dur(c.PluginSync.Interval),
+		},
 	}
 
 	if c.Vault != nil {
@@ -91,6 +94,7 @@ func (c *Config) Redacted() map[string]any {
 			"keepalive_interval": dur(c.Hub.KeepaliveInterval),
 			"allow_config_write": c.Hub.AllowConfigWrite,
 			"api_url":            scrubString(c.Hub.APIURL),
+			"identity_file":      c.Hub.IdentityFile,
 		}
 	}
 	return out

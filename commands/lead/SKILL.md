@@ -127,7 +127,33 @@ For provider-specific command syntax in the steps below, refer to the ticket-pro
 6. **Check if work is already complete**:
    Before claiming, delegate to an appropriate specialist to verify the work isn't already done.
 
-7. **Claim the issue** (see ticket-provider skill — **Claim Ticket** operation).
+7. **Claim the issue** (see ticket-provider skill — **Claim Ticket** operation). Claiming is two actions, and both are required: **assign the ticket to yourself** and **move it to in-progress**. This is the same claim that CLAUDE.md's **Claim Before Implementing** rule requires of any session working a ticket outside `/lead`; an unclaimed `REFINED` ticket can be picked up by `/lead-watch` and worked twice. Assign only yourself (`@me` / `me`), even if the ticket is already `IN_PROGRESS`. Check the assignee first: if the ticket is already assigned to someone else, stop and escalate rather than reassigning it. The full operation, including BACKLOG/CLOSED state paths, is in the ticket-provider skill. Keep the two in step.
+
+   **GitHub (default):**
+   ```bash
+   gh issue edit [NUMBER] --add-assignee @me --add-label "in-progress"
+   ```
+
+   **Issues API (MCP preferred):**
+   ```
+   # Your user CUID (take only .id; don't paste raw whoami output into tickets or PRs):
+   #   issues auth whoami --json | jq -r '.id'
+   # If that prints nothing or null, stop and report it; never assign with an empty userId.
+   mcp__issues__ticket_assign
+     ticketId: "<TICKET_CUID>"
+     userId: "<YOUR_USER_CUID>"
+
+   # Then move it to IN_PROGRESS (a BACKLOG ticket must go to REFINED first):
+   mcp__issues__ticket_transition
+     id: "<TICKET_CUID>"
+     to: "IN_PROGRESS"
+   ```
+
+   **Issues API (CLI fallback):**
+   ```bash
+   issues assign [NUMBER] --project "$PROJECT" --user me --json   # output .id is the ticket CUID
+   issues ticket transition TICKET_ID --to IN_PROGRESS --json      # TICKET_ID = that CUID
+   ```
 
 ---
 

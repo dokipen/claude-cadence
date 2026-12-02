@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -163,7 +162,8 @@ func (cw *configWriter) auth(next http.Handler) http.Handler {
 				writeJSONError(w, http.StatusForbidden, "remote agentd config writes are not enabled on this hub")
 				return
 			}
-			slog.Warn("config write denied: caller not on write allow-list", "path", r.URL.Path, "remote_addr", r.RemoteAddr)
+			// The path carries the unvalidated agent name: scrub and cap it.
+			slog.Warn("config write denied: caller not on write allow-list", "path", redact.String(capField(r.URL.Path)), "remote_addr", clientIP(r))
 			cw.denied(r, who, audit.ReasonNotAllowed, 0)
 			writeJSONError(w, http.StatusForbidden, "not authorized to modify agent config")
 		default:
@@ -188,12 +188,8 @@ func (cw *configWriter) denied(r *http.Request, who, reason string, liveSessions
 	if cw.store == nil || who == audit.PrincipalUnauthenticated {
 		// Debug only: anonymous callers must not be able to flood the logs
 		// either. Not-on-allow-list refusals are already warned in auth.
-		slog.Debug("config write denied (not audited)", "principal", who, "reason", reason, "remote_addr", r.RemoteAddr)
+		slog.Debug("config write denied (not audited)", "principal", who, "reason", reason, "remote_addr", clientIP(r))
 		return
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
 	}
 	rec := audit.Record{
 		ID:           uuid.NewString(),
@@ -204,16 +200,18 @@ func (cw *configWriter) denied(r *http.Request, who, reason string, liveSessions
 		Outcome:      audit.OutcomeDenied,
 		LiveSessions: liveSessions,
 		Reason:       reason,
-		RemoteAddr:   capField(host),
+		RemoteAddr:   capField(clientIP(r)),
 	}
 	if err := cw.store.Append(rec); err != nil {
-		slog.Error("failed to write denied audit record", "agent", rec.Agent, "action", rec.Action, "reason", reason, "error", err)
+		slog.Error("failed to write denied audit record", "agent", redact.String(rec.Agent), "action", rec.Action, "reason", reason, "error", err)
 	}
 }
 
-// maxDeniedFieldBytes caps caller-controlled strings in denied records: on
-// a 403 the agent name comes straight from the URL, unvalidated.
-const maxDeniedFieldBytes = 128
+// maxDeniedFieldBytes loosely pre-caps caller-controlled strings in denied
+// records (on a 403 the agent name comes straight from the URL, unvalidated)
+// to bound redaction work. The audit store redacts them and then caps them
+// to their final, smaller size, so a secret is not cut short of redaction.
+const maxDeniedFieldBytes = 4096
 
 func capField(s string) string {
 	if len(s) > maxDeniedFieldBytes {

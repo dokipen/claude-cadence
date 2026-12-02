@@ -111,6 +111,10 @@ type Session struct {
 	// reconnect and SIGWINCH is sent instead. "shell" sessions replay the ring
 	// buffer on reconnect.
 	ProfileType string
+	// MessageTokenHash is the hex SHA-256 of the session's messaging token
+	// (see msgtoken.go). The token itself is never stored. Empty for sessions
+	// created before tokens existed; those cannot send agent messages.
+	MessageTokenHash string
 	// restoredFromDisk marks a session loaded from persistent storage on daemon
 	// startup. Ephemeral: never serialized. Used by reconcile() to avoid
 	// incorrectly stopping a restored Running session whose process is alive
@@ -207,6 +211,19 @@ func (s *Store) Get(id string) (*Session, bool) {
 	// Return a copy to avoid data races on the caller side.
 	cp := *sess
 	return &cp, true
+}
+
+// MessageTokenHash returns a session's stored messaging-token hash without
+// copying the whole Session (#739). ok is false for an unknown session; the
+// hash is "" for a session created before messaging tokens existed.
+func (s *Store) MessageTokenHash(id string) (hash string, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	sess, ok := s.sessions[id]
+	if !ok {
+		return "", false
+	}
+	return sess.MessageTokenHash, true
 }
 
 // GetByName retrieves a session by name.

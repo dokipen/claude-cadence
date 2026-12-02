@@ -19,11 +19,17 @@ const mockGetAuthToken = vi.fn();
 const mockGetRefreshToken = vi.fn();
 const mockSetAuthTokens = vi.fn();
 
+const mockWithAuthLock = vi.fn(<T>(fn: () => Promise<T>) => fn());
+// auth.json's access token (no env override). Defaults to tracking getAuthToken.
+const mockGetStoredAuthToken = vi.fn(() => mockGetAuthToken());
+
 vi.mock("./config.js", () => ({
   getApiUrl: () => mockGetApiUrl(),
   getAuthToken: () => mockGetAuthToken(),
+  getStoredAuthToken: () => mockGetStoredAuthToken(),
   getRefreshToken: () => mockGetRefreshToken(),
   setAuthTokens: (...args: unknown[]) => mockSetAuthTokens(...args),
+  withAuthLock: <T>(fn: () => Promise<T>) => mockWithAuthLock(fn),
 }));
 
 const { getClient, isAuthError, is429Error, getRetryAfterMs } = await import("./client.js");
@@ -308,5 +314,128 @@ describe("getClient", () => {
     );
 
     errorSpy.mockRestore();
+  });
+});
+
+// #766: several CLI processes share ~/.issues-cli/auth.json. Refresh tokens are
+// single-use, so when two processes refresh at once the loser's token is already
+// revoked. It must pick up the winner's tokens instead of reporting an expired session.
+describe("getClient refresh races between processes (#766)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockRequest.mockReset();
+    mockGetAuthToken.mockReset();
+    mockGetRefreshToken.mockReset();
+    mockSetAuthTokens.mockReset();
+    mockGetStoredAuthToken.mockReset();
+    mockGetStoredAuthToken.mockImplementation(() => mockGetAuthToken());
+    mockGetApiUrl.mockReturnValue("http://localhost:4000");
+  });
+
+  it("recovers with the winner's tokens when its own refresh lost the race", async () => {
+    // getClient reads "expired-token"; inside the refresh it still sees the old
+    // pair; after its refresh is rejected the file holds the winner's pair.
+    mockGetAuthToken
+      .mockReturnValueOnce("expired-token")
+      .mockReturnValueOnce("expired-token")
+      .mockReturnValue("rotated-access");
+    mockGetRefreshToken
+      .mockReturnValueOnce("old-refresh")
+      .mockReturnValue("rotated-refresh");
+
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError()) // original call: access token expired
+      .mockRejectedValueOnce(makeAuthError()) // refresh: token already revoked by the winner
+      .mockResolvedValueOnce({ data: "after-race" }); // retry with winner's access token
+
+    const client = getClient();
+    await expect(client.request("query { me { id } }")).resolves.toEqual({ data: "after-race" });
+    expect(mockSetAuthTokens).not.toHaveBeenCalled();
+  });
+
+  it("skips its own refresh when another process rotated while it waited for the lock", async () => {
+    mockGetAuthToken
+      .mockReturnValueOnce("expired-token")
+      .mockReturnValue("rotated-access");
+    mockGetRefreshToken.mockReturnValue("rotated-refresh");
+
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError())
+      .mockResolvedValueOnce({ data: "no-refresh-needed" });
+
+    const client = getClient();
+    await expect(client.request("query { me { id } }")).resolves.toEqual({ data: "no-refresh-needed" });
+    // Exactly two requests: the failed call and the retry; no refresh mutation.
+    expect(mockRequest).toHaveBeenCalledTimes(2);
+    expect(mockSetAuthTokens).not.toHaveBeenCalled();
+  });
+
+  it("serializes the refresh through the cross-process auth lock", async () => {
+    mockGetAuthToken.mockReturnValue("expired-token");
+    mockGetRefreshToken.mockReturnValue("valid-refresh");
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError())
+      .mockResolvedValueOnce({
+        refreshToken: { token: "new-access", refreshToken: "new-refresh", user: { id: "1", login: "t" } },
+      })
+      .mockResolvedValueOnce({ data: "ok" });
+
+    const client = getClient();
+    await client.request("query { me { id } }");
+    expect(mockWithAuthLock).toHaveBeenCalledTimes(1);
+    expect(mockSetAuthTokens).toHaveBeenCalledWith("new-access", "new-refresh");
+  });
+
+  it("does not retry a rejected ISSUES_AUTH_TOKEN as if another process had rotated it", async () => {
+    // Env override: getAuthToken always returns the pinned env token; there is no shared stored token.
+    mockGetAuthToken.mockReturnValue("env-token");
+    mockGetStoredAuthToken.mockReturnValue(undefined);
+    mockGetRefreshToken.mockReturnValue("env-refresh");
+    const authError = makeAuthError();
+    const apiCalls: Array<string | undefined> = [];
+    let refreshes = 0;
+    mockRequest.mockImplementation(async (doc: string) => {
+      if (typeof doc === "string" && doc.includes("RefreshToken")) {
+        refreshes++;
+        if (refreshes === 1) {
+          return { refreshToken: { token: "fresh-access", refreshToken: "fresh-refresh", user: { id: "1", login: "t" } } };
+        }
+        throw authError; // second refresh: env refresh token already used
+      }
+      apiCalls.push(doc);
+      throw authError;
+    });
+
+    const client = getClient();
+    await expect(client.request("query { me { id } }")).rejects.toEqual(authError);
+    // One refresh succeeded, the retry was rejected, the second recovery tried a
+    // real refresh (not the stale env token) and gave up.
+    expect(refreshes).toBe(2);
+    expect(apiCalls).toHaveLength(2);
+  });
+
+  it("gives up after bounded recovery attempts when the server keeps rejecting", async () => {
+    // A stateful fake auth.json: setAuthTokens updates what later reads return.
+    const file = { token: "expired-token", refreshToken: "valid-refresh" };
+    mockGetAuthToken.mockImplementation(() => file.token);
+    mockGetRefreshToken.mockImplementation(() => file.refreshToken);
+    mockSetAuthTokens.mockImplementation((t: string, r: string) => {
+      file.token = t;
+      file.refreshToken = r;
+    });
+    const authError = makeAuthError();
+    let n = 0;
+    mockRequest.mockImplementation(async (doc: string) => {
+      if (typeof doc === "string" && doc.includes("RefreshToken")) {
+        n++;
+        return { refreshToken: { token: `access-${n}`, refreshToken: `refresh-${n}`, user: { id: "1", login: "t" } } };
+      }
+      throw authError;
+    });
+
+    const client = getClient();
+    await expect(client.request("query { me { id } }")).rejects.toEqual(authError);
+    // Exactly MAX_AUTH_RECOVERIES (2) refreshes, then the original error.
+    expect(n).toBe(2);
   });
 });

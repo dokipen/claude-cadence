@@ -694,6 +694,47 @@ func TestValidateConfigWrite(t *testing.T) {
 	}
 }
 
+func TestLoad_TrustedProxies(t *testing.T) {
+	path := writeConfig(t, validYAML()+`
+trusted_proxies:
+  - 127.0.0.1
+  - " 10.0.0.0/8 "
+  - "::1"
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []string{"127.0.0.1/32", "10.0.0.0/8", "::1/128"}
+	if len(cfg.TrustedProxyNets) != len(want) {
+		t.Fatalf("TrustedProxyNets = %v, want %v", cfg.TrustedProxyNets, want)
+	}
+	for i, n := range cfg.TrustedProxyNets {
+		if n.String() != want[i] {
+			t.Errorf("TrustedProxyNets[%d] = %s, want %s", i, n, want[i])
+		}
+	}
+}
+
+func TestLoad_TrustedProxiesDefaultEmpty(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML()))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.TrustedProxyNets) != 0 {
+		t.Errorf("TrustedProxyNets = %v, want empty", cfg.TrustedProxyNets)
+	}
+}
+
+func TestLoad_TrustedProxiesInvalid(t *testing.T) {
+	for _, entry := range []string{"not-an-ip", "10.0.0.0/33", "caddy", `""`, "0.0.0.0/0", `"::/0"`} {
+		_, err := Load(writeConfig(t, validYAML()+"trusted_proxies:\n  - "+entry+"\n"))
+		if err == nil || !strings.Contains(err.Error(), "trusted_proxies[0]") {
+			t.Errorf("entry %s: err = %v, want trusted_proxies[0] error", entry, err)
+		}
+	}
+}
+
 func TestLoad_AuditRotation(t *testing.T) {
 	cfg, err := Load(writeConfig(t, validYAML()+"audit:\n  path: /x/audit.jsonl\n  max_bytes: 1048576\n  max_files: 2\n"))
 	if err != nil {
@@ -702,10 +743,53 @@ func TestLoad_AuditRotation(t *testing.T) {
 	if cfg.Audit.MaxBytes != 1<<20 || cfg.Audit.MaxFiles != 2 {
 		t.Fatalf("audit = %+v", cfg.Audit)
 	}
-	for _, bad := range []string{"max_bytes: 1024", "max_bytes: -1", "max_files: -1"} {
+	for _, bad := range []string{"max_bytes: 1024", "max_bytes: -1", "max_files: -1", "max_files: 101"} {
 		_, err := Load(writeConfig(t, validYAML()+"audit:\n  path: /x/audit.jsonl\n  "+bad+"\n"))
 		if err == nil || !strings.Contains(err.Error(), "audit.max_") {
 			t.Errorf("%s: err = %v", bad, err)
 		}
+	}
+}
+
+func TestLoad_AgentIdentity(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AgentIdentity.Mode != AgentIdentityModeTransitional || cfg.AgentIdentity.PinFile != "" {
+		t.Fatalf("default agent_identity = %+v, want transitional with no pin file", cfg.AgentIdentity)
+	}
+
+	cases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+		mode    string
+		pinFile string
+	}{
+		{name: "transitional with pin file", yaml: "agent_identity:\n  mode: transitional\n  pin_file: /var/lib/agent-hub/agent-pins.json\n",
+			mode: "transitional", pinFile: "/var/lib/agent-hub/agent-pins.json"},
+		{name: "transitional without pin file", yaml: "agent_identity:\n  mode: transitional\n", mode: "transitional"},
+		{name: "required with pin file", yaml: "agent_identity:\n  mode: required\n  pin_file: /x/pins.json\n",
+			mode: "required", pinFile: "/x/pins.json"},
+		{name: "required without pin file", yaml: "agent_identity:\n  mode: required\n", wantErr: "agent_identity.pin_file required"},
+		{name: "unknown mode", yaml: "agent_identity:\n  mode: strict\n", wantErr: "invalid agent_identity.mode"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Load(writeConfig(t, validYAML()+tc.yaml))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.AgentIdentity.Mode != tc.mode || cfg.AgentIdentity.PinFile != tc.pinFile {
+				t.Fatalf("agent_identity = %+v", cfg.AgentIdentity)
+			}
+		})
 	}
 }
