@@ -41,6 +41,26 @@ type identCacheEntry struct {
 	at  time.Time
 }
 
+// currentBootID returns readBootID's result, or "" (logged at Warn) when the
+// boot id cannot be read. Without a boot id, a start token recorded before a
+// reboot cannot be told apart from one recorded in this boot.
+func currentBootID() string {
+	id, err := readBootID()
+	if err != nil {
+		if !errors.Is(err, errProcIdentUnsupported) {
+			slog.Warn("failed to read boot id; PID reuse across reboots will not be detected", "error", err)
+		}
+		return ""
+	}
+	return id
+}
+
+// bootIDsDiffer reports whether a and b are both known and different, i.e.
+// they definitely name different boots.
+func bootIDsDiffer(a, b string) bool {
+	return a != "" && b != "" && a != b
+}
+
 // isNumericToken reports whether tok is a non-empty string of ASCII digits.
 // Current tokens are always numeric; anything else is a legacy (pre-epoch
 // macOS lstart text) token that cannot be compared with a fresh reading.
@@ -153,6 +173,14 @@ func (m *Manager) agentAlive(sess *Session) bool {
 	if sess.AgentPID <= 0 || !m.processAlive(sess.AgentPID) {
 		return false
 	}
+	if bootIDsDiffer(sess.AgentBootID, m.bootID) {
+		// The recorded process belongs to a previous boot, so it cannot be
+		// running now; whatever holds the PID is a different process.
+		m.warnOncePerPID(sess, warnReasonReused, "agent was spawned before a reboot; treating as dead",
+			"id", sess.ID, "pid", sess.AgentPID,
+			"recorded_boot", sess.AgentBootID, "current_boot", m.bootID)
+		return false
+	}
 	if m.procIdentity == nil {
 		return true
 	}
@@ -184,9 +212,15 @@ func (m *Manager) agentAlive(sess *Session) bool {
 // agentIdentityConfirmed is the strict check used before killing a process.
 // It returns true only when sess has a recorded numeric start token, a fresh
 // (uncached) identity lookup succeeds, the process is not a zombie, and the
-// current start token matches the recorded one. Any uncertainty returns false.
+// current start token matches the recorded one. When a boot id was recorded,
+// it must also match the current boot (an unreadable current boot id counts
+// as a mismatch); legacy records without one skip that check. Any
+// uncertainty returns false.
 func (m *Manager) agentIdentityConfirmed(sess *Session) bool {
 	if sess.AgentPID <= 0 || !isNumericToken(sess.AgentStartToken) || m.procIdentity == nil {
+		return false
+	}
+	if sess.AgentBootID != "" && sess.AgentBootID != m.bootID {
 		return false
 	}
 	if m.processAlive != nil && !m.processAlive(sess.AgentPID) {

@@ -17,6 +17,19 @@ func readProcIdentity(pid int) (ProcIdentity, error) {
 	return parseProcStat(string(data))
 }
 
+// readBootID returns the kernel's random per-boot UUID.
+func readBootID() (string, error) {
+	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(string(data))
+	if id == "" {
+		return "", fmt.Errorf("empty boot_id")
+	}
+	return id, nil
+}
+
 // parseProcStat parses a /proc/PID/stat line. The comm field (2) may contain
 // spaces and parentheses, so fields are split after the last ')'.
 func parseProcStat(stat string) (ProcIdentity, error) {
