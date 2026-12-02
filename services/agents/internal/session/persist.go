@@ -249,6 +249,8 @@ func (p *Persister) LoadAll() ([]*Session, error) {
 	// persister itself writes, <id>.json, or else the first in directory
 	// order, and drop the others before restore sees them: they are not
 	// reaped, since the ID and the process it names belong to the kept record.
+	// An unreadable or corrupt <id>.json was already skipped above, so a
+	// readable copy then wins in its place.
 	keep := make(map[string]string, len(all)) // id -> file kept
 	for _, l := range all {
 		if l.file == l.sess.ID+".json" {
