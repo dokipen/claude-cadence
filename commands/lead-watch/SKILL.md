@@ -58,8 +58,10 @@ Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project
 Starting the watcher is not the end of the command. Immediately arm a `Monitor` on the log so you see events as they happen (re-arm each time it expires, until the user stops the watcher):
 
 ```bash
-tail -n 0 -F "$STATE/watcher.log" | cut -c1-300 | grep --line-buffered -E "launched|approved|needs human|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored|orphan|nudged|being worked"
+tail -n 0 -F "$STATE/watcher.log" | awk '/launched|approved|needs human|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored|orphan|nudged|being worked/ { gsub(/[[:cntrl:]]/, " "); print substr($0, 1, 300); fflush() }'
 ```
+
+Every stage must flush per line: do not add `cut`, `head`, or `sed` without `-u` to this pipeline, since they buffer when writing to a pipe and the Monitor then receives nothing. `awk` qualifies because it calls `fflush()` after each match (it also strips control characters and truncates to 300 chars). This works as-is with BSD awk (macOS) and gawk. **mawk** (the default `awk` on Debian/Ubuntu) also buffers its *input*, so there use `mawk -W interactive` or install gawk.
 
 React to events:
 
