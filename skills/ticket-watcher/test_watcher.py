@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -3176,17 +3177,27 @@ def repo(tmp_path):
     return r
 
 
-def _sig(repo, ps="", **kw):
-    """Real git in `repo`; `ps` output is faked."""
+def _sig(repo, ps="", cwds=(), **kw):
+    """Real git in `repo`; `ps` output and process cwds are faked."""
     def run(argv, **k):
         if argv[0] == "ps":
             return subprocess.CompletedProcess(argv, 0, ps, "")
         return subprocess.run(argv, **k)
-    return w.LocalWorkSignals(run=run, repo=str(repo), own_pid=1, **kw)
+    return w.LocalWorkSignals(run=run, repo=str(repo), own_pid=1,
+                              cwds=lambda: list(cwds), **kw)
 
 
 def _wt_path(sig):
     return sig.worktrees()[761][0][0]
+
+
+def _age(*paths):
+    for x in paths:
+        os.utime(x, (0, 0))
+
+
+WT = "worktree 761-hub-auth"
+RECENT = WT + " has files modified in the last 30 min (newest seen: %s)"
 
 
 def test_local_clean_old_worktree_is_not_worked(repo):
@@ -3202,26 +3213,64 @@ def test_local_dirty_worktree(repo):
     p = _wt_path(sig)
     with open(os.path.join(p, "a.txt"), "a") as f:
         f.write("edit\n")
-    os.utime(os.path.join(p, "a.txt"), (0, 0))  # old edit
-    assert sig(761) == "worktree 761-hub-auth has uncommitted changes"
+    _age(os.path.join(p, "a.txt"))  # old edit
+    assert sig(761) == WT + " has uncommitted changes (1 files)"
     # ours: an old leftover edit of our own dead lead does not block...
     assert sig(761, ours=True) is None
     os.utime(os.path.join(p, "a.txt"))  # ...a fresh one does
-    assert sig(761, ours=True) == \
-        "worktree 761-hub-auth: a.txt modified in the last 30 min"
+    assert sig(761, ours=True) == RECENT % "a.txt"
 
 
 def test_local_recent_untracked_file_in_new_dir(repo):
     sig = _sig(repo)
     p = _wt_path(sig)
-    os.makedirs(os.path.join(p, "svc", "cmd"))
-    with open(os.path.join(p, "svc", "cmd", "main.go"), "w") as f:
+    svc, cmd = os.path.join(p, "svc"), os.path.join(p, "svc", "cmd")
+    os.makedirs(cmd)
+    with open(os.path.join(cmd, "main.go"), "w") as f:
         f.write("package main\n")
-    assert sig(761, ours=True) == ("worktree 761-hub-auth: "
-                                   "svc/cmd/main.go modified in the last "
-                                   "30 min")
-    os.utime(os.path.join(p, "svc", "cmd", "main.go"), (0, 0))
+    assert sig(761, ours=True) == RECENT % "svc/"  # the dir itself
+    _age(svc)
+    assert sig(761, ours=True) == RECENT % "svc/cmd"
+    _age(cmd)
+    assert sig(761, ours=True) == RECENT % "svc/cmd/main.go"
+    _age(os.path.join(cmd, "main.go"))
     assert sig(761, ours=True) is None
+
+
+def test_local_untracked_dir_too_large_fails_closed(repo, monkeypatch):
+    monkeypatch.setattr(w.LocalWorkSignals, "WALK_CAP", 3)
+    sig = _sig(repo)
+    p = _wt_path(sig)
+    big = os.path.join(p, "big")
+    os.makedirs(big)
+    files = [os.path.join(big, "f%d" % i) for i in range(4)]
+    for x in files:
+        open(x, "w").close()
+    _age(big, *files)
+    assert sig(761, ours=True) == (WT + " has an untracked dir too large "
+                                   "to scan (big/, over 3 entries)")
+    os.remove(files[0])
+    _age(big)
+    assert sig(761, ours=True) is None  # 3 entries: scanned, all old
+
+
+def test_local_quoted_and_renamed_paths(repo):
+    p = _wt_path(_sig(repo))
+    _git(p, "mv", "a.txt", "ñ b.txt")
+    _age(os.path.join(p, "ñ b.txt"))
+    sig = _sig(repo)
+    assert sig.dirty(p) == ["ñ b.txt"]  # -z: unquoted, new name only
+    os.utime(os.path.join(p, "ñ b.txt"))
+    assert sig(761, ours=True) == RECENT % "ñ b.txt"
+
+
+def test_local_prunable_worktree_skipped(repo):
+    import shutil
+    p = _wt_path(_sig(repo))
+    shutil.rmtree(p)
+    sig = _sig(repo)
+    assert sig.worktrees() == {}  # no git status on a missing dir
+    assert sig(761) is None
 
 
 @pytest.mark.parametrize("cmd", [
@@ -3233,8 +3282,17 @@ def test_local_process_running_from_worktree(repo, cmd):
     p = _wt_path(sig0)
     ps = "    1 python3 watcher.py\n 4242 %s\n" % cmd.format(p=p)
     sig = _sig(repo, ps=ps)
-    assert sig(761) == "process 4242 is running from worktree 761-hub-auth"
+    assert sig(761) == WT + " has a running process (pid 4242, command line)"
     assert sig(761, ours=True) is None  # our dead lead's QA leftovers
+
+
+def test_local_process_cwd_in_worktree(repo):
+    p = _wt_path(_sig(repo))
+    sig = _sig(repo, ps=" 99 claude\n", cwds=[(99, p + "/svc"), (1, p)])
+    assert sig(761) == WT + " has a running process (pid 99, cwd)"
+    assert sig(761, ours=True) is None
+    assert _sig(repo, cwds=[(1, p)])(761) is None  # own pid
+    assert _sig(repo, cwds=[(5, p + "-old")])(761) is None
 
 
 def test_local_process_prefix_dir_does_not_match(repo):
@@ -3406,12 +3464,13 @@ def test_regression_761_claimed_dirty_worktree_no_relaunch(tmp_path, repo):
     with open(p / "a.txt", "a") as f:
         f.write("uncommitted\n")
     clk = Clock()
+    clk.t = time.time()  # one clock for the watcher and the mtime checks
     iss, hub, logs = FakeIssues(), FakeHub(), []
     wt = w.Watcher("lead", hub, iss, "mac", "p-claude", "PID", str(tmp_path),
                    clock=clk, log=logs.append, peek=FakePeek(),
                    merged_pr=lambda n: None, worked=lambda n: None,
                    self_login="dokipen", orphan_grace=0,
-                   local_work=_sig(repo))
+                   local_work=_sig(repo, clock=clk))
     wt.tick()  # baseline
     iss.set(761, "REFINED")
     clk.t += 5
@@ -3423,5 +3482,102 @@ def test_regression_761_claimed_dirty_worktree_no_relaunch(tmp_path, repo):
     assert 761 not in wt.s["orphans"] and 761 not in wt.s["queue"]
     assert not any("orphan #761 confirmed" in m for m in logs)
     assert sum("#761 looks worked outside a lead session (worktree "
-               "761-hub-auth has uncommitted changes), not relaunching" in m
-               for m in logs) == 1
+               "761-hub-auth has uncommitted changes (1 files)), not "
+               "relaunching" in m for m in logs) == 1
+
+
+def test_orphan_session_of_our_own_watcher_or_here_ignored(tmp_path):
+    """Our refine/other-lead sessions and our own lead name on our host
+    are not outside work (the caller handles the latter)."""
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    hub.other = [{"agent_name": "bootsy", "sessions": [
+        {"id": "x", "name": "PID-refine-5", "state": "running"},
+        {"id": "y", "name": "PID-lead-7", "state": "running",
+         "worktree_path": "/r/.worktrees/7-x"},
+        {"id": "z", "name": "qa-5", "state": "error"}]}]
+    iss.set(5, "IN_PROGRESS")
+    assert wt._session_ref(5) is None
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    wt._all_sessions = None
+    assert wt._session_ref(5) is None
+
+
+def test_orphan_worked_log_once_per_subject(tmp_path):
+    lw = LocalWork()
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, local_work=lw)
+    iss.set(5, "IN_PROGRESS")
+    for f in ("a.txt", "b.txt", "c.txt"):
+        lw.reasons[5] = ("worktree 5-x has files modified in the last 30 "
+                         "min (newest seen: %s)" % f)
+        wt.tick()
+        wt.tick()
+    assert sum("#5 looks worked outside" in m for m in logs) == 1
+    lw.reasons[5] = "branch 5-x has a commit in the last 30 min"
+    wt.tick()
+    wt.tick()
+    assert sum("#5 looks worked outside" in m for m in logs) == 2
+
+
+def test_all_sessions_read_once_per_tick(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    calls = []
+    orig = hub.all_sessions
+    hub.all_sessions = lambda: calls.append(1) or orig()
+    for n in (5, 6, 7):
+        iss.set(n, "IN_PROGRESS")
+    wt.tick()  # candidates
+    wt.tick()  # past grace: three checks, one hub call
+    assert len(calls) == 1
+
+
+def test_orphan_local_check_auth_expired_propagates(tmp_path):
+    lw = LocalWork()
+    lw.error = w.AuthExpired()
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, local_work=lw)
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    with pytest.raises(w.AuthExpired):
+        wt._worked_outside(5)
+
+
+def test_local_work_default_construction(tmp_path):
+    def mkw(mode, **kw):
+        return w.Watcher(mode, FakeHub(), FakeIssues(), "mac", "p", "PID",
+                         str(tmp_path), log=lambda m: None,
+                         merged_pr=lambda n: None, worked=lambda n: None,
+                         **kw)
+    lw = mkw("lead", activity_window=7, repo="/r").local_work
+    assert isinstance(lw, w.LocalWorkSignals)
+    assert lw.window == 7 and lw.repo == "/r"
+    assert mkw("lead", orphans=False).local_work is None
+    assert mkw("refine").local_work is None
+
+
+@pytest.mark.parametrize("fail", ["ps", "status", "for-each-ref"])
+def test_local_each_command_failure_raises(repo, fail):
+    def run(argv, **k):
+        if fail in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "boom")
+        if argv[0] == "ps":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.run(argv, **k)
+    sig = w.LocalWorkSignals(run=run, repo=str(repo), cwds=lambda: [])
+    with pytest.raises(RuntimeError):
+        sig(761)
+
+
+def test_local_origin_branch_commit(repo):
+    """A fresh commit seen only on origin/<branch> (a push from elsewhere)."""
+    _git(repo, "update-ref", "refs/remotes/origin/761-hub-auth", "HEAD")
+    sig = _sig(repo)
+    assert sig(761, ours=True) is None  # old commit on both refs
+    new = subprocess.run(
+        ["git", "-C", str(repo), "commit-tree", "HEAD^{tree}", "-p", "HEAD",
+         "-m", "pushed"], check=True, capture_output=True, text=True,
+        env=dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                 GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t"),
+    ).stdout.strip()
+    _git(repo, "update-ref", "refs/remotes/origin/761-hub-auth", new)
+    assert sig(761, ours=True) == \
+        "branch 761-hub-auth has a commit in the last 30 min"
