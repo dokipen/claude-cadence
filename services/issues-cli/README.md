@@ -106,6 +106,15 @@ Revokes the refresh token server-side, then deletes `~/.issues-cli/auth.json`.
 
 Access tokens expire after 15 minutes; refresh tokens last 30 days. When the CLI receives an `UNAUTHENTICATED` error, it automatically uses the refresh token to obtain a new access token and retries the request. New tokens are persisted transparently.
 
+Refresh tokens are single-use: each refresh revokes the old one and issues a new pair. Because every `issues` process on the machine (ticket watchers, interactive shells, agent sessions) shares `auth.json`, the CLI coordinates refreshes between them:
+
+- A refresh runs under an exclusive lock, `~/.issues-cli/auth.lock`. A process that waited for the lock and finds that another process has already rotated the tokens uses the new access token instead of refreshing again. A lock older than 30 seconds is treated as left by a crashed process and taken over. After 15 seconds of waiting, the CLI refreshes without the lock.
+- If a refresh is still rejected (for example, it raced an older CLI that does not take the lock), the CLI re-reads `auth.json` and retries with the tokens that process stored.
+- `auth.json` is written to a temp file and renamed into place, so other processes never read a half-written file.
+- A single command recovers from an auth error at most twice and then stops.
+
+So "Your session has expired" now means the refresh token itself is no longer valid: you logged out, it is more than 30 days old, or your login was removed from the server's allowlist. It does not mean the 15-minute access token ran out. Log in again with `gh auth token | issues auth login --pat -`.
+
 ### Environment Variable Overrides
 
 For CI or scripting, you can bypass file-based auth entirely:
@@ -234,3 +243,4 @@ issues comment delete <commentId>
 |------|---------|
 | `~/.issues-cli/config.json` | Persisted API URL (`{"apiUrl": "..."}`) |
 | `~/.issues-cli/auth.json` | JWT access + refresh tokens (mode `0600`) |
+| `~/.issues-cli/auth.lock` | Held only while a token refresh is running; serializes refreshes across `issues` processes |
