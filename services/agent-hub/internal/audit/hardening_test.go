@@ -168,15 +168,31 @@ func TestOpenRefusesSymlinkedCurrentFile(t *testing.T) {
 	if err != nil || st.Mode().Perm() != 0o644 || st.Size() != 4 {
 		t.Fatalf("symlink target touched: %v %v", err, st)
 	}
+
+	// A symlinked rotated file is not chmodded through.
+	os.Remove(path + DeniedSuffix)
+	if err := os.Symlink(target, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if st, err := os.Stat(target); err != nil || st.Mode().Perm() != 0o644 {
+		t.Fatalf("chmod followed a symlinked rotated file: %v %v", err, st)
+	}
 }
 
 // Pruning finds files beyond max_files across gaps in the numbering, in both
-// logs, and leaves names that are not path.N alone. With rotation disabled
+// logs, and leaves names the hub cannot have written alone: non-canonical
+// numbers, date suffixes, numbers above MaxMaxFiles. With rotation disabled
 // nothing is pruned.
 func TestPruneGapsDeniedLogAndDisabledRotation(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.jsonl")
-	for _, n := range []string{".1", ".6", ".007", ".notes", ".3x", DeniedSuffix + ".2", DeniedSuffix + ".9"} {
+	names := []string{".1", ".6", ".100", ".101", ".007", ".20260101", ".notes", ".3x", DeniedSuffix + ".2", DeniedSuffix + ".9"}
+	for _, n := range names {
 		if err := os.WriteFile(path+n, []byte("x\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -186,8 +202,8 @@ func TestPruneGapsDeniedLogAndDisabledRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
-	for n, want := range map[string]bool{".1": true, ".6": false, ".007": false, ".notes": true, ".3x": true,
-		DeniedSuffix + ".2": true, DeniedSuffix + ".9": false} {
+	for n, want := range map[string]bool{".1": true, ".6": false, ".100": false, ".101": true, ".007": true,
+		".20260101": true, ".notes": true, ".3x": true, DeniedSuffix + ".2": true, DeniedSuffix + ".9": false} {
 		if _, err := os.Stat(path + n); (err == nil) != want {
 			t.Errorf("%s: exists=%v, want %v", n, err == nil, want)
 		}
@@ -287,8 +303,27 @@ func TestDeniedRecordFieldsAreRedacted(t *testing.T) {
 	if err := s.Append(rec); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(mustRead(t, path+DeniedSuffix), "ghp_abc") {
+	// A secret straddling the cap is redacted before the cap cuts it.
+	rec = deniedRec(1)
+	rec.Agent = strings.Repeat("n", maxDeniedFieldBytes-20) + " --token ghp_abcdefghijklmnopqrstuvwxyz0123"
+	rec.RemoteAddr = strings.Repeat("r", 1000)
+	if err := s.Append(rec); err != nil {
+		t.Fatal(err)
+	}
+	data := mustRead(t, path+DeniedSuffix)
+	if strings.Contains(data, "ghp_abc") || strings.Contains(data, "abcdefghij") {
 		t.Fatal("secret in denied agent field reached the log")
+	}
+	got, err := s.List("", 0)
+	if err != nil || len(got) != 2 || len(got[1].Agent) > maxDeniedFieldBytes || len(got[1].RemoteAddr) != maxDeniedFieldBytes {
+		t.Fatalf("denied fields not capped: %v %+v", err, got)
+	}
+}
+
+func TestOpenRejectsTooManyMaxFiles(t *testing.T) {
+	if s, err := Open(filepath.Join(t.TempDir(), "audit.jsonl"), WithMaxFiles(MaxMaxFiles+1)); err == nil {
+		s.Close()
+		t.Fatal("max files above MaxMaxFiles accepted")
 	}
 }
 

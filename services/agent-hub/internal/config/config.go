@@ -102,6 +102,10 @@ type AuditConfig struct {
 // minAuditMaxBytes keeps rotation from churning on every record.
 const minAuditMaxBytes = 64 << 10
 
+// maxAuditMaxFiles matches audit.MaxMaxFiles: <path>.1 .. <path>.100 are the
+// names the hub manages (and prunes beyond max_files).
+const maxAuditMaxFiles = 100
+
 // principalNameRe restricts principal names to a safe, log-friendly charset.
 var principalNameRe = regexp.MustCompile(`^[A-Za-z0-9._@-]{1,64}$`)
 
@@ -379,6 +383,9 @@ func validate(cfg *Config) error {
 	}
 	if cfg.Audit.MaxFiles < 0 {
 		return fmt.Errorf("audit.max_files must be at least 1")
+	}
+	if cfg.Audit.MaxFiles > maxAuditMaxFiles {
+		return fmt.Errorf("audit.max_files must be at most %d", maxAuditMaxFiles)
 	}
 
 	nets, err := ParseTrustedProxies(cfg.TrustedProxies)

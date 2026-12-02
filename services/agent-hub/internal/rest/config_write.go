@@ -202,13 +202,15 @@ func (cw *configWriter) denied(r *http.Request, who, reason string, liveSessions
 		RemoteAddr:   capField(clientIP(r)),
 	}
 	if err := cw.store.Append(rec); err != nil {
-		slog.Error("failed to write denied audit record", "agent", rec.Agent, "action", rec.Action, "reason", reason, "error", err)
+		slog.Error("failed to write denied audit record", "agent", redact.String(rec.Agent), "action", rec.Action, "reason", reason, "error", err)
 	}
 }
 
-// maxDeniedFieldBytes caps caller-controlled strings in denied records: on
-// a 403 the agent name comes straight from the URL, unvalidated.
-const maxDeniedFieldBytes = 128
+// maxDeniedFieldBytes loosely pre-caps caller-controlled strings in denied
+// records (on a 403 the agent name comes straight from the URL, unvalidated)
+// to bound redaction work. The audit store redacts them and then caps them
+// to their final, smaller size, so a secret is not cut short of redaction.
+const maxDeniedFieldBytes = 4096
 
 func capField(s string) string {
 	if len(s) > maxDeniedFieldBytes {

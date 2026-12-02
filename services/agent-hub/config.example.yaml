@@ -78,8 +78,11 @@ log:
 # 2 x max_bytes x (max_files + 1). If rotation fails (e.g. a full disk),
 # change records keep being written past the cap, while the denied log stops
 # at 2 x max_bytes and drops further denials (counted in the hub log).
-# Denied records are not fsynced one by one. Rotated files beyond max_files
-# (after lowering it) are removed at startup. Retention is by size: the oldest
+# Denied records are not fsynced one by one. The names <name>.1 .. <name>.100
+# belong to the hub: those beyond max_files (after lowering it) are removed
+# at startup; other files beside the log are never touched. max_files is at
+# most 100. The audit files themselves must not be symlinks (they are
+# refused); the directory may be one. Keep the directory private (0700). Retention is by size: the oldest
 # records are dropped once max_files rotations have passed. An in-flight
 # change's "attempted" record is carried into each fresh file, so it is never
 # rotated out before its outcome is written; one left without an outcome by a

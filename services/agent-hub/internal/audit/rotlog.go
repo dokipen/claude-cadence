@@ -6,10 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"sort"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -36,6 +33,10 @@ var rotateRetryDelay = time.Minute
 // times maxBytes while rotation is failing: past that, its records are
 // dropped and counted instead of growing the file without bound.
 const hardCapFactor = 2
+
+// dropReportEvery is how often (in dropped records) an ongoing drop is
+// logged again.
+const dropReportEvery = 1000
 
 // listChunkBytes is the read size when scanning a log backwards, and
 // maxListScanBytes bounds how much of one log's tail a List call reads:
@@ -111,7 +112,7 @@ func (l *logFile) rotatedPath(i int) string { return fmt.Sprintf("%s.%d", l.path
 // mid-write) is terminated with a newline, so the next record does not land
 // on it and become unreadable too. Caller holds mu (or has exclusive access).
 func (l *logFile) openCurrent() error {
-	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_RDWR|oNoFollow, 0o600)
+	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_RDWR|oSafeOpen, 0o600)
 	if err != nil {
 		return fmt.Errorf("open audit file: %w", err)
 	}
@@ -148,15 +149,21 @@ func (l *logFile) openCurrent() error {
 }
 
 // tightenRotated sets existing rotated files to mode 0600, as openCurrent
-// does for the current file. Missing files, symlinks (not followed) and other
-// non-regular entries are skipped.
+// does for the current file. The chmod goes through a handle opened without
+// following a symlink, so a symlink swapped in cannot redirect it. Missing
+// files, symlinks and other non-regular entries are skipped.
 func (l *logFile) tightenRotated() error {
 	for i := 1; i <= l.maxFiles; i++ {
-		fi, err := os.Lstat(l.rotatedPath(i))
-		if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() == 0o600 {
+		f, err := os.OpenFile(l.rotatedPath(i), os.O_RDONLY|oSafeOpen, 0)
+		if err != nil {
 			continue
 		}
-		if err := os.Chmod(l.rotatedPath(i), 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+		fi, err := f.Stat()
+		if err == nil && fi.Mode().IsRegular() && fi.Mode().Perm() != 0o600 {
+			err = f.Chmod(0o600)
+		}
+		f.Close()
+		if err != nil {
 			return fmt.Errorf("chmod rotated audit file: %w", err)
 		}
 	}
@@ -165,27 +172,19 @@ func (l *logFile) tightenRotated() error {
 
 // pruneBeyondMaxFiles removes rotated files numbered above maxFiles, left
 // behind when max_files was lowered: they would otherwise never be read or
-// removed. Only regular files named path.N (N all digits) are removed, gaps
-// in the numbering included; a symlink is not followed.
+// removed. Only the names the hub can have written, path.N for maxFiles < N
+// <= MaxMaxFiles, are checked (gaps in the numbering included), and only
+// regular files among them are removed; a symlink is not followed. Other
+// names, such as date-suffixed copies, are left alone.
 func (l *logFile) pruneBeyondMaxFiles() {
 	if l.maxBytes == 0 {
 		return // rotation disabled: path.N files are not ours to manage
 	}
-	entries, err := os.ReadDir(filepath.Dir(l.path))
-	if err != nil {
-		slog.Warn("failed to scan audit dir for files beyond max_files", "path", l.path, "error", err)
-		return
-	}
-	prefix := filepath.Base(l.path) + "."
-	for _, e := range entries {
-		suffix, ok := strings.CutPrefix(e.Name(), prefix)
-		if !ok || suffix == "" || strings.Trim(suffix, "0123456789") != "" {
+	for i := l.maxFiles + 1; i <= MaxMaxFiles; i++ {
+		p := l.rotatedPath(i)
+		if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
 			continue
 		}
-		if n, err := strconv.Atoi(suffix); (err == nil && n <= l.maxFiles) || !e.Type().IsRegular() {
-			continue
-		}
-		p := filepath.Join(filepath.Dir(l.path), e.Name())
 		if err := os.Remove(p); err != nil {
 			slog.Warn("failed to remove audit file beyond max_files", "path", p, "error", err)
 			continue
@@ -308,6 +307,9 @@ func (l *logFile) append(line []byte, id, outcome string, carriedLine []byte) er
 			slog.Error("audit log is over its cap and cannot rotate; dropping its records until it does", "path", l.path)
 		}
 		l.dropped++
+		if l.dropped%dropReportEvery == 0 {
+			slog.Error("audit log still cannot rotate; records dropped so far", "path", l.path, "dropped", l.dropped)
+		}
 		return nil
 	}
 	if _, err := l.f.Write(line); err != nil {

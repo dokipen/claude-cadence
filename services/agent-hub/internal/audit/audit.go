@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/redact"
@@ -123,6 +124,17 @@ var maxLineBytes = 4 << 20
 // DeniedSuffix is appended to the audit path to name the denied-records log.
 const DeniedSuffix = ".denied"
 
+// MaxMaxFiles is the largest max files setting. Rotated files are named
+// <log>.1 .. <log>.MaxMaxFiles: those names belong to the hub, and the ones
+// beyond the configured max files are removed at Open. Other names, such as
+// date-suffixed copies, are never touched.
+const MaxMaxFiles = 100
+
+// maxDeniedFieldBytes caps the caller-controlled strings of a denied record,
+// whatever the caller already did, so one refused request cannot write a
+// large line.
+const maxDeniedFieldBytes = 128
+
 // interruptedError is recorded on the unknown outcome Open writes for a
 // change whose attempted record has no outcome.
 const interruptedError = "hub restarted before the outcome was recorded"
@@ -175,6 +187,9 @@ func Open(path string, opts ...Option) (*Store, error) {
 	if o.maxBytes > 0 && o.maxFiles < 1 {
 		return nil, errors.New("audit max files must be at least 1 when rotation is enabled")
 	}
+	if o.maxFiles > MaxMaxFiles {
+		return nil, fmt.Errorf("audit max files must be at most %d", MaxMaxFiles)
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create audit dir: %w", err)
@@ -219,6 +234,15 @@ func (s *Store) resolveInterrupted() error {
 	return nil
 }
 
+// capString truncates s to at most n bytes without splitting a UTF-8
+// sequence.
+func capString(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "")
+}
+
 // Close closes both audit logs.
 func (s *Store) Close() error {
 	return errors.Join(s.changes.close(), s.denied.close())
@@ -231,8 +255,11 @@ func (s *Store) Append(rec Record) error {
 	rec.Error = redact.String(rec.Error)
 	if rec.Outcome == OutcomeDenied {
 		// On a refusal these come from the caller unvalidated.
-		rec.Agent = redact.String(rec.Agent)
-		rec.RemoteAddr = redact.String(rec.RemoteAddr)
+		// Redact before capping: a cap could cut a secret short of what
+		// the redaction patterns recognise.
+		rec.Agent = capString(redact.String(rec.Agent), maxDeniedFieldBytes)
+		rec.RemoteAddr = capString(redact.String(rec.RemoteAddr), maxDeniedFieldBytes)
+		rec.Reason = capString(rec.Reason, maxDeniedFieldBytes)
 	}
 	diff := make([]Change, len(rec.Diff))
 	for i, c := range rec.Diff {

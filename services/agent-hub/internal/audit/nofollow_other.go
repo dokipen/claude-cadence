@@ -2,6 +2,6 @@
 
 package audit
 
-// oNoFollow is unavailable here; openCurrent still refuses a non-regular
-// file after opening it.
-const oNoFollow = 0
+// oSafeOpen has no equivalent here; callers still refuse a non-regular file
+// after opening it.
+const oSafeOpen = 0
