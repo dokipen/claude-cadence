@@ -1308,6 +1308,8 @@ def test_launch_persisted_when_auth_fails_later_in_tick(tmp_path):
 
 def test_auth_error_on_one_tracked_ticket_does_not_stop_others(tmp_path):
     # #769: AuthExpired servicing #1 must not skip #2 in the same tick.
+    # (#1's get is caught inside _service_one; the loop-level catch is
+    # covered by test_service_loop_survives_auth_error_from_any_session.)
     mk, iss, hub, clk, logs = make(tmp_path)
     wt = mk()
     wt.tick()
@@ -1344,6 +1346,7 @@ def test_service_loop_survives_auth_error_from_any_session(tmp_path):
     wt._service_tracked()
     assert done == ["2", "3", "2", "3"]
     assert sum("AUTH EXPIRED" in m for m in logs) == 1
+    assert wt._auth_hit and wt.auth_logged  # tick() keeps the log quiet
 
 
 def test_one_launch_failure_does_not_abort_tick(tmp_path):
@@ -1519,6 +1522,10 @@ def test_issues_auth_phrase_in_successful_stdout_is_not_auth_error(
     monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
         "⠋ Loading...\n" + json.dumps(t)))
     assert w.Issues("p").get(766)["state"] == "REFINED"
+    # Exit 0 never means expired auth, even with the line on stderr.
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+        json.dumps(t), 0, "Error: %s\n" % phrase))
+    assert w.Issues("p").get(766)["state"] == "REFINED"
 
 
 def test_issues_auth_error_needs_failure_and_stderr_line(monkeypatch):
@@ -1537,6 +1544,21 @@ def test_issues_auth_error_needs_failure_and_stderr_line(monkeypatch):
                             lambda *a, **k: _cp(out, 1, err))
         with pytest.raises(w.IssuesError):
             w.Issues("p").get(1)
+
+
+def test_failed_call_stdout_cannot_look_like_network_error(monkeypatch):
+    # #769: stdout (ticket text) is kept out of the error that
+    # is_network_error scans; stderr still classifies.
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+        "ticket says: fetch failed, ECONNREFUSED", 1, "Error: boom"))
+    with pytest.raises(w.IssuesError) as ei:
+        w.Issues("p").get(1)
+    assert not w.is_network_error(ei.value)
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+        "", 1, "Error: fetch failed"))
+    with pytest.raises(w.IssuesError) as ei:
+        w.Issues("p").get(1)
+    assert w.is_network_error(ei.value)
 
 
 def test_project_list_parses_from_first_bracket(monkeypatch):

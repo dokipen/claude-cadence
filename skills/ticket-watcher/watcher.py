@@ -791,13 +791,15 @@ def issues_json(args, opener=None):
                            timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise IssuesError("issues %s: %s" % (args[0], e))
-    out = (p.stdout or "") + (p.stderr or "")
     # Only a failed call's stderr can mean expired auth: a successful
     # `ticket get` prints ticket text, which may quote the error (#769).
     if p.returncode != 0 and _AUTH_ERR_RE.search(p.stderr or ""):
         raise AuthExpired()
     if p.returncode != 0:
-        raise IssuesError("issues %s failed: %s" % (" ".join(args[:2]), out[-300:]))
+        # stderr only: is_network_error scans this text, and stdout can
+        # hold ticket text (#769).
+        raise IssuesError("issues %s failed: %s"
+                          % (" ".join(args[:2]), (p.stderr or "")[-300:]))
     stdout = p.stdout or ""
     if opener:
         i = stdout.find(opener)
