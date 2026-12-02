@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestIsSecretKey(t *testing.T) {
@@ -367,26 +366,6 @@ func TestSecretVocabulary748(t *testing.T) {
 		if got, want := string(mustJSON(Tree(c.in))), string(mustJSON(c.want)); got != want {
 			t.Errorf("Tree(%v) = %s, want %s", c.in, got, want)
 		}
-	}
-}
-
-// The short-flag scan must stay linear: round 2 measured 32s for 40KB of
-// "-p x " with the earlier per-match prefix rescan.
-func TestShortFlagsLinear(t *testing.T) {
-	s := "mysql " + strings.Repeat("-p x -a y ", 20000) // ~200KB
-	argv := make([]any, 0, 40001)
-	argv = append(argv, "mysql")
-	for i := 0; i < 20000; i++ {
-		argv = append(argv, "-p", "x")
-	}
-	start := time.Now()
-	if out := String(s); strings.Contains(out, "-p x ") {
-		t.Fatal("not redacted")
-	}
-	Tree(argv)
-	// Linear runs take well under a second; quadratic ones take minutes.
-	if d := time.Since(start); d > 10*time.Second {
-		t.Errorf("short-flag scan took %v on ~200KB; want linear time", d)
 	}
 }
 

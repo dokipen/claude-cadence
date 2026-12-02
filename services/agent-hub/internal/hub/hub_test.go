@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -152,9 +153,14 @@ func waitForAgent(t *testing.T, h *Hub, name string) *ConnectedAgent {
 }
 
 // startTestHubWithKeepalive creates a Hub and HTTP server with custom heartbeat and keepalive settings.
-func startTestHubWithKeepalive(t *testing.T, interval, timeout, keepalive time.Duration) (*Hub, string) {
+// Each opt is applied to the Hub before Start, so tests can set unsynchronized
+// fields (keepalivePingTimeout, onKeepalivePing) without a data race.
+func startTestHubWithKeepalive(t *testing.T, interval, timeout, keepalive time.Duration, opts ...func(*Hub)) (*Hub, string) {
 	t.Helper()
 	h := New(interval, timeout, keepalive, 5*time.Minute, 0)
+	for _, opt := range opts {
+		opt(h)
+	}
 	h.Start()
 	t.Cleanup(h.Stop)
 	return h, serveAgents(t, h)
@@ -422,12 +428,22 @@ func TestWSKeepaliveLoop_Disabled(t *testing.T) {
 
 // TestWSKeepaliveLoop_KeepsAgentOnline verifies that protocol-level keepalive pings
 // are sent and the agent remains online when responding normally.
+//
+// Rather than sleeping a fixed time, the test counts successful pings via the
+// onKeepalivePing hook and waits for several to land. The pong timeout is set
+// far above the ping interval so a pong delayed by a loaded test machine (e.g.
+// the full suite under -race) cannot read as a dead connection.
 func TestWSKeepaliveLoop_KeepsAgentOnline(t *testing.T) {
-	// Short enough for several pings in the test window, long enough that the
-	// pong deadline (keepaliveInterval/2 = 100ms) survives scheduler delays
-	// under a loaded -race run. At 20ms (10ms deadline) this flaked (#784).
-	const keepalive = 200 * time.Millisecond
-	h, url := startTestHubWithKeepalive(t, 30*time.Second, 5*time.Second, keepalive)
+	const wantPings = 3
+	var pings atomic.Int32
+	h, url := startTestHubWithKeepalive(t, 30*time.Second, 5*time.Second, 100*time.Millisecond, func(h *Hub) {
+		h.keepalivePingTimeout = 5 * time.Second
+		h.onKeepalivePing = func(name string) {
+			if name == "test-agent" {
+				pings.Add(1)
+			}
+		}
+	})
 
 	connectAgent(t, url, "test-agent")
 	agent := waitForAgent(t, h, "test-agent")
@@ -436,12 +452,66 @@ func TestWSKeepaliveLoop_KeepsAgentOnline(t *testing.T) {
 		t.Fatalf("expected agent to start online, got %s", agent.Status())
 	}
 
-	// Wait long enough for several keepalive pings to have fired.
-	time.Sleep(7 * keepalive / 2)
+	// Wait until several keepalive pings have completed successfully.
+	deadline := time.Now().Add(5 * time.Second)
+	for pings.Load() < wantPings {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d of %d keepalive pings succeeded within 5s (agent status %s)", pings.Load(), wantPings, agent.Status())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	// Agent should still be online — keepalive pings must not cause spurious offline marking.
 	if agent.Status() != StatusOnline {
 		t.Errorf("expected agent to remain online after keepalive pings, got %s", agent.Status())
+	}
+}
+
+// TestWSKeepaliveLoop_PongTimeoutMarksOffline verifies that an agent whose
+// connection never answers keepalive pings is marked offline once a ping's
+// pong deadline (keepalivePingTimeout) expires.
+//
+// The client completes registration and then never reads from its
+// connection, so the coder/websocket library never processes the hub's ping
+// frames and never sends a pong. The heartbeat interval is far longer than the
+// test, so the application-level heartbeat loop cannot be what marks the
+// agent offline; and since the connection stays open, neither can the hub's
+// read loop. Only the keepalive ping path remains.
+func TestWSKeepaliveLoop_PongTimeoutMarksOffline(t *testing.T) {
+	const name = "deaf-agent"
+	h, url := startTestHubWithKeepalive(t, time.Hour, 5*time.Second, 20*time.Millisecond, func(h *Hub) {
+		h.keepalivePingTimeout = 20 * time.Millisecond
+	})
+
+	wsURL := "ws" + strings.TrimPrefix(url, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { conn.CloseNow() })
+
+	regReq, _ := NewRequest("reg-1", "register", &RegisterParams{
+		Name:     name,
+		Profiles: map[string]ProfileInfo{"default": {Description: "test", Repo: "https://github.com/test/repo"}},
+	})
+	data, _ := json.Marshal(regReq)
+	if err := conn.Write(ctx, websocket.MessageText, data); err != nil {
+		t.Fatalf("write register: %v", err)
+	}
+	// Read the register ack, then never read again: pings go unanswered.
+	if _, _, err := conn.Read(ctx); err != nil {
+		t.Fatalf("read register ack: %v", err)
+	}
+
+	agent := waitForAgent(t, h, name)
+	deadline := time.Now().Add(5 * time.Second)
+	for agent.Status() != StatusOffline {
+		if time.Now().After(deadline) {
+			t.Fatalf("agent not marked offline within 5s of unanswered keepalive pings (status %s, pong timeout 20ms)", agent.Status())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

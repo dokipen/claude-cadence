@@ -73,6 +73,17 @@ type Hub struct {
 	keepaliveInterval time.Duration
 	agentTTL          time.Duration
 
+	// keepalivePingTimeout bounds how long wsKeepaliveLoop waits for a pong
+	// before marking the agent offline. New sets it to keepaliveInterval/2.
+	// Tests may override it, but only before Start/Register (it is read
+	// without synchronization by keepalive goroutines).
+	keepalivePingTimeout time.Duration
+
+	// onKeepalivePing is a test seam called after each successful keepalive
+	// ping with the agent's name. Nil in production. Like
+	// keepalivePingTimeout, it must be set only before Start/Register.
+	onKeepalivePing func(agentName string)
+
 	// regMu serialises the identity policy decision with Register in
 	// AcceptRegistration, and guards identityMode and pins.
 	regMu        sync.Mutex
@@ -95,17 +106,18 @@ type Hub struct {
 // concurrent terminal proxy sessions; 0 means unlimited.
 func New(heartbeatInterval, heartbeatTimeout, keepaliveInterval, agentTTL time.Duration, maxTerminalSessions int) *Hub {
 	return &Hub{
-		agents:              make(map[string]*ConnectedAgent),
-		termSessions:        make(map[string]context.CancelFunc),
-		maxTerminalSessions: maxTerminalSessions,
-		heartbeatInterval:   heartbeatInterval,
-		heartbeatTimeout:    heartbeatTimeout,
-		keepaliveInterval:   keepaliveInterval,
-		agentTTL:            agentTTL,
-		identityMode:        IdentityModeTransitional,
-		pins:                identity.NewMemoryStore(),
-		handshakeTimeout:    RegisterHandshakeTimeout,
-		done:                make(chan struct{}),
+		agents:               make(map[string]*ConnectedAgent),
+		termSessions:         make(map[string]context.CancelFunc),
+		maxTerminalSessions:  maxTerminalSessions,
+		heartbeatInterval:    heartbeatInterval,
+		heartbeatTimeout:     heartbeatTimeout,
+		keepaliveInterval:    keepaliveInterval,
+		keepalivePingTimeout: keepaliveInterval / 2,
+		agentTTL:             agentTTL,
+		identityMode:         IdentityModeTransitional,
+		pins:                 identity.NewMemoryStore(),
+		handshakeTimeout:     RegisterHandshakeTimeout,
+		done:                 make(chan struct{}),
 	}
 }
 
@@ -596,7 +608,8 @@ func (h *Hub) heartbeatLoop(ctx context.Context, agent *ConnectedAgent) {
 // wsKeepaliveLoop sends periodic protocol-level WebSocket pings (RFC 6455 opcode
 // 0x9) on the agent connection to prevent NAT/firewall devices from silently
 // dropping idle TCP connections between application-level heartbeats. A zero
-// keepaliveInterval disables the loop.
+// keepaliveInterval disables the loop. A pong not received within
+// keepalivePingTimeout marks the agent offline.
 //
 // Ping requires that Read is being called concurrently on the connection so that
 // pong frames can be received — this is satisfied by HandleAgentConnection's read
@@ -613,7 +626,7 @@ func (h *Hub) wsKeepaliveLoop(ctx context.Context, agent *ConnectedAgent) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			pingCtx, cancel := context.WithTimeout(ctx, h.keepaliveInterval/2)
+			pingCtx, cancel := context.WithTimeout(ctx, h.keepalivePingTimeout)
 			err := agent.Conn().Ping(pingCtx)
 			cancel()
 			if err != nil {
@@ -623,6 +636,9 @@ func (h *Hub) wsKeepaliveLoop(ctx context.Context, agent *ConnectedAgent) {
 				slog.Warn("ws keepalive ping failed", "agent", agent.Name, "error", err)
 				h.markOfflineIfCurrent(agent.Name, agent)
 				return
+			}
+			if h.onKeepalivePing != nil {
+				h.onKeepalivePing(agent.Name)
 			}
 		}
 	}
