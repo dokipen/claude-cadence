@@ -34,12 +34,16 @@ type Manager struct {
 	profiles      map[string]config.Profile
 	maxSessions   int
 	hubAPIURL     string               // injected into sessions as AGENT_HUB_URL when non-empty
+	credentialEnv map[string]bool      // agentd's own credential env vars, stripped from inherited session env
 	ptyHasSession func(id string) bool // injectable for tests; defaults to checking pty.PID
 	processAlive  func(pid int) bool
 	procIdentity  func(pid int) (ProcIdentity, error) // injectable; nil disables identity/zombie checks
-	noPTYHold     time.Duration                       // max time a live-PID session may lack a PTY handle; 0 = unlimited
-	noPTYMu       sync.Mutex
-	noPTYSince    map[string]time.Time // session ID -> first time seen live without a PTY handle
+	// bootID identifies the current boot (read once by NewManager; it cannot
+	// change while agentd runs). Empty when unavailable.
+	bootID     string
+	noPTYHold  time.Duration // max time a live-PID session may lack a PTY handle; 0 = unlimited
+	noPTYMu    sync.Mutex
+	noPTYSince map[string]time.Time // session ID -> first time seen live without a PTY handle
 	// identCacheTTL is how long a procIdentity result is reused per PID
 	// (0 disables caching; NewManager sets defaultIdentCacheTTL).
 	identCacheTTL time.Duration
@@ -66,15 +70,54 @@ type Manager struct {
 // reservedEnvKeys are set by agentd itself and cannot be supplied via request
 // env (matched case-insensitively). AGENT_HUB_URL is reserved even without a
 // hub, so a request can never point agent-hub-mcp at another host.
+// CADENCE_API_URL is reserved for the same reason: agent-hub-mcp falls back to
+// it when AGENT_HUB_URL is absent (#759). agentd never sets it; an inherited
+// or Vault-provided value still reaches the session.
 var reservedEnvKeys = map[string]bool{
 	"AGENTD_SESSION_ID": true,
 	"AGENT_HUB_URL":     true,
+	"CADENCE_API_URL":   true,
 }
 
 // SetHubAPIURL sets the hub REST base URL injected into new sessions as
 // AGENT_HUB_URL. An empty string disables injection.
 func (m *Manager) SetHubAPIURL(u string) {
 	m.hubAPIURL = u
+}
+
+// SetCredentialEnvVars sets the names of agentd's own credential env vars
+// (config.Config.CredentialEnvVars). New sessions do not inherit them from
+// agentd's environment unless their profile lists them in inherit_env. Vault
+// secrets and request env may still set them explicitly. Names match exactly.
+func (m *Manager) SetCredentialEnvVars(names []string) {
+	set := make(map[string]bool, len(names))
+	for _, n := range names {
+		if n != "" {
+			set[n] = true
+		}
+	}
+	m.credentialEnv = set
+}
+
+// inheritedEnv returns environ minus the credential env vars the profile has
+// not opted into via inherit_env.
+func (m *Manager) inheritedEnv(environ []string, profile config.Profile) []string {
+	if len(m.credentialEnv) == 0 {
+		return environ
+	}
+	allowed := make(map[string]bool, len(profile.InheritEnv))
+	for _, k := range profile.InheritEnv {
+		allowed[k] = true
+	}
+	out := make([]string, 0, len(environ))
+	for _, e := range environ {
+		k, _, _ := strings.Cut(e, "=")
+		if m.credentialEnv[k] && !allowed[k] {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 // NewManager creates a new session Manager.
@@ -102,6 +145,7 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 	}
 	m.processAlive = isProcessAlive
 	m.procIdentity = readProcIdentity
+	m.bootID = currentBootID()
 	m.noPTYSince = make(map[string]time.Time)
 	m.identCacheTTL = defaultIdentCacheTTL
 	m.killProcessGroup = killProcessGroupDefault
@@ -304,7 +348,9 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	// Start from the daemon's own environment so PATH, HOME, etc. are
 	// inherited. Vault secrets and request env vars override anything inherited.
 	// TERM is defaulted to xterm-256color below if not already present.
-	envSlice := os.Environ()
+	// agentd's own credential env vars (hub/auth/vault tokens) are dropped
+	// unless the profile opts in with inherit_env (#759).
+	envSlice := m.inheritedEnv(os.Environ(), profile)
 
 	// Vault secrets as env vars.
 	if vaultSecrets != nil {
@@ -452,9 +498,14 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	// transition leaves a record that RestoreFromPersister can positively
 	// identify before killing the orphan.
 	startToken := m.captureStartToken(sessionID, pid)
+	bootID := ""
+	if startToken != "" {
+		bootID = m.bootID
+	}
 	_, _ = m.store.Update(sessionID, func(s *Session) {
 		s.AgentPID = pid
 		s.AgentStartToken = startToken
+		s.AgentBootID = bootID
 		s.PTYSlavePath = ptySlavePath
 		s.HolderSocket = holderSocket
 		s.HolderPID = holderPID
@@ -462,6 +513,7 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	if err := m.store.Transition(sessionID, StateRunning, func(s *Session) {
 		s.AgentPID = pid
 		s.AgentStartToken = startToken
+		s.AgentBootID = bootID
 		s.WebsocketURL = ""
 		s.PTYSlavePath = ptySlavePath
 		s.HolderSocket = holderSocket
@@ -888,11 +940,9 @@ type skippedRestore struct {
 // live session regardless of directory order. A skipped record that aliases a
 // restored session (a copied or backup .json) must not touch it:
 //   - Same ID: the PTY handle under that ID belongs to (or is shared with)
-//     the restored session, so neither kill nor release it. Reattach refuses
-//     an ID that already has a handle, so a skipped duplicate whose ID was
-//     restored before it never reattached at all. If the skipped copy sorted
-//     first and did reattach, the live record's own reattach failed, it fell
-//     back to restoredFromDisk, and that handle now serves it.
+//     the restored session, so neither kill nor release it. Persister.LoadAll
+//     returns each ID once, so this is a safeguard: a same-ID copy is
+//     dropped before restore and never gets here.
 //   - Same AgentPID and AgentStartToken: same process, so do not kill it.
 //     A handle reattached for this record under its own distinct ID is still
 //     released. Releasing detaches from the PTY holder without killing
@@ -922,13 +972,17 @@ func (m *Manager) reapSkippedOnRestore(sk skippedRestore) {
 
 // liveSessionWithProcess returns a session in the store that records the same
 // agent process (AgentPID and non-empty AgentStartToken) as sess, or nil.
+// Records whose boot ids are both set and differ are different processes; a
+// missing boot id on either side still counts as the same process, since
+// this answer only ever prevents a kill.
 func (m *Manager) liveSessionWithProcess(sess *Session) *Session {
 	if sess.AgentPID <= 0 || sess.AgentStartToken == "" {
 		return nil
 	}
 	for _, other := range m.store.List() {
 		if other.ID != sess.ID && other.AgentPID == sess.AgentPID &&
-			other.AgentStartToken == sess.AgentStartToken {
+			other.AgentStartToken == sess.AgentStartToken &&
+			!bootIDsDiffer(other.AgentBootID, sess.AgentBootID) {
 			return other
 		}
 	}

@@ -117,6 +117,28 @@ func TestStore_NameIndex_AddThenGetByName(t *testing.T) {
 	}
 }
 
+func TestStore_TryAdd_DuplicateIDRejected(t *testing.T) {
+	store := NewStore()
+	first := &Session{ID: "sess-1", Name: "first"}
+	if err := store.TryAdd(first, 0); err != nil {
+		t.Fatalf("TryAdd() first session = %v, want nil", err)
+	}
+
+	second := &Session{ID: "sess-1", Name: "second"}
+	err := store.TryAdd(second, 0)
+	sesErr, ok := err.(*Error)
+	if !ok || sesErr.Code != ErrAlreadyExists {
+		t.Fatalf("TryAdd() duplicate ID error = %v, want *Error{Code: ErrAlreadyExists}", err)
+	}
+	got, ok := store.Get("sess-1")
+	if !ok || got.Name != "first" {
+		t.Errorf("Get(sess-1) = %+v, want the first record kept", got)
+	}
+	if _, ok := store.GetByName("second"); ok {
+		t.Error("rejected session's name must not be indexed")
+	}
+}
+
 func TestStore_NameIndex_TryAdd_DuplicateNameRejected(t *testing.T) {
 	store := NewStore()
 	first := &Session{ID: "sess-1", Name: "duplicate-name"}

@@ -92,9 +92,20 @@ curl -s -m 8 https://cadence.whatisbackdoor.com/api/v1/agents \
 ```
 
 > Restarting drops any sessions whose processes are already dead (logged as
-> `auto-destroying session: process no longer alive`) — that's cleanup, not lost work.
-> But it **will** interrupt genuinely live sessions, so check the session list first if
-> work is in flight.
+> `auto-destroying session: process no longer alive`). That's cleanup, not lost work.
+> Live sessions with a PTY holder (#700) survive the restart and are reconnected.
+> Live sessions **without** one (started before the holder upgrade) **will** be
+> interrupted. To check, look in each session's file under the `session.dir`
+> configured in `~/.config/agentd/config.yaml`: a session with no `holder_pid`
+> will not survive.
+> ```bash
+> grep -L '"holder_pid"' <session.dir>/*.json   # files without a holder
+> ```
+> This is a rough check: it also lists stopped sessions, and it cannot see a
+> holder that has died. `deploy.sh` runs the exact check (live agent pid, live
+> `agentd __pty-holder` pid, existing socket) and lists the result before it
+> stops anything.
+> See INSTALL.md section 11 for the full restart behavior.
 
 ---
 
@@ -158,14 +169,23 @@ with the frame size and escalate.
   `DELETE /api/v1/agents/mac/sessions/<id>` works.
 
 Otherwise clear it locally:
-1. Kill the offending session's live process so agentd will treat it as dead:
+1. Kill the offending session's live process so agentd will treat it as dead. The
+   process is the `agent_pid` in the session's persisted file, under the
+   `session.dir` from `~/.config/agentd/config.yaml`. That works on every build.
+   `pgrep -P <agentd pid>` finds it only on builds without the PTY holder: from
+   #700 on, the agent's parent is an `agentd __pty-holder` process, not agentd.
    ```bash
-   # find session processes (children of agentd)
-   pgrep -P "$(pgrep -f '/Users/bob/bin/agentd')"
-   kill <session-pid>
+   # agent pid of each persisted session
+   grep -o '"id":"[^"]*"\|"agent_pid":[0-9]*' <session.dir>/*.json
+   kill -TERM -- -<agent-pid>   # the agent leads its own process group
    ```
+   On a holder build, the holder sees the agent exit and reports it. agentd then
+   marks the session stopped without a restart, so step 2 is only needed if
+   agentd stays unreachable.
 2. Restart agentd. On startup it restores persisted sessions and **auto-destroys any
-   whose process is no longer alive**:
+   whose process is no longer alive**. A holder build also keeps scrollback across
+   a restart, so do not count on the restart clearing the frame by itself: the
+   poison session must be dead first (step 1):
    ```bash
    launchctl kickstart -k gui/$(id -u)/com.cadence.agentd
    ```

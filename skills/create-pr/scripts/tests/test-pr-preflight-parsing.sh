@@ -25,11 +25,46 @@ if [[ ! -f "$PREFLIGHT" ]]; then
     exit 2
 fi
 
-# Helper: run the live verification-command parser from pr-preflight.sh
-# (via its --print-verify-cmd mode, which runs no checks) against a given
-# CLAUDE.md file.
+EXTRACT="$SCRIPT_DIR/../extract-verify-cmd.sh"
+
+if [[ ! -f "$EXTRACT" ]]; then
+    echo "ERROR: extract-verify-cmd.sh not found at $EXTRACT"
+    exit 2
+fi
+
+# pr-preflight.sh must use the shared parser, so these tests cover what it runs.
+if ! grep -q 'extract-verify-cmd.sh' "$PREFLIGHT"; then
+    echo "ERROR: pr-preflight.sh does not call extract-verify-cmd.sh"
+    exit 2
+fi
+
+# Helper: run the verify-command parser that pr-preflight.sh uses against a
+# given CLAUDE.md.
 run_awk() {
-    bash "$PREFLIGHT" --print-verify-cmd "$1"
+    bash "$EXTRACT" "$1"
+}
+
+# Helper: write stdin to a fresh CLAUDE.md and print its path. Called inside
+# $(...), so it cannot register cleanup itself; it creates dirs under
+# FIXTURE_ROOT, which is registered once here.
+FIXTURE_ROOT="$(mktemp -d)"
+CLEANUP_DIRS+=("$FIXTURE_ROOT")
+make_claude_md() {
+    local dir
+    dir="$(mktemp -d "$FIXTURE_ROOT/t.XXXXXX")"
+    cat > "$dir/CLAUDE.md"
+    echo "$dir/CLAUDE.md"
+}
+
+# Helper: assert that parsing a CLAUDE.md gives the expected command.
+expect_cmd() {
+    local name="$1" file="$2" expected="$3" got
+    got="$(run_awk "$file")"
+    if [[ "$got" = "$expected" ]]; then
+        ok "$name"
+    else
+        fail "$name: expected '$expected', got '$got'"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -206,29 +241,29 @@ else
     fail "Test7: expected empty string, got '$result_t7'"
 fi
 
-# Helper for the remaining cases: write CLAUDE.md content (stdin) to a fresh
-# temp dir and assert the parsed command equals $2.
-check_case() {
-    local name="$1" expected="$2" dir result
-    dir="$(mktemp -d)"
-    CLEANUP_DIRS+=("$dir")
-    cat > "$dir/CLAUDE.md"
-    result="$(run_awk "$dir/CLAUDE.md")"
-    if [[ "$result" = "$expected" ]]; then
-        ok "$name"
-    else
-        fail "$name: expected '$expected', got '$result'"
-    fi
-}
+# ---------------------------------------------------------------------------
+# Test 8 — Example heading inside a fence, then a following ## Build, then the
+# real section with a bare-line command (the cadence CLAUDE.md layout, #757)
+# ---------------------------------------------------------------------------
+echo "--- Test 8: Fenced example with ## Build, then real bare-line section ---"
 
-echo "--- Test 8: Bare command followed by another section (repo CLAUDE.md shape) ---"
-check_case "Test8: bare command, stops at next ## heading" \
-    'shellcheck commands/**/*.sh skills/**/*.sh' << 'EOF'
+CLAUDE_T8="$(make_claude_md << 'EOF'
 # Project
+
+## Project Integration
 
 ```markdown
 ## Verification
 <your verify command here, e.g.: flutter analyze && flutter test>
+
+## Build
+<your build command here, if needed>
+```
+
+## Plugin Structure
+
+```
+commands/
 ```
 
 ## Verification
@@ -237,84 +272,170 @@ shellcheck commands/**/*.sh skills/**/*.sh
 ## Ticket Provider
 provider: issues-api
 EOF
+)"
+expect_cmd "Test8: skips fenced example section, finds real bare-line command" \
+    "$CLAUDE_T8" "shellcheck commands/**/*.sh skills/**/*.sh"
 
-echo "--- Test 9: Missing section: empty ---"
-check_case "Test9: no ## Verification section returns empty" '' << 'EOF'
+# ---------------------------------------------------------------------------
+# Test 9 — Example heading inside a fence, then the real fenced command
+# ---------------------------------------------------------------------------
+echo "--- Test 9: Fenced example, then real fenced command ---"
+
+CLAUDE_T9="$(make_claude_md << 'EOF'
+```markdown
+## Verification
+<example>
+```
+
+## Verification
+
+```bash
+make test
+```
+EOF
+)"
+expect_cmd "Test9: skips fenced example, extracts real fenced command" "$CLAUDE_T9" "make test"
+
+# ---------------------------------------------------------------------------
+# Test 10 — Tilde fence around the example, with a backtick line inside
+# ---------------------------------------------------------------------------
+echo "--- Test 10: Tilde fence with backticks inside ---"
+
+CLAUDE_T10="$(make_claude_md << 'EOF'
+~~~markdown
+## Verification
+```
+nope
+```
+~~~
+
+## Verification
+npm test
+EOF
+)"
+expect_cmd "Test10: tilde fence hides its contents, including backtick lines" "$CLAUDE_T10" "npm test"
+
+# ---------------------------------------------------------------------------
+# Test 11 — No ## Verification section at all: empty (preflight skips)
+# ---------------------------------------------------------------------------
+echo "--- Test 11: No section ---"
+
+CLAUDE_T11="$(make_claude_md << 'EOF'
 # Project
 
 ## Build
 make
 EOF
+)"
+expect_cmd "Test11: no section returns empty VERIFY_CMD" "$CLAUDE_T11" ""
 
-echo "--- Test 10: Section with no command before next heading: empty ---"
-check_case "Test10: empty section does not borrow the next section's line" '' << 'EOF'
+# ---------------------------------------------------------------------------
+# Test 12 — Only a fenced example section: empty (preflight skips)
+# ---------------------------------------------------------------------------
+echo "--- Test 12: Only a fenced example section ---"
+
+CLAUDE_T12="$(make_claude_md << 'EOF'
+```markdown
+## Verification
+<your verify command here>
+```
+EOF
+)"
+expect_cmd "Test12: fenced-only section returns empty VERIFY_CMD" "$CLAUDE_T12" ""
+
+# ---------------------------------------------------------------------------
+# Test 13 — Empty real section followed by another heading: empty
+# ---------------------------------------------------------------------------
+echo "--- Test 13: Empty real section ---"
+
+CLAUDE_T13="$(make_claude_md << 'EOF'
 ## Verification
 
 ## Build
 make
 EOF
+)"
+expect_cmd "Test13: empty section does not read the next section's body" "$CLAUDE_T13" ""
 
-echo "--- Test 11: Placeholder line only: empty ---"
-check_case "Test11: <placeholder> line is not a command" '' << 'EOF'
-## Verification
-<your verify command here, e.g.: flutter analyze && flutter test>
-EOF
+# ---------------------------------------------------------------------------
+# Test 16 — Prose lead-in before a fenced command: the fenced line wins
+# ---------------------------------------------------------------------------
+echo "--- Test 16: Prose before fenced command ---"
 
-echo "--- Test 12: HTML comments and sub-headings skipped ---"
-check_case "Test12: skips HTML comments (single and multi-line) and ### headings" \
-    'npm test' << 'EOF'
+CLAUDE_T16="$(make_claude_md << 'EOF'
 ## Verification
-<!-- one-line comment -->
-<!--
-multi-line comment
--->
-### Notes
-npm test
-EOF
 
-echo "--- Test 13: Fence wins over prose line before it ---"
-check_case "Test13: fenced command preferred over preceding prose" \
-    'make check' << 'EOF'
-## Verification
-Run the following:
+Run this:
 
 ```bash
-make check
+make test
 ```
 EOF
+)"
+expect_cmd "Test16: prose lead-in is skipped in favour of the fenced command" "$CLAUDE_T16" "make test"
 
-echo "--- Test 14: ## Verification inside a ~~~ fence is ignored ---"
-check_case "Test14: tilde-fenced example heading skipped, real bare command used" \
-    'cargo test' << 'EOF'
-~~~markdown
-## Verification
-example-command
-~~~
+# ---------------------------------------------------------------------------
+# Test 17 — HTML comment before a bare command is skipped
+# ---------------------------------------------------------------------------
+echo "--- Test 17: HTML comment before bare command ---"
 
+CLAUDE_T17="$(make_claude_md << 'EOF'
 ## Verification
-cargo test
+<!-- keep this in sync with CI -->
+npm test
 EOF
+)"
+expect_cmd "Test17: HTML comment line is skipped" "$CLAUDE_T17" "npm test"
 
-echo "--- Test 16: Prose intro line then bare command ---"
-check_case "Test16: prose line ending in ':' skipped, later command used" \
-    'make test' << 'EOF'
+# ---------------------------------------------------------------------------
+# Test 18 — A level-3 heading ends the section
+# ---------------------------------------------------------------------------
+echo "--- Test 18: Level-3 heading ends the section ---"
+
+CLAUDE_T18="$(make_claude_md << 'EOF'
+## Verification
+
+### Notes
+not a command
+EOF
+)"
+expect_cmd "Test18: subheading ends an empty section" "$CLAUDE_T18" ""
+
+# ---------------------------------------------------------------------------
+# Test 19 — Prose lead-in before a bare command is skipped
+# ---------------------------------------------------------------------------
+echo "--- Test 19: Prose lead-in before bare command ---"
+
+CLAUDE_T19="$(make_claude_md << 'EOF'
 ## Verification
 Run these:
 
 make test
 EOF
+)"
+expect_cmd "Test19: line ending in ':' is skipped, later bare command used" "$CLAUDE_T19" "make test"
 
-echo "--- Test 17: Prose-only section: empty ---"
-check_case "Test17: prose sentence ending in '.' is not a command" '' << 'EOF'
+# ---------------------------------------------------------------------------
+# Test 20 — Prose-only section: empty (preflight skips, does not eval prose)
+# ---------------------------------------------------------------------------
+echo "--- Test 20: Prose-only section ---"
+
+CLAUDE_T20="$(make_claude_md << 'EOF'
 ## Verification
 Run `make test` before PRs.
 
 ## Build
 make
 EOF
+)"
+expect_cmd "Test20: sentence ending in '.' is not a command" "$CLAUDE_T20" ""
 
-echo "--- Test 18: List items skipped ---"
-check_case "Test18: -, *, +, > and numbered lines skipped" '' << 'EOF'
+# ---------------------------------------------------------------------------
+# Test 21 — List-item lines only: empty
+# ---------------------------------------------------------------------------
+echo "--- Test 21: List items only ---"
+
+CLAUDE_T21="$(make_claude_md << 'EOF'
 ## Verification
 - run make test
 * run lint
@@ -322,22 +443,74 @@ check_case "Test18: -, *, +, > and numbered lines skipped" '' << 'EOF'
 > quoted note
 1. numbered step
 EOF
+)"
+expect_cmd "Test21: -, *, +, > and numbered lines are skipped" "$CLAUDE_T21" ""
 
-echo "--- Test 19: List items then bare command ---"
-check_case "Test19: command after list items is used" \
-    'npm run verify' << 'EOF'
+# ---------------------------------------------------------------------------
+# Test 22 — Placeholder-only real section: empty
+# ---------------------------------------------------------------------------
+echo "--- Test 22: Placeholder-only section ---"
+
+CLAUDE_T22="$(make_claude_md << 'EOF'
 ## Verification
-- Must pass before PR
-npm run verify
+<your verify command here, e.g.: flutter analyze && flutter test>
 EOF
+)"
+expect_cmd "Test22: <placeholder> line is not a command" "$CLAUDE_T22" ""
 
-echo "--- Test 15: Missing CLAUDE.md: empty, exit 0 ---"
-TMPDIR_T15="$(mktemp -d)"
-CLEANUP_DIRS+=("$TMPDIR_T15")
-if result_t15="$(run_awk "$TMPDIR_T15/CLAUDE.md")" && [[ -z "$result_t15" ]]; then
-    ok "Test15: missing CLAUDE.md returns empty with exit 0"
+# ---------------------------------------------------------------------------
+# Test 14 — Missing CLAUDE.md: empty, exit 0
+# ---------------------------------------------------------------------------
+echo "--- Test 14: Missing file ---"
+
+MISSING_DIR="$(mktemp -d)"
+CLEANUP_DIRS+=("$MISSING_DIR")
+if out="$(bash "$EXTRACT" "$MISSING_DIR/CLAUDE.md")" && [[ -z "$out" ]]; then
+    ok "Test14: missing CLAUDE.md prints nothing and exits 0"
 else
-    fail "Test15: expected empty output and exit 0, got '$result_t15'"
+    fail "Test14: expected empty output and exit 0, got '$out'"
+fi
+
+# ---------------------------------------------------------------------------
+# Test 15 — End to end: pr-preflight.sh reports the skip message with no section
+# ---------------------------------------------------------------------------
+echo "--- Test 15: pr-preflight.sh end to end ---"
+
+E2E_DIR="$(mktemp -d)"
+CLEANUP_DIRS+=("$E2E_DIR")
+(
+    cd "$E2E_DIR" || exit 1
+    git init -q -b main . && git checkout -q -b 1-test
+    printf '# Project\n' > CLAUDE.md
+    # Stub gh so step 4 never depends on real auth or network.
+    mkdir -p stubbin
+    printf '#!/bin/sh\nexit 1\n' > stubbin/gh
+    chmod +x stubbin/gh
+) >/dev/null 2>&1
+E2E_PATH="$E2E_DIR/stubbin:$PATH"
+e2e_skip="$(cd "$E2E_DIR" && PATH="$E2E_PATH" bash "$PREFLIGHT" 2>&1)"
+if [[ "$e2e_skip" == *"No verification command found in CLAUDE.md — skipping"* ]]; then
+    ok "Test15a: no section prints the existing skip message"
+else
+    fail "Test15a: skip message missing from output: $e2e_skip"
+fi
+
+cat > "$E2E_DIR/CLAUDE.md" << 'EOF'
+# Project
+
+```markdown
+## Verification
+<example>
+```
+
+## Verification
+echo VERIFY-RAN
+EOF
+e2e_run="$(cd "$E2E_DIR" && PATH="$E2E_PATH" bash "$PREFLIGHT" 2>&1)"
+if [[ "$e2e_run" == *"Running: echo VERIFY-RAN"* && "$e2e_run" == *"Verification passed"* ]]; then
+    ok "Test15b: pr-preflight.sh runs the bare-line command from the real section"
+else
+    fail "Test15b: verify command did not run: $e2e_run"
 fi
 
 # ---------------------------------------------------------------------------

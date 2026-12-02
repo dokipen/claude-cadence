@@ -85,6 +85,10 @@ type Session struct {
 	// AgentStartToken identifies the agent process instance (see ProcIdentity);
 	// empty for legacy records or when unavailable.
 	AgentStartToken string
+	// AgentBootID identifies the boot the agent was spawned in (see
+	// readBootID); empty for legacy records or when unavailable. Start tokens
+	// are only comparable within one boot.
+	AgentBootID     string
 	WebsocketURL    string
 	WorktreePath    string
 	RepoURL         string
@@ -152,8 +156,11 @@ func (s *Store) Add(session *Session) {
 	}
 }
 
-// TryAdd inserts a session into the store, enforcing an optional cap and
-// an optional name-uniqueness constraint.
+// TryAdd inserts a session into the store, enforcing ID uniqueness, an
+// optional cap and an optional name-uniqueness constraint.
+//
+// ID uniqueness: TryAdd never replaces an existing session; it returns
+// ErrAlreadyExists if session.ID is already in the store.
 //
 // Name uniqueness: if session.Name is non-empty, TryAdd scans existing
 // sessions and returns ErrAlreadyExists if any session has the same name.
@@ -171,6 +178,9 @@ func (s *Store) Add(session *Session) {
 func (s *Store) TryAdd(session *Session, maxSessions int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, exists := s.sessions[session.ID]; exists {
+		return &Error{Code: ErrAlreadyExists, Message: "session id already exists"}
+	}
 	if session.Name != "" {
 		if _, exists := s.names[session.Name]; exists {
 			return &Error{Code: ErrAlreadyExists, Message: "session name already exists"}
