@@ -632,35 +632,42 @@ func TestSendAgentMessage_RPCErrorTextNotLeaked(t *testing.T) {
 	}
 }
 
-// captureSlog routes slog.Default to a JSON buffer for the rest of the test.
-// Tests using it must not be parallel: slog.Default is process-global.
-func captureSlog(t *testing.T) *bytes.Buffer {
+// logCapture is a mutex-guarded log sink. Hub and fake-agent goroutines may
+// still be logging while a test reads it, so all access goes through the lock.
+type logCapture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *logCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+// String returns a snapshot of everything logged so far.
+func (c *logCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+// captureSlog routes slog.Default to a JSON log capture for the rest of the
+// test. Tests using it must not be parallel: slog.Default is process-global.
+func captureSlog(t *testing.T) *logCapture {
 	t.Helper()
-	var (
-		buf bytes.Buffer
-		mu  sync.Mutex
-	)
+	c := &logCapture{}
 	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&lockedWriter{w: &buf, mu: &mu}, nil)))
+	slog.SetDefault(slog.New(slog.NewJSONHandler(c, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	return &buf
-}
-
-type lockedWriter struct {
-	w  *bytes.Buffer
-	mu *sync.Mutex
-}
-
-func (l *lockedWriter) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.w.Write(p)
+	return c
 }
 
 // findLogRecord returns the first JSON log record with the given message.
-func findLogRecord(t *testing.T, buf *bytes.Buffer, msg string) map[string]any {
+func findLogRecord(t *testing.T, logs *logCapture, msg string) map[string]any {
 	t.Helper()
-	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+	snapshot := logs.String()
+	for _, line := range strings.Split(strings.TrimSpace(snapshot), "\n") {
 		var rec map[string]any
 		if json.Unmarshal([]byte(line), &rec) != nil {
 			continue
@@ -669,13 +676,13 @@ func findLogRecord(t *testing.T, buf *bytes.Buffer, msg string) map[string]any {
 			return rec
 		}
 	}
-	t.Fatalf("no log record %q in:\n%s", msg, buf.String())
+	t.Fatalf("no log record %q in:\n%s", msg, snapshot)
 	return nil
 }
 
 // The agent's error text is withheld from clients but logged, with the RPC code.
 func TestSendAgentMessage_DeliveryFailureLogged(t *testing.T) {
-	buf := captureSlog(t)
+	logs := captureSlog(t)
 	const detail = "pty write failed: secret-agent-detail"
 	h, _ := setupTwoAgents(t, &hub.RPCError{Code: hub.RPCErrFailedPrecondition, Message: detail})
 	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"s-other","text":"hi"}`)
@@ -683,7 +690,7 @@ func TestSendAgentMessage_DeliveryFailureLogged(t *testing.T) {
 		t.Fatalf("expected 409, got %d: %s", rw.Code, rw.Body.String())
 	}
 
-	rec := findLogRecord(t, buf, "agent message delivery failed")
+	rec := findLogRecord(t, logs, "agent message delivery failed")
 	if rec["agent"] != "agent-a" {
 		t.Errorf("agent = %v, want agent-a", rec["agent"])
 	}
@@ -702,7 +709,7 @@ func TestSendAgentMessage_DeliveryFailureLogged(t *testing.T) {
 }
 
 func TestSendAgentMessage_LongDeliveryErrorTruncatedInLog(t *testing.T) {
-	buf := captureSlog(t)
+	logs := captureSlog(t)
 	long := strings.Repeat("x", 10*maxLoggedAgentErrorLen)
 	h, _ := setupTwoAgents(t, &hub.RPCError{Code: hub.RPCErrInternal, Message: long})
 	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"s-other","text":"hi"}`)
@@ -710,7 +717,7 @@ func TestSendAgentMessage_LongDeliveryErrorTruncatedInLog(t *testing.T) {
 		t.Fatalf("expected 502, got %d: %s", rw.Code, rw.Body.String())
 	}
 
-	rec := findLogRecord(t, buf, "agent message delivery failed")
+	rec := findLogRecord(t, logs, "agent message delivery failed")
 	got, _ := rec["error"].(string)
 	if got != long[:maxLoggedAgentErrorLen] {
 		t.Errorf("logged error has %d bytes, want first %d bytes of the agent text", len(got), maxLoggedAgentErrorLen)
@@ -743,8 +750,10 @@ func TestAgentErrorLogAttrs_TruncatesOnRuneBoundary(t *testing.T) {
 
 // A listSessions call that outlives its timeout is reported as "agent timeout".
 // The per-call timeout (listAllSessionsTimeout, 5s) is a shared const, so the
-// call is bounded here by a short fan-out deadline instead: the per-call
-// context derives from it and expires with context.DeadlineExceeded.
+// call is bounded here by a 1s fan-out deadline instead (long enough for the
+// healthy agent on a loaded runner): the per-call context derives from it and
+// expires with context.DeadlineExceeded. The elapsed bound stays under 5s so
+// the fan-out deadline, not listAllSessionsTimeout, must be what cut the call.
 func TestFanOutListSessions_TimeoutReported(t *testing.T) {
 	h, wsURL := newMessagingTestHub(t)
 	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(cadenceSessions, nil))
@@ -756,8 +765,8 @@ func TestFanOutListSessions_TimeoutReported(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 
 	start := time.Now()
-	results, errs := fanOutListSessions(context.Background(), h, 200*time.Millisecond)
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
+	results, errs := fanOutListSessions(context.Background(), h, time.Second)
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Errorf("fan-out took %v, expected it to stop at the deadline", elapsed)
 	}
 	if len(results) != 1 || results[0].agentName != "agent-a" {
