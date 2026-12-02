@@ -4348,3 +4348,79 @@ def test_refine_hub_working_permission_approved_and_idle_reaped(tmp_path):
     wt.tick()
     assert hub.deleted == [sid]
     assert any("refine finished but ticket still BACKLOG" in m for m in logs)
+
+
+# ------------------------------- #781: workflow-command prompt suggestion
+
+# Real hub tails from the #775 / #776 false alerts (2026-12-02).
+TAIL_775 = ("✻ Brewed for 1m 2s · done 12:47 PM\n──────\n❯ /lead 775\n"
+            "──────\n  ⏵⏵ auto mode on (shift+tab to cycle)")
+TAIL_776 = ("…✻ Cogitated for 1m 30s · done 12:47 PM ⏺ Agent \"Refine "
+            "ticket #776\" finished · 32s ❯ /lead 776")
+# What the read-only peek returned: mode-setting sequences, no redraw.
+NO_REDRAW = "\x1b[?1000h\x1b[?1006h\x1b[?25l"
+
+
+def test_suggestion_tails_classified_idle():
+    assert w.is_idle_box(TAIL_775) and w.is_idle_box(TAIL_776)
+    assert w.is_workflow_suggestion(w.idle_input_text(TAIL_775), 775)
+    assert w.idle_input_text(TAIL_776) == ""
+
+
+@pytest.mark.parametrize("text,n,ok", [
+    ("/lead 775", 775, True),
+    ("/refine 9", 9, True),
+    ("/cadence:lead 12", 12, True),
+    ("/LEAD #4\xa0", 4, True),
+    ("/lead 775", 776, False),      # another ticket
+    ("/lead 7750", 775, False),
+    ("/lead 775 and merge", 775, False),
+    ("please also check X", 775, False),
+    ("", 775, False),
+])
+def test_is_workflow_suggestion(text, n, ok):
+    assert w.is_workflow_suggestion(text, n) is ok
+
+
+def test_agent_notice_then_more_output_not_idle():
+    stale = TAIL_776 + "\n⏺ Reading the ticket\n❯ /lead 776"
+    assert not w.is_idle_box(stale)
+    assert not w.is_idle_box(TAIL_776.replace("❯ /lead 776", "more output"))
+
+
+@pytest.mark.parametrize("n,tail", [(775, TAIL_775), (776, TAIL_776)])
+def test_done_ticket_with_suggestion_reaped_at_idle(tmp_path, n, tail):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss, n=n)
+    iss.set(n, "REFINED")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=tail)
+    mk.peek.screens[sid] = NO_REDRAW
+    wt.tick()
+    assert hub.deleted == [sid]
+    assert not any("needs human" in m for m in logs)
+
+
+def test_typed_text_with_no_redraw_peek_still_needs_human(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss, n=775)
+    iss.set(775, "REFINED")
+    ctx = TAIL_775.replace("/lead 775", "please also check X")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    mk.peek.screens[sid] = NO_REDRAW
+    wt.tick()
+    wt.tick()
+    assert hub.deleted == []
+    assert sum("needs human: unsent text in input box: please also check X"
+               in m for m in logs) == 1
+
+
+def test_refine_backlog_with_suggestion_reaped_after_idle(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=TAIL_775.replace("775", "1"))
+    mk.peek.screens[sid] = NO_REDRAW
+    wt.tick()
+    clk.t += 6 * 60
+    wt.tick()
+    assert hub.deleted == [sid]
+    assert not any("needs human" in m for m in logs)
