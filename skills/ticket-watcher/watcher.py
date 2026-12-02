@@ -262,7 +262,10 @@ def blocked_files(ctx):
 # start-of-word check is a lookbehind placed after the literal.
 #
 # The rest of a simple command is scanned by _run(word): chars that are not
-# a command separator, one run per lookahead (two in sequence was cubic),
+# a command separator (`|;&`; the `\n` in the stop sets never fires, since
+# the text and joins are single lines: line breaks are NOT separators, as a
+# terminal wrap is indistinguishable from one and could hide a flag), one
+# run per lookahead (two in sequence was cubic),
 # with no length cap (a cap lost flags at the end of long or wrapped
 # commands). A run stops where the same command word starts again
 # (`rm -r x rm -f`, `x/rm`, a bare `git` argument): exactly where the regex
@@ -373,11 +376,12 @@ def _pairs(word, *pairs, fail_closed=True, hops=_HOPS):
 # Command position, for words that are common in prose (`eval`, `su`, `dd`):
 # the start of a line, after a separator `; & | ( { !` (so `$(`, `<(`, a
 # backtick, `&&`, `||` too) and one optional space, a path ("/bin/su"),
-# `-c "` (`sh -c "eval ..."`), or a prefix command such as `sudo`. The
-# dialog text is whitespace-joined, so line starts are seen in `joins`,
-# which begin with a whole body line.
-_PREFIX = ("sudo", "doas", "env", "xargs", "exec", "nohup", "time",
-           "command", "builtin", "then", "do", "else")
+# `-c "` (`sh -c "eval ..."`), or a prefix command such as `sudo`. Not
+# after `then`/`do`/`else`/`time`: as English words they made prose holds
+# ("refactor: do eval later"). The dialog text is whitespace-joined, so
+# line starts are seen in `joins`, which hold each body line on its own.
+_PREFIX = ("sudo", "doas", "env", "xargs", "exec", "nohup", "command",
+           "builtin")
 _CTX = ([r"^", r"[;&|(`{!]", r"[;&|(`{!]\s", r"/", r"-c\s['\"]"]
         + [r"(?<![\w.-])%s\s" % p for p in _PREFIX])
 
@@ -407,7 +411,8 @@ _INTERP = ("perl", "ruby", "node", "deno", "php", "pwsh")
 # `.` of /dev/stdin, or `awk -f -`.
 _INTO = (r"\|&?\s*" + _WRAPS + _PFX + r"(?:(?:%s)(?![\w.-])" % "|".join(
     _SH + _INTERP)
-    + r"|(?:python|pypy)[\d.]*(?![\w.-])(?!\s+-m\s*json\.tool\b)"
+    # (no \b after json.tool: a no-space join glues the next line on)
+    + r"|(?:python|pypy)[\d.]*(?![\w.-])(?!\s+-m\s*json\.tool)"
     r"|(?:source|\.)\s+/dev/stdin\b|awk\s+-f\s*-(?!\S))")
 # A download run as code by command substitution: $(curl u), `curl u`,
 # <(curl u), with spaces, a path or wrappers (`<(command /usr/bin/curl`).
@@ -436,9 +441,24 @@ _CFG_WRITE = (
     # `sed -i` lines (joined into one line in the text) is common
     _pairs("sed", ((_FLAG + r"(?:[a-zA-Z]*i|-in-place\b)", "-"),
                    (_CFG, ".")), fail_closed=False, hops=0),
-    _pairs("perl", ((_FLAG + r"[a-zA-Z]*i", "-"), (_CFG, ".")),
-           fail_closed=False, hops=0),
-)
+    # downloads and extractions into it
+    _pairs("curl", ((_FLAG + r"(?:[a-zA-Z]*[oO]|-output\b|-remote-name)",
+                     "-"), (_CFG, "."))),
+    _pairs("wget", ((_FLAG + r"(?:[a-zA-Z]*[OP]|-output-document\b"
+                     r"|-directory-prefix\b)", "-"), (_CFG, "."))),
+    _pairs("tar", ((_FLAG + r"(?:[a-zA-Z]*C|-directory\b)", "-"),
+                   (_CFG, "."))),
+    _pairs("unzip", ((_FLAG + r"d\b", "-"), (_CFG, "."))),
+    # git checkout/restore of it; git settings that run code
+    _pairs("git", ((_word("checkout"), "c"), (_CFG, ".")),
+           ((_word("restore"), "r"), (_CFG, ".")),
+           ((_word("init"), "i"), (_FLAG + r"-template\b", "-"))),
+    r"(?i:hookspath)(?<!\w.{9})\b",
+    r"(?i:core\.(?:fsmonitor|sshcommand))\b",
+) + tuple(
+    # an interpreter command naming it (`python3 -c "open('.zshrc','a')"`)
+    _after(c, _CFG, ".") for c in ("node", "perl", "ruby")) + tuple(
+    _after(c, _CFG, ".", tail=r"[\d.]*\s") for c in ("python", "pypy"))
 _CFG_FILE = (r"^(?i:(?:edit|create|write|overwrite) file|notebook edit)\b"
              r"(?=.{0,%d}?%s)" % (3 * MAX_LINE_LEN, _CFG))
 DEFAULT_HOLD = (
@@ -506,6 +526,7 @@ _FILE_HEADER = re.compile(
 # Chars of each side of a line wrap kept in joins: at least a run, so a
 # join sees as much of a wrapped command as the text does.
 _JOIN_SPAN = MAX_LINE_LEN
+_LINE_HEAD = 80  # chars of each body line also matched alone (see joins)
 _BOX_EDGE = re.compile(r"^([ \t\xa0]*)[│┃][ \t\xa0]*")
 
 Dialog = collections.namedtuple("Dialog", "text top_found joins too_long",
@@ -536,12 +557,14 @@ def prompt_dialog(ctx, max_lines=60):
     `max_lines` lines: the start of the command may be cut off (the hub's
     prompt context is only the last lines of the screen), so the caller must
     not approve on it alone. `joins` holds each pair of adjacent body lines
-    (the last/first _JOIN_SPAN chars) concatenated without a space, so a token the terminal hard-wrapped
-    (".claude/sett" + "ings.json") can still be matched, and each join
-    starts with a whole body line (command-position patterns use that as a
-    line start); for a file dialog whose path wrapped onto a second bare
-    path-like line, also the header + " " + the path line joined with it
-    (file-dialog patterns are anchored on the header). Body lines longer than MAX_LINE_LEN are cut to it and
+    (the last/first _JOIN_SPAN chars) concatenated without a space, so a
+    token the terminal hard-wrapped (".claude/sett" + "ings.json") can
+    still be matched; the head of each body line on its own (whole tokens
+    up to about _LINE_HEAD chars), so its start and end are seen as word
+    boundaries (command-position patterns: `su` alone on a line); and, for a file dialog whose path wrapped onto a second bare
+    path-like line, the header + " " + the path line joined with it
+    (file-dialog patterns are anchored on the header). Body lines longer
+    than MAX_LINE_LEN are cut to it and
     `too_long` is True: the caller must not approve on the cut text."""
     lines = _clean_tail(ctx or "").replace("\r\n", "\n").replace(
         "\r", "\n").split("\n")
@@ -578,8 +601,16 @@ def prompt_dialog(ctx, max_lines=60):
     body = [x[:MAX_LINE_LEN] for x in body]
     extra = [x[:2 * MAX_LINE_LEN] for x in extra]
     # Only the ends meet at a wrap: keep matching time bounded.
+    # Plus each line's head alone (up to the first space past col 80, so
+    # whole tokens): its start and end are word boundaries there (`su`
+    # alone on a line), which neither the space-joined text nor a no-space
+    # join shows. Only command-position patterns need it, at a line start.
+    heads = []
+    for x in body:
+        cut = x.find(" ", _LINE_HEAD)
+        heads.append(x if cut < 0 else x[:cut])
     joins = [a[-_JOIN_SPAN:] + b[:_JOIN_SPAN]
-             for a, b in zip(body, body[1:])] + extra
+             for a, b in zip(body, body[1:])] + heads + extra
     return Dialog(re.sub(r"\s+", " ", " ".join(body)).strip(),
                   top is not None, joins, too_long)
 

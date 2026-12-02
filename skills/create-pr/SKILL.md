@@ -50,7 +50,7 @@ This script:
 3. Shows uncommitted changes
 4. Checks if a PR already exists
 
-The verification command is read from the `## Verification` section of `CLAUDE.md`, up to the next `## ` heading. If the section has a fenced code block, the first non-blank line inside it is used. Otherwise the first non-blank line that is not a heading, an HTML comment or a `<placeholder>` line is used, so a bare line such as `shellcheck commands/**/*.sh` works. A `## Verification` heading inside a fenced example is ignored. If no command is found, verification is skipped with a message. To see what will run without running any checks: `bash "$CADENCE_ROOT/skills/create-pr/scripts/pr-preflight.sh" --print-verify-cmd [path/to/CLAUDE.md]`.
+The verification command is read from the `## Verification` section of `CLAUDE.md`, up to the next `## ` heading. If the section has a fenced code block, the first non-blank line inside it is used. Otherwise the first non-blank line that is not a heading, an HTML comment, a `<placeholder>` line or prose is used (lines starting with `-`, `*`, `+`, `>` or `1.`, or ending in `:` or `.`, are treated as prose and skipped), so a bare line such as `shellcheck commands/**/*.sh` works. A `## Verification` heading inside a fenced example is ignored. If no command is found, verification is skipped with a message. To see what will run without running any checks: `bash "$CADENCE_ROOT/skills/create-pr/scripts/pr-preflight.sh" --print-verify-cmd [path/to/CLAUDE.md]`.
 
 ## Commit and Push
 

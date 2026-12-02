@@ -44,7 +44,10 @@ run_with_globstar() {
 # - If the section contains a fenced block, the first non-blank line inside the
 #   first fence is used (an empty fence yields no command).
 # - Otherwise the first non-blank line of the section that is not a heading,
-#   an HTML comment, or a "<placeholder>" line is used.
+#   an HTML comment, a "<placeholder>" line, or prose / a list item is used.
+#   Prose and list lines are those starting with -, *, +, > or "N.", or
+#   ending in ":" or "."; they are skipped and scanning continues, so a
+#   prose-only section yields no command.
 # - The section ends at the next "## " heading.
 extract_verify_cmd() {
   local file="${1:-CLAUDE.md}"
@@ -68,6 +71,8 @@ extract_verify_cmd() {
     /^[[:space:]]*<!--/ { if ($0 !~ /-->/) in_comment=1; next }
     /^[[:space:]]*#/ { next }
     /^[[:space:]]*<[^>]*>[[:space:]]*$/ { next }
+    /^[[:space:]]*([-*+>]|[0-9]+\.)/ { next }
+    /[:.][[:space:]]*$/ { next }
     bare == "" && /[^[:space:]]/ { bare = trim($0) }
     END { if (!done && !fenced && bare != "") print bare }
   ' "$file"

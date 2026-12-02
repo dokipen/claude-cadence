@@ -295,6 +295,42 @@ example-command
 cargo test
 EOF
 
+echo "--- Test 16: Prose intro line then bare command ---"
+check_case "Test16: prose line ending in ':' skipped, later command used" \
+    'make test' << 'EOF'
+## Verification
+Run these:
+
+make test
+EOF
+
+echo "--- Test 17: Prose-only section: empty ---"
+check_case "Test17: prose sentence ending in '.' is not a command" '' << 'EOF'
+## Verification
+Run `make test` before PRs.
+
+## Build
+make
+EOF
+
+echo "--- Test 18: List items skipped ---"
+check_case "Test18: -, *, +, > and numbered lines skipped" '' << 'EOF'
+## Verification
+- run make test
+* run lint
++ run fmt
+> quoted note
+1. numbered step
+EOF
+
+echo "--- Test 19: List items then bare command ---"
+check_case "Test19: command after list items is used" \
+    'npm run verify' << 'EOF'
+## Verification
+- Must pass before PR
+npm run verify
+EOF
+
 echo "--- Test 15: Missing CLAUDE.md: empty, exit 0 ---"
 TMPDIR_T15="$(mktemp -d)"
 CLEANUP_DIRS+=("$TMPDIR_T15")

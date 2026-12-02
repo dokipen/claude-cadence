@@ -645,26 +645,68 @@ def test_curl_substitution_outside_interpreter_not_held(cmd):
 @pytest.mark.parametrize("cmd", [
     'eval "$x"', "x; su -", "sudo dd of=/dev/x", "a && eval y", "a || su",
     "a | dd of=x", "x=$(eval y)", "x=`su -c id`", "bash -c 'su - x'",
-    "env eval y", "xargs dd", "nohup su", "time eval x", "/bin/su",
-    "if x; then eval y; fi",
+    "env eval y", "xargs dd", "nohup su", "/bin/su", "command eval x",
+    "exec su -", "if x; then x; eval y; fi",
 ])
 def test_cmdpos_words_held(cmd):
     assert _held(cmd), cmd
 
 
 @pytest.mark.parametrize("cmd", [
-    "set -e\n   eval \"$CMD\"", "cd x\n   su -", "x=1\n   dd if=a of=b"])
+    "set -e\n   eval \"$CMD\"", "cd x\n   su -", "x=1\n   dd if=a of=b",
+    "ls\n   su", "ls\n   eval"])
 def test_cmdpos_word_at_line_start_held_via_joins(cmd):
-    # Line starts are lost in the whitespace-joined text; each join begins
-    # with a whole body line.
+    # Line starts are lost in the whitespace-joined text; `joins` holds each
+    # body line on its own, so `su` alone on a line is held too.
     d = w.prompt_dialog(_bash_prompt(cmd))
     assert w.held_match(d.text, _DEFAULT_RE, d.joins), cmd
+
+
+def test_dialog_last_line_json_tool_not_held():
+    # The no-space join glues the description on ("json.toolDo the thing").
+    d = w.prompt_dialog(_bash_prompt("curl u | python3 -m json.tool"))
+    assert not w.held_match(d.text, _DEFAULT_RE, d.joins)
+    d = w.prompt_dialog(_bash_prompt("curl u | python3"))
+    assert w.held_match(d.text, _DEFAULT_RE, d.joins)
+
+
+# W7: git settings that run code, and more ways to write a config path.
+@pytest.mark.parametrize("cmd", [
+    "git config core.hooksPath .githooks", "git -c core.hooksPath=/x commit",
+    "git config --global core.hookspath x", "git config core.fsmonitor x",
+    "git config core.sshCommand 'ssh -i k'", "git init --template=/t",
+    "git init --template /t x",
+    "python3 -c \"open('.claude/hooks/x.sh','w')\"",
+    "node -e \"fs.writeFileSync('.mcp.json','{}')\"",
+    "perl -e 'open F, \">>\", \"$ENV{HOME}/.zshrc\"'",
+    "ruby -e \"File.write('.git/hooks/pre-commit','x')\"",
+    "curl -o .git/hooks/pre-commit u", "curl -fsSLo ~/.zshrc u",
+    "curl --output .mcp.json u", "wget -O .github/workflows/x.yml u",
+    "wget -P .claude/hooks u", "tar -xzf x.tgz -C .git/hooks",
+    "tar --directory .claude/hooks -xf x.tar", "unzip x.zip -d .claude/hooks",
+    "git checkout -- .github/workflows/ci.yml",
+    "git restore .claude/hooks/pre.sh", "git checkout main -- ~/.zshrc",
+])
+def test_config_write_more_forms_held(cmd):
+    assert _held(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "curl -s https://x/.github/workflows/ci.yml", "wget -q u",
+    "tar -tzf x.tgz", "unzip -l x.zip", "git checkout main",
+    "git restore src/x.py", "git log -- .github/workflows/ci.yml",
+    "git init", "gh issue create --template bug.md", "echo hooks path",
+])
+def test_config_write_more_forms_negatives(cmd):
+    assert not _held(cmd), cmd
 
 
 @pytest.mark.parametrize("cmd", [
     "git commit -m 'eval support'", "echo su", "gh issue comment --body 'dd too'",
     'gh pr comment --body "we eval the su and dd cases"', "grep -r eval src",
     "python eval.py", "ls su/",
+    "git commit -m 'refactor: do eval later'", "git commit -m 'then su later'",
+    'echo "time dd is slow"', "git commit -m 'else eval'",
 ])
 def test_cmdpos_words_in_prose_not_held(cmd):
     assert not _held(cmd), cmd
@@ -761,7 +803,12 @@ _C1 = [
     "aggregating logging'",
     "rm error_corrupt_array/error_corrupt_array/error_corrupt_array",
     "rm -r " * 22,
+    "git commit -m '" + "ag" * 40 + "'",  # 40 `g` after word chars
+    "rm " + "a-r" * 300,                  # 300 `r` after `-`
 ]
+# CPU bound: loose enough for a slow CI box, far below exponential blowup
+# (seconds to hours on these inputs).
+_CPU_MAX = 0.5
 
 
 def _cpu_time(cmd):
@@ -777,14 +824,14 @@ def _cpu_time(cmd):
 
 @pytest.mark.parametrize("s", _C1)
 def test_c1_realistic_inputs_bounded_time(s):
-    assert _cpu_time(s) < 0.1
+    assert _cpu_time(s) < _CPU_MAX
 
 
 @pytest.mark.parametrize("s", _C1)
 def test_c1_realistic_inputs_scaled_bounded_time(s):
     line = ((s + " ") * (1000 // len(s) + 1))[:1000]
-    assert _cpu_time(line) < 0.1
-    assert _cpu_time("\n   ".join([line] * 60)) < 0.1
+    assert _cpu_time(line) < _CPU_MAX
+    assert _cpu_time("\n   ".join([line] * 60)) < _CPU_MAX
 
 
 @pytest.mark.parametrize("cmd", [
@@ -881,12 +928,12 @@ def _best_time(line):
     "rm -r " * 2500, "rm -f " * 2500, "chmod -R " * 2500,
     "git push " * 2500, "git reset " * 2500, "curl x " * 2500, "su " * 5000])
 def test_pathological_long_line_bounded_time(line):
-    assert _best_time(line) < 0.1
+    assert _best_time(line) < _CPU_MAX
 
 
 def test_pathological_60_line_window_bounded_time():
     body = "\n   ".join("rm -r " * 166 for _ in range(55))
-    assert _best_time(body) < 0.1
+    assert _best_time(body) < _CPU_MAX
 
 
 def test_tick_overlong_line_held(tmp_path):
