@@ -167,4 +167,105 @@ func TestTreeAuthContainerAndCamel(t *testing.T) {
 	}
 }
 
+// Vocabulary added in #748: passphrase, psk, bearer, jwt, otp, signature/sig,
+// pw, and the ambiguous short flags -p, -a, -b.
+func TestSecretVocabulary748(t *testing.T) {
+	P := Placeholder
+	yes := []string{"passphrase", "key_passphrase", "sshPassphrase", "psk", "wifi_psk", "bearer", "jwt", "id_jwt", "otp", "signature", "sig", "request_sig", "pw", "db_pw"}
+	no := []string{"jwt_issuer", "otp_enabled", "signature_algorithm", "sig_alg", "psk_file_env", "bearer_mode", "pwd_env", "signatures", "power", "spw"}
+	for _, k := range yes {
+		if !IsSecretKey(k) {
+			t.Errorf("%q should be secret", k)
+		}
+	}
+	for _, k := range no {
+		if IsSecretKey(k) {
+			t.Errorf("%q should not be secret", k)
+		}
+	}
+
+	out := string(mustJSON(Tree(map[string]any{
+		"passphrase": "lit1", "psk": "lit2", "bearer": "lit3", "jwt": "lit4",
+		"otp": "lit5", "signature": "lit6", "sig": "lit7", "pw": "lit8",
+		"jwt_issuer": "keep1", "otp_enabled": true,
+	})))
+	for _, lit := range []string{"lit1", "lit2", "lit3", "lit4", "lit5", "lit6", "lit7", "lit8"} {
+		if strings.Contains(out, lit) {
+			t.Errorf("leaked %s in %s", lit, out)
+		}
+	}
+	if !strings.Contains(out, "keep1") || !strings.Contains(out, `"otp_enabled":true`) {
+		t.Errorf("over-redacted: %s", out)
+	}
+
+	strs := map[string]string{
+		"x --passphrase hunter2":            "x --passphrase " + P,
+		"x --passphrase=hunter2":            "x --passphrase=" + P,
+		"x --jwt abc":                       "x --jwt " + P,
+		"x --pw abc":                        "x --pw " + P,
+		"x --psk abc --otp 123456":          "x --psk " + P + " --otp " + P,
+		"x --sig abc --signature def":       "x --sig " + P + " --signature " + P,
+		"x --bearer abc":                    "x --bearer " + P,
+		"PASSPHRASE=abc JWT=def OTP=1":      "PASSPHRASE=" + P + " JWT=" + P + " OTP=" + P,
+		"mysql -u root -p hunter2 db":       "mysql -u root -p " + P + " db",
+		"sshpass -p 'hunter 2' ssh h":       "sshpass -p " + P + " ssh h",
+		"redis-cli -a hunter2 ping":         "redis-cli -a " + P + " ping",
+		"curl -b session=abc u":             "curl -b " + P + " u",
+		"curl -b 'session=abc; t=1' u":      "curl -b " + P + " u",
+		"ssh -p 2222 host":                  "ssh -p 2222 host",
+		"x -p 8080":                         "x -p 8080",
+		"docker run -p 8080:80 img":         "docker run -p 8080:80 img",
+		"docker run -p 127.0.0.1:80:80 i":   "docker run -p 127.0.0.1:80:80 i",
+		"docker run -p 3000-3005:3000/tcp":  "docker run -p 3000-3005:3000/tcp",
+		"tar -b 20 -cf x":                   "tar -b 20 -cf x",
+		"git commit -a -m msg":              "git commit -a -m msg",
+		"x -P hunter2 -A y -B z":            "x -P hunter2 -A y -B z",
+		"x --jwt-issuer me --otp-enabled y": "x --jwt-issuer me --otp-enabled y",
+	}
+	for in, want := range strs {
+		if got := String(in); got != want {
+			t.Errorf("String(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	argv := []struct{ in, want []any }{
+		{[]any{"--passphrase", "x"}, []any{"--passphrase", P}},
+		{[]any{"--jwt", "x"}, []any{"--jwt", P}},
+		{[]any{"--pw", "x"}, []any{"--pw", P}},
+		{[]any{"--otp", 123456.0}, []any{"--otp", P}},
+		{[]any{"mysql", "-p", "hunter2"}, []any{"mysql", "-p", P}},
+		{[]any{"redis-cli", "-a", "hunter2"}, []any{"redis-cli", "-a", P}},
+		{[]any{"curl", "-b", "session=abc"}, []any{"curl", "-b", P}},
+		{[]any{"ssh", "-p", "2222"}, []any{"ssh", "-p", "2222"}},
+		{[]any{"ssh", "-p", 2222.0}, []any{"ssh", "-p", 2222.0}},
+		{[]any{"docker", "-p", "8080:80"}, []any{"docker", "-p", "8080:80"}},
+		{[]any{"git", "commit", "-a", "-m", "msg"}, []any{"git", "commit", "-a", "-m", "msg"}},
+		{[]any{"x", "-p", "-v"}, []any{"x", "-p", "-v"}},
+	}
+	for _, c := range argv {
+		if got, want := string(mustJSON(Tree(c.in))), string(mustJSON(c.want)); got != want {
+			t.Errorf("Tree(%v) = %s, want %s", c.in, got, want)
+		}
+	}
+}
+
+func TestTreeTypedStringSlice(t *testing.T) {
+	in := []string{"run", "--password", "hunter2", "--token=abc", "--model", "x"}
+	got, ok := Tree(in).([]string)
+	if !ok {
+		t.Fatalf("Tree([]string) returned %T, want []string", Tree(in))
+	}
+	want := []string{"run", "--password", Placeholder, "--token=" + Placeholder, "--model", "x"}
+	if string(mustJSON(got)) != string(mustJSON(want)) {
+		t.Errorf("Tree([]string) = %v, want %v", got, want)
+	}
+	if in[2] != "hunter2" {
+		t.Error("input mutated")
+	}
+	nested := string(mustJSON(Tree(map[string]any{"args": []string{"--jwt", "abc"}})))
+	if strings.Contains(nested, "abc") {
+		t.Errorf("nested []string leaked: %s", nested)
+	}
+}
+
 func mustJSON(v any) []byte { b, _ := json.Marshal(v); return b }

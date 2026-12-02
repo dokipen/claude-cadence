@@ -34,7 +34,7 @@ func normalizeKey(key string) string {
 }
 
 // substrKeyRe matches secret words anywhere in a normalized key.
-var substrKeyRe = regexp.MustCompile(`token|secret|passwd|password|credential|private_?key|api_?key|access_?key|role_?id`)
+var substrKeyRe = regexp.MustCompile(`token|secret|passwd|password|passphrase|credential|private_?key|api_?key|access_?key|role_?id`)
 
 // segmentKeys are secret words matched only as whole '_'-separated segments, so
 // benign keys such as path, passthrough or keyboard are not redacted.
@@ -47,6 +47,34 @@ var segmentKeys = map[string]bool{
 // "auth" or "proxy_authorization" but not "auth_mode".
 var weakSegments = map[string]bool{"auth": true, "authorization": true, "cookie": true, "cookies": true}
 
+// tailSegments mark the key secret only when they are the final segment, e.g.
+// "jwt" or "wifi_psk" but not "jwt_issuer", "otp_enabled" or "sig_alg". Unlike
+// weakSegments their values are always replaced, containers included.
+var tailSegments = map[string]bool{
+	"psk": true, "bearer": true, "jwt": true, "otp": true,
+	"signature": true, "sig": true, "pw": true,
+}
+
+// shortSecretFlags are one-letter flags that carry a password or cookie in
+// common tools (mysql and sshpass -p, redis-cli -a, curl -b) but mean
+// something else elsewhere, most often a port or a count. Their value is
+// redacted only when it does not look like a number or port spec (portLikeRe),
+// so "-p 8080" and "-p 8080:80/tcp" are kept. A numeric password given with
+// one of these flags is therefore not caught.
+var shortSecretFlags = map[string]bool{"-p": true, "-a": true, "-b": true}
+
+var portLikeRe = regexp.MustCompile(`^[0-9.:-]+(?:/(?:tcp|udp|sctp))?$`)
+
+// flagIsSecret reports whether val, given as the value of flag, must be
+// redacted.
+func flagIsSecret(flag, val string) bool {
+	if shortSecretFlags[flag] {
+		return !portLikeRe.MatchString(strings.Trim(val, `"'`))
+	}
+	sec, _ := keyClass(strings.TrimLeft(flag, "-"))
+	return sec
+}
+
 // keyClass reports whether a key names a secret and whether it is "weak"
 // (container values such as an "auth" object are recursed into, not replaced).
 func keyClass(key string) (secret, weak bool) {
@@ -58,6 +86,9 @@ func keyClass(key string) (secret, weak bool) {
 		return true, false
 	}
 	segs := strings.Split(k, "_")
+	if tailSegments[segs[len(segs)-1]] {
+		return true, false
+	}
 	for i, s := range segs {
 		if !segmentKeys[s] {
 			continue
@@ -107,7 +138,7 @@ func scrubString(s string) string {
 	s = userRe.ReplaceAllString(s, "${1}${2}${3}"+RedactedPlaceholder)
 	s = flagRe.ReplaceAllStringFunc(s, func(m string) string {
 		sub := flagRe.FindStringSubmatch(m)
-		if sec, _ := keyClass(strings.TrimLeft(sub[2], "-")); !sec || strings.Contains(sub[4], RedactedPlaceholder) {
+		if !flagIsSecret(sub[2], sub[4]) || strings.Contains(sub[4], RedactedPlaceholder) {
 			return m
 		}
 		return sub[1] + sub[2] + sub[3] + RedactedPlaceholder

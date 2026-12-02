@@ -113,6 +113,50 @@ func TestIsSecretKeyAligned(t *testing.T) {
 	}
 }
 
+// Mirrors redact.TestSecretVocabulary748 in the hub.
+func TestSecretVocabulary748(t *testing.T) {
+	P := RedactedPlaceholder
+	for _, k := range []string{"passphrase", "key_passphrase", "sshPassphrase", "psk", "wifi_psk", "bearer", "jwt", "id_jwt", "otp", "signature", "sig", "request_sig", "pw", "db_pw"} {
+		if sec, _ := keyClass(k); !sec {
+			t.Errorf("%q should be secret", k)
+		}
+	}
+	for _, k := range []string{"jwt_issuer", "otp_enabled", "signature_algorithm", "sig_alg", "psk_file_env", "bearer_mode", "pwd_env", "signatures", "power", "spw"} {
+		if sec, _ := keyClass(k); sec {
+			t.Errorf("%q should not be secret", k)
+		}
+	}
+	cases := map[string]string{
+		"x --passphrase hunter2":            "x --passphrase " + P,
+		"x --passphrase=hunter2":            "x --passphrase=" + P,
+		"x --jwt abc":                       "x --jwt " + P,
+		"x --pw abc":                        "x --pw " + P,
+		"x --psk abc --otp 123456":          "x --psk " + P + " --otp " + P,
+		"x --sig abc --signature def":       "x --sig " + P + " --signature " + P,
+		"x --bearer abc":                    "x --bearer " + P,
+		"PASSPHRASE=abc JWT=def OTP=1":      "PASSPHRASE=" + P + " JWT=" + P + " OTP=" + P,
+		"mysql -u root -p hunter2 db":       "mysql -u root -p " + P + " db",
+		"sshpass -p 'hunter 2' ssh h":       "sshpass -p " + P + " ssh h",
+		"redis-cli -a hunter2 ping":         "redis-cli -a " + P + " ping",
+		"curl -b session=abc u":             "curl -b " + P + " u",
+		"curl -b 'session=abc; t=1' u":      "curl -b " + P + " u",
+		"ssh -p 2222 host":                  "ssh -p 2222 host",
+		"x -p 8080":                         "x -p 8080",
+		"docker run -p 8080:80 img":         "docker run -p 8080:80 img",
+		"docker run -p 127.0.0.1:80:80 i":   "docker run -p 127.0.0.1:80:80 i",
+		"docker run -p 3000-3005:3000/tcp":  "docker run -p 3000-3005:3000/tcp",
+		"tar -b 20 -cf x":                   "tar -b 20 -cf x",
+		"git commit -a -m msg":              "git commit -a -m msg",
+		"x -P hunter2 -A y -B z":            "x -P hunter2 -A y -B z",
+		"x --jwt-issuer me --otp-enabled y": "x --jwt-issuer me --otp-enabled y",
+	}
+	for in, want := range cases {
+		if got := scrubString(in); got != want {
+			t.Errorf("scrubString(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestRedactedScrubsURLUserinfo(t *testing.T) {
 	cfg := &Config{Hub: &HubConfig{URL: "wss://u:pw9@hub/ws"}}
 	b, _ := json.Marshal(cfg.Redacted())
