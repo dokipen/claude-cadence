@@ -34,10 +34,14 @@ describe("resolveUserId", () => {
     await expect(resolveUserId("@Dokipen", async () => ME)).resolves.toBe(ME.id);
   });
 
-  it("rejects another user's login with a clear message", async () => {
-    await expect(resolveUserId("alice", async () => ME)).rejects.toThrow(
-      /Cannot resolve user "alice".*"dokipen".*CUID/,
+  it("passes non-CUID ids through unchanged (e.g. seeded test users)", async () => {
+    await expect(resolveUserId("test-user-id-000", async () => ME)).resolves.toBe(
+      "test-user-id-000",
     );
+  });
+
+  it("passes another user's login through for the server to reject", async () => {
+    await expect(resolveUserId("alice", async () => ME)).resolves.toBe("alice");
   });
 
   it("errors when not authenticated", async () => {

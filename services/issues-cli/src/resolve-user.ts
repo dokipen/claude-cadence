@@ -30,9 +30,10 @@ async function fetchMe(): Promise<MeUser | null> {
 /**
  * Resolve a `--user` value to a user CUID.
  *
- * Accepts a CUID (returned as-is), `me`, or the caller's own login (with or
- * without a leading `@`). The API has no lookup by login, so another user's
- * login can't be resolved; that case throws an error saying to pass a CUID.
+ * `me` or the caller's own login (with or without a leading `@`) resolves to
+ * the caller's id. Anything else is returned unchanged and treated as a user
+ * id by the server. The API has no lookup by login, so another user's login
+ * fails server-side with "User not found".
  */
 export async function resolveUserId(
   user: string,
@@ -51,7 +52,7 @@ export async function resolveUserId(
     return me.id;
   }
 
-  throw new Error(
-    `Cannot resolve user "${value}": only "me", your own login ("${me.login}"), or a user CUID is accepted.`,
-  );
+  // Anything else is passed through as a user ID: IDs aren't guaranteed to be
+  // cuid-shaped (e.g. seeded test users), so let the server decide.
+  return value;
 }
