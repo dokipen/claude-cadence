@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { callTool, listTools } from "./tools.js";
 
-const VARS = ["AGENT_HUB_URL", "CADENCE_API_URL", "HUB_API_TOKEN", "AGENTD_SESSION_ID"];
+const VARS = ["AGENT_HUB_URL", "CADENCE_API_URL", "HUB_API_TOKEN", "AGENTD_SESSION_ID", "AGENTD_SESSION_TOKEN"];
 const BASE = "https://hub.example.com/api/v1";
+// agentd's format: "<session-id>.<base64url(agent-name)>.<secret>" ("agent-1").
+const TOKEN = "me-123.YWdlbnQtMQ.s3cret";
 
 const fetchMock = vi.fn();
 
@@ -29,6 +31,9 @@ function headersOf(init: RequestInit): Record<string, string> {
 beforeEach(() => {
   for (const v of VARS) delete process.env[v];
   process.env.AGENT_HUB_URL = BASE;
+  // agent_session_send needs a session token; tests that check its absence
+  // delete it.
+  process.env.AGENTD_SESSION_TOKEN = TOKEN;
   fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
 });
@@ -114,7 +119,7 @@ describe("agent_session_find", () => {
 });
 
 describe("agent_session_send", () => {
-  it("POSTs the text with from = AGENTD_SESSION_ID", async () => {
+  it("POSTs the text with from = the token's session and the session token header", async () => {
     process.env.AGENTD_SESSION_ID = "me-123";
     fetchMock.mockResolvedValue(jsonResponse(202, { status: "delivered", session_id: "s/1", agent_name: "a" }));
     const result = await callTool("agent_session_send", { session_id: "s/1", text: "hello\nthere" });
@@ -123,14 +128,46 @@ describe("agent_session_send", () => {
     expect(url).toBe(`${BASE}/sessions/s%2F1/messages`);
     expect(init.method).toBe("POST");
     expect(headersOf(init)["Content-Type"]).toBe("application/json");
+    expect(headersOf(init)["X-Agent-Session-Token"]).toBe(TOKEN);
     expect(JSON.parse(init.body as string)).toEqual({ from: "me-123", text: "hello\nthere" });
     expect(JSON.parse(text(result)).status).toBe("delivered");
   });
 
-  it("omits from when AGENTD_SESSION_ID is unset", async () => {
+  it("takes from from the token even when AGENTD_SESSION_ID is unset", async () => {
     fetchMock.mockResolvedValue(jsonResponse(202, { status: "delivered" }));
     await callTool("agent_session_send", { session_id: "s1", text: "hi" });
-    expect(JSON.parse(lastCall().init.body as string)).toEqual({ text: "hi" });
+    expect(JSON.parse(lastCall().init.body as string)).toEqual({ from: "me-123", text: "hi" });
+  });
+
+  it("parses the session id from the right, so it may contain dots", async () => {
+    process.env.AGENTD_SESSION_TOKEN = "a.b.YWdlbnQtMQ.s3cret";
+    fetchMock.mockResolvedValue(jsonResponse(202, { status: "delivered" }));
+    await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    expect(JSON.parse(lastCall().init.body as string)).toEqual({ from: "a.b", text: "hi" });
+  });
+
+  it("falls back to AGENTD_SESSION_ID for a token without an agent part", async () => {
+    process.env.AGENTD_SESSION_TOKEN = "me-123.s3cret";
+    process.env.AGENTD_SESSION_ID = "env-9";
+    fetchMock.mockResolvedValue(jsonResponse(202, { status: "delivered" }));
+    await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    expect(JSON.parse(lastCall().init.body as string)).toEqual({ from: "env-9", text: "hi" });
+  });
+
+  it("trusts the token over a mismatched AGENTD_SESSION_ID", async () => {
+    process.env.AGENTD_SESSION_ID = "other-1";
+    fetchMock.mockResolvedValue(jsonResponse(202, { status: "delivered" }));
+
+    // The token's session is self, so sending to it is refused...
+    const self = await callTool("agent_session_send", { session_id: "me-123", text: "hi" });
+    expect(self.isError).toBe(true);
+    expect(text(self)).toMatch(/refusing to send a message to this session itself/);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // ...while the env id is just another session, and from names the token's.
+    const other = await callTool("agent_session_send", { session_id: "other-1", text: "hi" });
+    expect(other.isError).toBeUndefined();
+    expect(JSON.parse(lastCall().init.body as string)).toEqual({ from: "me-123", text: "hi" });
   });
 
   it.each([
@@ -165,6 +202,40 @@ describe("agent_session_send", () => {
     expect(result.isError).toBe(true);
     expect(text(result)).toMatch(/refusing to send a message to this session itself/);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses to send to the session its token names, even without AGENTD_SESSION_ID", async () => {
+    const result = await callTool("agent_session_send", { session_id: "me-123", text: "hi" });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(/refusing to send a message to this session itself/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses locally when AGENTD_SESSION_TOKEN is unset", async () => {
+    delete process.env.AGENTD_SESSION_TOKEN;
+    process.env.AGENTD_SESSION_ID = "me-123";
+    const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(/AGENTD_SESSION_TOKEN is not set/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("never includes the session token in error output, even if the hub echoes it", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(403, { error: `session token ${TOKEN} is not valid` }));
+    const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(/403/);
+    expect(text(result)).not.toContain("s3cret");
+    expect(text(result)).toContain("[redacted]");
+  });
+
+  it("never includes the session token in error output when fetch fails with the request in its message", async () => {
+    fetchMock.mockImplementation((_url: unknown, init: RequestInit) =>
+      Promise.reject(new Error(`network down: ${JSON.stringify(init.headers)}`))
+    );
+    const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    expect(result.isError).toBe(true);
+    expect(text(result)).not.toContain("s3cret");
   });
 });
 
