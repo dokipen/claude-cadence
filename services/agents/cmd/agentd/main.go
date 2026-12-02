@@ -132,6 +132,7 @@ func main() {
 	var gitClient *git.Client
 	if cfg.RootDir != "" {
 		gitClient = git.NewClient(cfg.RootDir)
+		gitClient.SetStripEnv(cfg.CredentialEnvVars())
 	}
 	var vaultClient *vault.Client
 	if cfg.Vault != nil {
@@ -144,6 +145,7 @@ func main() {
 	}
 	manager := session.NewManager(store, ptyManager, gitClient, vaultClient, cfg.Profiles, cfg.PTY.MaxSessions)
 	manager.SetNoPTYHold(cfg.Cleanup.NoPTYHold)
+	manager.SetCredentialEnvVars(cfg.CredentialEnvVars())
 	if cfg.Hub != nil {
 		if hubAPIURL, err := cfg.Hub.ResolveAPIURL(); err != nil {
 			slog.Warn("not injecting AGENT_HUB_URL into sessions", "error", err)
