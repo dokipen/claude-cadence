@@ -203,7 +203,11 @@ func (p *Persister) LoadAll() ([]*Session, error) {
 		return nil, err
 	}
 
-	var sessions []*Session
+	type loaded struct {
+		file string
+		sess *Session
+	}
+	var all []loaded
 	for _, entry := range entries {
 		name := entry.Name()
 		// Clean up orphaned .json.tmp files left by unclean shutdown.
@@ -234,7 +238,35 @@ func (p *Persister) LoadAll() ([]*Session, error) {
 			slog.Warn("persist: session file has non-UUID id, skipping", "file", name, "id", rec.ID)
 			continue
 		}
-		sessions = append(sessions, recordToSession(rec))
+		all = append(all, loaded{name, recordToSession(rec)})
+	}
+
+	// Return each session ID once. Two files can carry the same ID (a copied
+	// or backup .json under another name); restoring both would let the copy
+	// replace the live record in the store, or run its per-state side effects
+	// (a mid-destroy copy deletes <id>.json and reaps the process) against
+	// the live session, whichever order the files sort in. Keep the file the
+	// persister itself writes, <id>.json, or else the first in directory
+	// order, and drop the others before restore sees them: they are not
+	// reaped, since the ID and the process it names belong to the kept record.
+	// An unreadable or corrupt <id>.json was already skipped above, so a
+	// readable copy then wins in its place.
+	keep := make(map[string]string, len(all)) // id -> file kept
+	for _, l := range all {
+		if l.file == l.sess.ID+".json" {
+			keep[l.sess.ID] = l.file
+		} else if _, ok := keep[l.sess.ID]; !ok {
+			keep[l.sess.ID] = l.file
+		}
+	}
+	var sessions []*Session
+	for _, l := range all {
+		if keep[l.sess.ID] != l.file {
+			slog.Warn("persist: session file duplicates another file's session ID, skipping",
+				"file", l.file, "id", l.sess.ID, "kept", keep[l.sess.ID])
+			continue
+		}
+		sessions = append(sessions, l.sess)
 	}
 	return sessions, nil
 }

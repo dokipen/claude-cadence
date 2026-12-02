@@ -888,11 +888,9 @@ type skippedRestore struct {
 // live session regardless of directory order. A skipped record that aliases a
 // restored session (a copied or backup .json) must not touch it:
 //   - Same ID: the PTY handle under that ID belongs to (or is shared with)
-//     the restored session, so neither kill nor release it. Reattach refuses
-//     an ID that already has a handle, so a skipped duplicate whose ID was
-//     restored before it never reattached at all. If the skipped copy sorted
-//     first and did reattach, the live record's own reattach failed, it fell
-//     back to restoredFromDisk, and that handle now serves it.
+//     the restored session, so neither kill nor release it. Persister.LoadAll
+//     returns each ID once, so this is a safeguard: a same-ID copy is
+//     dropped before restore and never gets here.
 //   - Same AgentPID and AgentStartToken: same process, so do not kill it.
 //     A handle reattached for this record under its own distinct ID is still
 //     released. Releasing detaches from the PTY holder without killing
