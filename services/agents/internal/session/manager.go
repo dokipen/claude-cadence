@@ -67,8 +67,9 @@ type Manager struct {
 // env (matched case-insensitively). AGENT_HUB_URL is reserved even without a
 // hub, so a request can never point agent-hub-mcp at another host.
 var reservedEnvKeys = map[string]bool{
-	"AGENTD_SESSION_ID": true,
-	"AGENT_HUB_URL":     true,
+	"AGENTD_SESSION_ID":    true,
+	"AGENT_HUB_URL":        true,
+	"AGENTD_SESSION_TOKEN": true, // SessionTokenEnv (#739)
 }
 
 // SetHubAPIURL sets the hub REST base URL injected into new sessions as
@@ -199,13 +200,20 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	if profileType == "" {
 		profileType = "agent"
 	}
+	// Mint the session's messaging token (#739). Only its hash is stored;
+	// the token itself goes into the session's environment below.
+	messageToken, messageTokenHash, err := newMessageToken(sessionID)
+	if err != nil {
+		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("failed to generate session token: %v", err)}
+	}
 	sess := &Session{
-		ID:           sessionID,
-		Name:         sessionName,
-		AgentProfile: req.AgentProfile,
-		ProfileType:  profileType,
-		State:        StateCreating,
-		CreatedAt:    time.Now(),
+		ID:               sessionID,
+		Name:             sessionName,
+		AgentProfile:     req.AgentProfile,
+		ProfileType:      profileType,
+		State:            StateCreating,
+		CreatedAt:        time.Now(),
+		MessageTokenHash: messageTokenHash,
 	}
 	if err := m.store.TryAdd(sess, m.maxSessions); err != nil {
 		return nil, err
@@ -392,7 +400,12 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 
 	// Inject AGENTD_SESSION_ID so agents running inside the session can reference
 	// their own session ID for traceability and resumption via `claude --resume`.
-	envSlice = append(envSlice, fmt.Sprintf("AGENTD_SESSION_ID=%s", sessionID))
+	envSlice = append(envSlice, fmt.Sprintf("%s=%s", sessionIDEnv, sessionID))
+
+	// Inject the session's messaging token (#739). agent-hub verifies it to
+	// bind agent-to-agent messages to this session. Appended last, like
+	// AGENTD_SESSION_ID, so an inherited or vault value cannot override it.
+	envSlice = append(envSlice, fmt.Sprintf("%s=%s", SessionTokenEnv, messageToken))
 
 	// Inject AGENT_HUB_URL (hub REST base) so agent-hub-mcp can reach the hub
 	// without per-profile config. Appended last so it overrides inherited and

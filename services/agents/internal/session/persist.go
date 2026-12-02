@@ -43,6 +43,9 @@ type sessionRecord struct {
 	HolderSocket    string       `json:"holder_socket,omitempty"`
 	HolderPID       int          `json:"holder_pid,omitempty"`
 	ProfileType     string       `json:"profile_type,omitempty"`
+	// MessageTokenHash is the hash of the session's messaging token, so a
+	// session keeps its messaging identity across agentd restarts (#739).
+	MessageTokenHash string `json:"message_token_hash,omitempty"`
 }
 
 func sessionToRecord(s Session) sessionRecord {
@@ -64,6 +67,8 @@ func sessionToRecord(s Session) sessionRecord {
 		HolderSocket:    s.HolderSocket,
 		HolderPID:       s.HolderPID,
 		ProfileType:     s.ProfileType,
+
+		MessageTokenHash: s.MessageTokenHash,
 	}
 }
 
@@ -90,6 +95,8 @@ func recordToSession(r sessionRecord) *Session {
 		HolderSocket:    r.HolderSocket,
 		HolderPID:       r.HolderPID,
 		ProfileType:     profileType,
+
+		MessageTokenHash: r.MessageTokenHash,
 	}
 }
 

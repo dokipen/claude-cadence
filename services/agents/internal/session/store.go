@@ -107,6 +107,10 @@ type Session struct {
 	// reconnect and SIGWINCH is sent instead. "shell" sessions replay the ring
 	// buffer on reconnect.
 	ProfileType string
+	// MessageTokenHash is the hex SHA-256 of the session's messaging token
+	// (see msgtoken.go). The token itself is never stored. Empty for sessions
+	// created before tokens existed; those cannot send agent messages.
+	MessageTokenHash string
 	// restoredFromDisk marks a session loaded from persistent storage on daemon
 	// startup. Ephemeral: never serialized. Used by reconcile() to avoid
 	// incorrectly stopping a restored Running session whose process is alive

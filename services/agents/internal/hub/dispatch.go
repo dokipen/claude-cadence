@@ -488,6 +488,22 @@ func (d *Dispatcher) IsShellSession(sessionID string) bool {
 	return sess.ProfileType == "shell"
 }
 
+// VerifySessionToken handles the verifySessionToken JSON-RPC method (#739).
+// agent-hub calls it before delivering an agent-to-agent message to check
+// that the caller holds the messaging token of the session it sends as. The
+// result is {"valid": bool}; an unknown session is simply not valid, so the
+// method does not reveal more than listSessions already does.
+func (d *Dispatcher) VerifySessionToken(params json.RawMessage) (json.RawMessage, *rpcError) {
+	var p struct {
+		SessionID string `json:"session_id"`
+		Token     string `json:"token"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, mapUnmarshalError("VerifySessionToken", err)
+	}
+	return marshalResult(map[string]bool{"valid": d.manager.VerifyMessageToken(p.SessionID, p.Token)})
+}
+
 // SendInput handles the sendInput JSON-RPC method.
 // It writes the given text to the PTY master for the specified session.
 func (d *Dispatcher) SendInput(params json.RawMessage) (json.RawMessage, *rpcError) {

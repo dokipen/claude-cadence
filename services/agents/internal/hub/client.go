@@ -66,6 +66,9 @@ type SessionDispatcher interface {
 	GetTerminalEndpoint(params json.RawMessage) (json.RawMessage, *rpcError)
 	GetDiagnostics(ctx context.Context, params json.RawMessage) (json.RawMessage, *rpcError)
 	SendInput(params json.RawMessage) (json.RawMessage, *rpcError)
+	// VerifySessionToken checks a session's messaging token (#739). Tokens
+	// in its params must never be logged.
+	VerifySessionToken(params json.RawMessage) (json.RawMessage, *rpcError)
 	// WriteConfig and RevertConfig replace the agentd config file (see
 	// Dispatcher.WriteConfig). Their params must never be logged.
 	WriteConfig(params json.RawMessage) (json.RawMessage, *rpcError)
@@ -398,7 +401,7 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 				return err
 			}
 
-		case "createSession", "getSession", "listSessions", "destroySession", "getTerminalEndpoint", "getDiagnostics", "sendInput", "writeConfig", "revertConfig":
+		case "createSession", "getSession", "listSessions", "destroySession", "getTerminalEndpoint", "getDiagnostics", "sendInput", "verifySessionToken", "writeConfig", "revertConfig":
 			// Dispatch asynchronously so long-running operations (e.g., git clone)
 			// don't block the read loop from responding to heartbeat pings.
 			go c.dispatchSessionAsync(ctx, conn, req)
@@ -455,6 +458,8 @@ func (c *Client) dispatchSessionAsync(ctx context.Context, conn *websocket.Conn,
 		}
 	case "sendInput":
 		fn = c.dispatcher.SendInput
+	case "verifySessionToken":
+		fn = c.dispatcher.VerifySessionToken
 	case "writeConfig":
 		fn = c.dispatcher.WriteConfig
 	case "revertConfig":

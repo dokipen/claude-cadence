@@ -54,6 +54,7 @@ func TestIntegration_AgentMessagingRequiresAuth(t *testing.T) {
 	}
 	req, _ = http.NewRequest("POST", baseURL+"/api/v1/sessions/s-1/messages", strings.NewReader(`{"text":"hi"}`))
 	req.Header.Set("Authorization", "Bearer test-api-token")
+	req.Header.Set("X-Agent-Session-Token", "s-sender.secret")
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("request: %v", err)
@@ -65,7 +66,8 @@ func TestIntegration_AgentMessagingRequiresAuth(t *testing.T) {
 }
 
 // simulateSessionAgent registers an agent that reports two running agent
-// sessions and records the text of every sendInput call.
+// sessions, accepts "s-sender.good" as s-sender's session token, and records
+// the text of every sendInput call.
 func simulateSessionAgent(t *testing.T, baseURL, agentToken, name string) func() []string {
 	t.Helper()
 	ctx := context.Background()
@@ -111,6 +113,13 @@ func simulateSessionAgent(t *testing.T, baseURL, agentToken, name string) func()
 					{"id": "s-sender", "name": "x-lead-7", "agent_profile": "cadence", "state": "running"},
 					{"id": "s-target", "name": "x-lead-8", "agent_profile": "cadence", "state": "running"},
 				}}
+			case "verifySessionToken":
+				var p struct {
+					SessionID string `json:"session_id"`
+					Token     string `json:"token"`
+				}
+				json.Unmarshal(req.Params, &p)
+				result = map[string]bool{"valid": p.SessionID == "s-sender" && p.Token == "s-sender.good"}
 			case "sendInput":
 				var p struct {
 					Text string `json:"text"`
@@ -140,13 +149,30 @@ func TestIntegration_AgentMessageDelivered(t *testing.T) {
 	texts := simulateSessionAgent(t, baseURL, "test-agent-token", "msg-agent")
 	waitForAgent(t, h, "msg-agent")
 
-	req, _ := http.NewRequest("POST", baseURL+"/api/v1/sessions/s-target/messages",
-		strings.NewReader(`{"from":"s-sender","text":"please rebase"}`))
-	req.Header.Set("Authorization", "Bearer test-api-token")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("request: %v", err)
+	send := func(sessionToken string) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest("POST", baseURL+"/api/v1/sessions/s-target/messages",
+			strings.NewReader(`{"text":"please rebase"}`))
+		req.Header.Set("Authorization", "Bearer test-api-token")
+		req.Header.Set("X-Agent-Session-Token", sessionToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		return resp
 	}
+
+	// A wrong secret for s-sender is refused and nothing is typed.
+	bad := send("s-sender.wrong")
+	bad.Body.Close()
+	if bad.StatusCode != http.StatusForbidden {
+		t.Fatalf("spoofed token: expected 403, got %d", bad.StatusCode)
+	}
+	if got := texts(); len(got) != 0 {
+		t.Fatalf("spoofed message was delivered: %q", got)
+	}
+
+	resp := send("s-sender.good")
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d", resp.StatusCode)

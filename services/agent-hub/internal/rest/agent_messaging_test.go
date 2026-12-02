@@ -250,13 +250,29 @@ func connectFakeAgent(t *testing.T, h *hub.Hub, wsURL, name string, profiles map
 	return nil, nil
 }
 
-// sessionsHandler serves listSessions from a fixed list and acks sendInput
-// (or fails it with sendErr when non-nil).
+// testToken is the messaging token fake agents accept for session id.
+func testToken(id string) string { return id + ".secret-" + id }
+
+// sessionsHandler serves listSessions from a fixed list, verifies session
+// tokens issued by testToken for its own sessions, and acks sendInput (or
+// fails it with sendErr when non-nil).
 func sessionsHandler(sessions []wireSession, sendErr *hub.RPCError) fakeAgentHandler {
-	return func(method string, _ json.RawMessage) (any, *hub.RPCError) {
+	return func(method string, params json.RawMessage) (any, *hub.RPCError) {
 		switch method {
 		case "listSessions":
 			return map[string]any{"sessions": sessions}, nil
+		case "verifySessionToken":
+			var p struct {
+				SessionID string `json:"session_id"`
+				Token     string `json:"token"`
+			}
+			json.Unmarshal(params, &p)
+			for _, s := range sessions {
+				if s.ID == p.SessionID {
+					return map[string]bool{"valid": p.Token == testToken(s.ID)}, nil
+				}
+			}
+			return map[string]bool{"valid": false}, nil
 		case "sendInput":
 			if sendErr != nil {
 				return nil, sendErr
@@ -327,16 +343,42 @@ func doDiscovery(t *testing.T, mux http.Handler, query string) (int, discoveryRe
 	return rw.Code, out
 }
 
+// defaultTestSender sends messages whose body names no "from".
+const defaultTestSender = "s-other"
+
+// tokenForBody authenticates as the body's "from" session, or as
+// defaultTestSender when the body has none (or is not JSON).
+func tokenForBody(body string) string {
+	var b struct {
+		From string `json:"from"`
+	}
+	if json.Unmarshal([]byte(body), &b) == nil && b.From != "" {
+		return testToken(b.From)
+	}
+	return testToken(defaultTestSender)
+}
+
+// doMessage sends body to session id with a valid token for the sender the
+// body names (see tokenForBody).
 func doMessage(t *testing.T, mux http.Handler, id, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	return doMessageFromIP(t, mux, "192.0.2.1", id, body)
+	return doMessageAs(t, mux, "192.0.2.1", tokenForBody(body), id, body)
 }
 
 func doMessageFromIP(t *testing.T, mux http.Handler, ip, id, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	return doMessageAs(t, mux, ip, tokenForBody(body), id, body)
+}
+
+// doMessageAs sends with an explicit session token header ("" omits it).
+func doMessageAs(t *testing.T, mux http.Handler, ip, token, id, body string) *httptest.ResponseRecorder {
+	t.Helper()
 	rw := httptest.NewRecorder()
 	req := httptest.NewRequest("POST", "/api/v1/sessions/"+id+"/messages", strings.NewReader(body))
 	req.RemoteAddr = ip + ":1234"
+	if token != "" {
+		req.Header.Set(sessionTokenHeader, token)
+	}
 	mux.ServeHTTP(rw, req)
 	return rw
 }
@@ -526,21 +568,122 @@ func TestSendAgentMessage_Delivers(t *testing.T) {
 	}
 }
 
-func TestSendAgentMessage_DefaultSender(t *testing.T) {
+// The sender comes from the verified token; the body need not name it.
+func TestSendAgentMessage_SenderFromToken(t *testing.T) {
 	h, calls := setupTwoAgents(t, nil)
-	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-wt", `{"text":"yo"}`)
+	rw := doMessageAs(t, messagingMux(h, generousLimiter()), "192.0.2.1", testToken("s-other"), "s-wt", `{"text":"yo"}`)
 	if rw.Code != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d: %s", rw.Code, rw.Body.String())
 	}
-	for _, c := range calls() {
-		if c.Method == "sendInput" {
-			if c.Params["text"] != "[agent message from unknown] yo" {
-				t.Errorf("got %q", c.Params["text"])
+	sends := sendInputs(calls)
+	if len(sends) != 2 || sends[0].Params["text"] != "[agent message from s-other] yo" {
+		t.Fatalf("delivered frame must show the verified sender, got %+v", sends)
+	}
+}
+
+func TestSendAgentMessage_TokenAuth(t *testing.T) {
+	h, calls := setupTwoAgents(t, nil)
+	mux := messagingMux(h, generousLimiter())
+
+	tests := []struct {
+		name, token, body string
+		want              int
+		msg               string
+	}{
+		{"missing token", "", `{"text":"hi"}`, http.StatusUnauthorized, "missing X-Agent-Session-Token"},
+		{"missing token with from", "", `{"from":"s-other","text":"hi"}`, http.StatusUnauthorized, "missing X-Agent-Session-Token"},
+		{"malformed: no secret", "s-other", `{"text":"hi"}`, http.StatusUnauthorized, "malformed"},
+		{"malformed: empty secret", "s-other.", `{"text":"hi"}`, http.StatusUnauthorized, "malformed"},
+		{"malformed: unsafe id", "x y.secret", `{"text":"hi"}`, http.StatusUnauthorized, "malformed"},
+		{"malformed: too long", strings.Repeat("a", maxSessionTokenLen) + ".s", `{"text":"hi"}`, http.StatusUnauthorized, "malformed"},
+		// Spoof attempts: a session's token cannot be used to claim another.
+		{"spoof: claim s-wt with s-other's secret", "s-wt.secret-s-other", `{"text":"hi"}`, http.StatusForbidden, "not valid for session s-wt"},
+		{"spoof: forged secret", "s-wt.forged", `{"text":"hi"}`, http.StatusForbidden, "not valid for session s-wt"},
+		{"spoof: from differs from token", testToken("s-other"), `{"from":"s-wt","text":"hi"}`, http.StatusForbidden, "from does not match"},
+		{"token for unknown session", testToken("ghost"), `{"text":"hi"}`, http.StatusForbidden, "does not know"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rw := doMessageAs(t, mux, "192.0.2.1", tt.token, "s-lead", tt.body)
+			if rw.Code != tt.want {
+				t.Errorf("expected %d, got %d: %s", tt.want, rw.Code, rw.Body.String())
 			}
-			return
+			if msg := errorText(t, rw); !strings.Contains(msg, tt.msg) {
+				t.Errorf("error %q does not contain %q", msg, tt.msg)
+			}
+		})
+	}
+	if sends := sendInputs(calls); len(sends) != 0 {
+		t.Fatalf("no message should have been delivered, got %+v", sends)
+	}
+
+	// Matching "from" is accepted.
+	if rw := doMessageAs(t, mux, "192.0.2.1", testToken("s-other"), "s-lead", `{"from":"s-other","text":"hi"}`); rw.Code != http.StatusAccepted {
+		t.Fatalf("matching from: expected 202, got %d: %s", rw.Code, rw.Body.String())
+	}
+}
+
+// The token is verified by the agent hosting the sender, not the target.
+func TestSendAgentMessage_VerifiesWithSendersAgent(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(cadenceSessions, nil))
+	_, senderCalls := connectFakeAgent(t, h, wsURL, "agent-b", otherProfiles, sessionsHandler(otherSessions, nil))
+
+	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"text":"hi"}`)
+	if rw.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", rw.Code, rw.Body.String())
+	}
+	var verified bool
+	for _, c := range senderCalls() {
+		if c.Method == "verifySessionToken" && c.Params["session_id"] == "s-other" && c.Params["token"] == testToken("s-other") {
+			verified = true
 		}
 	}
-	t.Fatal("no sendInput call")
+	if !verified {
+		t.Fatalf("sender's agent was not asked to verify the token: %+v", senderCalls())
+	}
+}
+
+// An agentd that predates verifySessionToken cannot vouch for its sessions.
+func TestSendAgentMessage_SenderAgentCannotVerify(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	_, calls := connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(cadenceSessions, nil))
+	base := sessionsHandler(otherSessions, nil)
+	connectFakeAgent(t, h, wsURL, "agent-old", otherProfiles, func(method string, params json.RawMessage) (any, *hub.RPCError) {
+		if method == "verifySessionToken" {
+			return nil, &hub.RPCError{Code: -32601, Message: "method not found"}
+		}
+		return base(method, params)
+	})
+
+	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"text":"hi"}`)
+	if rw.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d: %s", rw.Code, rw.Body.String())
+	}
+	if msg := errorText(t, rw); !strings.Contains(msg, "cannot verify sender") {
+		t.Errorf("unexpected error %q", msg)
+	}
+	if sends := sendInputs(calls); len(sends) != 0 {
+		t.Fatalf("unverified message must not be delivered, got %+v", sends)
+	}
+}
+
+// A failed verification must not consume the claimed session's sender
+// budget, or anyone could silence a session by spoofing it.
+func TestSendAgentMessage_SpoofDoesNotDrainSenderBucket(t *testing.T) {
+	h, _ := setupTwoAgents(t, nil)
+	limits := generousLimiter()
+	limits.sender = newKeyedLimiter(rate.Every(time.Hour), 1, 100)
+	mux := messagingMux(h, limits)
+
+	for i := 0; i < 3; i++ {
+		if rw := doMessageAs(t, mux, "192.0.2.1", "s-other.forged", "s-lead", `{"text":"hi"}`); rw.Code != http.StatusForbidden {
+			t.Fatalf("spoof %d: expected 403, got %d", i, rw.Code)
+		}
+	}
+	if rw := doMessage(t, mux, "s-lead", `{"text":"hi"}`); rw.Code != http.StatusAccepted {
+		t.Fatalf("real sender after spoofs: expected 202, got %d: %s", rw.Code, rw.Body.String())
+	}
 }
 
 func TestSendAgentMessage_Errors(t *testing.T) {
@@ -554,15 +697,15 @@ func TestSendAgentMessage_Errors(t *testing.T) {
 	}{
 		{"unknown session", "s-missing", `{"from":"s-other","text":"hi"}`, http.StatusNotFound, "session not found"},
 		{"stopped session", "s-stopped", `{"from":"s-other","text":"hi"}`, http.StatusConflict, "not running (state: stopped)"},
-		{"unknown sender", "s-lead", `{"from":"x","text":"hi"}`, http.StatusForbidden, "from must be the id of a session"},
+		{"unknown sender", "s-lead", `{"from":"x","text":"hi"}`, http.StatusForbidden, "does not know"},
 		{"oversize text", "s-lead", `{"from":"s-other","text":"` + strings.Repeat("a", MaxAgentMessageTextSize+1) + `"}`, http.StatusRequestEntityTooLarge, "text exceeds 4096"},
 		{"oversize body", "s-lead", `{"text":"` + strings.Repeat("a", maxAgentMessageBodySize) + `"}`, http.StatusRequestEntityTooLarge, "body too large"},
 		{"empty text", "s-lead", `{"from":"s-other","text":""}`, http.StatusBadRequest, "must not be empty"},
 		{"whitespace text", "s-lead", `{"from":"s-other","text":" \n\t\u200b "}`, http.StatusBadRequest, "must not be empty"},
 		{"self send", "s-lead", `{"from":"s-lead","text":"hi"}`, http.StatusBadRequest, "cannot message itself"},
-		{"bad from chars", "s-lead", `{"from":"x y","text":"hi"}`, http.StatusBadRequest, "invalid from"},
-		{"bad from escape", "s-lead", `{"from":"x\u001b","text":"hi"}`, http.StatusBadRequest, "invalid from"},
-		{"from too long", "s-lead", `{"from":"` + strings.Repeat("a", 129) + `","text":"hi"}`, http.StatusBadRequest, "invalid from"},
+		{"bad from chars", "s-lead", `{"from":"x y","text":"hi"}`, http.StatusUnauthorized, "malformed"},
+		{"bad from escape", "s-lead", `{"from":"x\u001b","text":"hi"}`, http.StatusUnauthorized, "malformed"},
+		{"from too long", "s-lead", `{"from":"` + strings.Repeat("a", 129) + `","text":"hi"}`, http.StatusUnauthorized, "malformed"},
 		{"bad json", "s-lead", `{"text":`, http.StatusBadRequest, "invalid JSON"},
 		{"bad session id", "bad%20id", `{"text":"hi"}`, http.StatusBadRequest, "invalid session id"},
 	}
@@ -636,12 +779,13 @@ func TestSendAgentMessage_TargetRateLimit(t *testing.T) {
 	limits.now = func() time.Time { return now }
 	mux := messagingMux(h, limits)
 
-	// Distinct anonymous senders (one per IP) so only the target bucket
-	// (burst 10) is exhausted.
+	// Lift the sender limit and use one IP per message so only the target
+	// bucket (burst 10) is exhausted.
+	limits.sender = newKeyedLimiter(rate.Inf, 1, 100)
 	for i := 0; i < 10; i++ {
 		ip := "192.0.2." + strconv.Itoa(10+i)
 		if rw := doMessageFromIP(t, mux, ip, "s-lead", `{"text":"hi"}`); rw.Code != http.StatusAccepted {
-			t.Fatalf("message %d: expected 202, got %d", i, rw.Code)
+			t.Fatalf("message %d: expected 202, got %d: %s", i, rw.Code, rw.Body.String())
 		}
 	}
 	rw := doMessageFromIP(t, mux, "192.0.2.99", "s-lead", `{"text":"hi"}`)

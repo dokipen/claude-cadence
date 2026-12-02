@@ -63,6 +63,20 @@ export function getToken(): string | undefined {
   return nonEmpty(process.env.HUB_API_TOKEN);
 }
 
+/**
+ * The calling agent's messaging token (AGENTD_SESSION_TOKEN, set by agentd),
+ * if any. The hub derives and verifies the sender from it. Never log it.
+ */
+export function getSessionToken(): string | undefined {
+  return nonEmpty(process.env.AGENTD_SESSION_TOKEN);
+}
+
+/** The session id a messaging token names ("<session-id>.<secret>"). */
+export function sessionIdFromToken(token: string): string | undefined {
+  const i = token.lastIndexOf(".");
+  return i > 0 && i < token.length - 1 ? token.slice(0, i) : undefined;
+}
+
 /** The calling agent's own session id (set by agentd), if any. */
 export function getOwnSessionId(): string | undefined {
   return nonEmpty(process.env.AGENTD_SESSION_ID);

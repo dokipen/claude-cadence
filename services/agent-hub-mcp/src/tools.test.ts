@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { callTool, listTools } from "./tools.js";
 
-const VARS = ["AGENT_HUB_URL", "CADENCE_API_URL", "HUB_API_TOKEN", "AGENTD_SESSION_ID"];
+const VARS = ["AGENT_HUB_URL", "CADENCE_API_URL", "HUB_API_TOKEN", "AGENTD_SESSION_ID", "AGENTD_SESSION_TOKEN"];
 const BASE = "https://hub.example.com/api/v1";
 
 const fetchMock = vi.fn();
@@ -29,6 +29,9 @@ function headersOf(init: RequestInit): Record<string, string> {
 beforeEach(() => {
   for (const v of VARS) delete process.env[v];
   process.env.AGENT_HUB_URL = BASE;
+  // agent_session_send needs a session token; tests that check its absence
+  // delete it.
+  process.env.AGENTD_SESSION_TOKEN = "me-123.s3cret";
   fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
 });
@@ -114,7 +117,7 @@ describe("agent_session_find", () => {
 });
 
 describe("agent_session_send", () => {
-  it("POSTs the text with from = AGENTD_SESSION_ID", async () => {
+  it("POSTs the text with from = AGENTD_SESSION_ID and the session token header", async () => {
     process.env.AGENTD_SESSION_ID = "me-123";
     fetchMock.mockResolvedValue(jsonResponse(202, { status: "delivered", session_id: "s/1", agent_name: "a" }));
     const result = await callTool("agent_session_send", { session_id: "s/1", text: "hello\nthere" });
@@ -123,6 +126,7 @@ describe("agent_session_send", () => {
     expect(url).toBe(`${BASE}/sessions/s%2F1/messages`);
     expect(init.method).toBe("POST");
     expect(headersOf(init)["Content-Type"]).toBe("application/json");
+    expect(headersOf(init)["X-Agent-Session-Token"]).toBe("me-123.s3cret");
     expect(JSON.parse(init.body as string)).toEqual({ from: "me-123", text: "hello\nthere" });
     expect(JSON.parse(text(result)).status).toBe("delivered");
   });
@@ -165,6 +169,30 @@ describe("agent_session_send", () => {
     expect(result.isError).toBe(true);
     expect(text(result)).toMatch(/refusing to send a message to this session itself/);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses to send to the session its token names, even without AGENTD_SESSION_ID", async () => {
+    const result = await callTool("agent_session_send", { session_id: "me-123", text: "hi" });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(/refusing to send a message to this session itself/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses locally when AGENTD_SESSION_TOKEN is unset", async () => {
+    delete process.env.AGENTD_SESSION_TOKEN;
+    process.env.AGENTD_SESSION_ID = "me-123";
+    const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(/AGENTD_SESSION_TOKEN is not set/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("never includes the session token in error output", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(403, { error: "session token is not valid for session me-123" }));
+    const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(/403/);
+    expect(text(result)).not.toContain("s3cret");
   });
 });
 

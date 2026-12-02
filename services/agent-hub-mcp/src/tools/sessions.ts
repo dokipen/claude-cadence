@@ -1,6 +1,9 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { hubRequest } from "../client.js";
-import { getOwnSessionId, MAX_TEXT_BYTES } from "../config.js";
+import { getOwnSessionId, getSessionToken, MAX_TEXT_BYTES, sessionIdFromToken } from "../config.js";
+
+/** Header carrying the sender's AGENTD_SESSION_TOKEN (issue #739). */
+export const SESSION_TOKEN_HEADER = "X-Agent-Session-Token";
 
 function ok(data: unknown): CallToolResult {
   return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
@@ -86,9 +89,21 @@ export async function agentSessionSend(params: SendParams): Promise<CallToolResu
     return toolError(`text is ${bytes} bytes; the maximum is ${MAX_TEXT_BYTES} bytes (UTF-8)`);
   }
 
+  // The hub verifies the sender from this token; without it no message can
+  // be sent.
+  const token = getSessionToken();
+  if (token === undefined) {
+    return toolError(
+      "AGENTD_SESSION_TOKEN is not set. Messages can only be sent from an agentd session; " +
+        "agentd sets this variable in every session it starts (sessions created before verified " +
+        "messaging do not have it and must be restarted)."
+    );
+  }
+
   const from = getOwnSessionId();
-  if (from !== undefined && from === sessionId) {
-    return toolError("refusing to send a message to this session itself (session_id equals AGENTD_SESSION_ID)");
+  const self = sessionIdFromToken(token) ?? from;
+  if (self !== undefined && self === sessionId) {
+    return toolError("refusing to send a message to this session itself (session_id is your own session)");
   }
 
   const body: { from?: string; text: string } = { text };
@@ -100,6 +115,7 @@ export async function agentSessionSend(params: SendParams): Promise<CallToolResu
         method: "POST",
         path: `/sessions/${encodeURIComponent(sessionId)}/messages`,
         body,
+        headers: { [SESSION_TOKEN_HEADER]: token },
       })
     );
   } catch (error) {
