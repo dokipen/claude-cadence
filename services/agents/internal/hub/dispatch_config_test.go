@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,14 +30,34 @@ auth:
 `
 )
 
+// lockedBuffer is a goroutine-safe log sink: client goroutines may still be
+// logging while the test reads it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // captureLogs routes slog to a buffer at debug level for the test's duration.
-func captureLogs(t *testing.T) *bytes.Buffer {
+// It swaps the global default logger, so tests using it must not be parallel.
+func captureLogs(t *testing.T) *lockedBuffer {
 	t.Helper()
-	var buf bytes.Buffer
+	buf := &lockedBuffer{}
 	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	return &buf
+	return buf
 }
 
 func newConfigDispatcher(t *testing.T) (*Dispatcher, string) {
@@ -152,6 +173,71 @@ func TestWriteConfig_NoConfigPath(t *testing.T) {
 	}
 	if _, rpcErr := d.RevertConfig(nil); rpcErr == nil || rpcErr.Code != rpcErrFailedPrecondition {
 		t.Errorf("RevertConfig rpcErr = %+v, want FailedPrecondition", rpcErr)
+	}
+}
+
+// TestWriteConfig_ConcurrentCallsSerialized runs writes and reverts
+// concurrently (under -race) and checks the file always ends up as one
+// complete, valid config with no temp files left behind.
+func TestWriteConfig_ConcurrentCallsSerialized(t *testing.T) {
+	d, path := newConfigDispatcher(t)
+	levels := []string{"debug", "info", "warn", "error"}
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		params := redactedParams(t, path, func(m map[string]any) {
+			m["log"].(map[string]any)["level"] = levels[i%len(levels)]
+		})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if _, rpcErr := d.WriteConfig(params); rpcErr != nil {
+				t.Errorf("WriteConfig: %+v", rpcErr)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = d.RevertConfig(nil) // may race ahead of the first write (no backup)
+		}()
+	}
+	wg.Wait()
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config invalid after concurrent writes: %v", err)
+	}
+	if cfg.Auth.Token != cfgSecretToken {
+		t.Error("secret lost under concurrent writes")
+	}
+	entries, _ := os.ReadDir(filepath.Dir(path))
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Errorf("temp file left behind: %s", e.Name())
+		}
+	}
+}
+
+// TestWriteConfig_IOFailureIsGeneric checks that a filesystem failure maps to
+// rpcErrInternal with a generic message and leaves the config untouched.
+func TestWriteConfig_IOFailureIsGeneric(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	d, path := newConfigDispatcher(t)
+	params := redactedParams(t, path, func(m map[string]any) {
+		m["log"].(map[string]any)["level"] = "debug"
+	})
+	dir := filepath.Dir(path)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	_, rpcErr := d.WriteConfig(params)
+	if rpcErr == nil || rpcErr.Code != rpcErrInternal || rpcErr.Message != "failed to write config" {
+		t.Fatalf("rpcErr = %+v, want generic internal error", rpcErr)
+	}
+	if b, _ := os.ReadFile(path); string(b) != cfgStoredYAML {
+		t.Error("config modified on I/O failure")
 	}
 }
 

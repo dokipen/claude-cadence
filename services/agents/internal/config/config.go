@@ -83,6 +83,11 @@ type HubConfig struct {
 	RawReconnect      string        `yaml:"reconnect_interval,omitempty"`
 	KeepaliveInterval time.Duration `yaml:"-"`
 	RawKeepalive      string        `yaml:"keepalive_interval,omitempty"`
+	// AllowConfigWrite opts this agentd in to the hub's writeConfig and
+	// revertConfig RPCs, which replace this config file (and so can change the
+	// commands agentd runs). Off by default; only the local operator can turn
+	// it on, since a remote write can only keep or clear it.
+	AllowConfigWrite bool `yaml:"allow_config_write,omitempty"`
 }
 
 // ResolveToken returns the hub token, preferring the env var if set.
@@ -101,6 +106,9 @@ type SessionConfig struct {
 }
 
 // Config is the top-level agentd configuration.
+//
+// The omitempty yaml options only affect marshaling, which Write uses to
+// produce a minimal config file; decoding is unaffected.
 type Config struct {
 	RootDir  string             `yaml:"root_dir,omitempty"`
 	Ttyd     TtydConfig         `yaml:"ttyd,omitempty"` // Most fields deprecated after PTY migration; advertise_address is deprecated (direct mode, backward-compat only)
@@ -178,8 +186,14 @@ func Load(path string) (*Config, error) {
 // defaults, duration parsing and validation as Load, without touching disk.
 // Unknown keys are ignored so existing configs keep loading.
 func Parse(data []byte) (*Config, error) {
+	return parse(data, false)
+}
+
+// parse is Parse; sanitize strips value excerpts from YAML errors, for errors
+// returned over RPC rather than logged locally at startup.
+func parse(data []byte, sanitize bool) (*Config, error) {
 	var cfg Config
-	if err := decode(data, &cfg, false); err != nil {
+	if err := decode(data, &cfg, false, sanitize); err != nil {
 		return nil, err
 	}
 	if err := finalize(&cfg); err != nil {
@@ -191,10 +205,11 @@ func Parse(data []byte) (*Config, error) {
 // ParseStrict is Parse for configs submitted for writing (see Write). In
 // addition to Parse's checks it rejects unknown keys and runs writeChecks,
 // which verify profile command templates and paths on this host. Those checks
-// are not applied at startup so existing configs keep loading.
+// are not applied at startup so existing configs keep loading. YAML errors
+// are sanitized so they never echo submitted values.
 func ParseStrict(data []byte) (*Config, error) {
 	var cfg Config
-	if err := decode(data, &cfg, true); err != nil {
+	if err := decode(data, &cfg, true, true); err != nil {
 		return nil, err
 	}
 	if err := finalize(&cfg); err != nil {
@@ -207,19 +222,23 @@ func ParseStrict(data []byte) (*Config, error) {
 }
 
 // yamlSnippetRe matches the backquoted source excerpts yaml.v3 embeds in type
-// errors (e.g. "cannot unmarshal !!str `abc` into int"); they may echo a value.
-var yamlSnippetRe = regexp.MustCompile("`[^`]*`")
+// errors (e.g. "cannot unmarshal !!str `abc` into int"); they may echo a
+// value. It spans the first to the last backquote on a line (or to the end of
+// the line) so an excerpt that itself contains a backquote is fully removed.
+var yamlSnippetRe = regexp.MustCompile("`[^\\n]*`|`[^\\n]*")
 
-// decode unmarshals one YAML document into cfg. Errors are sanitized so they
-// never echo config values. strict rejects unknown keys.
-func decode(data []byte, cfg *Config, strict bool) error {
+// decode unmarshals one YAML document into cfg. strict rejects unknown keys;
+// sanitize strips value excerpts from errors. An empty document decodes to
+// the zero Config (validation then reports what is missing).
+func decode(data []byte, cfg *Config, strict, sanitize bool) error {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(strict)
-	if err := dec.Decode(cfg); err != nil {
-		if errors.Is(err, io.EOF) {
-			return fmt.Errorf("parsing config file: empty document")
+	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
+		msg := err.Error()
+		if sanitize {
+			msg = yamlSnippetRe.ReplaceAllString(msg, "<value>")
 		}
-		return fmt.Errorf("parsing config file: %s", yamlSnippetRe.ReplaceAllString(err.Error(), "<value>"))
+		return fmt.Errorf("parsing config file: %s", msg)
 	}
 	return nil
 }

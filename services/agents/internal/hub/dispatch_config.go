@@ -9,7 +9,8 @@ import (
 )
 
 // SetConfigPath sets the config file path that writeConfig and revertConfig
-// operate on. Empty (the default) disables both methods.
+// operate on. Empty (the default) disables both methods; main.go sets it only
+// when hub.allow_config_write is true.
 func (d *Dispatcher) SetConfigPath(path string) {
 	d.configMu.Lock()
 	defer d.configMu.Unlock()
@@ -50,7 +51,7 @@ func (d *Dispatcher) WriteConfig(params json.RawMessage) (json.RawMessage, *rpcE
 	d.configMu.Lock()
 	defer d.configMu.Unlock()
 	if d.configPath == "" {
-		return nil, &rpcError{Code: rpcErrFailedPrecondition, Message: "config writes not available"}
+		return nil, &rpcError{Code: rpcErrFailedPrecondition, Message: "remote config writes are disabled on this agentd (set hub.allow_config_write: true in its config)"}
 	}
 	res, err := config.Write(d.configPath, p.Config)
 	return configWriteResponse("writeConfig", res, err)
@@ -62,7 +63,7 @@ func (d *Dispatcher) RevertConfig(_ json.RawMessage) (json.RawMessage, *rpcError
 	d.configMu.Lock()
 	defer d.configMu.Unlock()
 	if d.configPath == "" {
-		return nil, &rpcError{Code: rpcErrFailedPrecondition, Message: "config writes not available"}
+		return nil, &rpcError{Code: rpcErrFailedPrecondition, Message: "remote config writes are disabled on this agentd (set hub.allow_config_write: true in its config)"}
 	}
 	res, err := config.Revert(d.configPath)
 	return configWriteResponse("revertConfig", res, err)

@@ -20,8 +20,9 @@ const BackupSuffix = ".bak"
 var ErrNoBackup = errors.New("no config backup to restore")
 
 // ValidationError reports a submitted config that was rejected. Nothing was
-// written. Its message never contains secret values and is safe to return to
-// the caller.
+// written. Its message names fields and may echo the submitter's own non-secret
+// values (e.g. an invalid auth.mode); it never contains a stored or merged
+// secret. Do not add secret fields to validation messages.
 type ValidationError struct{ msg string }
 
 func (e *ValidationError) Error() string { return e.msg }
@@ -57,7 +58,7 @@ func Write(path string, doc []byte) (*WriteResult, error) {
 	}
 
 	var in Config
-	if err := decode(doc, &in, true); err != nil {
+	if err := decode(doc, &in, true, true); err != nil {
 		return nil, invalid("%v", err)
 	}
 
@@ -66,7 +67,7 @@ func Write(path string, doc []byte) (*WriteResult, error) {
 	var stored *Config
 	if raw, err := os.ReadFile(path); err == nil {
 		var c Config
-		if decode(raw, &c, false) == nil {
+		if decode(raw, &c, false, false) == nil {
 			stored = &c
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -114,7 +115,7 @@ func Revert(path string) (*WriteResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading config backup: %w", err)
 	}
-	cfg, err := Parse(data)
+	cfg, err := parse(data, true)
 	if err != nil {
 		return nil, invalid("backup is not a valid config: %v", err)
 	}
@@ -165,10 +166,25 @@ func MergeSecrets(in, stored *Config) error {
 		sProf = stored.Profiles
 	}
 
+	if stored != nil && stored.Hub != nil && in.Hub == nil {
+		return invalid("hub: removing the hub section is not allowed remotely; it would disconnect this agentd from the hub")
+	}
+
 	if err := mergeSecret(&in.Auth.Token, sAuth.Token, "auth.token"); err != nil {
 		return err
 	}
 	if v := in.Vault; v != nil {
+		// A preserved Vault credential must not be sent to a new Vault server.
+		if err := mergeScrubbed(&v.Address, sVault.Address, "vault.address"); err != nil {
+			return err
+		}
+		if v.Address != sVault.Address {
+			for _, f := range []string{v.Token, v.RoleID, v.SecretID} {
+				if f == RedactedPlaceholder {
+					return invalid("vault: address changed; re-enter the Vault credentials instead of keeping %s values", RedactedPlaceholder)
+				}
+			}
+		}
 		for _, f := range []struct {
 			dst  *string
 			src  string
@@ -182,15 +198,16 @@ func MergeSecrets(in, stored *Config) error {
 				return err
 			}
 		}
-		if err := mergeScrubbed(&v.Address, sVault.Address, "vault.address"); err != nil {
-			return err
-		}
 	}
 	if h := in.Hub; h != nil {
-		if err := mergeSecret(&h.Token, sHub.Token, "hub.token"); err != nil {
+		// A preserved hub token must not be sent to a new hub.
+		if err := mergeScrubbed(&h.URL, sHub.URL, "hub.url"); err != nil {
 			return err
 		}
-		if err := mergeScrubbed(&h.URL, sHub.URL, "hub.url"); err != nil {
+		if h.URL != sHub.URL && h.Token == RedactedPlaceholder {
+			return invalid("hub: url changed; re-enter hub.token instead of keeping the %s value", RedactedPlaceholder)
+		}
+		if err := mergeSecret(&h.Token, sHub.Token, "hub.token"); err != nil {
 			return err
 		}
 	}
@@ -240,12 +257,22 @@ func mergeScrubbed(dst *string, stored, field string) error {
 }
 
 // replaceWithBackup atomically replaces path with data. The current file, if
-// any, is first saved to path+BackupSuffix (also atomically). New files are
-// written 0600 and fsynced before rename; the directory is fsynced after.
+// any, is first saved to path+BackupSuffix (also atomically). Files keep the
+// current config's permission bits (0600 for a new config), are fsynced
+// before rename, and the directory is fsynced after.
+//
+// Only one backup generation is kept. If the final rename fails after the
+// backup was rotated, the backup holds the (unchanged) current config and the
+// older backup is lost; the live config is never left partially written.
 func replaceWithBackup(path string, data []byte) (backupCreated bool, err error) {
 	dir := filepath.Dir(path)
 
-	tmp, err := writeTemp(dir, data)
+	mode := os.FileMode(0o600)
+	if fi, statErr := os.Stat(path); statErr == nil {
+		mode = fi.Mode().Perm()
+	}
+
+	tmp, err := writeTemp(dir, data, mode)
 	if err != nil {
 		return false, err
 	}
@@ -258,7 +285,7 @@ func replaceWithBackup(path string, data []byte) (backupCreated bool, err error)
 	current, err := os.ReadFile(path)
 	switch {
 	case err == nil:
-		bakTmp, werr := writeTemp(dir, current)
+		bakTmp, werr := writeTemp(dir, current, mode)
 		if werr != nil {
 			return false, werr
 		}
@@ -280,8 +307,10 @@ func replaceWithBackup(path string, data []byte) (backupCreated bool, err error)
 	return backupCreated, nil
 }
 
-// writeTemp writes data to a new 0600 temp file in dir and fsyncs it.
-func writeTemp(dir string, data []byte) (string, error) {
+// writeTemp writes data to a new temp file in dir with the given permission
+// bits and fsyncs it. The file is created 0600 (os.CreateTemp) and only then
+// chmodded, so it is never more open than mode while being written.
+func writeTemp(dir string, data []byte, mode os.FileMode) (string, error) {
 	f, err := os.CreateTemp(dir, ".agentd-config-*.tmp")
 	if err != nil {
 		return "", fmt.Errorf("creating temp config: %w", err)
@@ -292,7 +321,7 @@ func writeTemp(dir string, data []byte) (string, error) {
 		_ = os.Remove(name)
 		return "", fmt.Errorf("writing temp config: %w", err)
 	}
-	if err := f.Chmod(0o600); err != nil {
+	if err := f.Chmod(mode); err != nil {
 		return fail(err)
 	}
 	if _, err := f.Write(data); err != nil {

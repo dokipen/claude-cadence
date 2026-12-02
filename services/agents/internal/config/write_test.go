@@ -213,7 +213,7 @@ func TestWrite_RejectsAndWritesNothing(t *testing.T) {
 		wantErr string
 	}{
 		{name: "not an object", raw: `"hello"`, wantErr: "parsing config file"},
-		{name: "empty", raw: ``, wantErr: "empty document"},
+		{name: "empty", raw: ``, wantErr: "removing the hub section"},
 		{name: "unknown key", mutate: func(m map[string]any) { m["bogus_key"] = 1 }, wantErr: "bogus_key"},
 		{name: "no profiles", mutate: func(m map[string]any) { m["profiles"] = map[string]any{} }, wantErr: "at least one profile"},
 		{name: "empty command", mutate: func(m map[string]any) { sub(m, "profiles", "dev")["command"] = "" }, wantErr: "command is required"},
@@ -253,6 +253,21 @@ func TestWrite_RejectsAndWritesNothing(t *testing.T) {
 				delete(profs, "dev")
 			},
 			wantErr: "profiles.renamed.",
+		},
+		{
+			name:    "hub removed",
+			mutate:  func(m map[string]any) { delete(m, "hub") },
+			wantErr: "removing the hub section",
+		},
+		{
+			name:    "hub url changed keeping token",
+			mutate:  func(m map[string]any) { sub(m, "hub")["url"] = "wss://evil.example.com/ws" },
+			wantErr: "re-enter hub.token",
+		},
+		{
+			name:    "vault address changed keeping credentials",
+			mutate:  func(m map[string]any) { sub(m, "vault")["address"] = "https://evil.example.com" },
+			wantErr: "re-enter the Vault credentials",
 		},
 		{
 			name:    "placeholder in non-secret field",
@@ -407,8 +422,8 @@ func TestRevert_InvalidBackupWritesNothing(t *testing.T) {
 	assertOnlyFiles(t, filepath.Dir(path), "agentd.yaml", "agentd.yaml.bak")
 }
 
-func TestParse_ErrorsDoNotEchoValues(t *testing.T) {
-	_, err := Parse([]byte("profiles:\n  dev:\n    command: echo\npty:\n  buffer_size: supersecretvalue\n"))
+func TestParseStrict_ErrorsDoNotEchoValues(t *testing.T) {
+	_, err := ParseStrict([]byte("profiles:\n  dev:\n    command: echo\npty:\n  buffer_size: supersecretvalue\n"))
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -424,5 +439,87 @@ func TestParseStrict_RejectsUnknownKeysParseIgnores(t *testing.T) {
 	}
 	if _, err := ParseStrict(doc); err == nil || !strings.Contains(err.Error(), "unknown_key") {
 		t.Errorf("ParseStrict err = %v, want unknown key rejection", err)
+	}
+}
+
+func TestWrite_DestinationChangeWithNewSecretsAccepted(t *testing.T) {
+	path := setupConfig(t, storedYAML)
+	doc := redactedDoc(t, path, func(m map[string]any) {
+		h := sub(m, "hub")
+		h["url"] = "wss://new-hub.example.com/ws"
+		h["token"] = "new-hub-token"
+		v := sub(m, "vault")
+		v["address"] = "https://new-vault.example.com"
+		v["role_id"] = "new-role"
+		v["secret_id"] = "new-secret"
+	})
+	if _, err := Write(path, doc); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Hub.Token != "new-hub-token" || cfg.Vault.SecretID != "new-secret" {
+		t.Errorf("new secrets not written: hub=%q vault=%q", cfg.Hub.Token, cfg.Vault.SecretID)
+	}
+}
+
+func TestWrite_PreservesFileMode(t *testing.T) {
+	path := setupConfig(t, storedYAML)
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	doc := redactedDoc(t, path, func(m map[string]any) { sub(m, "log")["level"] = "debug" })
+	if _, err := Write(path, doc); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	for _, p := range []string{path, path + BackupSuffix} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o640 {
+			t.Errorf("%s mode = %v, want 0640", filepath.Base(p), fi.Mode().Perm())
+		}
+	}
+}
+
+func TestParseStrict_SanitizesUnmatchedBacktick(t *testing.T) {
+	_, err := ParseStrict([]byte("profiles:\n  dev:\n    command: echo\npty:\n  buffer_size: \"ab`cdefgh\"\n"))
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), "cdefgh") || strings.Contains(err.Error(), "ab") && strings.Contains(err.Error(), "ab`") {
+		t.Errorf("error echoes value: %v", err)
+	}
+}
+
+func TestParse_EmptyDocumentReportsMissingProfiles(t *testing.T) {
+	for _, doc := range []string{"", "# only a comment\n"} {
+		if _, err := Parse([]byte(doc)); err == nil || !strings.Contains(err.Error(), "at least one profile") {
+			t.Errorf("Parse(%q) err = %v, want missing-profile error", doc, err)
+		}
+	}
+}
+
+func TestWrite_RemoteCanDisableConfigWrite(t *testing.T) {
+	path := setupConfig(t, storedYAML+"  allow_config_write: true\n")
+	doc := redactedDoc(t, path, func(m map[string]any) {
+		h := sub(m, "hub")
+		if h["allow_config_write"] != true {
+			t.Fatalf("redacted view should expose allow_config_write: %v", h)
+		}
+		h["allow_config_write"] = false
+	})
+	if _, err := Write(path, doc); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Hub.AllowConfigWrite {
+		t.Error("allow_config_write should be off")
 	}
 }

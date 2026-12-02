@@ -86,6 +86,7 @@ func (c *Config) Redacted() map[string]any {
 			"token_env_var":      c.Hub.TokenEnvVar,
 			"reconnect_interval": dur(c.Hub.ReconnectInterval),
 			"keepalive_interval": dur(c.Hub.KeepaliveInterval),
+			"allow_config_write": c.Hub.AllowConfigWrite,
 		}
 	}
 	return out
