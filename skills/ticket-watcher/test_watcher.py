@@ -263,6 +263,7 @@ def test_lead_early_stop_relaunches_max_three(tmp_path):
         wt.tick()
         for s in hub.sess.values():
             s["state"] = "stopped"
+            mk.peek.screens[s["id"]] = "user@host:~/repo $"
         clk.t += 10
         wt.tick()
     assert len(hub.created) == 3
@@ -431,6 +432,7 @@ def test_refine_error_deleted(tmp_path):
     mk, iss, hub, clk, logs = make(tmp_path)
     wt, sid = _tracked(mk, iss)
     hub.sess[sid]["state"] = "error"
+    mk.peek.screens[sid] = "user@host:~/repo $"
     wt.tick()
     assert hub.deleted == [sid] and "1" not in wt.s["tracked"]
 
@@ -765,3 +767,251 @@ def test_state_dir_private(tmp_path):
     mk, iss, hub, clk, logs = make(tmp_path / "newdir")
     mk().tick()
     assert os.stat(str(tmp_path / "newdir")).st_mode & 0o777 == 0o700
+
+
+# ------------------------------------------------- review-finding fixes
+
+def test_screen_is_dead_blank_is_unknown():
+    assert not w.screen_is_dead("")
+    assert not w.screen_is_dead("  \n ")
+    assert w.screen_is_dead("user@host:~/repo $")
+
+
+@pytest.mark.parametrize("mode", ["refine", "lead"])
+@pytest.mark.parametrize("blank", ["", None, "boom"])
+def test_blank_or_failed_peek_never_deletes_or_relaunches(tmp_path, mode, blank):
+    mk, iss, hub, clk, logs = make(tmp_path, mode=mode)
+    wt, sid = _tracked(mk, iss, mode, 5)
+    key = "5"
+    hub.sess[sid]["state"] = "stopped"
+    if blank == "boom":
+        def boom(h, s):
+            raise OSError("boom")
+        wt.peek = boom
+    elif blank is None:
+        wt.peek = None
+    else:
+        mk.peek.screens[sid] = blank
+    clk.t += 10
+    wt.tick()
+    wt.tick()
+    assert hub.deleted == [] and key in wt.s["tracked"]
+    assert len(hub.created) == 1
+
+
+@pytest.mark.parametrize("state", ["stopped", "error"])
+@pytest.mark.parametrize("blank", ["", None])
+def test_done_stopped_blank_peek_never_deleted(tmp_path, state, blank):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid]["state"] = state
+    hub.sess[sid]["prompt_context"] = IDLE_BOX  # stale hub ctx must be ignored
+    hub.sess[sid]["waiting_for_input"] = True
+    if blank is None:
+        wt.peek = None
+    iss.set(1, "REFINED")
+    wt.tick()
+    clk.t += 20 * 60
+    wt.tick()
+    assert hub.deleted == [] and "1" in wt.s["tracked"]
+
+
+def test_refine_error_without_peek_not_deleted(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    mk.peek.unavailable = True
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid]["state"] = "error"
+    wt.tick()
+    assert hub.deleted == [] and "1" in wt.s["tracked"]
+
+
+def test_stopped_stale_hub_prompt_not_approved_without_peek(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid].update(state="stopped", waiting_for_input=True,
+                         prompt_context=PERM)
+    wt.peek = None
+    wt.tick()
+    assert hub.sent == []
+
+
+def test_stale_dialog_followed_by_working_screen_not_approved(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = PERM + "\n\n⠋ Working… (esc to interrupt)"
+    wt.tick()
+    assert hub.sent == []
+    hub.sess[sid].update(state="running", waiting_for_input=True,
+                         prompt_context="")
+    wt.tick()
+    assert hub.sent == []
+
+
+def test_dialog_at_tail():
+    assert w.dialog_at_tail(PERM)
+    assert w.dialog_at_tail("Do you want to x?\n❯ 1. Yes\n  2. No")
+    assert not w.dialog_at_tail(PERM + "\nworking")
+
+
+def test_auth_expired_in_done_check_keeps_approving(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, max_sessions=5)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    sids = [wt.s["tracked"][k]["sid"] for k in ("1", "2")]
+    for sid in sids:
+        hub.sess[sid].update(waiting_for_input=True, prompt_context=PERM)
+    iss.auth_get = True
+    wt.tick()
+    wt.tick()
+    assert sorted(x[0] for x in hub.sent) == sorted(sids)
+    assert sum("AUTH EXPIRED" in m for m in logs) == 1
+
+
+def test_tick_error_logged_once(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+
+    def bad(state):
+        raise RuntimeError("x")
+    iss.list_state = bad
+    wt.tick()
+    wt.tick()
+    assert sum("tick error" in m for m in logs) == 1
+
+
+def test_no_websockets_logs_704_workaround_disabled_once(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    mk.peek.unavailable = True
+    wt, sid = _tracked(mk, iss, "lead", 5)
+    hub.sess[sid]["state"] = "stopped"
+    wt.tick()
+    wt.tick()
+    assert sum("#704" in m and "disabled" in m for m in logs) == 1
+
+
+def test_drop_checks_before_cap(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", max_sessions=1)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "REFINED")
+    wt.tick()  # tracked, cap full
+    iss.set(2, "REFINED")
+    wt.tick()
+    assert wt.s["queue"] == [2]
+    del iss.tickets[2]  # left REFINED while capped
+    wt.tick()
+    assert wt.s["queue"] == []
+    assert any("#2 left REFINED" in m for m in logs)
+
+
+def test_stuck_done_stopped_session_logged_and_uncounted(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, max_sessions=1)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "⠋ Working…"
+    iss.set(1, "REFINED")
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    wt.tick()
+    assert sum("human cleanup needed" in m for m in logs) == 1
+    assert wt._counted() == 1
+    clk.t += 31 * 60
+    assert wt._counted() == 0
+
+
+def test_repo_name_empty_exits(monkeypatch):
+    class R:
+        stdout = ""
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: R())
+    with pytest.raises(SystemExit):
+        w.repo_name()
+
+
+# ------------------------------------------------- peek_screen / cmd_peek
+
+def _stub_ws(monkeypatch, msgs, urls):
+    class Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def recv(self, timeout=None):
+            if not msgs:
+                raise ConnectionError("closed")
+            return msgs.pop(0)
+
+    def connect(url, **kw):
+        urls.append((url, kw))
+        return Conn()
+    import types
+    client = types.ModuleType("websockets.sync.client")
+    client.connect = connect
+    sync = types.ModuleType("websockets.sync")
+    sync.client = client
+    top = types.ModuleType("websockets")
+    top.sync = sync
+    monkeypatch.setitem(sys.modules, "websockets", top)
+    monkeypatch.setitem(sys.modules, "websockets.sync", sync)
+    monkeypatch.setitem(sys.modules, "websockets.sync.client", client)
+
+
+def test_peek_screen_collects_screen_frames(monkeypatch):
+    urls = []
+    _stub_ws(monkeypatch, ["0hello ", "1ignored", b"0world", "2x"], urls)
+    out = w.peek_screen("https://hub.example/api/v1", "mac", "s 1")
+    assert out == "hello world"
+    assert urls[0][0] == "wss://hub.example/ws/terminal/mac/s%201"
+    assert urls[0][1]["subprotocols"] == ["tty"]
+
+
+def test_peek_screen_unavailable(monkeypatch):
+    monkeypatch.setitem(sys.modules, "websockets.sync.client", None)
+    with pytest.raises(w.PeekUnavailable):
+        w.peek_screen("http://h/api/v1", "mac", "s1")
+
+
+def test_peek_screen_blank_when_no_frames(monkeypatch):
+    _stub_ws(monkeypatch, [], [])
+    assert w.peek_screen("http://h/api/v1", "mac", "s1") == ""
+
+
+class _Args:
+    session = "s1"
+    host = None
+    hub = "http://h/api/v1"
+
+
+def test_cmd_peek_prints_stripped(monkeypatch, capsys):
+    monkeypatch.setattr(w, "find_session_host", lambda hub, sid: "mac")
+    got = []
+    monkeypatch.setattr(w, "peek_screen",
+                        lambda url, host, sid: got.append((url, host, sid))
+                        or "\x1b[1mhi\x1b[0m")
+    w.cmd_peek(_Args())
+    assert capsys.readouterr().out == "hi"
+    assert got == [("http://h/api/v1", "mac", "s1")]
+
+
+def test_cmd_peek_unavailable_exits(monkeypatch):
+    monkeypatch.setattr(w, "find_session_host", lambda hub, sid: "mac")
+
+    def raiser(*a):
+        raise w.PeekUnavailable()
+    monkeypatch.setattr(w, "peek_screen", raiser)
+    with pytest.raises(SystemExit) as e:
+        w.cmd_peek(_Args())
+    assert "websockets" in str(e.value)
+
+
+def test_cmd_peek_bad_url_exits(monkeypatch):
+    a = _Args()
+    a.hub = "nope"
+    with pytest.raises(SystemExit):
+        w.cmd_peek(a)

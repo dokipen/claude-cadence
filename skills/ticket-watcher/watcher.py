@@ -74,10 +74,11 @@ def idle_input_text(ctx):
 
 
 def screen_is_dead(screen):
-    """Peeked screen is blank or shows a shell prompt (session really gone)."""
+    """Peeked screen positively shows a shell prompt (session really gone).
+    A blank screen is UNKNOWN (quiet live session / no frames), never dead."""
     t = strip_ansi(screen).strip()
     if not t:
-        return True
+        return False
     if is_idle_box(t):
         return False
     last = t.splitlines()[-1].strip()
@@ -95,6 +96,18 @@ def is_permission_dialog(ctx):
     after = flat[i:]
     return "1.yes" in after and not any(
         k in after for k in ("entertoselect", "automodeon", "?forshortcuts"))
+
+
+def dialog_at_tail(ctx):
+    """True when a permission dialog is the LAST thing on the screen (nothing
+    after 'Esc to cancel' / the options list), so it is not a stale one."""
+    t = _clean_tail(ctx or "")
+    flat = re.sub(r"\s+", "", t).lower()
+    j = flat.rfind("esctocancel")
+    if j >= 0:
+        return flat[j + len("esctocancel"):] == ""
+    lines = [x for x in t.splitlines() if x.strip()]
+    return bool(lines) and bool(re.match(r"^[\s❯>]*\d+\.", lines[-1]))
 
 
 def snippet(ctx, n=160):
@@ -311,6 +324,7 @@ class Watcher:
         self.state_path = os.path.join(state_dir, "state.json")
         self._log = log or self._file_log
         self.auth_logged = False
+        self._auth_hit = False
         self._once = set()
         self._peeks = 0
         self.s = {"seen": [], "queue": [], "tracked": {}, "launches": {},
@@ -352,21 +366,27 @@ class Watcher:
     # -- tick
     def tick(self):
         self._peeks = 0
+        self._auth_hit = False
         try:
             self._tick()
         except AuthExpired:
-            if not self.auth_logged:
-                self.auth_logged = True
-                self.log(AUTH_MSG)
+            self._log_auth()
         except Exception as e:  # never die
-            self.log("tick error: %r" % (e,))
+            self.log_once(("tickerr", repr(e)), "tick error: %r" % (e,))
         else:
-            self.auth_logged = False
+            if not self._auth_hit:
+                self.auth_logged = False
         finally:
             try:
                 self.save()
             except Exception as e:
                 self.log("save error: %r" % (e,))
+
+    def _log_auth(self):
+        self._auth_hit = True
+        if not self.auth_logged:
+            self.auth_logged = True
+            self.log(AUTH_MSG)
 
     def _tick(self):
         src = self.issues.list_state(self.source)
@@ -416,6 +436,9 @@ class Watcher:
             h = t.get("human_since")
             if h is not None and now - h >= 30 * 60:
                 continue
+            st = t.get("stuck_since")
+            if st is not None and now - st >= 30 * 60:
+                continue
             c += 1
         return c
 
@@ -434,21 +457,21 @@ class Watcher:
                               "#%d launch error: %r" % (n, e))
 
     def _launch_one(self, n, by_num, existing):
-        if self._counted() >= self.max:
-            self.log_once(("cap", n), "#%d queued: cap of %d sessions reached"
-                          % (n, self.max))
-            return
         name = self.name(n)
         if name in existing:
             self.log("#%d: session %s already exists, dropping" % (n, name))
             self.s["queue"].remove(n)
             return
+        t = by_num.get(n)
+        if self.mode == "lead" and t is None:  # left REFINED
+            self.log("#%d left REFINED, dropping" % n)
+            self.s["queue"].remove(n)
+            return
+        if self._counted() >= self.max:
+            self.log_once(("cap", n), "#%d queued: cap of %d sessions reached"
+                          % (n, self.max))
+            return
         if self.mode == "lead":
-            t = by_num.get(n)
-            if t is None:  # left REFINED
-                self.log("#%d left REFINED, dropping" % n)
-                self.s["queue"].remove(n)
-                return
             open_b = [blocker_label(b) for b in t["blockers"]
                       if b["state"] != "CLOSED"]
             if open_b:
@@ -498,9 +521,7 @@ class Watcher:
         """Peek a session's screen. Returns cleaned text, or None when it
         could not be read (no websockets, cap hit, error)."""
         if self.peek is None:
-            self.log_once(("nopeek", tr["sid"]),
-                          "#%s: cannot see prompts for sessions with empty "
-                          "prompt_context (install `websockets`)" % tr["name"])
+            self._no_peek_notice(tr)
             return None
         if self._peeks >= MAX_PEEKS_PER_TICK:
             return None
@@ -508,13 +529,20 @@ class Watcher:
         try:
             return strip_ansi(self.peek(self.host, tr["sid"]))
         except PeekUnavailable:
-            self.log_once(("nopeek", tr["sid"]),
-                          "%s: cannot see prompts for sessions with empty "
-                          "prompt_context (install `websockets`)" % tr["name"])
+            self._no_peek_notice(tr)
         except Exception as e:
             self.log_once(("peekerr", tr["sid"], repr(e)),
                           "%s: peek failed: %r" % (tr["name"], e))
         return None
+
+    def _no_peek_notice(self, tr):
+        self.log_once(("nopeek", tr["sid"]),
+                      "%s: cannot see prompts for sessions with empty "
+                      "prompt_context (install `websockets`)" % tr["name"])
+        if self.mode == "lead":
+            self.log_once("nopeek704",
+                          "websockets missing: agentd #704 early-stop "
+                          "relaunch workaround is disabled")
 
     def _service_tracked(self):
         for key in list(self.s["tracked"]):
@@ -550,27 +578,34 @@ class Watcher:
         waiting = bool(sess.get("waiting_for_input"))
         stopped = state == "stopped"
 
+        down = state in ("stopped", "error")  # hub state is unreliable
+
         screen = None
-        if stopped or (waiting and not hub_ctx.strip()):
+        if down or (waiting and not hub_ctx.strip()):
             screen = self._peek(tr)
-        ctx = hub_ctx
-        if screen is not None and (stopped or not hub_ctx.strip()):
-            ctx = screen if screen.strip() or not hub_ctx.strip() else hub_ctx
+        from_peek = False
+        if down:
+            # Act only on a peeked, non-blank screen; never on stale hub ctx.
+            if screen is not None and screen.strip():
+                ctx, from_peek = screen, True
+            else:
+                ctx = ""
+                self.log_once(("nopeekact", key),
+                              "#%d hub says %s but screen unavailable/blank; "
+                              "no action" % (n, state))
+        elif screen is not None and not hub_ctx.strip():
+            ctx, from_peek = screen, True
+        else:
+            ctx = hub_ctx
         dead = screen is not None and screen_is_dead(screen)
 
-        if state == "error" and self.mode == "refine":
-            self.hub.delete(self.host, tr["sid"])
-            del self.s["tracked"][key]
-            self.log("#%d session error, deleted and untracked" % n)
-            return
-        if stopped:
-            if self._handle_stopped(n, key, tr, now, screen, dead):
+        if down:
+            if self._handle_stopped(n, key, tr, now, dead, state):
                 return
-        elif state == "error":
-            self.log_once(("stop", key), "#%d hub reports error (unreliable), "
-                          "left alone" % n)
 
-        kind = self._classify(sess, ctx, stopped)
+        kind = self._classify(sess, ctx, down)
+        if kind == PERMISSION and from_peek and not dialog_at_tail(ctx):
+            kind = HUMAN if waiting else WORKING
         unsent = idle_input_text(ctx) if kind == IDLE else ""
         if kind == PERMISSION:
             tr["human_since"] = None
@@ -597,7 +632,11 @@ class Watcher:
             tr["unsent"] = None
 
         # done check
-        tstate = self.issues.get(n)["state"]
+        try:
+            tstate = self.issues.get(n)["state"]
+        except AuthExpired:
+            self._log_auth()
+            return
         if self._is_done(tstate):
             if tr["done_since"] is None:
                 tr["done_since"] = now
@@ -609,23 +648,32 @@ class Watcher:
                 self.hub.delete(self.host, tr["sid"])
                 del self.s["tracked"][key]
                 self.log("#%d done (%s), deleted %s" % (n, tstate, tr["name"]))
+            elif timed_out and down:
+                if tr.get("stuck_since") is None:
+                    tr["stuck_since"] = now
+                self.log_once(("stuck", key),
+                              "#%d done but session %s stuck (hub %s, not "
+                              "idle), human cleanup needed" % (n, tr["name"],
+                                                              state))
         else:
             tr["done_since"] = None
+            tr["stuck_since"] = None
 
-    def _handle_stopped(self, n, key, tr, now, screen, dead):
-        """Hub says `stopped` (unreliable). Returns True if the session was
-        removed. Never deletes without a peek showing the session is dead."""
+    def _handle_stopped(self, n, key, tr, now, dead, state):
+        """Hub says `stopped`/`error` (unreliable). Returns True if the session
+        was removed. Never deletes without a peek positively showing a dead
+        (shell prompt) screen; blank/unavailable peeks are unknown."""
         if self.mode == "refine":
             if dead:
                 self.hub.delete(self.host, tr["sid"])
                 del self.s["tracked"][key]
-                self.log("#%d session stopped and screen is dead, deleted and "
-                         "untracked" % n)
+                self.log("#%d session %s and screen is dead, deleted and "
+                         "untracked" % (n, state))
                 return True
-            self.log_once(("stop", key), "#%d stopped (unreliable), left alone"
-                          % n)
+            self.log_once(("stop", key), "#%d %s (unreliable), left alone"
+                          % (n, state))
             return False
-        if now - tr["launched"] <= 120:
+        if state == "stopped" and now - tr["launched"] <= 120:
             if dead:
                 self.hub.delete(self.host, tr["sid"])
                 del self.s["tracked"][key]
@@ -636,7 +684,8 @@ class Watcher:
                     self.log("#%d stopped early 3 times, giving up" % n)
                 return True
             return False
-        self.log_once(("stop", key), "#%d stopped (unreliable), left alone" % n)
+        self.log_once(("stop", key), "#%d %s (unreliable), left alone"
+                      % (n, state))
         return False
 
 
@@ -660,7 +709,12 @@ def read_claude_md_project(path="CLAUDE.md"):
 def repo_name():
     url = subprocess.run(["git", "remote", "get-url", "origin"],
                          capture_output=True, text=True).stdout.strip()
-    return re.sub(r"\.git$", "", url.rstrip("/")).rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+    name = re.sub(r"\.git$", "", url.rstrip("/")).rsplit("/", 1)[-1] \
+        .rsplit(":", 1)[-1]
+    if not name:
+        sys.exit("cannot determine git repo name (no origin remote?); "
+                 "pass --profile")
+    return name
 
 
 def resolve_host(hub, profile, explicit):
@@ -742,7 +796,7 @@ def main(argv=None):
         hub = Hub(hub_url)
     except ValueError as e:
         sys.exit(str(e))
-    profile = args.profile or repo_name() + "-claude"
+    profile = args.profile or repo_name() + "-claude"  # exits if no repo
     host = resolve_host(hub, profile, args.host)
     agent = next((a for a in hub.agents() if a["name"] == host), None)
     if not agent or profile not in (agent.get("profiles") or {}):
