@@ -80,6 +80,9 @@ type Session struct {
 	StoppedAt    time.Time
 	ErrorMessage string
 	AgentPID     int
+	// AgentStartToken identifies the agent process instance (see ProcIdentity);
+	// empty for legacy records or when unavailable.
+	AgentStartToken string
 	WebsocketURL string
 	WorktreePath string
 	RepoURL      string

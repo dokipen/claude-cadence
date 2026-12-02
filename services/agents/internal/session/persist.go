@@ -34,6 +34,7 @@ type sessionRecord struct {
 	StoppedAt    time.Time    `json:"stopped_at"`
 	ErrorMessage string       `json:"error_message,omitempty"`
 	AgentPID     int          `json:"agent_pid,omitempty"`
+	AgentStartToken string    `json:"agent_start_token,omitempty"`
 	WebsocketURL string       `json:"websocket_url,omitempty"`
 	WorktreePath string       `json:"worktree_path,omitempty"`
 	RepoURL      string       `json:"repo_url,omitempty"`
@@ -52,6 +53,7 @@ func sessionToRecord(s Session) sessionRecord {
 		StoppedAt:    s.StoppedAt,
 		ErrorMessage: s.ErrorMessage,
 		AgentPID:     s.AgentPID,
+		AgentStartToken: s.AgentStartToken,
 		WebsocketURL: s.WebsocketURL,
 		WorktreePath: s.WorktreePath,
 		RepoURL:      s.RepoURL,
@@ -75,6 +77,7 @@ func recordToSession(r sessionRecord) *Session {
 		StoppedAt:    r.StoppedAt,
 		ErrorMessage: r.ErrorMessage,
 		AgentPID:     r.AgentPID,
+		AgentStartToken: r.AgentStartToken,
 		WebsocketURL: r.WebsocketURL,
 		WorktreePath: r.WorktreePath,
 		RepoURL:      r.RepoURL,

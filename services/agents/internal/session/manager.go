@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"text/template"
 	"time"
@@ -34,6 +35,10 @@ type Manager struct {
 	maxSessions  int
 	ptyHasSession func(id string) bool // injectable for tests; defaults to checking pty.PID
 	processAlive  func(pid int) bool
+	procIdentity  func(pid int) (ProcIdentity, error) // injectable; nil disables identity/zombie checks
+	noPTYHold     time.Duration                        // max time a live-PID session may lack a PTY handle; 0 = unlimited
+	noPTYMu       sync.Mutex
+	noPTYSince    map[string]time.Time // session ID -> first time seen live without a PTY handle
 	killProcess   func(pid int) error // injectable for tests; defaults to sending SIGKILL
 	ptyReconnect  func(id, slavePath string) error // injectable for tests; defaults to m.pty.Reattach
 	ptyDestroy    func(id string) error             // injectable for tests; defaults to m.pty.Destroy
@@ -61,6 +66,8 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 		m.ptyHasSession = func(id string) bool { return false }
 	}
 	m.processAlive = isProcessAlive
+	m.procIdentity = readProcIdentity
+	m.noPTYSince = make(map[string]time.Time)
 	m.killProcess = killProcessDefault
 	if ptyManager != nil {
 		m.ptyReconnect = func(id, slavePath string) error {
@@ -391,8 +398,10 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 
 	slog.Debug("session command running", "session", sessionID, "name", req.SessionName, "pid", pid)
 
+	startToken := m.captureStartToken(pid)
 	if err := m.store.Transition(sessionID, StateRunning, func(s *Session) {
 		s.AgentPID = pid
+		s.AgentStartToken = startToken
 		s.WebsocketURL = ""
 		s.PTYSlavePath = ptySlavePath
 	}); err != nil {
@@ -521,9 +530,14 @@ func (m *Manager) reconcile(sess *Session) {
 		// restart (restoredFromDisk) or a lost handle the agent process may
 		// still be alive. Only mark Stopped when the process is dead or has no
 		// PID (AgentPID == 0 means the process never started).
-		if sess.AgentPID > 0 && m.processAlive(sess.AgentPID) {
-			return
+		if m.agentAlive(sess) {
+			if !m.noPTYHoldExpired(sess, now) {
+				return
+			}
+			slog.Warn("session held live without a PTY handle beyond max hold; stopping",
+				"id", sess.ID, "name", sess.Name, "pid", sess.AgentPID, "hold", m.noPTYHold)
 		}
+		m.clearNoPTY(sess.ID)
 		if err := m.store.Transition(sess.ID, StateStopped, func(s *Session) {
 			s.StoppedAt = now
 		}); err == nil {
@@ -535,7 +549,8 @@ func (m *Manager) reconcile(sess *Session) {
 		return
 	}
 
-	if sess.AgentPID > 0 && !m.processAlive(sess.AgentPID) {
+	m.clearNoPTY(sess.ID)
+	if sess.AgentPID > 0 && !m.agentAlive(sess) {
 		if err := m.store.Transition(sess.ID, StateStopped, func(s *Session) {
 			s.StoppedAt = now
 		}); err == nil {
@@ -553,7 +568,7 @@ func (m *Manager) reconcile(sess *Session) {
 // back to Running, clears StoppedAt and updates sess in place. Returns true if
 // the session was recovered.
 func (m *Manager) recoverIfAlive(sess *Session) bool {
-	if sess.State != StateStopped || sess.AgentPID <= 0 || !m.processAlive(sess.AgentPID) {
+	if sess.State != StateStopped || !m.agentAlive(sess) {
 		return false
 	}
 	if err := m.store.Transition(sess.ID, StateRunning, func(s *Session) {
@@ -653,6 +668,32 @@ func shellJoinArgs(args []string) string {
 	return strings.Join(escaped, " ")
 }
 
+// noPTYHoldExpired records the first time a live-PID session was seen without a
+// PTY handle and reports whether it has been held longer than noPTYHold.
+func (m *Manager) noPTYHoldExpired(sess *Session, now time.Time) bool {
+	m.noPTYMu.Lock()
+	defer m.noPTYMu.Unlock()
+	if m.noPTYSince == nil {
+		m.noPTYSince = make(map[string]time.Time)
+	}
+	since, ok := m.noPTYSince[sess.ID]
+	if !ok {
+		m.noPTYSince[sess.ID] = now
+		return false
+	}
+	return m.noPTYHold > 0 && now.Sub(since) >= m.noPTYHold
+}
+
+func (m *Manager) clearNoPTY(id string) {
+	m.noPTYMu.Lock()
+	delete(m.noPTYSince, id)
+	m.noPTYMu.Unlock()
+}
+
+// SetNoPTYHold sets how long a Running session whose agent PID is alive but
+// which has no PTY handle may be kept before reconcile stops it (0 = unlimited).
+func (m *Manager) SetNoPTYHold(d time.Duration) { m.noPTYHold = d }
+
 func isProcessAlive(pid int) bool {
 	return syscall.Kill(pid, 0) == nil
 }
@@ -697,7 +738,7 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 			//                  The process may or may not still be running, but
 			//                  we have no PTY handle to reconnect to it, so treat
 			//                  it as an error in both cases.
-			if sess.AgentPID != 0 && m.processAlive(sess.AgentPID) {
+			if sess.AgentPID != 0 && m.agentAlive(sess) {
 				if err := m.killProcess(sess.AgentPID); err != nil {
 					slog.Warn("failed to kill orphaned process on restore", "pid", sess.AgentPID, "err", err)
 				}
@@ -708,7 +749,7 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 			slog.Info("marking mid-create session as error on restore", "id", sess.ID, "pid", sess.AgentPID)
 
 		case StateRunning:
-			if !m.processAlive(sess.AgentPID) {
+			if !m.agentAlive(sess) {
 				sess.State = StateStopped
 				if sess.StoppedAt.IsZero() {
 					sess.StoppedAt = time.Now()
