@@ -12,119 +12,122 @@ import (
 
 // sessionMarkerEnv is the environment variable agentd sets on every agent
 // process (see Manager.Create). Background jobs inherit it, which is what lets
-// reapOrphanedGroup tell this session's jobs apart from unrelated processes.
+// reapSessionJobs tell this session's jobs apart from unrelated processes.
 const sessionMarkerEnv = "AGENTD_SESSION_ID"
 
-// orphanReapPasses bounds how many scan-and-kill passes reapOrphanedGroup
+// orphanReapPasses bounds how many scan-and-kill passes reapSessionJobs
 // makes, so a job forking during one pass is caught by the next.
 const orphanReapPasses = 3
 
-// errGroupScanUnsupported is returned by listGroupMembersDefault on platforms
-// where group members cannot be verified.
-var errGroupScanUnsupported = errors.New("process group member scan not supported on this platform")
+// errGroupScanUnsupported is returned by listSessionMembersDefault on
+// platforms where session members cannot be verified.
+var errGroupScanUnsupported = errors.New("session member scan not supported on this platform")
 
-// groupMember is a process found in a given process group.
-type groupMember struct {
+// errNotVerified is returned by a killVerified implementation when verify
+// rejects the target; nothing was signalled.
+var errNotVerified = errors.New("process not verified as a session job")
+
+// sessionMember is a process whose process group or session ID equals the
+// scanned leader PID.
+type sessionMember struct {
 	PID   int
 	Ident ProcIdentity
 }
 
-// killPIDDefault SIGKILLs a single process.
-func killPIDDefault(pid int) error {
-	return sysKill(pid, syscall.SIGKILL)
-}
-
-// reapOrphanedGroup kills the background jobs a session leaves behind once
-// its leader is gone. reapAgentGroup calls it when the leader's identity
-// cannot be confirmed, so a group kill keyed on the leader's PID is not safe.
+// reapSessionJobs kills the background jobs a session leaves behind. It
+// covers two cases the leader-keyed group kill misses:
+//   - The leader is already gone (exited, reaped, or a zombie), so its
+//     identity cannot be confirmed and kill(-pgid) is not safe.
+//   - Jobs started under job control (an interactive shell with `set -m`)
+//     run in their own process groups. They are outside the leader's group
+//     but still in its session.
 //
-// The group ID equals the leader's PID (agents start with setsid). After the
-// leader has exited and been reaped, its jobs keep that group ID, but they
-// have also lost their controlling terminal, so the tty cannot identify them.
-// If the group has emptied, its ID may be reused by an unrelated process.
-// A process is killed only if all of these hold:
-//   - its pgid equals sess.AgentPID
-//   - it is not a zombie, not agentd, not pid 1, and not in agentd's own
-//     group
+// reapAgentGroup calls it after the confirmed group kill (leaderConfirmed)
+// and on its own when the leader cannot be confirmed.
+//
+// Agents start with setsid, so the leader's PID is both its pgid and its
+// session ID, and every job inherits one or both. After the leader exits,
+// its jobs lose their controlling terminal, so the tty cannot identify them.
+// POSIX forbids reusing a PID while a process group or session with that ID
+// still exists. If the group and session have emptied, though, the ID may be
+// reused. A process is therefore killed only if all of these hold:
+//   - its pgid or sid equals sess.AgentPID
+//   - it is not a zombie, not agentd or its parent, and not pid 1
 //   - it started no earlier than the recorded leader (when a numeric start
 //     token was recorded)
 //   - its environment carries AGENTD_SESSION_ID=<sess.ID>, a UUID that only
 //     this session's processes inherit
-//   - its start token still matches when it is re-read just before the kill
+//   - its start token still matches the scanned one
 //
-// If the leader PID is held by a live, non-zombie process, or by a zombie
-// that is not the recorded leader, nothing is signalled: that is either our
-// unconfirmed leader or a process that reused the PID. Kills are by PID, never
-// by group. Unsupported platforms (see listGroupMembersDefault) signal
-// nothing.
-func (m *Manager) reapOrphanedGroup(sess *Session, reason string) {
-	pgid := sess.AgentPID
-	if pgid <= 1 || sess.ID == "" || m.listGroupMembers == nil || m.sessionMarker == nil || m.killPID == nil {
+// On Linux the kill goes through a pidfd opened before those checks, so a
+// PID recycled between the checks and the signal cannot be hit (see
+// killVerifiedDefault).
+//
+// Without leaderConfirmed, nothing is signalled if the leader PID is held by
+// a live, non-zombie process, or by a zombie that is not the recorded leader.
+// That process is either our unconfirmed leader or one that reused the PID.
+// Kills are by PID, never by group. Unsupported platforms (see
+// listSessionMembersDefault) signal nothing.
+func (m *Manager) reapSessionJobs(sess *Session, reason string, leaderConfirmed bool) {
+	leader := sess.AgentPID
+	if leader <= 1 || sess.ID == "" || m.listSessionMembers == nil || m.sessionMarker == nil || m.killVerified == nil {
 		return
 	}
-	if pgid == os.Getpid() || pgid == os.Getppid() || pgid == getpgrp() {
+	if leader == os.Getpid() || leader == os.Getppid() || leader == getpgrp() {
 		return
 	}
-	if m.leaderPIDHeld(sess) {
+	if !leaderConfirmed && m.leaderPIDHeld(sess) {
 		return
 	}
 	// killed holds PIDs already signalled: a SIGKILLed job can still be
 	// listed until it exits, and must not be counted (or logged) twice.
 	killed := make(map[int]bool)
 	for pass := 0; pass < orphanReapPasses; pass++ {
-		// Common case: the group is already empty (e.g. a normal Destroy
-		// whose leader agentd just reaped), so skip the /proc walk.
-		if m.groupExists != nil && !m.groupExists(pgid) {
-			return
-		}
-		members, err := m.listGroupMembers(pgid)
+		members, err := m.listSessionMembers(leader)
 		if err != nil {
 			if !errors.Is(err, errGroupScanUnsupported) {
-				slog.Warn("failed to scan for orphaned session jobs",
-					"id", sess.ID, "pgid", pgid, "reason", reason, "error", err)
+				slog.Warn("failed to scan for session jobs",
+					"id", sess.ID, "leader", leader, "reason", reason, "error", err)
 			}
 			return
 		}
 		newKills := 0
 		for _, mem := range members {
-			if killed[mem.PID] || !m.isSessionOrphan(sess, mem) {
+			if killed[mem.PID] || mem.PID == leader || !m.prefilterSessionJob(sess, mem) {
 				continue
 			}
-			if err := m.killPID(mem.PID); err != nil {
-				slog.Warn("failed to kill orphaned session job",
-					"id", sess.ID, "pid", mem.PID, "pgid", pgid, "reason", reason, "error", err)
+			err := m.killVerified(mem.PID, func() bool { return m.verifySessionJob(sess, mem) })
+			if errors.Is(err, errNotVerified) {
+				continue
+			}
+			if err != nil {
+				slog.Warn("failed to kill session job",
+					"id", sess.ID, "pid", mem.PID, "leader", leader, "reason", reason, "error", err)
 				continue
 			}
 			killed[mem.PID] = true
 			newKills++
-			slog.Info("killed orphaned session job left by exited leader",
-				"id", sess.ID, "pid", mem.PID, "pgid", pgid, "reason", reason)
+			slog.Info("killed session job",
+				"id", sess.ID, "pid", mem.PID, "leader", leader, "reason", reason)
 		}
 		if newKills == 0 {
 			return
 		}
 	}
-	if m.groupExists != nil && !m.groupExists(pgid) {
-		return // the last pass emptied the group
-	}
-	slog.Warn("orphaned session jobs still appearing after final scan pass; some may survive",
-		"id", sess.ID, "pgid", pgid, "reason", reason, "passes", orphanReapPasses)
-}
-
-// groupExistsDefault reports whether any process has process group ID pgid.
-// Signal 0 performs only the existence and permission checks; EPERM means
-// the group exists but belongs to another user.
-func groupExistsDefault(pgid int) bool {
-	return !errors.Is(sysKill(-pgid, 0), syscall.ESRCH)
+	slog.Warn("session jobs still appearing after final scan pass; some may survive",
+		"id", sess.ID, "leader", leader, "reason", reason, "passes", orphanReapPasses)
 }
 
 // leaderPIDHeld reports whether sess.AgentPID is still held by a process
-// that rules out the orphan scan. That is a live, non-zombie process, which
-// is either our unconfirmed leader or a process that reused the PID. It is
-// also a zombie whose start token differs from the recorded one, which is
-// not our leader. An identity lookup failure counts as held, and so does a
-// PID that exists but belongs to another user (kill(pid, 0) returns EPERM,
-// which processAlive reports as dead).
+// that rules out the orphan scan:
+//   - a live, non-zombie process, which is either our unconfirmed leader or
+//     a process that reused the PID
+//   - a zombie whose start token differs from the recorded one, which is
+//     not our leader
+//
+// An identity lookup failure counts as held. So does a PID that exists but
+// belongs to another user: kill(pid, 0) returns EPERM, which processAlive
+// reports as dead.
 func (m *Manager) leaderPIDHeld(sess *Session) bool {
 	if errors.Is(sysKill(sess.AgentPID, 0), syscall.EPERM) {
 		return true
@@ -142,28 +145,38 @@ func (m *Manager) leaderPIDHeld(sess *Session) bool {
 	return isNumericToken(sess.AgentStartToken) && id.StartToken != sess.AgentStartToken
 }
 
-// isSessionOrphan applies reapOrphanedGroup's checks to one group member,
-// re-reading its identity last so the kill follows the check as closely as
-// possible.
-func (m *Manager) isSessionOrphan(sess *Session, mem groupMember) bool {
-	if mem.PID <= 1 || mem.PID == os.Getpid() || mem.Ident.Zombie || !isNumericToken(mem.Ident.StartToken) {
+// prefilterSessionJob applies the cheap checks that need no syscalls to a
+// scanned member.
+func (m *Manager) prefilterSessionJob(sess *Session, mem sessionMember) bool {
+	if mem.PID <= 1 || mem.PID == os.Getpid() || mem.PID == os.Getppid() ||
+		mem.Ident.Zombie || !isNumericToken(mem.Ident.StartToken) {
 		return false
 	}
-	if isNumericToken(sess.AgentStartToken) && !tokenNotBefore(mem.Ident.StartToken, sess.AgentStartToken) {
-		return false
-	}
-	if pg, err := getpgid(mem.PID); err != nil || pg != sess.AgentPID {
+	return !isNumericToken(sess.AgentStartToken) || tokenNotBefore(mem.Ident.StartToken, sess.AgentStartToken)
+}
+
+// verifySessionJob re-checks a member against the live process: it must
+// still be in the leader's group or session, carry the session marker, and
+// have the same start token as when scanned. killVerified calls it after
+// pinning the process (pidfd on Linux), right before the signal.
+func (m *Manager) verifySessionJob(sess *Session, mem sessionMember) bool {
+	if !m.inLeaderGroupOrSession(mem.PID, sess.AgentPID) {
 		return false
 	}
 	ok, err := m.sessionMarker(mem.PID, sess.ID)
-	if err != nil || !ok {
-		return false
-	}
-	if m.procIdentity == nil {
+	if err != nil || !ok || m.procIdentity == nil {
 		return false
 	}
 	id, err := m.procIdentity(mem.PID)
 	return err == nil && !id.Zombie && id.StartToken == mem.Ident.StartToken
+}
+
+func (m *Manager) inLeaderGroupOrSession(pid, leader int) bool {
+	if pg, err := getpgid(pid); err == nil && pg == leader {
+		return true
+	}
+	sid, err := getsid(pid)
+	return err == nil && sid == leader
 }
 
 // tokenNotBefore reports whether numeric start token a is >= b.

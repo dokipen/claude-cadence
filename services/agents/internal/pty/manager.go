@@ -120,7 +120,7 @@ func (s *session) reap() {
 // is free and a new process could take it and lead a group of the same ID.
 // We cannot tell those cases apart without racing, so we rely on
 // session.Manager instead: its group kill needs a confirmed leader, and
-// otherwise its orphan scan (reapOrphanedGroup) kills only the members it
+// otherwise its session-job scan (reapSessionJobs) kills only the members it
 // can verify as this session's. The reaper only runs after every holder of
 // the PTY slave has closed it, so surviving jobs at this point are ones that
 // detached from the terminal (e.g. `nohup cmd >log &`).

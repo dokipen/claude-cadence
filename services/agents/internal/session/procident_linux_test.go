@@ -3,7 +3,11 @@
 package session
 
 import (
+	"errors"
+	"os"
+	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -47,12 +51,116 @@ func TestParseProcStat_Malformed(t *testing.T) {
 
 func TestParseProcStatGroup(t *testing.T) {
 	line := "123 (my (weird) cmd) S 1 456 789 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 100"
-	id, pgrp, err := parseProcStatGroup(line)
-	if err != nil || pgrp != 456 || id.StartToken != "987654" {
-		t.Fatalf("got %+v pgrp=%d err=%v", id, pgrp, err)
+	id, pgrp, sid, err := parseProcStatGroup(line)
+	if err != nil || pgrp != 456 || sid != 789 || id.StartToken != "987654" {
+		t.Fatalf("got %+v pgrp=%d sid=%d err=%v", id, pgrp, sid, err)
 	}
-	if _, _, err := parseProcStatGroup("123 (x) S 1 abc 789 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000"); err == nil {
+	if _, _, _, err := parseProcStatGroup("123 (x) S 1 abc 789 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000"); err == nil {
 		t.Error("non-numeric pgrp should be rejected")
+	}
+	if _, _, _, err := parseProcStatGroup("123 (x) S 1 456 abc 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000"); err == nil {
+		t.Error("non-numeric session should be rejected")
+	}
+}
+
+// TestHasSessionMarkerDefault_RetriesTransientEnviron: a process caught in
+// execve can return an empty environ or a transient error; the marker read
+// retries instead of treating it as "not ours". Gone or unreadable
+// processes are not retried.
+func TestHasSessionMarkerDefault_RetriesTransientEnviron(t *testing.T) {
+	orig := readEnviron
+	t.Cleanup(func() { readEnviron = orig })
+	good := []byte("A=1\x00AGENTD_SESSION_ID=s1\x00")
+
+	for name, c := range map[string]struct {
+		first     func() ([]byte, error)
+		want      bool
+		wantCalls int
+	}{
+		"empty then ok":         {func() ([]byte, error) { return nil, nil }, true, 2},
+		"transient err then ok": {func() ([]byte, error) { return nil, syscall.EIO }, true, 2},
+		"gone":                  {func() ([]byte, error) { return nil, os.ErrNotExist }, false, 1},
+		"permission":            {func() ([]byte, error) { return nil, os.ErrPermission }, false, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			readEnviron = func(string) ([]byte, error) {
+				calls++
+				if calls == 1 {
+					return c.first()
+				}
+				return good, nil
+			}
+			got, _ := hasSessionMarkerDefault(1234, "s1")
+			if got != c.want || calls != c.wantCalls {
+				t.Errorf("got %v after %d reads, want %v after %d", got, calls, c.want, c.wantCalls)
+			}
+		})
+	}
+
+	calls := 0
+	readEnviron = func(string) ([]byte, error) { calls++; return nil, nil }
+	if got, err := hasSessionMarkerDefault(1234, "s1"); got || err != nil || calls != environReadAttempts {
+		t.Errorf("always empty: got %v, %v after %d reads; want false, nil after %d", got, err, calls, environReadAttempts)
+	}
+}
+
+// TestKillVerifiedDefault covers the pidfd flow with stubbed syscalls.
+func TestKillVerifiedDefault(t *testing.T) {
+	origOpen, origSend, origKill := pidfdOpen, pidfdSendSignal, sysKill
+	t.Cleanup(func() { pidfdOpen, pidfdSendSignal, sysKill = origOpen, origSend, origKill })
+
+	var order []string
+	var sent, killed []int
+	reset := func() { order, sent, killed = nil, nil, nil }
+	verify := func(ok bool) func() bool {
+		return func() bool { order = append(order, "verify"); return ok }
+	}
+	pidfdSendSignal = func(fd int, sig syscall.Signal) error { sent = append(sent, fd); return nil }
+	sysKill = func(pid int, sig syscall.Signal) error { killed = append(killed, pid); return nil }
+
+	// A real fd so the deferred Close is harmless.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	pidfdOpen = func(pid int) (int, error) {
+		order = append(order, "open")
+		fd, err := syscall.Dup(int(r.Fd()))
+		return fd, err
+	}
+
+	reset()
+	if err := killVerifiedDefault(42, verify(true)); err != nil || len(sent) != 1 || len(killed) != 0 {
+		t.Errorf("pidfd path: err=%v sent=%v killed=%v", err, sent, killed)
+	}
+	if want := []string{"open", "verify"}; !reflect.DeepEqual(order, want) {
+		t.Errorf("order %v, want %v (pidfd must be opened before verify)", order, want)
+	}
+
+	reset()
+	if err := killVerifiedDefault(42, verify(false)); !errors.Is(err, errNotVerified) || len(sent) != 0 {
+		t.Errorf("rejected: err=%v sent=%v", err, sent)
+	}
+
+	pidfdOpen = func(int) (int, error) { return -1, syscall.ESRCH }
+	reset()
+	if err := killVerifiedDefault(42, verify(true)); !errors.Is(err, errNotVerified) || len(sent)+len(killed) != 0 {
+		t.Errorf("gone before open: err=%v sent=%v killed=%v", err, sent, killed)
+	}
+
+	for _, errno := range []syscall.Errno{syscall.ENOSYS, syscall.EPERM} {
+		pidfdOpen = func(int) (int, error) { return -1, errno }
+		reset()
+		if err := killVerifiedDefault(42, verify(true)); err != nil || !reflect.DeepEqual(killed, []int{42}) {
+			t.Errorf("%v fallback: err=%v killed=%v", errno, err, killed)
+		}
+		reset()
+		if err := killVerifiedDefault(42, verify(false)); !errors.Is(err, errNotVerified) || len(killed) != 0 {
+			t.Errorf("%v fallback rejected: err=%v killed=%v", errno, err, killed)
+		}
 	}
 }
 

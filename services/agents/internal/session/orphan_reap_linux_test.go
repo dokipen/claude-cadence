@@ -233,6 +233,79 @@ func TestDestroy_OrphanedGroupStartedBeforeLeaderIsNotSignalled(t *testing.T) {
 	}
 }
 
+// jobControlScript runs bash with job control on (as in an interactive
+// shell), so the background job gets its own process group within the
+// leader's session. With leaderStays, the leader keeps running.
+func jobControlScript(pidfile string, leaderStays bool) string {
+	s := `set -m; (trap "" HUP; exec sleep 1000 </dev/null >/dev/null 2>&1) & echo $! > ` + pidfile
+	if leaderStays {
+		s += "; exec sleep 1000"
+	}
+	return "exec bash -c '" + s + "'"
+}
+
+// createPTYSession starts a real PTY session running command and returns
+// the manager, the session, and the pid written to pidfile.
+func createPTYSession(t *testing.T, command, pidfile string) (*Manager, *Session, int) {
+	t.Helper()
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	ptyMgr := pty.NewPTYManager(pty.PTYConfig{BufferSize: 65536})
+	profiles := map[string]config.Profile{"sh": {Type: "shell", Command: command}}
+	m := NewManager(NewStore(), ptyMgr, nil, nil, profiles, 0)
+	sess, err := m.Create(CreateRequest{AgentProfile: "sh", SessionName: "job-control"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { _ = ptyMgr.Destroy(sess.ID) })
+	leader := sess.AgentPID
+	t.Cleanup(func() { _ = syscall.Kill(-leader, syscall.SIGKILL) })
+	jobPID := waitForPidfile(t, pidfile)
+	killOnCleanup(t, jobPID)
+	if pg, err := syscall.Getpgid(jobPID); err != nil || pg == leader {
+		t.Fatalf("job %d pgid=%d err=%v; want its own group (job control), leader %d", jobPID, pg, err, leader)
+	}
+	return m, sess, jobPID
+}
+
+// TestDestroy_KillsJobControlledJobWithLiveLeader: the confirmed group kill
+// reaches only the leader's group, so a job-controlled job in its own group
+// must be found through the session.
+func TestDestroy_KillsJobControlledJobWithLiveLeader(t *testing.T) {
+	pidfile := filepath.Join(t.TempDir(), "job.pid")
+	m, sess, jobPID := createPTYSession(t, jobControlScript(pidfile, true), pidfile)
+
+	if err := m.Destroy(sess.ID, true); err != nil {
+		t.Fatalf("Destroy(force=true): %v", err)
+	}
+	if !waitDead(jobPID, 2*time.Second) {
+		t.Errorf("job-controlled job %d survived forced Destroy", jobPID)
+	}
+}
+
+// TestDestroy_KillsJobControlledJobAfterLeaderExited: same, with the leader
+// already exited and reaped.
+func TestDestroy_KillsJobControlledJobAfterLeaderExited(t *testing.T) {
+	pidfile := filepath.Join(t.TempDir(), "job.pid")
+	m, sess, jobPID := createPTYSession(t, jobControlScript(pidfile, false), pidfile)
+	leader := sess.AgentPID
+	deadline := time.Now().Add(5 * time.Second)
+	for syscall.Kill(leader, 0) == nil && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if syscall.Kill(leader, 0) == nil {
+		t.Fatalf("leader %d was not reaped", leader)
+	}
+
+	if err := m.Destroy(sess.ID, true); err != nil {
+		t.Fatalf("Destroy(force=true): %v", err)
+	}
+	if !waitDead(jobPID, 2*time.Second) {
+		t.Errorf("job-controlled job %d survived forced Destroy after leader %d exited", jobPID, leader)
+	}
+}
+
 // TestDestroy_PTYSessionReapsJobAfterLeaderExited covers the PTY-owned path:
 // the leader exits and agentd's PTY reader reaps it, so PTYManager.killGroup
 // skips the group; the session-level reap must still kill the job.
