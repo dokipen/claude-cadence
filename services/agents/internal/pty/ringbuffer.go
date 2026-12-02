@@ -51,3 +51,13 @@ func (r *RingBuffer) Snapshot() []byte {
 	}
 	return out
 }
+
+// Reset replaces the buffer contents with p (keeping only the newest bytes
+// if p exceeds the capacity).
+func (r *RingBuffer) Reset(p []byte) {
+	r.mu.Lock()
+	r.head = 0
+	r.size = 0
+	r.mu.Unlock()
+	_, _ = r.Write(p)
+}

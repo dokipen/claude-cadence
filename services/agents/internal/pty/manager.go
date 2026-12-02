@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -45,6 +44,13 @@ type PTYConfig struct {
 	BufferSize int
 	// MaxSessions is the maximum number of concurrent sessions. Zero means unlimited.
 	MaxSessions int
+	// HolderDir, when set, makes Create run each session under a PTY holder
+	// process (see HolderMain) whose unix socket lives in this directory, so
+	// the session survives an agentd restart. Empty keeps the in-process PTY.
+	HolderDir string
+	// HolderCommand overrides the argv used to start a holder. Defaults to
+	// this executable with HolderArg. Tests point it at the test binary.
+	HolderCommand []string
 }
 
 // session holds per-session PTY state.
@@ -58,19 +64,31 @@ type session struct {
 	done      chan struct{} // closed when PTY read goroutine exits AND cmd.Wait() has returned
 	waitOnce  sync.Once     // ensures cmd.Wait() is called exactly once
 	waitErr   error         // result of cmd.Wait(), set by waitOnce
-	closeOnce sync.Once     // ensures master.Close() is called exactly once (idempotent across Destroy and Reattach goroutine)
+	closeOnce sync.Once     // ensures master.Close() is called exactly once
 	mu        sync.Mutex
 	ioctlMu   sync.RWMutex // held for read around ioctls on master; held for write while closing it
 	closed    bool         // set under ioctlMu when master is closed; guards ioctls against fd teardown
 	slavePath string       // /dev/pts/N path of the slave side of the PTY
 	sizeMu    sync.Mutex   // serialises PTY resizes (client resizes and repaint) across connections
+	// holder is set for a session whose master is owned by a PTY holder
+	// process. master is then a dup of the holder's fd, used for input and
+	// size ioctls only; output arrives over the holder connection.
+	holder *holderLink
+}
+
+// emit appends PTY output to the ring buffer and fans it out to active writers.
+func (s *session) emit(chunk []byte) {
+	_, _ = s.rb.Write(chunk)
+	s.mu.Lock()
+	writers := append([]io.Writer(nil), s.writers...)
+	s.mu.Unlock()
+	for _, w := range writers {
+		_, _ = w.Write(chunk)
+	}
 }
 
 // closeMaster closes the PTY master fd idempotently. The second and subsequent
-// calls are no-ops. Both Destroy() and the Reattach read goroutine call this,
-// so sync.Once makes the ownership explicit: whichever path runs first performs
-// the close; the other is a guaranteed no-op rather than a silently-discarded
-// ErrClosed return.
+// calls are no-ops.
 func (s *session) closeMaster() {
 	s.closeOnce.Do(func() {
 		s.ioctlMu.Lock()
@@ -106,6 +124,7 @@ func (s *session) getsize() (*pty.Winsize, error) {
 // PTYManager manages PTY sessions.
 type PTYManager struct {
 	sessions map[string]*session
+	pending  map[string]struct{} // ids whose holder is starting; counted against MaxSessions
 	mu       sync.RWMutex
 	cfg      PTYConfig
 }
@@ -117,6 +136,7 @@ func NewPTYManager(cfg PTYConfig) *PTYManager {
 	}
 	return &PTYManager{
 		sessions: make(map[string]*session),
+		pending:  make(map[string]struct{}),
 		cfg:      cfg,
 	}
 }
@@ -140,14 +160,15 @@ func (m *PTYManager) Create(id, workdir string, command []string, env []string, 
 		return errors.New("pty: command must not be empty")
 	}
 
+	if m.cfg.HolderDir != "" {
+		return m.createWithHolder(id, workdir, command, env, cols, rows)
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if _, exists := m.sessions[id]; exists {
-		return fmt.Errorf("pty: session %q already exists", id)
-	}
-	if m.cfg.MaxSessions > 0 && len(m.sessions) >= m.cfg.MaxSessions {
-		return fmt.Errorf("pty: max sessions reached (%d)", m.cfg.MaxSessions)
+	if err := m.checkCapacityLocked(id); err != nil {
+		return err
 	}
 
 	cmd := exec.Command(command[0], command[1:]...)
@@ -186,13 +207,7 @@ func (m *PTYManager) Create(id, workdir string, command []string, env []string, 
 			if n > 0 {
 				chunk := make([]byte, n)
 				copy(chunk, buf[:n])
-				_, _ = sess.rb.Write(chunk)
-				sess.mu.Lock()
-				writers := append([]io.Writer(nil), sess.writers...)
-				sess.mu.Unlock()
-				for _, w := range writers {
-					_, _ = w.Write(chunk)
-				}
+				sess.emit(chunk)
 			}
 			if readErr != nil {
 				// Reap the child before signalling done. waitOnce ensures
@@ -203,6 +218,44 @@ func (m *PTYManager) Create(id, workdir string, command []string, env []string, 
 		}
 	}()
 
+	return nil
+}
+
+// checkCapacityLocked rejects a duplicate id or a create beyond MaxSessions.
+// Caller holds m.mu.
+func (m *PTYManager) checkCapacityLocked(id string) error {
+	_, starting := m.pending[id]
+	if _, exists := m.sessions[id]; exists || starting {
+		return fmt.Errorf("pty: session %q already exists", id)
+	}
+	if m.cfg.MaxSessions > 0 && len(m.sessions)+len(m.pending) >= m.cfg.MaxSessions {
+		return fmt.Errorf("pty: max sessions reached (%d)", m.cfg.MaxSessions)
+	}
+	return nil
+}
+
+// createWithHolder starts the session under a PTY holder process. The id is
+// reserved while the holder starts, without holding m.mu across the wait.
+func (m *PTYManager) createWithHolder(id, workdir string, command, env []string, cols, rows uint16) error {
+	m.mu.Lock()
+	if err := m.checkCapacityLocked(id); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	m.pending[id] = struct{}{}
+	m.mu.Unlock()
+
+	socket, err := m.spawnHolder(id, workdir, command, env, cols, rows)
+	m.mu.Lock()
+	delete(m.pending, id)
+	m.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("pty: start holder: %w", err)
+	}
+	if err := m.attachHolder(id, socket, 0); err != nil {
+		m.KillHolder(socket)
+		return fmt.Errorf("pty: attach holder: %w", err)
+	}
 	return nil
 }
 
@@ -235,6 +288,9 @@ func (m *PTYManager) PID(id string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if sess.holder != nil {
+		return sess.holder.pid, nil
+	}
 	if sess.cmd == nil || sess.cmd.Process == nil {
 		return 0, fmt.Errorf("pty: session %q has no process", id)
 	}
@@ -252,6 +308,10 @@ func (m *PTYManager) Destroy(id string) error {
 	delete(m.sessions, id)
 	m.mu.Unlock()
 
+	if sess.holder != nil {
+		m.destroyHolderSession(sess)
+		return nil
+	}
 	if sess.cmd != nil && sess.cmd.Process != nil {
 		_ = sess.cmd.Process.Kill()
 	}
@@ -305,72 +365,6 @@ func (p *PTYManager) GetSlavePath(id string) string {
 		return s.slavePath
 	}
 	return ""
-}
-
-// Reattach opens the slave PTY device at slavePath and creates a new session
-// entry for id backed by that device. This is used on daemon restart to
-// reconnect to a PTY whose underlying process is still alive.
-// Returns an error if slavePath cannot be opened or id already exists.
-func (p *PTYManager) Reattach(id, slavePath string) error {
-	if !validSlavePath.MatchString(slavePath) {
-		return fmt.Errorf("pty: reattach: invalid slave path %q", slavePath)
-	}
-	// O_NONBLOCK prevents open(2) from blocking indefinitely when no master
-	// holds the PTY (e.g. after daemon restart with stale persisted sessions).
-	// Without it the open blocks forever, hanging agentd startup. We clear
-	// O_NONBLOCK immediately after a successful open so subsequent reads block
-	// normally (EAGAIN would cause the read goroutine to exit prematurely).
-	master, err := os.OpenFile(slavePath, os.O_RDWR|syscall.O_NOCTTY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // Expected Open from a variable.
-	if err != nil {
-		return fmt.Errorf("pty: reattach: open slave %q: %w", slavePath, err)
-	}
-	if err := clearNonblock(master); err != nil {
-		_ = master.Close()
-		return fmt.Errorf("pty: reattach: clear O_NONBLOCK %q: %w", slavePath, err)
-	}
-
-	sess := &session{
-		id:        id,
-		master:    master,
-		rb:        NewRingBuffer(p.cfg.BufferSize),
-		done:      make(chan struct{}),
-		slavePath: slavePath,
-	}
-
-	p.mu.Lock()
-	if _, exists := p.sessions[id]; exists {
-		p.mu.Unlock()
-		_ = master.Close()
-		return fmt.Errorf("pty: reattach: session %q already exists", id)
-	}
-	p.sessions[id] = sess
-	p.mu.Unlock()
-
-	// Read goroutine: fan PTY output to ring buffer and active writers.
-	go func() {
-		defer close(sess.done)
-		defer sess.closeMaster()
-		buf := make([]byte, 4096)
-		for {
-			n, readErr := master.Read(buf)
-			if n > 0 {
-				chunk := make([]byte, n)
-				copy(chunk, buf[:n])
-				_, _ = sess.rb.Write(chunk)
-				sess.mu.Lock()
-				writers := append([]io.Writer(nil), sess.writers...)
-				sess.mu.Unlock()
-				for _, w := range writers {
-					_, _ = w.Write(chunk)
-				}
-			}
-			if readErr != nil {
-				return
-			}
-		}
-	}()
-
-	return nil
 }
 
 // BufferSize returns the configured ring buffer capacity in bytes.

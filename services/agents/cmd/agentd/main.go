@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -23,6 +24,12 @@ import (
 )
 
 func main() {
+	// A PTY holder is this binary re-executed by agentd (see pty.HolderMain).
+	// Dispatch before any daemon setup: the holder takes no flags or config.
+	if len(os.Args) > 1 && os.Args[1] == pty.HolderArg {
+		os.Exit(pty.HolderMain())
+	}
+
 	configPath := flag.String("config", "", "path to config file")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
@@ -87,7 +94,27 @@ func main() {
 	}
 
 	// Create components.
-	ptyManager := pty.NewPTYManager(pty.PTYConfig{BufferSize: cfg.PTY.BufferSize, MaxSessions: cfg.PTY.MaxSessions})
+	// With persistence on, run each session under a PTY holder process so it
+	// survives an agentd restart (#700). Without persistence there is nothing
+	// to reconnect from, so keep the in-process PTY.
+	holderDir := cfg.PTY.HolderDir
+	if holderDir == "" && cfg.Session.Dir != "" {
+		holderDir = filepath.Join(cfg.Session.Dir, "holders")
+	}
+	if holderDir != "" {
+		// Holders run with cwd "/", so the socket path must be absolute.
+		abs, err := filepath.Abs(holderDir)
+		if err != nil {
+			slog.Error("cannot resolve PTY holder dir", "dir", holderDir, "error", err)
+			os.Exit(1)
+		}
+		holderDir = abs
+	}
+	ptyManager := pty.NewPTYManager(pty.PTYConfig{
+		BufferSize:  cfg.PTY.BufferSize,
+		MaxSessions: cfg.PTY.MaxSessions,
+		HolderDir:   holderDir,
+	})
 	var store *session.Store
 	if persister != nil {
 		store = session.NewStoreWithPersister(persister)
@@ -117,6 +144,8 @@ func main() {
 			// non-fatal: continue without restored sessions
 		}
 	}
+	// Clean up holders no restored session claims (orphans, stale sockets).
+	manager.SweepHolders()
 
 	// Start background stale session cleaner.
 	cleaner := session.NewCleaner(manager, cfg.Cleanup.StaleSessionTTL, cfg.Cleanup.ReapInterval, cfg.Cleanup.CreatingSessionTTL, cfg.Cleanup.ErrorSessionTTL)
@@ -209,6 +238,8 @@ func main() {
 	}
 	monitor.Stop()
 	cleaner.Stop()
+	// Let go of holder-backed sessions; they keep running for the next start.
+	ptyManager.Detach()
 	if persister != nil {
 		persister.Stop()
 	}

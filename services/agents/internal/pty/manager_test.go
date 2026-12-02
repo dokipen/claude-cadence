@@ -181,7 +181,7 @@ func TestMaxResizeDimension(t *testing.T) {
 }
 
 // TestSession_closeMaster_idempotent verifies that closeMaster is safe to call
-// multiple times. Destroy() and the Reattach read goroutine both call
+// multiple times. Destroy() and the holder teardown can both call
 // closeMaster(), so the second call must be a no-op rather than returning a
 // silently-discarded ErrClosed. (Note: Go's os.File already guards raw fd
 // reuse internally, so the sync.Once adds explicit, documented idempotency

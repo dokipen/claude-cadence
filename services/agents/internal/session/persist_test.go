@@ -1047,19 +1047,17 @@ func TestRestoreFromPersister_Creating_NonZeroPID_KillsProcess(t *testing.T) {
 }
 
 // TestRestoreFromPersister_Running_AlivePID_PTYReconnected tests that when a
-// running session has an alive PID and a non-empty PTYSlavePath, RestoreFromPersister
-// calls ptyReconnect and, on success, leaves restoredFromDisk as false (PTY is live).
+// running session has an alive PID and a PTY holder socket, RestoreFromPersister
+// calls ptyReconnect with the socket and agent pid and, on success, leaves
+// restoredFromDisk as false (PTY is live).
 func TestRestoreFromPersister_Running_AlivePID_PTYReconnected(t *testing.T) {
 	dir := t.TempDir()
 
 	sess := makeSession(StateRunning)
 	sess.AgentPID = 999
-	sess.PTYSlavePath = "/dev/pts/7"
 
-	// Write JSON manually so PTYSlavePath is included even before sessionRecord
-	// gains the field (the fix will add it; until then this raw JSON simulates
-	// what the fixed persister would have written).
-	rawJSON := []byte(`{"id":"` + sess.ID + `","name":"` + sess.Name + `","agent_profile":"default","state":2,"created_at":"` + sess.CreatedAt.Format("2006-01-02T15:04:05.999999999Z07:00") + `","stopped_at":"0001-01-01T00:00:00Z","agent_pid":999,"pty_slave_path":"/dev/pts/7"}`)
+	// Write JSON manually to pin the on-disk field names.
+	rawJSON := []byte(`{"id":"` + sess.ID + `","name":"` + sess.Name + `","agent_profile":"default","state":2,"created_at":"` + sess.CreatedAt.Format("2006-01-02T15:04:05.999999999Z07:00") + `","stopped_at":"0001-01-01T00:00:00Z","agent_pid":999,"pty_slave_path":"/dev/pts/7","holder_socket":"/run/agentd/holders/abc.sock","holder_pid":998}`)
 	if err := os.WriteFile(filepath.Join(dir, sess.ID+".json"), rawJSON, 0600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
@@ -1076,9 +1074,11 @@ func TestRestoreFromPersister_Running_AlivePID_PTYReconnected(t *testing.T) {
 
 	var reconnectCalledID string
 	var reconnectCalledPath string
-	m.ptyReconnect = func(id, slavePath string) error {
+	var reconnectCalledPID int
+	m.ptyReconnect = func(id, holderSocket string, pid int) error {
 		reconnectCalledID = id
-		reconnectCalledPath = slavePath
+		reconnectCalledPath = holderSocket
+		reconnectCalledPID = pid
 		return nil
 	}
 
@@ -1089,8 +1089,11 @@ func TestRestoreFromPersister_Running_AlivePID_PTYReconnected(t *testing.T) {
 	if reconnectCalledID != sess.ID {
 		t.Errorf("ptyReconnect called with id %q, want %q", reconnectCalledID, sess.ID)
 	}
-	if reconnectCalledPath != "/dev/pts/7" {
-		t.Errorf("ptyReconnect called with slavePath %q, want %q", reconnectCalledPath, "/dev/pts/7")
+	if reconnectCalledPath != "/run/agentd/holders/abc.sock" {
+		t.Errorf("ptyReconnect called with holderSocket %q, want %q", reconnectCalledPath, "/run/agentd/holders/abc.sock")
+	}
+	if reconnectCalledPID != 999 {
+		t.Errorf("ptyReconnect called with pid %d, want 999", reconnectCalledPID)
 	}
 
 	got, ok := store.Get(sess.ID)
@@ -1107,17 +1110,16 @@ func TestRestoreFromPersister_Running_AlivePID_PTYReconnected(t *testing.T) {
 }
 
 // TestRestoreFromPersister_Running_AlivePID_PTYReconnectFails tests that when a
-// running session has an alive PID and PTYSlavePath, but ptyReconnect returns an
-// error (e.g. slave device gone), the session stays Running and restoredFromDisk
+// running session has an alive PID and a holder socket, but ptyReconnect returns an
+// error (e.g. holder gone), the session stays Running and restoredFromDisk
 // falls back to true so the existing guard in reconcile() protects the session.
 func TestRestoreFromPersister_Running_AlivePID_PTYReconnectFails(t *testing.T) {
 	dir := t.TempDir()
 
 	sess := makeSession(StateRunning)
 	sess.AgentPID = 999
-	sess.PTYSlavePath = "/dev/pts/7"
 
-	rawJSON := []byte(`{"id":"` + sess.ID + `","name":"` + sess.Name + `","agent_profile":"default","state":2,"created_at":"` + sess.CreatedAt.Format("2006-01-02T15:04:05.999999999Z07:00") + `","stopped_at":"0001-01-01T00:00:00Z","agent_pid":999,"pty_slave_path":"/dev/pts/7"}`)
+	rawJSON := []byte(`{"id":"` + sess.ID + `","name":"` + sess.Name + `","agent_profile":"default","state":2,"created_at":"` + sess.CreatedAt.Format("2006-01-02T15:04:05.999999999Z07:00") + `","stopped_at":"0001-01-01T00:00:00Z","agent_pid":999,"pty_slave_path":"/dev/pts/7","holder_socket":"/run/agentd/holders/abc.sock","holder_pid":998}`)
 	if err := os.WriteFile(filepath.Join(dir, sess.ID+".json"), rawJSON, 0600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
@@ -1133,9 +1135,9 @@ func TestRestoreFromPersister_Running_AlivePID_PTYReconnectFails(t *testing.T) {
 	m := newManagerWithStore(store, map[string]bool{}, alivePIDs)
 
 	reconnectAttempted := false
-	m.ptyReconnect = func(id, slavePath string) error {
+	m.ptyReconnect = func(id, holderSocket string, pid int) error {
 		reconnectAttempted = true
-		return fmt.Errorf("slave device gone: %s", slavePath)
+		return fmt.Errorf("holder gone: %s", holderSocket)
 	}
 
 	if err := m.RestoreFromPersister(p); err != nil {
@@ -1161,7 +1163,7 @@ func TestRestoreFromPersister_Running_AlivePID_PTYReconnectFails(t *testing.T) {
 }
 
 // TestRestoreFromPersister_Running_AlivePID_NoSlavePath tests that when a running
-// session has an alive PID but no PTYSlavePath (legacy session with no path saved),
+// session has an alive PID but no holder info (legacy session with no path saved),
 // ptyReconnect is NOT called and restoredFromDisk is set true preserving existing
 // legacy behavior.
 func TestRestoreFromPersister_Running_AlivePID_NoSlavePath(t *testing.T) {
@@ -1183,7 +1185,7 @@ func TestRestoreFromPersister_Running_AlivePID_NoSlavePath(t *testing.T) {
 	m := newManagerWithStore(store, map[string]bool{}, alivePIDs)
 
 	reconnectCalled := false
-	m.ptyReconnect = func(id, slavePath string) error {
+	m.ptyReconnect = func(id, holderSocket string, pid int) error {
 		reconnectCalled = true
 		return nil
 	}
@@ -1193,7 +1195,7 @@ func TestRestoreFromPersister_Running_AlivePID_NoSlavePath(t *testing.T) {
 	}
 
 	if reconnectCalled {
-		t.Error("ptyReconnect was called but should not be for a session with empty PTYSlavePath")
+		t.Error("ptyReconnect was called but should not be for a session with no holder socket")
 	}
 
 	got, ok := store.Get(sess.ID)
@@ -1217,9 +1219,8 @@ func TestRestoreFromPersister_Running_DeadPID_NoReconnect(t *testing.T) {
 
 	sess := makeSession(StateRunning)
 	sess.AgentPID = 999
-	sess.PTYSlavePath = "/dev/pts/7"
 
-	rawJSON := []byte(`{"id":"` + sess.ID + `","name":"` + sess.Name + `","agent_profile":"default","state":2,"created_at":"` + sess.CreatedAt.Format("2006-01-02T15:04:05.999999999Z07:00") + `","stopped_at":"0001-01-01T00:00:00Z","agent_pid":999,"pty_slave_path":"/dev/pts/7"}`)
+	rawJSON := []byte(`{"id":"` + sess.ID + `","name":"` + sess.Name + `","agent_profile":"default","state":2,"created_at":"` + sess.CreatedAt.Format("2006-01-02T15:04:05.999999999Z07:00") + `","stopped_at":"0001-01-01T00:00:00Z","agent_pid":999,"pty_slave_path":"/dev/pts/7","holder_socket":"/run/agentd/holders/abc.sock","holder_pid":998}`)
 	if err := os.WriteFile(filepath.Join(dir, sess.ID+".json"), rawJSON, 0600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
@@ -1235,7 +1236,7 @@ func TestRestoreFromPersister_Running_DeadPID_NoReconnect(t *testing.T) {
 	m := newManagerWithStore(store, map[string]bool{}, alivePIDs)
 
 	reconnectCalled := false
-	m.ptyReconnect = func(id, slavePath string) error {
+	m.ptyReconnect = func(id, holderSocket string, pid int) error {
 		reconnectCalled = true
 		return nil
 	}
@@ -1254,5 +1255,80 @@ func TestRestoreFromPersister_Running_DeadPID_NoReconnect(t *testing.T) {
 	}
 	if got.State != StateStopped {
 		t.Errorf("State = %v, want StateStopped (process dead)", got.State)
+	}
+}
+
+// TestRestoreFromPersister_Running_AlivePID_SlavePathOnly_NoFalseReconnect covers
+// a session file written before PTY holders (#700): it has a pty_slave_path but
+// no holder_socket. Its terminal was hung up when the old agentd exited, so the
+// restore must not report it reconnected (the false reconnect #698 observed).
+// It must load without error and take the restoredFromDisk fallback.
+func TestRestoreFromPersister_Running_AlivePID_SlavePathOnly_NoFalseReconnect(t *testing.T) {
+	dir := t.TempDir()
+
+	sess := makeSession(StateRunning)
+	rawJSON := []byte(`{"id":"` + sess.ID + `","name":"` + sess.Name + `","agent_profile":"default","state":2,"created_at":"` + sess.CreatedAt.Format("2006-01-02T15:04:05.999999999Z07:00") + `","stopped_at":"0001-01-01T00:00:00Z","agent_pid":999,"pty_slave_path":"/dev/pts/7"}`)
+	if err := os.WriteFile(filepath.Join(dir, sess.ID+".json"), rawJSON, 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	p, err := NewPersister(dir)
+	if err != nil {
+		t.Fatalf("NewPersister: %v", err)
+	}
+	defer p.Stop()
+
+	store := NewStore()
+	m := newManagerWithStore(store, map[string]bool{}, map[int]bool{999: true})
+	reconnectCalled := false
+	m.ptyReconnect = func(id, holderSocket string, pid int) error {
+		reconnectCalled = true
+		return nil
+	}
+
+	if err := m.RestoreFromPersister(p); err != nil {
+		t.Fatalf("RestoreFromPersister: %v", err)
+	}
+	if reconnectCalled {
+		t.Error("ptyReconnect called for a session with only a slave path; that reconnect is false")
+	}
+	got, ok := store.Get(sess.ID)
+	if !ok {
+		t.Fatal("session not found in store after restore")
+	}
+	if !got.restoredFromDisk {
+		t.Error("restoredFromDisk = false, want true (no holder: use the no-PTY fallback)")
+	}
+	if got.PTYSlavePath != "/dev/pts/7" {
+		t.Errorf("PTYSlavePath = %q, want it loaded unchanged", got.PTYSlavePath)
+	}
+}
+
+// TestPersist_HolderFieldsRoundTrip checks the optional holder fields survive a
+// save/load and are omitted from files of sessions without a holder.
+func TestPersist_HolderFieldsRoundTrip(t *testing.T) {
+	sess := makeSession(StateRunning)
+	sess.HolderSocket = "/x/holders/0123456789abcdef.sock"
+	sess.HolderPID = 4242
+	rec := sessionToRecord(*sess)
+	data, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back sessionRecord
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatal(err)
+	}
+	got := recordToSession(back)
+	if got.HolderSocket != sess.HolderSocket || got.HolderPID != 4242 {
+		t.Errorf("round trip = (%q, %d), want (%q, 4242)", got.HolderSocket, got.HolderPID, sess.HolderSocket)
+	}
+
+	plain := makeSession(StateRunning)
+	data, err = json.Marshal(sessionToRecord(*plain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "holder_") {
+		t.Errorf("record without a holder serialised holder fields: %s", data)
 	}
 }

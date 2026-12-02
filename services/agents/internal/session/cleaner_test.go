@@ -490,13 +490,14 @@ func TestCleaner_StoppedSessionWithDeadOrNoPIDIsDestroyed(t *testing.T) {
 	}
 }
 
-// A recovered session with a saved slave path and no PTY handle triggers a
-// PTY reconnect attempt.
+// A recovered session with a saved holder socket and no PTY handle triggers a
+// PTY holder reconnect attempt.
 func TestRecoverIfAlive_ReconnectsPTY(t *testing.T) {
 	m := newTestManager(map[string]bool{}, map[int]bool{42: true})
 	var gotID, gotPath string
-	m.ptyReconnect = func(id, slavePath string) error {
-		gotID, gotPath = id, slavePath
+	var gotPID int
+	m.ptyReconnect = func(id, holderSocket string, pid int) error {
+		gotID, gotPath, gotPID = id, holderSocket, pid
 		return nil
 	}
 	sess := &Session{
@@ -504,7 +505,7 @@ func TestRecoverIfAlive_ReconnectsPTY(t *testing.T) {
 		Name:         "test-704r",
 		State:        StateStopped,
 		AgentPID:     42,
-		PTYSlavePath: "/dev/pts/9",
+		HolderSocket: "/h/9.sock",
 		CreatedAt:    time.Now().Add(-3 * time.Hour),
 		StoppedAt:    time.Now().Add(-2 * time.Hour),
 	}
@@ -513,8 +514,8 @@ func TestRecoverIfAlive_ReconnectsPTY(t *testing.T) {
 	if !m.recoverIfAlive(sess) {
 		t.Fatal("recoverIfAlive = false, want true")
 	}
-	if gotID != "sess-704r" || gotPath != "/dev/pts/9" {
-		t.Errorf("ptyReconnect called with (%q, %q)", gotID, gotPath)
+	if gotID != "sess-704r" || gotPath != "/h/9.sock" || gotPID != 42 {
+		t.Errorf("ptyReconnect called with (%q, %q, %d)", gotID, gotPath, gotPID)
 	}
 	if sess.State != StateRunning {
 		t.Errorf("state = %s, want running", sess.State)
