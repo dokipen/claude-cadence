@@ -5,10 +5,12 @@ package session
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestParseProcStat(t *testing.T) {
@@ -68,8 +70,9 @@ func TestParseProcStatGroup(t *testing.T) {
 // retries instead of treating it as "not ours". Gone or unreadable
 // processes are not retried.
 func TestHasSessionMarkerDefault_RetriesTransientEnviron(t *testing.T) {
-	orig := readEnviron
-	t.Cleanup(func() { readEnviron = orig })
+	orig, origExiting := readEnviron, procExiting
+	t.Cleanup(func() { readEnviron, procExiting = orig, origExiting })
+	procExiting = func(int) bool { return false }
 	good := []byte("A=1\x00AGENTD_SESSION_ID=s1\x00")
 
 	for name, c := range map[string]struct {
@@ -102,6 +105,64 @@ func TestHasSessionMarkerDefault_RetriesTransientEnviron(t *testing.T) {
 	readEnviron = func(string) ([]byte, error) { calls++; return nil, nil }
 	if got, err := hasSessionMarkerDefault(1234, "s1"); got || err != nil || calls != environReadAttempts {
 		t.Errorf("always empty: got %v, %v after %d reads; want false, nil after %d", got, err, calls, environReadAttempts)
+	}
+
+	// An exiting process (e.g. just SIGKILLed by the group kill) has an empty
+	// environ for good: no retries, so a big dying group cannot stall Destroy.
+	procExiting = func(int) bool { return true }
+	calls = 0
+	if got, _ := hasSessionMarkerDefault(1234, "s1"); got || calls != 1 {
+		t.Errorf("exiting: got %v after %d reads, want false after 1", got, calls)
+	}
+}
+
+func TestProcExitingDefault(t *testing.T) {
+	if procExitingDefault(os.Getpid()) {
+		t.Error("the test process is not exiting")
+	}
+	if !procExitingDefault(1 << 30) {
+		t.Error("a nonexistent pid counts as exiting")
+	}
+	// A zombie: a child that exited but has not been waited for.
+	cmd := exec.Command("true")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Wait() }()
+	deadline := time.Now().Add(2 * time.Second)
+	for !procExitingDefault(cmd.Process.Pid) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !procExitingDefault(cmd.Process.Pid) {
+		t.Error("an unreaped exited child (zombie) counts as exiting")
+	}
+}
+
+// TestKillVerifiedDefault_RealPidfd exercises the real pidfd syscalls: a
+// verified child is killed, a rejected one is not.
+func TestKillVerifiedDefault_RealPidfd(t *testing.T) {
+	start := func() *exec.Cmd {
+		cmd := exec.Command("sleep", "1000")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+		return cmd
+	}
+	rejected := start()
+	if err := killVerifiedDefault(rejected.Process.Pid, func() bool { return false }); !errors.Is(err, errNotVerified) {
+		t.Fatalf("rejected: err=%v, want errNotVerified", err)
+	}
+	if syscall.Kill(rejected.Process.Pid, 0) != nil {
+		t.Fatal("rejected process was signalled")
+	}
+
+	victim := start()
+	if err := killVerifiedDefault(victim.Process.Pid, func() bool { return true }); err != nil {
+		t.Fatalf("verified kill: %v", err)
+	}
+	if err := victim.Wait(); err == nil || !strings.Contains(err.Error(), "killed") {
+		t.Errorf("victim wait = %v, want killed", err)
 	}
 }
 
@@ -150,6 +211,26 @@ func TestKillVerifiedDefault(t *testing.T) {
 	if err := killVerifiedDefault(42, verify(true)); !errors.Is(err, errNotVerified) || len(sent)+len(killed) != 0 {
 		t.Errorf("gone before open: err=%v sent=%v killed=%v", err, sent, killed)
 	}
+
+	pidfdOpen = func(int) (int, error) { return syscall.Dup(int(r.Fd())) }
+	for name, c := range map[string]struct {
+		sendErr    error
+		wantErr    bool
+		wantKilled bool
+	}{
+		"send ESRCH (exited after pin)":   {syscall.ESRCH, false, false},
+		"send EPERM (seccomp) falls back": {syscall.EPERM, false, true},
+		"send ENOSYS falls back":          {syscall.ENOSYS, false, true},
+		"send other errno":                {syscall.EINVAL, true, false},
+	} {
+		pidfdSendSignal = func(int, syscall.Signal) error { return c.sendErr }
+		reset()
+		err := killVerifiedDefault(42, verify(true))
+		if (err != nil) != c.wantErr || (len(killed) == 1) != c.wantKilled {
+			t.Errorf("%s: err=%v killed=%v", name, err, killed)
+		}
+	}
+	pidfdSendSignal = func(fd int, sig syscall.Signal) error { sent = append(sent, fd); return nil }
 
 	for _, errno := range []syscall.Errno{syscall.ENOSYS, syscall.EPERM} {
 		pidfdOpen = func(int) (int, error) { return -1, errno }

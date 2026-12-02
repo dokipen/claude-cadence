@@ -159,6 +159,12 @@ func (m *Manager) prefilterSessionJob(sess *Session, mem sessionMember) bool {
 // still be in the leader's group or session, carry the session marker, and
 // have the same start token as when scanned. killVerified calls it after
 // pinning the process (pidfd on Linux), right before the signal.
+//
+// The reads go by PID, not through the pidfd, and that is still safe. If the
+// PID was recycled before the pin, these reads see the new process and the
+// start-token check rejects it. If it is recycled after the pin, the reads
+// may see the new process, but the signal goes to the pinned (exited) one
+// and fails with ESRCH.
 func (m *Manager) verifySessionJob(sess *Session, mem sessionMember) bool {
 	if !m.inLeaderGroupOrSession(mem.PID, sess.AgentPID) {
 		return false

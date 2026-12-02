@@ -234,6 +234,22 @@ func TestReapAgentGroup_ConfirmedLeaderAlsoKillsJobControlledJobs(t *testing.T) 
 	}
 }
 
+// TestReapSessionJobs_LeaderHeldCheckOnlyWhenUnconfirmed: the same scan
+// with the leader PID held by a live process signals nothing when the leader
+// is unconfirmed. It does run right after a confirmed group kill, where the
+// leader may still be dying and is skipped by pid.
+func TestReapSessionJobs_LeaderHeldCheckOnlyWhenUnconfirmed(t *testing.T) {
+	for _, confirmed := range []bool{false, true} {
+		sess := orphanSession()
+		procs := map[int]*fakeProc{5001: inGroup("200", "sess-a")}
+		m, killed := orphanMgr(t, sess, true, ProcIdentity{StartToken: orphanToken}, procs, []int{orphanLeader, 5001})
+		m.reapSessionJobs(sess, "test", confirmed)
+		if got, want := len(*killed), map[bool]int{false: 0, true: 1}[confirmed]; got != want {
+			t.Errorf("confirmed=%v: killed %v, want %d kill(s)", confirmed, *killed, want)
+		}
+	}
+}
+
 func TestReapSessionJobs_TokenChangedBeforeKillIsSkipped(t *testing.T) {
 	sess := orphanSession()
 	procs := map[int]*fakeProc{5001: inGroup("200", "sess-a")}
