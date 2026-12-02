@@ -64,6 +64,6 @@ When the human tells you to continue, apply the prepared change with `Write`/`Ed
 2. Read the ticket's "Blocked by permission check" comment to see the files and the diff.
 3. Press **Shift+Tab** in that session until it leaves auto mode (default or accept-edits mode).
 4. Type `continue` and send it. Approve the edit prompts for the listed files.
-5. Optionally switch the session back to auto mode once the edits are in. The lead removes `waiting-on-human` and carries on.
+5. Switch the session back to auto mode (Shift+Tab) once the edits are in. Until you do, `/lead-watch` will not auto-approve any prompt in that session. The lead removes `waiting-on-human` and carries on.
 
 To refuse the change instead, tell the lead what to do differently (or close the ticket). Don't grant the permission just to keep the lead moving.

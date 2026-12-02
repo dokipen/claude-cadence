@@ -2841,3 +2841,21 @@ def test_launches_held_while_blocked(tmp_path):
     wt.tick()
     assert ("PID-lead-2", "/lead 2") in hub.created
     assert logs.count("launches resumed") == 1
+
+
+def test_was_blocked_cleared_when_back_in_auto_mode(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()
+    # human leaves auto mode, approves, lead works and idles in default mode
+    hub.sess[sid]["prompt_context"] = "⏺ ok\n\n❯ \n  ? for shortcuts"
+    wt.tick()
+    assert wt.s["tracked"]["1"]["was_blocked"]
+    # human switches back to auto mode
+    hub.sess[sid]["prompt_context"] = "⏺ ok\n\n" + IDLE_BOX
+    wt.tick()
+    assert logs.count("#1 back in auto mode, auto-approve re-enabled") == 1
+    hub.sess[sid]["prompt_context"] = PERM
+    clk.t += 60
+    wt.tick()
+    assert (sid, "\r") in hub.sent

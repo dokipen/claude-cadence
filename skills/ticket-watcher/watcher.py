@@ -84,6 +84,7 @@ _FOOTER = re.compile(
     r"auto\s*mode\s*on|\?\s*for\s*shortcuts|accept\s*edits\s*on|"
     r"plan\s*mode\s*on|bypass\s*permissions\s*on|\(shift\+tab\s*to\s*cycle\)",
     re.I)
+_AUTO_ON = re.compile(r"auto\s*mode\s*on", re.I)
 _INPUT_LINE = re.compile(r"^[ \t]*[❯>][ \t\xa0]?(.*)$", re.M)
 
 
@@ -1179,6 +1180,12 @@ class Watcher:
         elif tr.get("blocked") and ctx.strip() and kind != UNKNOWN:
             tr["blocked"] = None
             self.log("#%d unblocked" % n)
+        if tr.get("was_blocked") and not tr.get("blocked") and kind == IDLE \
+                and _AUTO_ON.search(_clean_tail(ctx)[-600:]):
+            # The human put the session back in auto mode: its prompts are
+            # ordinary again.
+            tr["was_blocked"] = False
+            self.log("#%d back in auto mode, auto-approve re-enabled" % n)
         if kind == PERMISSION and tr.get("was_blocked"):
             # The human took this session out of auto mode to approve what
             # the safety check refused: never auto-approve for them.
