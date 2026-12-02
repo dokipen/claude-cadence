@@ -7,9 +7,14 @@
 # live_sessions <config-path> [sudo]
 #
 # Reads session.dir from the agentd config, scans the persisted session JSON
-# files, and prints one "<name> (<id>, pid <pid>)" line per session whose
-# persisted state is creating (1) or running (2) and whose agent process is
-# still alive. Pass "sudo" as the second argument to read/probe as root.
+# files, and prints one line per session whose persisted state is creating (1)
+# or running (2) and whose agent process is still alive:
+#   "<name> (<id>, pid <pid>)"                    no PTY holder
+#   "<name> (<id>, holder <holder-pid>, pid <pid>)" PTY holder alive (#700)
+# The line always ends in ", pid <pid>)" (uninstall.sh parses that). A session
+# is tagged with a holder only if its persisted holder_pid is alive: such a
+# session survives an agentd restart, the others end with it. Pass "sudo" as
+# the second argument to read/probe as root.
 #
 # session.dir should be an absolute path. A leading "~/" is only expanded when
 # not using sudo (the invoker is then the service user); with sudo it is
@@ -53,7 +58,7 @@ live_sessions() {
     fi
     _run test -d "$dir" 2>/dev/null || return 2
 
-    local f content state pid name id files
+    local f content state pid hpid holder name id files
     files="$(_run find "$dir" -maxdepth 1 -type f -name '*.json' 2>/dev/null)" || return 3
     while IFS= read -r f; do
         [[ -z "$f" ]] && continue
@@ -65,7 +70,12 @@ live_sessions() {
         _run kill -0 "$pid" 2>/dev/null || continue
         id="$(printf '%s' "$content" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p' | tr -d '[:cntrl:]')"
         name="$(printf '%s' "$content" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p' | tr -d '[:cntrl:]')"
-        printf '%s (%s, pid %s)\n' "${name:-unnamed}" "${id:-$(basename "$f" .json)}" "$pid"
+        holder=""
+        hpid="$(printf '%s' "$content" | sed -n 's/.*"holder_pid":\([0-9][0-9]*\).*/\1/p')"
+        if [[ -n "$hpid" && "$hpid" -gt 1 ]] && _run kill -0 "$hpid" 2>/dev/null; then
+            holder="holder $hpid, "
+        fi
+        printf '%s (%s, %spid %s)\n' "${name:-unnamed}" "${id:-$(basename "$f" .json)}" "$holder" "$pid"
     done <<< "$files"
     return 0
 }
@@ -73,8 +83,9 @@ live_sessions() {
 # guard_live_sessions <force> <where> <sessions-output> <detect-status>
 # Status 0: check live sessions. Status 2: detection not configured -> warn and
 # continue. Any other status (3, ssh 255, ...): the probe failed -> fail closed
-# unless force == "true". Errors out (exit 1) when live sessions exist and
-# force != "true".
+# unless force == "true". Sessions with a live PTY holder survive the restart
+# and are only listed. Errors out (exit 1) when sessions WITHOUT a holder are
+# live and force != "true": those end when agentd stops.
 guard_live_sessions() {
     local force="$1" where="$2" output="$3" status="$4"
     if [[ "$status" -eq 2 ]]; then
@@ -89,13 +100,23 @@ guard_live_sessions() {
         return 1
     fi
     [[ -z "$output" ]] && return 0
-    local count
-    count="$(printf '%s\n' "$output" | grep -c .)"
+    # Anchored at the end of the line (allowing deploy.sh's caller marker), so
+    # text inside a session name cannot make a session look holder-backed.
+    local held doomed count re=', holder [0-9]+, pid [0-9]+\)(  <-- caller: [^()]*)?$'
+    held="$(printf '%s\n' "$output" | grep -E "$re" || true)"
+    doomed="$(printf '%s\n' "$output" | grep -Ev "$re" | grep . || true)"
+    if [[ -n "$held" ]]; then
+        count="$(printf '%s\n' "$held" | grep -c .)"
+        warn "$count live session(s) on $where have a PTY holder and will keep running across the restart:"
+        printf '%s\n' "$held" | sed 's/^/    /' >&2
+    fi
+    [[ -z "$doomed" ]] && return 0
+    count="$(printf '%s\n' "$doomed" | grep -c .)"
     if [[ "$force" == "true" ]]; then
-        warn "$count live session(s) on $where will be terminated (--force):"
-        printf '%s\n' "$output" | sed 's/^/    /' >&2
+        warn "$count live session(s) on $where have no PTY holder and will be terminated (--force):"
+        printf '%s\n' "$doomed" | sed 's/^/    /' >&2
         return 0
     fi
-    printf '%s\n' "$output" | sed 's/^/    /' >&2
-    error "$count live session(s) on $where would be terminated by restarting agentd (PTY children die with the daemon). Stop/finish them first, or re-run with --force."
+    printf '%s\n' "$doomed" | sed 's/^/    /' >&2
+    error "$count live session(s) on $where have no PTY holder (started before the holder upgrade, or holder unavailable) and would be terminated by restarting agentd. Stop/finish them first, or re-run with --force."
 }

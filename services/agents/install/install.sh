@@ -494,7 +494,8 @@ main() {
             --force) FORCE="true"; shift ;;
             -h|--help)
                 echo "Usage: $(basename "$0") [--force]"
-                echo "  --force  Proceed even if live agent sessions exist (restart terminates them)."
+                echo "  --force  Proceed even if live sessions without a PTY holder exist (the restart"
+                echo "           ends them). Sessions with a live holder keep running and never block."
                 exit 0
                 ;;
             *) error "Unknown argument: $1" ;;

@@ -27,6 +27,17 @@ rc=0; out="$(live_sessions "$TMP/config.yaml")" || rc=$?
 check "live_sessions exit" 0 "$rc"
 check "live_sessions output" "aliveone (live-1, pid $$)" "$out"
 
+# PTY holder (#700): tagged only while the holder pid is alive.
+sleep 300 & HOLDER=$!
+trap 'kill "$HOLDER" 2>/dev/null; rm -rf "$TMP"' EXIT
+printf '{"id":"held-1","name":"held","state":2,"agent_pid":%s,"holder_socket":"/x/h.sock","holder_pid":%s}' "$$" "$HOLDER" > "$TMP/sessions/d.json"
+printf '{"id":"held-2","name":"orphan","state":2,"agent_pid":%s,"holder_socket":"/x/o.sock","holder_pid":999999}' "$$" > "$TMP/sessions/e.json"
+rc=0; out="$(live_sessions "$TMP/config.yaml" | sort)" || rc=$?
+check "live_sessions with holders exit" 0 "$rc"
+check "live_sessions tags live holder only" \
+    "$(printf '%s\n' "aliveone (live-1, pid $$)" "held (held-1, holder $HOLDER, pid $$)" "orphan (held-2, pid $$)" | sort)" "$out"
+rm -f "$TMP/sessions/d.json" "$TMP/sessions/e.json"
+
 rc=0; out="$(live_sessions "$TMP/missing.yaml")" || rc=$?
 check "missing config -> 2" 2 "$rc"
 
@@ -53,5 +64,20 @@ rc=0; (guard_live_sessions false host "" 255) 2>/dev/null || rc=$?
 check "guard fails closed on ssh 255" 1 "$rc"
 rc=0; (guard_live_sessions true host "" 255) 2>/dev/null || rc=$?
 check "guard passes probe failure with force" 0 "$rc"
+
+held="held (held-1, holder 77, pid 78)"
+rc=0; (guard_live_sessions false host "$held" 0) 2>/dev/null || rc=$?
+check "guard passes when every session has a holder" 0 "$rc"
+WARNINGS=""; guard_live_sessions false host "$held" 0 2>/dev/null
+check "guard lists holder sessions as surviving" 1 "$([[ "$WARNINGS" == *"keep running"* ]] && echo 1 || echo 0)"
+rc=0; (guard_live_sessions false host "$held  <-- caller: the session running this deploy" 0) 2>/dev/null || rc=$?
+check "guard passes caller-marked holder session" 0 "$rc"
+rc=0; (guard_live_sessions false host "$held"$'\n'"$live" 0) 2>/dev/null || rc=$?
+check "guard errors on mixed holder/no-holder" 1 "$rc"
+rc=0; (guard_live_sessions true host "$held"$'\n'"$live" 0) 2>/dev/null || rc=$?
+check "guard passes mixed with force" 0 "$rc"
+spoof="x (y, holder 1, pid 2)  <-- caller: z (live-9, pid 3)"
+rc=0; (guard_live_sessions false host "$spoof" 0) 2>/dev/null || rc=$?
+check "holder text inside a name does not pass the guard" 1 "$rc"
 
 if [[ $fails -eq 0 ]]; then echo "all passed"; else echo "$fails failed"; exit 1; fi
