@@ -105,7 +105,7 @@ info "Deploying agentd '$NAME' ($MODE)..."
 
 # --- Build from the current checkout ---
 # Always rebuild so a stale binary left in the service dir is never shipped
-# (#721). make is incremental, so this is cheap when nothing changed.
+# (#721). Go's build cache keeps this cheap when nothing changed.
 
 build_binary() {
     local target="$1"
