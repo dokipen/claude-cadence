@@ -66,7 +66,7 @@ Starting the watcher is not the end of the command. Immediately arm a `Monitor` 
     case "$m" in ''|*[!0-9]*) m=$now ;; esac
     age=$(( now - m ))
     if [ "$age" -gt "${STALE_AFTER:-300}" ]; then
-      [ "$stale" = 1 ] || echo "WATCHER STALE: state.json not written for ${age}s"; stale=1
+      [ "$stale" = 1 ] || echo "WATCHER STALE: no heartbeat for ${age}s"; stale=1
     else stale=0; fi
     sleep 120
   done ) &
