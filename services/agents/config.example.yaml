@@ -44,3 +44,14 @@ profiles:
 #    repo: "https://github.com/org/project.git"
 #    command: "bwrap --bind {{.WorktreePath}} {{.WorktreePath}} --ro-bind /usr /usr --ro-bind /etc /etc --ro-bind /home/agentd/.claude /home/agentd/.claude --proc /proc --dev /dev --tmpfs /tmp --die-with-parent -- claude --session-id {{.SessionID}} --permission-mode accept --model claude-sonnet-4-6 --cwd {{.WorktreePath}} {{.ExtraArgs}}"
 #    description: "Claude agent with bubblewrap filesystem sandbox (Linux bare-metal)"
+
+# Optional: connect to an agent-hub.
+# hub:
+#   url: "wss://hub.example.com/ws/agent"
+#   name: "my-agentd"
+#   token_env_var: "HUB_AGENT_TOKEN"
+#   # Let the hub replace this config remotely (writeConfig/revertConfig RPCs).
+#   # The config controls the commands agentd runs, so this is off by default.
+#   # Changes take effect on the next agentd restart; the previous config is
+#   # kept as <config>.bak.
+#   allow_config_write: false

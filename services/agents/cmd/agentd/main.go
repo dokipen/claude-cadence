@@ -137,6 +137,10 @@ func main() {
 	var hubClient *hub.Client
 	if cfg.Hub != nil {
 		dispatcher := hub.NewDispatcher(manager, advertiseAddr, cfg.PTY.WebSocketScheme, cfg.Log.Path, ptyManager)
+		if cfg.Hub.AllowConfigWrite {
+			dispatcher.SetConfigPath(*configPath)
+			slog.Warn("remote config writes enabled (hub.allow_config_write): the hub can replace this agentd's config")
+		}
 		hubClient = hub.NewClient(*cfg.Hub, cfg.Profiles, ttydCfg, dispatcher, ptyManager)
 		hubClient.SetConfigReport(*configPath, cfg)
 		hubClient.Start()

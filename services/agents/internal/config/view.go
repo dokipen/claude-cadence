@@ -61,6 +61,7 @@ func (c *Config) Redacted() map[string]any {
 			"session_reap_interval": dur(c.Cleanup.ReapInterval),
 			"creating_session_ttl":  dur(c.Cleanup.CreatingSessionTTL),
 			"error_session_ttl":     dur(c.Cleanup.ErrorSessionTTL),
+			"no_pty_hold":           dur(c.Cleanup.NoPTYHold),
 		},
 		"session": map[string]any{
 			"dir": c.Session.Dir,
@@ -86,6 +87,7 @@ func (c *Config) Redacted() map[string]any {
 			"token_env_var":      c.Hub.TokenEnvVar,
 			"reconnect_interval": dur(c.Hub.ReconnectInterval),
 			"keepalive_interval": dur(c.Hub.KeepaliveInterval),
+			"allow_config_write": c.Hub.AllowConfigWrite,
 		}
 	}
 	return out
