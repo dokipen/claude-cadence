@@ -85,6 +85,10 @@ type Session struct {
 	// AgentStartToken identifies the agent process instance (see ProcIdentity);
 	// empty for legacy records or when unavailable.
 	AgentStartToken string
+	// AgentBootID identifies the boot the agent was spawned in (see
+	// readBootID); empty for legacy records or when unavailable. Start tokens
+	// are only comparable within one boot.
+	AgentBootID     string
 	WebsocketURL    string
 	WorktreePath    string
 	RepoURL         string

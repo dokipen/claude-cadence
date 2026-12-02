@@ -7,3 +7,8 @@ package session
 func readProcIdentity(pid int) (ProcIdentity, error) {
 	return ProcIdentity{}, errProcIdentUnsupported
 }
+
+// readBootID is unsupported on this platform; sessions record no boot id.
+func readBootID() (string, error) {
+	return "", errProcIdentUnsupported
+}

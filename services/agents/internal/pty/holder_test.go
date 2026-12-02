@@ -2,11 +2,13 @@ package pty
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -72,8 +74,22 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// pidAlive reports whether pid exists and is not a zombie. A process whose
+// parent was killed is reparented to PID 1. Where PID 1 does not reap orphans
+// (e.g. `go test` as a container's PID 1), it stays a zombie, which still
+// answers kill(pid, 0). On Linux its state is read from /proc.
 func pidAlive(pid int) bool {
-	return syscall.Kill(pid, 0) == nil
+	if syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return true // no /proc (macOS): kill(pid, 0) is all we have
+	}
+	if i := bytes.LastIndexByte(stat, ')'); i >= 0 && i+2 < len(stat) {
+		return stat[i+2] != 'Z'
+	}
+	return true
 }
 
 func fileExists(path string) bool {

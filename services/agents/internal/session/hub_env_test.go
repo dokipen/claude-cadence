@@ -71,7 +71,7 @@ func TestCreate_NoHubNoAgentHubURL(t *testing.T) {
 }
 
 func TestCreate_AgentHubURLReservedInRequestEnv(t *testing.T) {
-	for _, key := range []string{"AGENT_HUB_URL", "AGENTD_SESSION_ID", "agent_hub_url"} {
+	for _, key := range []string{"AGENT_HUB_URL", "AGENTD_SESSION_ID", "agent_hub_url", "CADENCE_API_URL", "cadence_api_url"} {
 		t.Run(key, func(t *testing.T) {
 			m := newCreateTestManager(map[string]config.Profile{"default": {Command: "true"}})
 			m.SetHubAPIURL("https://hub.example.com/api/v1")

@@ -19,6 +19,7 @@ permissions:
   # SECURITY: Fork PRs run on GitHub-hosted runners; internal PRs/pushes run on self-hosted.
   # This expression MUST be identical on every job below (except ci-status).
   # If you add a new job, copy this runs-on expression exactly.
+  # Enforced by .github/scripts/check-runs-on.sh (run in the shellcheck job).
 
 jobs:
   changes:
@@ -32,7 +33,7 @@ jobs:
       issues-mcp: ${{ steps.filter.outputs.issues-mcp }}
       agent-hub-mcp: ${{ steps.filter.outputs.agent-hub-mcp }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           clean: true
       - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3
@@ -45,11 +46,15 @@ jobs:
             issues-ui:
               - 'services/issues-ui/**'
               - 'services/agent-hub/proto/**'
+            # The Go and MCP filters also match ci.yml so that workflow edits exercise these jobs.
             agent-service:
               - 'services/agents/**'
+              # agentd's scrub_parity_test.go checks scrub.go against this file.
+              - 'services/agent-hub/internal/redact/redact.go'
+              - '.github/workflows/ci.yml'
             agent-hub:
               - 'services/agent-hub/**'
-            # The MCP filters also match ci.yml so that workflow edits exercise these jobs.
+              - '.github/workflows/ci.yml'
             issues-mcp:
               - 'services/issues-mcp/**'
               - '.github/workflows/ci.yml'
@@ -69,10 +74,10 @@ jobs:
       run:
         working-directory: services/issues
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           clean: true
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
           cache: 'npm'
@@ -100,10 +105,10 @@ jobs:
     # fork → ubuntu-latest; internal → self-hosted (see SECURITY comment above)
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || fromJSON('["self-hosted","Linux","X64"]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           clean: true
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
           cache: 'npm'
@@ -131,7 +136,7 @@ jobs:
     # fork → ubuntu-latest; internal → self-hosted (see SECURITY comment above)
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || fromJSON('["self-hosted","Linux","X64"]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           clean: true
       - name: Build Docker image
@@ -153,10 +158,10 @@ jobs:
     # fork → ubuntu-latest; internal → self-hosted (see SECURITY comment above)
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || fromJSON('["self-hosted","Linux","X64"]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           clean: true
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
           cache: 'npm'
@@ -187,8 +192,8 @@ jobs:
       - name: Compute E2E ports
         run: |
           BASE=$(( (GITHUB_RUN_ID % 500) * 2 ))
-          echo "E2E_API_PORT=$((14000 + BASE))" >> $GITHUB_ENV
-          echo "E2E_DEV_PORT=$((14001 + BASE))" >> $GITHUB_ENV
+          echo "E2E_API_PORT=$((14000 + BASE))" >> "$GITHUB_ENV"
+          echo "E2E_DEV_PORT=$((14001 + BASE))" >> "$GITHUB_ENV"
       - name: Kill stale processes on E2E ports
         run: |
           for port in "${E2E_API_PORT}" "${E2E_DEV_PORT}"; do
@@ -224,22 +229,35 @@ jobs:
     # fork → ubuntu-latest; internal → self-hosted (see SECURITY comment above)
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || fromJSON('["self-hosted","Linux","X64"]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           clean: true
-      - uses: actions/setup-go@v5
+      # Self-hosted runners share one user, so the default Go caches
+      # (~/.cache/go-build, ~/go/pkg/mod) are shared by concurrent jobs.
+      # Cleaning or writing GOCACHE from one job broke go vet/test in
+      # another (#752). $RUNNER_TEMP is per runner instance and emptied
+      # between jobs. -modcacherw keeps module files writable so the
+      # runner can empty it. Set before setup-go so its cache
+      # restore/save use these paths.
+      - name: Use per-job Go caches
+        run: |
+          {
+            echo "GOCACHE=$RUNNER_TEMP/go-build"
+            echo "GOMODCACHE=$RUNNER_TEMP/go-mod"
+            echo "GOFLAGS=-modcacherw"
+          } >> "$GITHUB_ENV"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: services/agents/go.mod
           cache-dependency-path: services/agents/go.sum
-      - name: Clear Go build cache
-        working-directory: services/agents
-        run: go clean -cache
       - name: Run go vet
         working-directory: services/agents
         run: go vet ./...
       - name: Run unit tests
         working-directory: services/agents
-        run: go test -v $(go list ./... | grep -v /test/e2e)
+        # shell: bash adds pipefail, so a failed go list fails the step.
+        shell: bash
+        run: go list ./... | grep -v /test/e2e | xargs go test -v
       - name: Run e2e tests
         working-directory: services/agents
         run: go test -v -count=1 -timeout 120s ./test/e2e/
@@ -256,16 +274,21 @@ jobs:
     # fork → ubuntu-latest; internal → self-hosted (see SECURITY comment above)
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || fromJSON('["self-hosted","Linux","X64"]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           clean: true
-      - uses: actions/setup-go@v5
+      # Per-job Go caches; see agent-service-test for rationale (#752).
+      - name: Use per-job Go caches
+        run: |
+          {
+            echo "GOCACHE=$RUNNER_TEMP/go-build"
+            echo "GOMODCACHE=$RUNNER_TEMP/go-mod"
+            echo "GOFLAGS=-modcacherw"
+          } >> "$GITHUB_ENV"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: services/agent-hub/go.mod
           cache-dependency-path: services/agent-hub/go.sum
-      - name: Clear Go build cache
-        working-directory: services/agent-hub
-        run: go clean -cache
       - name: Run go vet
         working-directory: services/agent-hub
         run: go vet ./...
@@ -285,10 +308,10 @@ jobs:
       run:
         working-directory: services/issues-mcp
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           clean: true
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
           cache: 'npm'
@@ -310,10 +333,10 @@ jobs:
       run:
         working-directory: services/agent-hub-mcp
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           clean: true
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
           cache: 'npm'
@@ -330,13 +353,17 @@ jobs:
     # fork → ubuntu-latest; internal → self-hosted (see SECURITY comment above)
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || fromJSON('["self-hosted","Linux","X64"]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           clean: true
       - name: Run shellcheck
         run: |
           shopt -s globstar
-          shellcheck commands/**/*.sh skills/**/*.sh scripts/**/*.sh
+          shellcheck commands/**/*.sh skills/**/*.sh scripts/**/*.sh .github/scripts/**/*.sh
+      - name: Check fork-safe runs-on in ci.yml
+        run: bash .github/scripts/check-runs-on.sh .github/workflows/ci.yml
+      - name: Test fork-safe runs-on check
+        run: bash .github/scripts/tests/test-check-runs-on.sh
       - name: Test pr-preflight verify-command parsing
         run: bash skills/create-pr/scripts/tests/test-pr-preflight-parsing.sh
       - name: Cleanup workspace

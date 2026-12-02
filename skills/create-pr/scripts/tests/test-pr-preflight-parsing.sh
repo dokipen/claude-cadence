@@ -402,6 +402,63 @@ EOF
 expect_cmd "Test18: subheading ends an empty section" "$CLAUDE_T18" ""
 
 # ---------------------------------------------------------------------------
+# Test 19 — Prose lead-in before a bare command is skipped
+# ---------------------------------------------------------------------------
+echo "--- Test 19: Prose lead-in before bare command ---"
+
+CLAUDE_T19="$(make_claude_md << 'EOF'
+## Verification
+Run these:
+
+make test
+EOF
+)"
+expect_cmd "Test19: line ending in ':' is skipped, later bare command used" "$CLAUDE_T19" "make test"
+
+# ---------------------------------------------------------------------------
+# Test 20 — Prose-only section: empty (preflight skips, does not eval prose)
+# ---------------------------------------------------------------------------
+echo "--- Test 20: Prose-only section ---"
+
+CLAUDE_T20="$(make_claude_md << 'EOF'
+## Verification
+Run `make test` before PRs.
+
+## Build
+make
+EOF
+)"
+expect_cmd "Test20: sentence ending in '.' is not a command" "$CLAUDE_T20" ""
+
+# ---------------------------------------------------------------------------
+# Test 21 — List-item lines only: empty
+# ---------------------------------------------------------------------------
+echo "--- Test 21: List items only ---"
+
+CLAUDE_T21="$(make_claude_md << 'EOF'
+## Verification
+- run make test
+* run lint
++ run fmt
+> quoted note
+1. numbered step
+EOF
+)"
+expect_cmd "Test21: -, *, +, > and numbered lines are skipped" "$CLAUDE_T21" ""
+
+# ---------------------------------------------------------------------------
+# Test 22 — Placeholder-only real section: empty
+# ---------------------------------------------------------------------------
+echo "--- Test 22: Placeholder-only section ---"
+
+CLAUDE_T22="$(make_claude_md << 'EOF'
+## Verification
+<your verify command here, e.g.: flutter analyze && flutter test>
+EOF
+)"
+expect_cmd "Test22: <placeholder> line is not a command" "$CLAUDE_T22" ""
+
+# ---------------------------------------------------------------------------
 # Test 14 — Missing CLAUDE.md: empty, exit 0
 # ---------------------------------------------------------------------------
 echo "--- Test 14: Missing file ---"

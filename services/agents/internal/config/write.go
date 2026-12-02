@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -204,6 +205,11 @@ func MergeSecrets(in, stored *Config) error {
 	for name, p := range in.Profiles {
 		sp := sProf[name]
 		prefix := fmt.Sprintf("profiles.%s.", name)
+		// inherit_env lets sessions see agentd's own credentials (#759), so
+		// like the credential destinations it is changed only on the host.
+		if !slices.Equal(p.InheritEnv, sp.InheritEnv) {
+			return invalid("%sinherit_env cannot be changed remotely; edit the config on the agentd host", prefix)
+		}
 		if err := mergeSecret(&p.VaultSecret, sp.VaultSecret, prefix+"vault_secret"); err != nil {
 			return err
 		}
@@ -226,7 +232,8 @@ func MergeSecrets(in, stored *Config) error {
 // section). hub.api_url is where session agents send HUB_API_TOKEN.
 // Credentials may come from env vars agentd always consults (VAULT_TOKEN,
 // *_env_var), which no submitted value can be checked against, so a new
-// destination could receive them on restart. Changing the hub section would
+// destination could receive them on restart. The credential env var names are
+// fixed too (see CredentialEnvVars). Changing the hub section would
 // also cut off the connection these RPCs arrive on. Make such changes locally.
 func checkDestinations(in, stored *Config) error {
 	var storedHub, inHub, storedHubAPI, inHubAPI, storedVault, inVault string
@@ -248,6 +255,15 @@ func checkDestinations(in, stored *Config) error {
 	}
 	if storedHasVault != inHasVault || storedVault != inVault {
 		return invalid("vault: the vault section and vault.address cannot be changed remotely; edit the config on the agentd host")
+	}
+	// The *_env_var names are the variables agentd strips from session env
+	// (#759): renaming one remotely would let sessions inherit the old one.
+	storedCred := (&Config{}).CredentialEnvVars()
+	if stored != nil {
+		storedCred = stored.CredentialEnvVars()
+	}
+	if !slices.Equal(storedCred, in.CredentialEnvVars()) {
+		return invalid("auth.token_env_var, hub.token_env_var, vault.token_env_var and vault.secret_id_env_var cannot be changed remotely; edit the config on the agentd host")
 	}
 	return nil
 }

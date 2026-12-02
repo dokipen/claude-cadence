@@ -21,9 +21,9 @@
 #                         `curl -K .qa-agents/curl.cfg ...` so the token never
 #                         appears on a command line
 #   agentd.yaml, hub.yaml configs; edit them, then `restart`
-#   holder_dir            agentd's PTY holder dir: $QA/holders, or a short
-#                         /tmp/qah.* dir when that path is too long for unix
-#                         sockets (removed by `down`)
+#   holder_dir            only when <state>/sessions/holders is too long for
+#                         unix sockets: the short private /tmp/cqa.* dir used
+#                         as pty.holder_dir instead (removed on down)
 #   logs/                 hub and agentd logs
 #
 # Env overrides:
@@ -59,6 +59,16 @@ port_in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
 # pid_is_ours <name>: prints the pid from $QA/<name>.pid if that process is
 # alive and was started from $QA/bin/<binary> (guards against pid reuse).
+pid_started_alive() {
+    # pid_started_alive <name>: true while the pid just launched into
+    # $QA/<name>.pid is alive. Use only during startup, before the binary
+    # has exec'd; afterwards use pid_is_ours.
+    local pid
+    [[ -f "$QA/$1.pid" ]] || return 1
+    pid="$(cat "$QA/$1.pid")"
+    [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+}
+
 pid_is_ours() {
     local name="$1" bin pid cmdline
     case "$name" in
@@ -135,12 +145,16 @@ start_processes() {
         QA_HUB_API_TOKEN="$api_token" QA_HUB_AGENT_TOKEN="$agent_token" > "$QA/hub.pid"
 
     # The hub is up when it answers an authenticated request with our token,
-    # which also proves the listener on this port is our hub.
+    # which also proves the listener on this port is our hub. While waiting,
+    # stop only if the launched pid has died. Right after launch its command
+    # line can still read "nohup ..." or "env ...", before exec, so
+    # pid_is_ours would wrongly fail. Seen on Linux.
     for _ in $(seq 1 50); do
-        pid_is_ours hub >/dev/null || break
+        pid_started_alive hub || break
         if hub "$QA_HUB_URL/api/v1/agents" >/dev/null 2>&1; then ok=1; break; fi
         sleep 0.2
     done
+    [[ -n "$ok" ]] && pid_is_ours hub >/dev/null || ok=""
     [[ -n "$ok" ]] || { echo "ERROR: QA hub did not start; see $QA/logs/" >&2; return 1; }
 
     run_clean agentd "$QA/bin/agentd" --config "$QA/agentd.yaml" -- \
@@ -148,10 +162,11 @@ start_processes() {
 
     ok=""
     for _ in $(seq 1 50); do
-        pid_is_ours agentd >/dev/null || break
+        pid_started_alive agentd || break
         if hub "$QA_HUB_URL/api/v1/agents/$QA_AGENT_NAME" >/dev/null 2>&1; then ok=1; break; fi
         sleep 0.2
     done
+    [[ -n "$ok" ]] && pid_is_ours agentd >/dev/null || ok=""
     [[ -n "$ok" ]] || { echo "ERROR: QA agentd did not register with the QA hub; see $QA/logs/" >&2; return 1; }
 }
 
@@ -173,18 +188,48 @@ Tear down with:              $0 down $WORKTREE_DIR
 EOF
 }
 
-# On a failed start, stop whatever did start rather than leaving it running.
-# remove_tmp_holder_dir: removes the /tmp holder dir an earlier `up` made
-# (only that exact shape), so neither `down` nor a re-run of `up` after a
-# failed start leaks it.
-remove_tmp_holder_dir() {
-    local holder_dir=""
-    [[ -f "$QA/holder_dir" ]] && holder_dir="$(cat "$QA/holder_dir")"
-    if [[ "$holder_dir" =~ ^/tmp/qah\.[A-Za-z0-9]+$ && -d "$holder_dir" ]]; then
-        rm -rf "$holder_dir"
+# Holder sockets are <holder_dir>/<16 hex>.sock and must stay under the
+# 104-byte unix socket path limit (pty.HolderDirFits), so the holder dir must
+# be shorter than 104 - 22 = 82 bytes. The default (<session.dir>/holders)
+# under a .worktrees/<branch> path is too long, and agentd would then run
+# without holders, so QA sessions could never survive a restart (#777).
+HOLDER_DIR_MAX=81
+HOLDER_TMP_RE='^/(private/)?tmp/cqa\.[A-Za-z0-9]+$'
+
+# Print the holder dir to configure: empty for agentd's default when it fits,
+# otherwise a fresh private dir under /tmp, recorded in $QA/holder_dir.
+make_holder_dir() {
+    local default="$QA/sessions/holders" dir
+    if (( ${#default} <= HOLDER_DIR_MAX )); then
+        return 0
+    fi
+    local made
+    made="$(mktemp -d /tmp/cqa.XXXXXX)"
+    chmod 700 "$made"
+    # agentd refuses a symlinked holder dir; macOS /tmp is a symlink.
+    dir="$(cd -P "$made" && pwd -P)"
+    if [[ ! "$dir" =~ $HOLDER_TMP_RE ]]; then
+        rmdir "$made" 2>/dev/null || true
+        echo "ERROR: unexpected holder dir $dir" >&2
+        exit 1
+    fi
+    printf '%s\n' "$dir" > "$QA/holder_dir"
+    printf '%s\n' "$dir"
+}
+
+# Remove the short holder dir recorded by make_holder_dir, if any.
+remove_holder_dir() {
+    [[ -f "$QA/holder_dir" ]] || return 0
+    local dir
+    dir="$(cat "$QA/holder_dir")"
+    if [[ "$dir" =~ $HOLDER_TMP_RE ]]; then
+        rm -rf "$dir"
+    else
+        echo "warning: not removing unexpected holder dir $dir" >&2
     fi
 }
 
+# On a failed start, stop whatever did start rather than leaving it running.
 on_start_error() {
     echo "Start failed; stopping any QA processes that came up." >&2
     stop_processes >&2 || true
@@ -195,7 +240,7 @@ cmd_up() {
         echo "ERROR: a QA pair is already running for this worktree; use 'restart', or 'down' first" >&2
         exit 1
     fi
-    remove_tmp_holder_dir
+    [[ -d "$QA" ]] && remove_holder_dir
     rm -rf "$QA"
     mkdir -p "$QA/bin" "$QA/root" "$QA/sessions" "$QA/logs"
     chmod 700 "$QA"
@@ -218,17 +263,6 @@ cmd_up() {
     printf 'http://127.0.0.1:%s\n' "$port" > "$QA/hub_url"
     printf '%s\n' "$name" > "$QA/agent_name"
 
-    # PTY holder sockets (<holder_dir>/<16 hex>.sock) must fit in a unix
-    # socket path (104 bytes on macOS). Worktree paths are usually too long
-    # for $QA/holders, and agentd then silently runs without holders, so
-    # sessions would not survive a QA restart. Fall back to a private short
-    # dir under /tmp, removed by `down`.
-    local holder_dir="$QA/holders"
-    if [[ $(( ${#holder_dir} + 22 )) -ge 104 ]]; then
-        holder_dir="$(mktemp -d /tmp/qah.XXXXXX)"
-    fi
-    printf '%s\n' "$holder_dir" > "$QA/holder_dir"
-
     cat > "$QA/hub.yaml" <<EOF
 host: "127.0.0.1"
 port: $port
@@ -247,12 +281,15 @@ log:
   path: "$QA/logs/hub.log"
 EOF
 
+    local holder_dir pty_yaml=""
+    holder_dir="$(make_holder_dir)"
+    [[ -n "$holder_dir" ]] && pty_yaml=$'pty:\n  holder_dir: "'"$holder_dir"'"'
+
     cat > "$QA/agentd.yaml" <<EOF
 root_dir: "$QA/root"
 session:
   dir: "$QA/sessions"
-pty:
-  holder_dir: "$holder_dir"
+$pty_yaml
 log:
   level: "debug"
   format: "text"
@@ -325,7 +362,7 @@ cmd_down() {
         fi
     done
 
-    remove_tmp_holder_dir
+    remove_holder_dir
     rm -rf "$QA"
     echo "QA pair torn down; removed $QA"
 }

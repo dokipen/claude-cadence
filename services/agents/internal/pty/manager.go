@@ -171,9 +171,11 @@ func (s *session) reap() {
 // non-empty group would still be safe; but if the group has emptied, the PID
 // is free and a new process could take it and lead a group of the same ID.
 // We cannot tell those cases apart without racing, so we rely on
-// session.Manager's identity-confirmed group kill instead. In practice the
-// reaper only runs after every holder of the PTY slave has closed it, which
-// normally means the group is already gone.
+// session.Manager instead: its group kill needs a confirmed leader, and
+// otherwise its session-job scan (reapSessionJobs) kills only the members it
+// can verify as this session's. The reaper only runs after every holder of
+// the PTY slave has closed it, so surviving jobs at this point are ones that
+// detached from the terminal (e.g. `nohup cmd >log &`).
 //
 // As defence in depth the group is signalled only if the pid still leads its
 // own group and that group is not agentd's.

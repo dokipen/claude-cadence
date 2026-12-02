@@ -12,7 +12,10 @@
 #   - If it contains a fenced block, the command is the first non-empty line
 #     inside the first such block (so a lead-in like "Run this:" is skipped).
 #   - Otherwise the command is the first non-empty bare line, skipping HTML
-#     comment lines.
+#     comment lines, "<placeholder>" lines, and prose or list lines (those
+#     starting with -, *, +, > or "N.", or ending in ":" or "."). Skipped
+#     lines do not stop the scan, so "Run these:" followed by "make test"
+#     gives "make test", and a prose-only section gives no command.
 # Only one line is returned; multi-line commands are not supported. Fence
 # detection accepts any indentation (it does not model CommonMark's
 # 4-space indented code). Prints nothing if there is no such section or no
@@ -79,7 +82,12 @@ awk '
     # Inside the real section, outside any fence. Any heading ends it.
     if ($0 ~ /^#+[[:space:]]/) { result = bare; done = 1; exit }
     line = trim($0)
-    if (bare == "" && line != "" && line !~ /^<!--/) bare = line
+    if (bare != "" || line == "") next
+    if (line ~ /^<!--/) next                       # HTML comment
+    if (line ~ /^<[^>]*>$/) next                   # <placeholder>
+    if (line ~ /^([-*+>]|[0-9]+\.)/) next          # list item / quote
+    if (line ~ /[:.]$/) next                       # prose sentence / lead-in
+    bare = line
   }
   END {
     if (!done && in_verify) result = bare

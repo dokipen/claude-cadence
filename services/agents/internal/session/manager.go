@@ -34,12 +34,16 @@ type Manager struct {
 	profiles      map[string]config.Profile
 	maxSessions   int
 	hubAPIURL     string               // injected into sessions as AGENT_HUB_URL when non-empty
+	credentialEnv map[string]bool      // agentd's own credential env vars, stripped from inherited session env
 	ptyHasSession func(id string) bool // injectable for tests; defaults to checking pty.PID
 	processAlive  func(pid int) bool
 	procIdentity  func(pid int) (ProcIdentity, error) // injectable; nil disables identity/zombie checks
-	noPTYHold     time.Duration                       // max time a live-PID session may lack a PTY handle; 0 = unlimited
-	noPTYMu       sync.Mutex
-	noPTYSince    map[string]time.Time // session ID -> first time seen live without a PTY handle
+	// bootID identifies the current boot (read once by NewManager; it cannot
+	// change while agentd runs). Empty when unavailable.
+	bootID     string
+	noPTYHold  time.Duration // max time a live-PID session may lack a PTY handle; 0 = unlimited
+	noPTYMu    sync.Mutex
+	noPTYSince map[string]time.Time // session ID -> first time seen live without a PTY handle
 	// identCacheTTL is how long a procIdentity result is reused per PID
 	// (0 disables caching; NewManager sets defaultIdentCacheTTL).
 	identCacheTTL time.Duration
@@ -50,7 +54,13 @@ type Manager struct {
 	// tests; defaults to killProcessGroupDefault). Callers must confirm the
 	// process identity (agentIdentityConfirmed) first. nil disables killing.
 	killProcessGroup func(pid int) error
-	ptyReconnect     func(id, holderSocket string, pid, holderPID int) error // injectable for tests; defaults to m.pty.Reconnect
+	// listSessionMembers, sessionMarker and killVerified back
+	// reapSessionJobs (injectable for tests; NewManager sets the platform
+	// defaults). Any of them nil disables the session-job scan.
+	listSessionMembers func(leader int) ([]sessionMember, error)
+	sessionMarker      func(pid int, sessionID string) (bool, error)
+	killVerified       func(pid int, verify func() bool) error
+	ptyReconnect       func(id, holderSocket string, pid, holderPID int) error // injectable for tests; defaults to m.pty.Reconnect
 	// reconnectTried rate-limits holder reconnect retries from reconcile for
 	// restored sessions whose first reconnect failed.
 	reconnectMu       sync.Mutex
@@ -67,15 +77,54 @@ type Manager struct {
 // reservedEnvKeys are set by agentd itself and cannot be supplied via request
 // env (matched case-insensitively). AGENT_HUB_URL is reserved even without a
 // hub, so a request can never point agent-hub-mcp at another host.
+// CADENCE_API_URL is reserved for the same reason: agent-hub-mcp falls back to
+// it when AGENT_HUB_URL is absent (#759). agentd never sets it; an inherited
+// or Vault-provided value still reaches the session.
 var reservedEnvKeys = map[string]bool{
 	"AGENTD_SESSION_ID": true,
 	"AGENT_HUB_URL":     true,
+	"CADENCE_API_URL":   true,
 }
 
 // SetHubAPIURL sets the hub REST base URL injected into new sessions as
 // AGENT_HUB_URL. An empty string disables injection.
 func (m *Manager) SetHubAPIURL(u string) {
 	m.hubAPIURL = u
+}
+
+// SetCredentialEnvVars sets the names of agentd's own credential env vars
+// (config.Config.CredentialEnvVars). New sessions do not inherit them from
+// agentd's environment unless their profile lists them in inherit_env. Vault
+// secrets and request env may still set them explicitly. Names match exactly.
+func (m *Manager) SetCredentialEnvVars(names []string) {
+	set := make(map[string]bool, len(names))
+	for _, n := range names {
+		if n != "" {
+			set[n] = true
+		}
+	}
+	m.credentialEnv = set
+}
+
+// inheritedEnv returns environ minus the credential env vars the profile has
+// not opted into via inherit_env.
+func (m *Manager) inheritedEnv(environ []string, profile config.Profile) []string {
+	if len(m.credentialEnv) == 0 {
+		return environ
+	}
+	allowed := make(map[string]bool, len(profile.InheritEnv))
+	for _, k := range profile.InheritEnv {
+		allowed[k] = true
+	}
+	out := make([]string, 0, len(environ))
+	for _, e := range environ {
+		k, _, _ := strings.Cut(e, "=")
+		if m.credentialEnv[k] && !allowed[k] {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 // NewManager creates a new session Manager.
@@ -103,9 +152,13 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 	}
 	m.processAlive = isProcessAlive
 	m.procIdentity = readProcIdentity
+	m.bootID = currentBootID()
 	m.noPTYSince = make(map[string]time.Time)
 	m.identCacheTTL = defaultIdentCacheTTL
 	m.killProcessGroup = killProcessGroupDefault
+	m.listSessionMembers = listSessionMembersDefault
+	m.sessionMarker = hasSessionMarkerDefault
+	m.killVerified = killVerifiedDefault
 	if ptyManager != nil {
 		m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
 			return m.pty.Reconnect(id, holderSocket, pid, holderPID)
@@ -305,7 +358,9 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	// Start from the daemon's own environment so PATH, HOME, etc. are
 	// inherited. Vault secrets and request env vars override anything inherited.
 	// TERM is defaulted to xterm-256color below if not already present.
-	envSlice := os.Environ()
+	// agentd's own credential env vars (hub/auth/vault tokens) are dropped
+	// unless the profile opts in with inherit_env (#759).
+	envSlice := m.inheritedEnv(os.Environ(), profile)
 
 	// Vault secrets as env vars.
 	if vaultSecrets != nil {
@@ -393,7 +448,9 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 
 	// Inject AGENTD_SESSION_ID so agents running inside the session can reference
 	// their own session ID for traceability and resumption via `claude --resume`.
-	envSlice = append(envSlice, fmt.Sprintf("AGENTD_SESSION_ID=%s", sessionID))
+	// Background jobs inherit it; reapSessionJobs relies on that to find a
+	// session's jobs once its leader has exited.
+	envSlice = append(envSlice, sessionMarkerEnv+"="+sessionID)
 
 	// Inject AGENT_HUB_URL (hub REST base) so agent-hub-mcp can reach the hub
 	// without per-profile config. Appended last so it overrides inherited and
@@ -453,9 +510,14 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	// transition leaves a record that RestoreFromPersister can positively
 	// identify before killing the orphan.
 	startToken := m.captureStartToken(sessionID, pid)
+	bootID := ""
+	if startToken != "" {
+		bootID = m.bootID
+	}
 	_, _ = m.store.Update(sessionID, func(s *Session) {
 		s.AgentPID = pid
 		s.AgentStartToken = startToken
+		s.AgentBootID = bootID
 		s.PTYSlavePath = ptySlavePath
 		s.HolderSocket = holderSocket
 		s.HolderPID = holderPID
@@ -463,6 +525,7 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	if err := m.store.Transition(sessionID, StateRunning, func(s *Session) {
 		s.AgentPID = pid
 		s.AgentStartToken = startToken
+		s.AgentBootID = bootID
 		s.WebsocketURL = ""
 		s.PTYSlavePath = ptySlavePath
 		s.HolderSocket = holderSocket
@@ -882,8 +945,14 @@ func isProcessAlive(pid int) bool {
 // reapAgentGroup SIGKILLs the process group of sess's agent process, but only
 // when the recorded PID is positively confirmed to be the process agentd
 // spawned (agentIdentityConfirmed: matching start token, not a zombie). Any
-// doubt means no signal: the PID may have been recycled. reason is used for
-// logging only.
+// doubt means no group signal: the PID may have been recycled.
+//
+// Some jobs are outside the group: jobs started under job control run in
+// their own groups within the leader's session. Others outlive the leader
+// itself (exited, reaped, or a zombie). reapSessionJobs then kills only the
+// processes it can verify as this session's. It runs after a confirmed group
+// kill, and on its own when the leader cannot be confirmed. reason is used
+// for logging only.
 func (m *Manager) reapAgentGroup(sess *Session, reason string) {
 	if sess.AgentPID <= 0 || m.killProcessGroup == nil {
 		return
@@ -893,12 +962,14 @@ func (m *Manager) reapAgentGroup(sess *Session, reason string) {
 			slog.Warn("failed to kill agent process group",
 				"id", sess.ID, "pid", sess.AgentPID, "reason", reason, "error", err)
 		}
+		m.reapSessionJobs(sess, reason, true)
 		return
 	}
 	if m.processAlive != nil && m.processAlive(sess.AgentPID) {
 		slog.Warn("not killing agent process: identity not confirmed",
 			"id", sess.ID, "pid", sess.AgentPID, "reason", reason)
 	}
+	m.reapSessionJobs(sess, reason, false)
 }
 
 // skippedRestore is a record RestoreFromPersister skipped (invalid, too-long
@@ -950,13 +1021,17 @@ func (m *Manager) reapSkippedOnRestore(sk skippedRestore) {
 
 // liveSessionWithProcess returns a session in the store that records the same
 // agent process (AgentPID and non-empty AgentStartToken) as sess, or nil.
+// Records whose boot ids are both set and differ are different processes; a
+// missing boot id on either side still counts as the same process, since
+// this answer only ever prevents a kill.
 func (m *Manager) liveSessionWithProcess(sess *Session) *Session {
 	if sess.AgentPID <= 0 || sess.AgentStartToken == "" {
 		return nil
 	}
 	for _, other := range m.store.List() {
 		if other.ID != sess.ID && other.AgentPID == sess.AgentPID &&
-			other.AgentStartToken == sess.AgentStartToken {
+			other.AgentStartToken == sess.AgentStartToken &&
+			!bootIDsDiffer(other.AgentBootID, sess.AgentBootID) {
 			return other
 		}
 	}
