@@ -43,6 +43,16 @@ describe("config", () => {
     expect(() => getBaseUrl()).toThrow(/not a valid URL/);
   });
 
+  it("does not echo a malformed URL that may carry credentials", () => {
+    process.env.AGENT_HUB_URL = "http://user:s3cret@[bad";
+    expect(() => getBaseUrl()).toThrow(ConfigError);
+    try {
+      getBaseUrl();
+    } catch (e) {
+      expect((e as Error).message).not.toContain("s3cret");
+    }
+  });
+
   it("returns token and own session id only when non-blank", () => {
     expect(getToken()).toBeUndefined();
     expect(getOwnSessionId()).toBeUndefined();

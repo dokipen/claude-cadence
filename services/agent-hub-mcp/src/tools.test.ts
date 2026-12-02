@@ -87,7 +87,8 @@ describe("agent_session_find", () => {
     expect(new URL(lastCall().url).searchParams.get("ticket")).toBe("42");
   });
 
-  it.each([0, -1, 1.5, "abc", true])("rejects invalid ticket %j without calling the hub", async (ticket) => {
+  it.each([0, -1, 1.5, "abc", true, " 42", "4e2", "0x2a", "+7", "1.0", "", Number.MAX_SAFE_INTEGER + 1])(
+    "rejects invalid ticket %j without calling the hub", async (ticket) => {
     const result = await callTool("agent_session_find", { ticket });
     expect(result.isError).toBe(true);
     expect(text(result)).toMatch(/ticket must be a positive integer/);
@@ -196,7 +197,9 @@ describe("error mapping", () => {
     [409, "session not running", /HTTP 409 \(conflict.*not running\): session not running/],
     [413, "text too large", /HTTP 413 \(payload too large.*\): text too large/],
     [429, "rate limit exceeded", /HTTP 429 \(rate limited.*\): rate limit exceeded/],
-    [502, "agent rpc failed", /HTTP 502 \(agent RPC failure.*\): agent rpc failed/],
+    [502, "agent rpc failed", /HTTP 502 \(agent RPC failure.*partially delivered.*\): agent rpc failed/],
+    [403, "shell session", /HTTP 403 \(forbidden.*not an agent session.*\): shell session/],
+    [504, "agent timeout", /HTTP 504 \(agent timed out.*may or may not.*\): agent timeout/],
   ])("maps HTTP %i to an isError result with the hub error", async (status, hubError, pattern) => {
     fetchMock.mockResolvedValue(jsonResponse(status, { error: hubError }));
     const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
@@ -204,7 +207,13 @@ describe("error mapping", () => {
     expect(text(result)).toMatch(pattern);
   });
 
-  it("falls back to the raw body when the error is not JSON", async () => {
+  it("refuses to follow redirects", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { sessions: [], errors: [] }));
+    await callTool("agent_session_find", {});
+    expect(lastCall().init?.redirect).toBe("error");
+  });
+
+    it("falls back to the raw body when the error is not JSON", async () => {
     fetchMock.mockResolvedValue(new Response("upstream exploded", { status: 500 }));
     const result = await callTool("agent_session_find", {});
     expect(result.isError).toBe(true);

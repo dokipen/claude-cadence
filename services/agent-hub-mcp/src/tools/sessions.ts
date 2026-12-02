@@ -14,6 +14,22 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Accept a positive safe integer, or a string of decimal digits only (no sign,
+ * whitespace, hex, exponent or fraction) whose value is a positive safe integer.
+ */
+export function parseTicket(value: unknown): number | undefined {
+  let n: number;
+  if (typeof value === "number") {
+    n = value;
+  } else if (typeof value === "string" && /^\d+$/.test(value)) {
+    n = Number(value);
+  } else {
+    return undefined;
+  }
+  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+}
+
 export interface FindParams {
   project?: unknown;
   ticket?: unknown;
@@ -30,8 +46,8 @@ export async function agentSessionFind(params: FindParams): Promise<CallToolResu
   }
 
   if (params.ticket !== undefined && params.ticket !== null) {
-    const ticket = typeof params.ticket === "string" && params.ticket.trim() !== "" ? Number(params.ticket) : params.ticket;
-    if (typeof ticket !== "number" || !Number.isInteger(ticket) || ticket <= 0) {
+    const ticket = parseTicket(params.ticket);
+    if (ticket === undefined) {
       return toolError(`ticket must be a positive integer (got ${JSON.stringify(params.ticket)})`);
     }
     query.ticket = String(ticket);

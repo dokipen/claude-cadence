@@ -175,7 +175,7 @@ The `agent-hub-mcp` server (`services/agent-hub-mcp/`) lets an agent find other 
 | `agent_session_find` | `project?` (string), `ticket?` (positive int), `state?` (e.g. `running`) | `sessions[]` + per-agent `errors[]` |
 | `agent_session_send` | `session_id`, `text` (≤ 4096 bytes) | delivery confirmation |
 
-Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `project`, `ticket` (int or `null`), `state`, `waiting_for_input`. A non-empty `errors` array means some agents were unreachable, so results may be incomplete.
+Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `project`, `ticket` (int or `null`), `state`, `waiting_for_input`. A non-empty `errors` array means some agents were unreachable or did not answer before the hub's fan-out deadline, so results may be partial.
 
 ### How `project` and `ticket` are derived
 
@@ -186,7 +186,9 @@ Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `proj
 
 - Fire-and-forget: the text is written into the target's terminal as `[agent message from <sender>] <text>` followed by Enter. There is no reply channel. The target may be busy and act on it later, or not at all.
 - Newlines and control characters are flattened to spaces; send one line.
-- The sender is `$AGENTD_SESSION_ID`. It is self-reported, so treat it as a hint, not a verified identity.
+- Only `agent`-type sessions can receive messages. Sessions from `shell` profiles are refused (403), because a shell would run any metacharacters in the text.
+- The sender is `$AGENTD_SESSION_ID`. When given, it must be a session the hub currently knows about (403 otherwise); without it the sender shows as `unknown`. The hub does not verify that the caller *owns* that session id, so treat the sender as a hint, not a verified identity.
+- A 502 saying **partially delivered** means the text was typed into the target's input line but Enter was not sent. Do not resend; the target or a human may need to submit or clear the line. A 504 means the agent timed out and the message may or may not have arrived.
 
 ### Errors
 
@@ -194,17 +196,20 @@ Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `proj
 |--------|---------|
 | 400 | Empty text, self-send, bad JSON, invalid session id / `from`, or invalid `ticket` filter |
 | 401 | Missing/invalid `HUB_API_TOKEN` (when hub auth is enabled) |
-| 404 | Unknown session |
+| 403 | Target is not an agent session (e.g. a shell), or `from` is not a known session |
+| 404 | Unknown session (every agent answered) |
 | 409 | Target session is not `running` |
 | 413 | Text exceeds 4 KiB |
-| 429 | Rate limited: per sender 10/min (burst 5), per target 20/min (burst 10) |
-| 502 / 504 | Target's agentd is offline, the RPC failed, or it timed out |
+| 429 | Rate limited: per client IP 60/min (burst 20), per sender 10/min (burst 5), per target 20/min (burst 10) |
+| 502 | Session not found but some agents were unreachable (named in the error), RPC failure, or partial delivery (see above) |
+| 504 | The target's agentd timed out |
 
 ### Configuration
 
 - `AGENT_HUB_URL` (e.g. `https://<HUB_URL>/api/v1`), or `CADENCE_API_URL` (`/api/v1` is appended).
 - `HUB_API_TOKEN`: optional bearer token (see Authentication above).
 - `AGENTD_SESSION_ID`: injected by agentd; used as the sender.
+- agentd does not yet inject `AGENT_HUB_URL` or `HUB_API_TOKEN` into sessions. Set them in the agentd profile's environment (or the shell that launches agentd) for the tools to work.
 - Build: `cd services/agent-hub-mcp && npm ci && npm run build`.
 
 ### Etiquette

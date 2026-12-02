@@ -50,6 +50,24 @@ const (
 	// sessionStateRunning is the agentd state a session must be in to
 	// receive messages.
 	sessionStateRunning = "running"
+
+	// profileTypeAgent is the agentd profile type of AI agent sessions. An
+	// empty type means the agentd default, which is also "agent". Any other
+	// type (notably "shell") is refused as a message target, because a shell
+	// would execute metacharacters in the text.
+	profileTypeAgent = "agent"
+
+	// messageRequestDeadline bounds the whole send request (fan-out plus both
+	// sendInput calls) so it always answers within the server's 35s
+	// WriteTimeout, and before the MCP client's 30s timeout.
+	messageRequestDeadline = 25 * time.Second
+
+	// messageFanOutDeadline bounds locating the target and sender, leaving
+	// the rest of messageRequestDeadline for delivery.
+	messageFanOutDeadline = 15 * time.Second
+
+	// messageSendTimeout bounds each sendInput call.
+	messageSendTimeout = 5 * time.Second
 )
 
 // safeIDPattern matches session IDs and sender identifiers: short, printable
@@ -170,9 +188,13 @@ type agentSessionsResult struct {
 }
 
 // fanOutListSessions calls listSessions on every online agent (bounded by
-// MaxAgentFanOut and listAllSessionsDeadline). Offline agents and failed
-// calls are reported in the returned errors instead of failing the request.
-func fanOutListSessions(ctx context.Context, h *hub.Hub) ([]agentSessionsResult, []agentFanOutError) {
+// MaxAgentFanOut and deadline). Offline agents and failed calls are reported
+// in the returned errors instead of failing the request.
+//
+// When stopOnIDs is non-empty the fan-out is cancelled as soon as every one
+// of those session IDs has been seen; agents not yet answered are then
+// reported as errors, which callers that found what they wanted ignore.
+func fanOutListSessions(ctx context.Context, h *hub.Hub, deadline time.Duration, stopOnIDs ...string) ([]agentSessionsResult, []agentFanOutError) {
 	agents := h.List()
 
 	var (
@@ -180,7 +202,11 @@ func fanOutListSessions(ctx context.Context, h *hub.Hub) ([]agentSessionsResult,
 		results = make([]agentSessionsResult, 0, len(agents))
 		errs    = []agentFanOutError{}
 		done    = make(map[string]bool, len(agents))
+		pending = make(map[string]bool, len(stopOnIDs))
 	)
+	for _, id := range stopOnIDs {
+		pending[id] = true
+	}
 	addErr := func(name, msg string) {
 		mu.Lock()
 		errs = append(errs, agentFanOutError{AgentName: name, Error: msg})
@@ -188,7 +214,7 @@ func fanOutListSessions(ctx context.Context, h *hub.Hub) ([]agentSessionsResult,
 		mu.Unlock()
 	}
 
-	fanOutCtx, cancel := context.WithTimeout(ctx, listAllSessionsDeadline)
+	fanOutCtx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 	eg, egCtx := errgroup.WithContext(fanOutCtx)
 	sem := make(chan struct{}, MaxAgentFanOut)
@@ -235,6 +261,14 @@ loop:
 				sessions:  parsed.Sessions,
 			})
 			done[info.Name] = true
+			if len(pending) > 0 {
+				for _, s := range parsed.Sessions {
+					delete(pending, s.ID)
+				}
+				if len(pending) == 0 {
+					cancel() // everything wanted has been found
+				}
+			}
 			mu.Unlock()
 			return nil
 		})
@@ -285,7 +319,7 @@ func handleListAgentSessions(h *hub.Hub) http.HandlerFunc {
 			ticket = n
 		}
 
-		results, errs := fanOutListSessions(r.Context(), h)
+		results, errs := fanOutListSessions(r.Context(), h, listAllSessionsDeadline)
 
 		sessions := []agentSessionView{}
 		for _, res := range results {
@@ -366,26 +400,40 @@ func (k *keyedLimiter) len() int {
 	return len(k.entries)
 }
 
-// messageLimiter applies per-sender and per-target rate limits to agent
-// messages. now is injectable for tests.
+// messageLimiter applies per-client-IP, per-sender and per-target rate
+// limits to agent messages. now is injectable for tests.
 type messageLimiter struct {
+	ip     *keyedLimiter
 	sender *keyedLimiter
 	target *keyedLimiter
 	now    func() time.Time
 }
 
-// newMessageLimiter returns the production limits: 10/min burst 5 per
-// sender, 20/min burst 10 per target session.
+// newMessageLimiter returns the production limits: 60/min burst 20 per client
+// IP (all senders behind one IP share it, so rotating "from" cannot escape
+// it), 10/min burst 5 per sender, 20/min burst 10 per target session.
 func newMessageLimiter() *messageLimiter {
 	return &messageLimiter{
+		ip:     newKeyedLimiter(rate.Every(time.Minute/60), 20, messageLimiterMaxEntries),
 		sender: newKeyedLimiter(rate.Every(time.Minute/10), 5, messageLimiterMaxEntries),
 		target: newKeyedLimiter(rate.Every(time.Minute/20), 10, messageLimiterMaxEntries),
 		now:    time.Now,
 	}
 }
 
+func (m *messageLimiter) allowIP(ip string) bool      { return m.ip.allow(ip, m.now()) }
 func (m *messageLimiter) allowSender(key string) bool { return m.sender.allow(key, m.now()) }
 func (m *messageLimiter) allowTarget(key string) bool { return m.target.allow(key, m.now()) }
+
+// clientIP is the request's peer address. X-Forwarded-For is not trusted,
+// matching the generic per-IP limiter.
+func clientIP(r *http.Request) string {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return ip
+}
 
 // senderKey identifies the sender for rate limiting: the declared sender, or
 // the client IP when the sender is anonymous.
@@ -393,11 +441,28 @@ func senderKey(from string, r *http.Request) string {
 	if from != defaultMessageSender {
 		return "from:" + from
 	}
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		ip = r.RemoteAddr
+	return "ip:" + clientIP(r)
+}
+
+// unreachableAgents formats fan-out errors for a client-facing message.
+func unreachableAgents(errs []agentFanOutError) string {
+	names := make([]string, 0, len(errs))
+	for _, e := range errs {
+		names = append(names, e.AgentName)
 	}
-	return "ip:" + ip
+	return strings.Join(names, ", ")
+}
+
+// findSession returns the agent hosting session id and the session itself.
+func findSession(results []agentSessionsResult, id string) (*agentSessionsResult, *wireSession) {
+	for i := range results {
+		for j := range results[i].sessions {
+			if results[i].sessions[j].ID == id {
+				return &results[i], &results[i].sessions[j]
+			}
+		}
+	}
+	return nil, nil
 }
 
 // writeDeliveryError maps a sendInput failure. Agent-reported "not found",
@@ -469,29 +534,48 @@ func handleSendAgentMessage(h *hub.Hub, limits *messageLimiter) http.HandlerFunc
 			return
 		}
 
-		if !limits.allowSender(senderKey(from, r)) {
+		// Rate limits are checked before the fan-out so a flood costs no RPCs.
+		if !limits.allowIP(clientIP(r)) || !limits.allowSender(senderKey(from, r)) {
 			writeJSONError(w, http.StatusTooManyRequests, "sender rate limit exceeded")
 			return
 		}
 
-		// Locate the target session across all online agents.
-		results, _ := fanOutListSessions(r.Context(), h)
-		var (
-			agentName string
-			target    *wireSession
-		)
-	find:
-		for _, res := range results {
-			for i := range res.sessions {
-				if res.sessions[i].ID == sessionID {
-					agentName = res.agentName
-					target = &res.sessions[i]
-					break find
+		// One deadline for the whole request, under the 35s WriteTimeout.
+		ctx, cancel := context.WithTimeout(r.Context(), messageRequestDeadline)
+		defer cancel()
+
+		// Locate the target (and the declared sender) across online agents.
+		wanted := []string{sessionID}
+		if from != defaultMessageSender {
+			wanted = append(wanted, from)
+		}
+		results, errs := fanOutListSessions(ctx, h, messageFanOutDeadline, wanted...)
+
+		res, target := findSession(results, sessionID)
+		if target == nil {
+			if len(errs) > 0 {
+				// The session may live on an agent we could not reach.
+				writeJSONError(w, http.StatusBadGateway, "session not found; could not reach agent(s): "+unreachableAgents(errs))
+				return
+			}
+			writeJSONError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		agentName := res.agentName
+
+		if from != defaultMessageSender {
+			if _, sender := findSession(results, from); sender == nil {
+				if len(errs) > 0 {
+					writeJSONError(w, http.StatusBadGateway, "cannot verify sender; could not reach agent(s): "+unreachableAgents(errs))
+					return
 				}
+				writeJSONError(w, http.StatusForbidden, "from must be the id of a session known to the hub")
+				return
 			}
 		}
-		if target == nil {
-			writeJSONError(w, http.StatusNotFound, "session not found")
+
+		if t := res.profiles[target.AgentProfile].Type; t != "" && t != profileTypeAgent {
+			writeJSONError(w, http.StatusForbidden, "target session is a "+t+" session; messages can only be sent to agent sessions")
 			return
 		}
 		if target.State != sessionStateRunning {
@@ -512,12 +596,17 @@ func handleSendAgentMessage(h *hub.Hub, limits *messageLimiter) http.HandlerFunc
 
 		// Type the framed line, then submit it with a separate "\r" (the
 		// watcher pattern: a combined write can be swallowed by paste mode).
-		for _, text := range []string{formatAgentMessage(from, req.Text), "\r"} {
-			callCtx, cancel := context.WithTimeout(r.Context(), rpcCallTimeout)
+		for i, text := range []string{formatAgentMessage(from, req.Text), "\r"} {
+			callCtx, callCancel := context.WithTimeout(ctx, messageSendTimeout)
 			_, err := h.Call(callCtx, agent, "sendInput", map[string]any{"session_id": sessionID, "text": text})
-			cancel()
+			callCancel()
 			if err != nil {
-				slog.Warn("agent message delivery failed", "agent", agentName, "session_id", sessionID, "error", err)
+				slog.Warn("agent message delivery failed", "agent", agentName, "session_id", sessionID, "submit", i == 1, "error", err)
+				if i == 1 {
+					// The text is already in the target's input line.
+					writeJSONError(w, http.StatusBadGateway, "message partially delivered: text was typed but not submitted; do not resend")
+					return
+				}
 				writeDeliveryError(w, err)
 				return
 			}

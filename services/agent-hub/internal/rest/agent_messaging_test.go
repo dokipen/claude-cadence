@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -132,6 +133,28 @@ func TestKeyedLimiter_BurstRefillAndBound(t *testing.T) {
 	}
 }
 
+func TestKeyedLimiter_EvictsLeastRecentlyUsed(t *testing.T) {
+	k := newKeyedLimiter(rate.Every(time.Hour), 1, 3)
+	now := time.Unix(1000, 0)
+	for _, key := range []string{"a", "b", "c"} {
+		if !k.allow(key, now) {
+			t.Fatalf("first use of %s denied", key)
+		}
+	}
+	// Touch "a" so "b" becomes least recently used, then add "d".
+	if k.allow("a", now) {
+		t.Fatal("a should be exhausted")
+	}
+	k.allow("d", now)
+	// "a" survived (still exhausted); "b" was evicted (fresh bucket).
+	if k.allow("a", now) {
+		t.Error("a was evicted, but it was recently used")
+	}
+	if !k.allow("b", now) {
+		t.Error("b kept its exhausted bucket, but it was least recently used")
+	}
+}
+
 // ---- fake agents ----
 
 type rpcCall struct {
@@ -244,6 +267,30 @@ func sessionsHandler(sessions []wireSession, sendErr *hub.RPCError) fakeAgentHan
 	}
 }
 
+// waitFor polls cond until it is true, failing the test after 2s.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// sendInputs returns the recorded sendInput calls.
+func sendInputs(calls func() []rpcCall) []rpcCall {
+	var out []rpcCall
+	for _, c := range calls() {
+		if c.Method == "sendInput" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 func messagingMux(h *hub.Hub, limits *messageLimiter) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/agent-sessions", handleListAgentSessions(h))
@@ -254,6 +301,7 @@ func messagingMux(h *hub.Hub, limits *messageLimiter) *http.ServeMux {
 // generousLimiter never throttles in practice.
 func generousLimiter() *messageLimiter {
 	return &messageLimiter{
+		ip:     newKeyedLimiter(rate.Inf, 1, 100),
 		sender: newKeyedLimiter(rate.Inf, 1, 100),
 		target: newKeyedLimiter(rate.Inf, 1, 100),
 		now:    time.Now,
@@ -280,9 +328,26 @@ func doDiscovery(t *testing.T, mux http.Handler, query string) (int, discoveryRe
 
 func doMessage(t *testing.T, mux http.Handler, id, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	return doMessageFromIP(t, mux, "192.0.2.1", id, body)
+}
+
+func doMessageFromIP(t *testing.T, mux http.Handler, ip, id, body string) *httptest.ResponseRecorder {
+	t.Helper()
 	rw := httptest.NewRecorder()
-	mux.ServeHTTP(rw, httptest.NewRequest("POST", "/api/v1/sessions/"+id+"/messages", strings.NewReader(body)))
+	req := httptest.NewRequest("POST", "/api/v1/sessions/"+id+"/messages", strings.NewReader(body))
+	req.RemoteAddr = ip + ":1234"
+	mux.ServeHTTP(rw, req)
 	return rw
+}
+
+// errorText decodes a JSON error body.
+func errorText(t *testing.T, rw *httptest.ResponseRecorder) string {
+	t.Helper()
+	var e map[string]string
+	if err := json.Unmarshal(rw.Body.Bytes(), &e); err != nil || e["error"] == "" {
+		t.Fatalf("expected JSON error body, got %q", rw.Body.String())
+	}
+	return e["error"]
 }
 
 var (
@@ -400,13 +465,10 @@ func TestListAgentSessions_AgentErrorsReported(t *testing.T) {
 	})
 	offConn, _ := connectFakeAgent(t, h, wsURL, "agent-off", otherProfiles, sessionsHandler(otherSessions, nil))
 	offConn.Close(websocket.StatusNormalClosure, "going offline")
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if a, ok := h.Get("agent-off"); ok && a.Status() != hub.StatusOnline {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitFor(t, "agent-off to go offline", func() bool {
+		a, ok := h.Get("agent-off")
+		return ok && a.Status() != hub.StatusOnline
+	})
 
 	code, resp := doDiscovery(t, messagingMux(h, generousLimiter()), "")
 	if code != http.StatusOK {
@@ -487,19 +549,21 @@ func TestSendAgentMessage_Errors(t *testing.T) {
 	tests := []struct {
 		name, id, body string
 		want           int
+		msg            string
 	}{
-		{"unknown session", "s-missing", `{"from":"x","text":"hi"}`, http.StatusNotFound},
-		{"stopped session", "s-stopped", `{"from":"x","text":"hi"}`, http.StatusConflict},
-		{"oversize text", "s-lead", `{"from":"x","text":"` + strings.Repeat("a", MaxAgentMessageTextSize+1) + `"}`, http.StatusRequestEntityTooLarge},
-		{"oversize body", "s-lead", `{"text":"` + strings.Repeat("a", maxAgentMessageBodySize) + `"}`, http.StatusRequestEntityTooLarge},
-		{"empty text", "s-lead", `{"from":"x","text":""}`, http.StatusBadRequest},
-		{"whitespace text", "s-lead", `{"from":"x","text":" \n\t\u200b "}`, http.StatusBadRequest},
-		{"self send", "s-lead", `{"from":"s-lead","text":"hi"}`, http.StatusBadRequest},
-		{"bad from chars", "s-lead", `{"from":"x y","text":"hi"}`, http.StatusBadRequest},
-		{"bad from escape", "s-lead", `{"from":"x\u001b","text":"hi"}`, http.StatusBadRequest},
-		{"from too long", "s-lead", `{"from":"` + strings.Repeat("a", 129) + `","text":"hi"}`, http.StatusBadRequest},
-		{"bad json", "s-lead", `{"text":`, http.StatusBadRequest},
-		{"bad session id", "bad%20id", `{"text":"hi"}`, http.StatusBadRequest},
+		{"unknown session", "s-missing", `{"from":"s-other","text":"hi"}`, http.StatusNotFound, "session not found"},
+		{"stopped session", "s-stopped", `{"from":"s-other","text":"hi"}`, http.StatusConflict, "not running (state: stopped)"},
+		{"unknown sender", "s-lead", `{"from":"x","text":"hi"}`, http.StatusForbidden, "from must be the id of a session"},
+		{"oversize text", "s-lead", `{"from":"s-other","text":"` + strings.Repeat("a", MaxAgentMessageTextSize+1) + `"}`, http.StatusRequestEntityTooLarge, "text exceeds 4096"},
+		{"oversize body", "s-lead", `{"text":"` + strings.Repeat("a", maxAgentMessageBodySize) + `"}`, http.StatusRequestEntityTooLarge, "body too large"},
+		{"empty text", "s-lead", `{"from":"s-other","text":""}`, http.StatusBadRequest, "must not be empty"},
+		{"whitespace text", "s-lead", `{"from":"s-other","text":" \n\t\u200b "}`, http.StatusBadRequest, "must not be empty"},
+		{"self send", "s-lead", `{"from":"s-lead","text":"hi"}`, http.StatusBadRequest, "cannot message itself"},
+		{"bad from chars", "s-lead", `{"from":"x y","text":"hi"}`, http.StatusBadRequest, "invalid from"},
+		{"bad from escape", "s-lead", `{"from":"x\u001b","text":"hi"}`, http.StatusBadRequest, "invalid from"},
+		{"from too long", "s-lead", `{"from":"` + strings.Repeat("a", 129) + `","text":"hi"}`, http.StatusBadRequest, "invalid from"},
+		{"bad json", "s-lead", `{"text":`, http.StatusBadRequest, "invalid JSON"},
+		{"bad session id", "bad%20id", `{"text":"hi"}`, http.StatusBadRequest, "invalid session id"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -507,9 +571,8 @@ func TestSendAgentMessage_Errors(t *testing.T) {
 			if rw.Code != tt.want {
 				t.Errorf("expected %d, got %d: %s", tt.want, rw.Code, rw.Body.String())
 			}
-			var e map[string]string
-			if err := json.Unmarshal(rw.Body.Bytes(), &e); err != nil || e["error"] == "" {
-				t.Errorf("expected JSON error body, got %q", rw.Body.String())
+			if msg := errorText(t, rw); !strings.Contains(msg, tt.msg) {
+				t.Errorf("error %q does not contain %q", msg, tt.msg)
 			}
 		})
 	}
@@ -522,7 +585,7 @@ func TestSendAgentMessage_Errors(t *testing.T) {
 
 func TestSendAgentMessage_RPCFailureReturns502(t *testing.T) {
 	h, _ := setupTwoAgents(t, &hub.RPCError{Code: hub.RPCErrInternal, Message: "pty write failed"})
-	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"x","text":"hi"}`)
+	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"s-other","text":"hi"}`)
 	if rw.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502, got %d: %s", rw.Code, rw.Body.String())
 	}
@@ -530,7 +593,7 @@ func TestSendAgentMessage_RPCFailureReturns502(t *testing.T) {
 
 func TestSendAgentMessage_PTYNotFoundReturns404(t *testing.T) {
 	h, _ := setupTwoAgents(t, &hub.RPCError{Code: hub.RPCErrNotFound, Message: "pty session not found"})
-	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"x","text":"hi"}`)
+	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"s-other","text":"hi"}`)
 	if rw.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d: %s", rw.Code, rw.Body.String())
 	}
@@ -544,23 +607,23 @@ func TestSendAgentMessage_SenderRateLimit(t *testing.T) {
 	mux := messagingMux(h, limits)
 
 	// Alternate targets so only the sender bucket (burst 5) is exhausted.
-	targets := []string{"s-lead", "s-wt", "s-other"}
+	targets := []string{"s-lead", "s-wt"}
 	for i := 0; i < 5; i++ {
-		if rw := doMessage(t, mux, targets[i%3], `{"from":"spammer","text":"hi"}`); rw.Code != http.StatusAccepted {
+		if rw := doMessage(t, mux, targets[i%2], `{"from":"s-other","text":"hi"}`); rw.Code != http.StatusAccepted {
 			t.Fatalf("message %d: expected 202, got %d: %s", i, rw.Code, rw.Body.String())
 		}
 	}
-	rw := doMessage(t, mux, "s-lead", `{"from":"spammer","text":"hi"}`)
+	rw := doMessage(t, mux, "s-lead", `{"from":"s-other","text":"hi"}`)
 	if rw.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429, got %d", rw.Code)
 	}
 	// A different sender is unaffected.
-	if rw := doMessage(t, mux, "s-lead", `{"from":"polite","text":"hi"}`); rw.Code != http.StatusAccepted {
+	if rw := doMessage(t, mux, "s-lead", `{"from":"s-wt","text":"hi"}`); rw.Code != http.StatusAccepted {
 		t.Fatalf("other sender: expected 202, got %d", rw.Code)
 	}
 	// Refill: one token every 6s.
 	now = now.Add(6 * time.Second)
-	if rw := doMessage(t, mux, "s-lead", `{"from":"spammer","text":"hi"}`); rw.Code != http.StatusAccepted {
+	if rw := doMessage(t, mux, "s-lead", `{"from":"s-other","text":"hi"}`); rw.Code != http.StatusAccepted {
 		t.Fatalf("after refill: expected 202, got %d", rw.Code)
 	}
 }
@@ -572,18 +635,161 @@ func TestSendAgentMessage_TargetRateLimit(t *testing.T) {
 	limits.now = func() time.Time { return now }
 	mux := messagingMux(h, limits)
 
-	// Distinct senders so only the target bucket (burst 10) is exhausted.
+	// Distinct anonymous senders (one per IP) so only the target bucket
+	// (burst 10) is exhausted.
 	for i := 0; i < 10; i++ {
-		from := "sender-" + string(rune('a'+i))
-		if rw := doMessage(t, mux, "s-lead", `{"from":"`+from+`","text":"hi"}`); rw.Code != http.StatusAccepted {
+		ip := "192.0.2." + strconv.Itoa(10+i)
+		if rw := doMessageFromIP(t, mux, ip, "s-lead", `{"text":"hi"}`); rw.Code != http.StatusAccepted {
 			t.Fatalf("message %d: expected 202, got %d", i, rw.Code)
 		}
 	}
-	rw := doMessage(t, mux, "s-lead", `{"from":"sender-z","text":"hi"}`)
+	rw := doMessageFromIP(t, mux, "192.0.2.99", "s-lead", `{"text":"hi"}`)
 	if rw.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429, got %d", rw.Code)
 	}
 	if !strings.Contains(rw.Body.String(), "target") {
 		t.Errorf("expected target limit message, got %s", rw.Body.String())
+	}
+}
+
+func TestSendAgentMessage_RotatingFromHitsIPLimit(t *testing.T) {
+	h, _ := setupTwoAgents(t, nil)
+	limits := generousLimiter()
+	limits.ip = newKeyedLimiter(rate.Every(time.Hour), 3, 100)
+	mux := messagingMux(h, limits)
+
+	// Three different declared senders from one IP: the IP bucket (burst 3)
+	// is shared, so a fourth sender is throttled.
+	for i, from := range []string{"s-other", "s-wt", "s-stopped"} {
+		if rw := doMessage(t, mux, "s-lead", `{"from":"`+from+`","text":"hi"}`); rw.Code != http.StatusAccepted {
+			t.Fatalf("message %d: expected 202, got %d: %s", i, rw.Code, rw.Body.String())
+		}
+	}
+	if rw := doMessage(t, mux, "s-wt", `{"from":"s-lead","text":"hi"}`); rw.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429, got %d", rw.Code)
+	}
+	// Another IP is unaffected.
+	if rw := doMessageFromIP(t, mux, "198.51.100.7", "s-wt", `{"from":"s-lead","text":"hi"}`); rw.Code != http.StatusAccepted {
+		t.Fatalf("other IP: expected 202, got %d", rw.Code)
+	}
+}
+
+func TestSendAgentMessage_ExactlyMaxTextAccepted(t *testing.T) {
+	h, calls := setupTwoAgents(t, nil)
+	text := strings.Repeat("a", MaxAgentMessageTextSize)
+	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"s-other","text":"`+text+`"}`)
+	if rw.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", rw.Code, rw.Body.String())
+	}
+	if sends := sendInputs(calls); len(sends) != 2 || sends[0].Params["text"] != "[agent message from s-other] "+text {
+		t.Fatalf("unexpected sends: %d", len(sends))
+	}
+}
+
+func TestSendAgentMessage_RefusesShellSession(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	_, calls := connectFakeAgent(t, h, wsURL, "agent-a", map[string]hub.ProfileInfo{
+		"cadence": {Type: "agent"},
+		"sh":      {Type: "shell"},
+	}, sessionsHandler([]wireSession{
+		{ID: "s-agent", Name: "a", AgentProfile: "cadence", State: "running"},
+		{ID: "s-shell", Name: "b", AgentProfile: "sh", State: "running"},
+	}, nil))
+
+	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-shell", `{"from":"s-agent","text":"hi; rm -rf /"}`)
+	if rw.Code != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d: %s", rw.Code, rw.Body.String())
+	}
+	if msg := errorText(t, rw); !strings.Contains(msg, "shell session") {
+		t.Errorf("unexpected error %q", msg)
+	}
+	if sends := sendInputs(calls); len(sends) != 0 {
+		t.Fatalf("shell session must not receive input, got %+v", sends)
+	}
+}
+
+func TestSendAgentMessage_UnreachableAgentReturns502(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(cadenceSessions, nil))
+	connectFakeAgent(t, h, wsURL, "agent-broken", otherProfiles, func(string, json.RawMessage) (any, *hub.RPCError) {
+		return nil, &hub.RPCError{Code: hub.RPCErrInternal, Message: "boom"}
+	})
+
+	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-elsewhere", `{"text":"hi"}`)
+	if rw.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d: %s", rw.Code, rw.Body.String())
+	}
+	if msg := errorText(t, rw); !strings.Contains(msg, "agent-broken") {
+		t.Errorf("error should name the unreachable agent, got %q", msg)
+	}
+
+	// An unverifiable sender is also a 502, not a 403.
+	rw = doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"s-elsewhere","text":"hi"}`)
+	if rw.Code != http.StatusBadGateway {
+		t.Fatalf("sender: expected 502, got %d: %s", rw.Code, rw.Body.String())
+	}
+}
+
+func TestSendAgentMessage_InvalidListSessionsPayload(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	connectFakeAgent(t, h, wsURL, "agent-bad", otherProfiles, func(method string, _ json.RawMessage) (any, *hub.RPCError) {
+		return map[string]any{"sessions": "not-a-list"}, nil
+	})
+	code, resp := doDiscovery(t, messagingMux(h, generousLimiter()), "")
+	if code != http.StatusOK || len(resp.Errors) != 1 || resp.Errors[0].Error != "invalid listSessions response" {
+		t.Fatalf("got %d %+v", code, resp)
+	}
+	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-any", `{"text":"hi"}`)
+	if rw.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d: %s", rw.Code, rw.Body.String())
+	}
+}
+
+func TestSendAgentMessage_SubmitFailureIsPartialDelivery(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	base := sessionsHandler(cadenceSessions, nil)
+	_, calls := connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, func(method string, params json.RawMessage) (any, *hub.RPCError) {
+		if method == "sendInput" {
+			var p struct {
+				Text string `json:"text"`
+			}
+			json.Unmarshal(params, &p)
+			if p.Text == "\r" {
+				return nil, &hub.RPCError{Code: hub.RPCErrInternal, Message: "pty write failed"}
+			}
+		}
+		return base(method, params)
+	})
+
+	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"s-wt","text":"hi"}`)
+	if rw.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d: %s", rw.Code, rw.Body.String())
+	}
+	if msg := errorText(t, rw); !strings.Contains(msg, "partially delivered") {
+		t.Errorf("unexpected error %q", msg)
+	}
+	if n := len(sendInputs(calls)); n != 2 {
+		t.Fatalf("expected text then submit attempt, got %d sendInput calls", n)
+	}
+}
+
+func TestSendAgentMessage_StopsFanOutOnceFound(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(cadenceSessions, nil))
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	connectFakeAgent(t, h, wsURL, "agent-slow", otherProfiles, func(method string, _ json.RawMessage) (any, *hub.RPCError) {
+		<-release // never answers during the test
+		return nil, nil
+	})
+
+	start := time.Now()
+	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"s-wt","text":"hi"}`)
+	if rw.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", rw.Code, rw.Body.String())
+	}
+	// Without the early stop this would wait for the 5s per-agent timeout.
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("send took %v; fan-out should stop once target and sender are found", d)
 	}
 }

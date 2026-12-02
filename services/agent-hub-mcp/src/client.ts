@@ -14,13 +14,18 @@ export class HubError extends Error {
 const STATUS_HINTS: Record<number, string> = {
   400: "bad request",
   401: "unauthenticated — set HUB_API_TOKEN to a valid hub token",
-  403: "forbidden",
+  403:
+    "forbidden — the target is not an agent session (e.g. a shell), or `from` is not a " +
+    "session known to the hub",
   404: "not found",
   409: "conflict — the target session is not running",
   413: "payload too large — text exceeds the hub's 4 KiB limit",
   429: "rate limited — wait before sending again",
-  502: "agent RPC failure — the agent hosting the session did not respond",
+  502:
+    "agent RPC failure — the target's agentd is offline or unreachable, or the message " +
+    "was only partially delivered (do not blindly resend)",
   503: "hub unavailable",
+  504: "agent timed out — the target's agentd did not answer in time; the message may or may not have been delivered",
 };
 
 function describeStatus(status: number): string {
@@ -74,6 +79,7 @@ export async function hubRequest(req: HubRequest): Promise<unknown> {
       headers,
       body: req.body !== undefined ? JSON.stringify(req.body) : undefined,
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      redirect: "error",
     });
   } catch (error) {
     const name = error instanceof Error ? error.name : "";

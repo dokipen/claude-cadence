@@ -89,8 +89,10 @@ Failed hub calls return a tool result with `isError: true` and a message that in
 | Status | Meaning |
 |---|---|
 | 401 | Unauthenticated: set `HUB_API_TOKEN` |
+| 403 | Target is not an agent session (e.g. a shell), or `from` is not a known session |
 | 404 | Session not found |
 | 409 | Session not running |
 | 413 | Text over the hub's 4 KiB limit |
-| 429 | Rate limited, per sender or per target |
-| 502 | The agent hosting the session did not respond |
+| 429 | Rate limited, per client IP, per sender or per target |
+| 502 | An agent was unreachable, the RPC failed, or the message was only partially delivered (typed but not submitted; do not resend) |
+| 504 | The agent timed out; the message may or may not have arrived |

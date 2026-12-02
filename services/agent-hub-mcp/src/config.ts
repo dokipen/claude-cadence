@@ -30,7 +30,8 @@ function normalizeUrl(raw: string, varName: string): string {
   try {
     parsed = new URL(raw);
   } catch {
-    throw new ConfigError(`${varName} is not a valid URL: ${JSON.stringify(raw)}`);
+    // Do not echo the value: a malformed URL may still carry credentials.
+    throw new ConfigError(`${varName} is not a valid URL`);
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new ConfigError(`${varName} must use http or https (got ${parsed.protocol.replace(/:$/, "")})`);
