@@ -1080,3 +1080,104 @@ def test_footer_path_takes_precedence_over_done_line():
     ctx = "✻ Baked for 3s · done 1:51 AM\n❯ \n⏵⏵ auto mode on"
     assert w.is_idle_box(ctx)
     assert not w.is_idle_box(ctx + "\nEsc to cancel")
+# ------------------------------------------------------------- network down
+
+NET_ERR = ("issues ticket failed: - Fetching tickets...\n"
+           "✖ Failed to list tickets\nError: fetch failed\n")
+
+
+def _net_watcher(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.tick()  # baseline while healthy
+    real = iss.list_state
+    state = {"down": False, "n": 0}
+
+    def list_state(s):
+        if state["down"]:
+            state["n"] += 1
+            # vary the text per tick, like a spinner frame would
+            raise w.IssuesError(NET_ERR + " " * state["n"])
+        return real(s)
+    iss.list_state = list_state
+    return wt, state, logs
+
+
+def test_network_down_logged_once_after_three_ticks(tmp_path):
+    wt, state, logs = _net_watcher(tmp_path)
+    state["down"] = True
+    wt.tick()
+    wt.tick()
+    assert not any("NETWORK DOWN" in m for m in logs)
+    for _ in range(5):
+        wt.tick()
+    assert sum(m.startswith("NETWORK DOWN") for m in logs) == 1
+    assert sum("tick error" in m for m in logs) == 1
+
+
+def test_network_restored_logged_once_and_rearms(tmp_path):
+    wt, state, logs = _net_watcher(tmp_path)
+    state["down"] = True
+    for _ in range(3):
+        wt.tick()
+    state["down"] = False
+    wt.tick()
+    wt.tick()
+    assert sum(m == "network restored" for m in logs) == 1
+    # a second outage is reported again
+    state["down"] = True
+    for _ in range(3):
+        wt.tick()
+    assert sum(m.startswith("NETWORK DOWN") for m in logs) == 2
+    assert sum("tick error" in m for m in logs) == 2
+
+
+def test_short_network_blip_not_reported(tmp_path):
+    wt, state, logs = _net_watcher(tmp_path)
+    state["down"] = True
+    wt.tick()
+    wt.tick()
+    state["down"] = False
+    wt.tick()
+    state["down"] = True
+    wt.tick()
+    wt.tick()
+    assert not any("NETWORK DOWN" in m or "restored" in m for m in logs)
+
+
+def test_non_network_error_not_network_down(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+
+    def bad(state):
+        raise RuntimeError("x")
+    iss.list_state = bad
+    for _ in range(5):
+        wt.tick()
+    assert not any("NETWORK DOWN" in m for m in logs)
+
+
+def test_hub_network_error_in_service_counts(tmp_path):
+    import urllib.error
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+
+    def boom(*a, **k):
+        raise urllib.error.URLError(ConnectionRefusedError(61, "refused"))
+    hub.session = boom
+    hub.sessions = boom
+    for _ in range(3):
+        wt.tick()
+    assert sum(m.startswith("NETWORK DOWN") for m in logs) == 1
+
+
+@pytest.mark.parametrize("e,net", [
+    (w.IssuesError(NET_ERR), True),
+    (w.IssuesError("issues ticket: Command timed out after 60 seconds"), True),
+    (ConnectionRefusedError(), True),
+    (RuntimeError("ECONNREFUSED 127.0.0.1:443"), True),
+    (RuntimeError("KeyError 'state'"), False),
+    (w.IssuesError("bad JSON from `issues ticket`: x"), False),
+])
+def test_is_network_error(e, net):
+    assert w.is_network_error(e) is net

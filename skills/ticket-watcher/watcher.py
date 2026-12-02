@@ -241,6 +241,30 @@ class IssuesError(RuntimeError):
 
 
 AUTH_MSG = 'AUTH EXPIRED: run "gh auth token | issues auth login --pat -"'
+NET_MSG = ("NETWORK DOWN: restart the watcher from the live session "
+           "(kill the saved PID, relaunch with the same --state-dir)")
+NET_RESTORED_MSG = "network restored"
+NET_DOWN_AFTER = 3  # consecutive ticks with a network error
+
+# Substrings (lowercased) that mark a connection-level failure, from the
+# `issues` CLI (node fetch) or urllib.
+_NET_MARKERS = (
+    "fetch failed", "econnrefused", "econnreset", "enotfound", "etimedout",
+    "eai_again", "enetunreach", "ehostunreach", "connection refused",
+    "connection reset", "network is unreachable", "no route to host",
+    "name or service not known", "nodename nor servname",
+    "temporary failure in name resolution", "timed out",
+)
+
+
+def is_network_error(e):
+    """True if `e` looks like a lost network/proxy rather than a bug."""
+    if isinstance(e, urllib.error.HTTPError):
+        return False
+    if isinstance(e, (urllib.error.URLError, ConnectionError, TimeoutError)):
+        return True
+    text = str(e).lower()
+    return any(m in text for m in _NET_MARKERS)
 
 
 def issues_json(args, opener=None):
@@ -342,6 +366,9 @@ class Watcher:
         self._log = log or self._file_log
         self.auth_logged = False
         self._auth_hit = False
+        self._net_hit = False
+        self._net_fails = 0
+        self.net_logged = False
         self._once = set()
         self._peeks = 0
         self.s = {"seen": [], "queue": [], "tracked": {}, "launches": {},
@@ -384,20 +411,46 @@ class Watcher:
     def tick(self):
         self._peeks = 0
         self._auth_hit = False
+        self._net_hit = False
         try:
             self._tick()
         except AuthExpired:
             self._log_auth()
         except Exception as e:  # never die
-            self.log_once(("tickerr", repr(e)), "tick error: %r" % (e,))
+            if self._note_net(e):
+                # One line per outage: error text may vary between ticks.
+                self.log_once(("tickerr", "net"), "tick error: %r" % (e,))
+            else:
+                self.log_once(("tickerr", repr(e)), "tick error: %r" % (e,))
         else:
             if not self._auth_hit:
                 self.auth_logged = False
         finally:
+            self._update_net()
             try:
                 self.save()
             except Exception as e:
                 self.log("save error: %r" % (e,))
+
+    def _note_net(self, e):
+        """Record a network error seen anywhere in this tick."""
+        if is_network_error(e):
+            self._net_hit = True
+            return True
+        return False
+
+    def _update_net(self):
+        if self._net_hit:
+            self._net_fails += 1
+            if self._net_fails >= NET_DOWN_AFTER and not self.net_logged:
+                self.net_logged = True
+                self.log(NET_MSG)
+            return
+        self._net_fails = 0
+        self._once.discard(("tickerr", "net"))
+        if self.net_logged:
+            self.net_logged = False
+            self.log(NET_RESTORED_MSG)
 
     def _log_auth(self):
         self._auth_hit = True
@@ -437,6 +490,7 @@ class Watcher:
         except AuthExpired:
             raise
         except Exception as e:
+            self._note_net(e)
             self.log_once(("launchq", repr(e)), "launch error: %r" % (e,))
         self._service_tracked()
 
@@ -470,6 +524,7 @@ class Watcher:
             except AuthExpired:
                 raise
             except Exception as e:
+                self._note_net(e)
                 self.log_once(("launcherr", n, repr(e)),
                               "#%d launch error: %r" % (n, e))
 
@@ -548,6 +603,7 @@ class Watcher:
         except PeekUnavailable:
             self._no_peek_notice(tr)
         except Exception as e:
+            self._note_net(e)
             self.log_once(("peekerr", tr["sid"], repr(e)),
                           "%s: peek failed: %r" % (tr["name"], e))
         return None
@@ -571,6 +627,7 @@ class Watcher:
             except AuthExpired:
                 raise
             except Exception as e:
+                self._note_net(e)
                 self.log_once(("svcerr", key, repr(e)),
                               "#%s service error: %r" % (key, e))
 
