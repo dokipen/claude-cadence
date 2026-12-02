@@ -166,23 +166,29 @@ func TestValidate_Hub_APIURL(t *testing.T) {
 		{"wss://hub.example.com/api/v1", true},
 		{"https://user:pw@hub.example.com/api/v1", true},
 		{"https:///api/v1", true},
+		{"https://hub.example.com/api/v1?token=x", true},
+		{"https://hub.example.com/api/v1#frag", true},
+		{"https://hub.example.com/api/v1/", false},
 	} {
-		cfg := &Config{
-			Auth:     AuthConfig{Mode: "none"},
-			Profiles: validProfiles(),
-			Cleanup:  validCleanup(),
-			PTY:      validPTY(),
-			Hub: &HubConfig{
-				URL:    "wss://hub.example.com/ws/agent",
-				Name:   "test-agent",
-				Token:  "secret",
-				APIURL: tt.apiURL,
-			},
-		}
-		err := validate(cfg)
-		if (err != nil) != tt.wantErr {
-			t.Errorf("api_url %q: validate() error = %v, wantErr %v", tt.apiURL, err, tt.wantErr)
-		}
+		tt := tt
+		t.Run(tt.apiURL, func(t *testing.T) {
+			cfg := &Config{
+				Auth:     AuthConfig{Mode: "none"},
+				Profiles: validProfiles(),
+				Cleanup:  validCleanup(),
+				PTY:      validPTY(),
+				Hub: &HubConfig{
+					URL:    "wss://hub.example.com/ws/agent",
+					Name:   "test-agent",
+					Token:  "secret",
+					APIURL: tt.apiURL,
+				},
+			}
+			err := validate(cfg)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("api_url %q: validate() error = %v, wantErr %v", tt.apiURL, err, tt.wantErr)
+			}
+		})
 	}
 }
 
@@ -700,6 +706,46 @@ func TestCleanup_NoPTYHold(t *testing.T) {
 			}
 			if cfg.Cleanup.NoPTYHold != tt.want {
 				t.Errorf("NoPTYHold = %v, want %v", cfg.Cleanup.NoPTYHold, tt.want)
+			}
+		})
+	}
+}
+
+// Derivation lives in HubConfig.ResolveAPIURL; these cases pin the
+// values sessions actually receive.
+func TestHubAPIURLDerivation(t *testing.T) {
+	tests := []struct {
+		name    string
+		hub     HubConfig
+		want    string
+		wantErr bool
+	}{
+		{"wss", HubConfig{URL: "wss://hub.example.com/ws/agent"}, "https://hub.example.com/api/v1", false},
+		{"ws with port", HubConfig{URL: "ws://127.0.0.1:4200/ws/agent"}, "http://127.0.0.1:4200/api/v1", false},
+		{"https", HubConfig{URL: "https://hub.example.com/ws/agent"}, "https://hub.example.com/api/v1", false},
+		{"http", HubConfig{URL: "http://hub.example.com/ws/agent"}, "http://hub.example.com/api/v1", false},
+		{"path prefix kept", HubConfig{URL: "wss://hub.example.com/cadence/ws/agent/"}, "https://hub.example.com/cadence/api/v1", false},
+		{"no path", HubConfig{URL: "wss://hub.example.com"}, "https://hub.example.com/api/v1", false},
+		{"credentials and query dropped", HubConfig{URL: "wss://user:pw@hub.example.com/ws/agent?token=s#f"}, "https://hub.example.com/api/v1", false},
+		{"explicit api_url wins", HubConfig{URL: "wss://hub.example.com/ws/agent", APIURL: "https://api.example.com/api/v1/"}, "https://api.example.com/api/v1", false},
+		{"ipv6 host", HubConfig{URL: "ws://[::1]:4200/ws/agent"}, "http://[::1]:4200/api/v1", false},
+		{"similar suffix not stripped", HubConfig{URL: "wss://h/ws/agentx"}, "https://h/ws/agentx/api/v1", false},
+		{"explicit query rejected", HubConfig{URL: "wss://h/ws/agent", APIURL: "https://h/api/v1?token=x"}, "", true},
+		{"explicit fragment rejected", HubConfig{URL: "wss://h/ws/agent", APIURL: "https://h/api/v1#f"}, "", true},
+		{"explicit unparseable rejected", HubConfig{URL: "wss://h/ws/agent", APIURL: "https://h/%zz"}, "", true},
+		{"bad derived scheme", HubConfig{URL: "ftp://hub.example.com/ws/agent"}, "", true},
+		{"no host", HubConfig{URL: "wss:///ws/agent"}, "", true},
+		{"explicit ws scheme rejected", HubConfig{URL: "wss://h/ws/agent", APIURL: "wss://h/api/v1"}, "", true},
+		{"explicit credentials rejected", HubConfig{URL: "wss://h/ws/agent", APIURL: "https://u:p@h/api/v1"}, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.hub.ResolveAPIURL()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ResolveAPIURL() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("ResolveAPIURL() = %q, want %q", got, tt.want)
 			}
 		})
 	}

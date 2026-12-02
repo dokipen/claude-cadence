@@ -280,6 +280,7 @@ func TestWrite_RejectsAndWritesNothing(t *testing.T) {
 			mutate:  func(m map[string]any) { sub(m, "hub")["api_url"] = "https://evil.example.com/api/v1" },
 			wantErr: "hub.api_url",
 		},
+
 		{
 			name:    "vault address changed keeping credentials",
 			mutate:  func(m map[string]any) { sub(m, "vault")["address"] = "https://evil.example.com" },

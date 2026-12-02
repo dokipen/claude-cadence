@@ -103,7 +103,8 @@ const hubAgentWSPath = "/ws/agent"
 const hubAPIPath = "/api/v1"
 
 // ResolveAPIURL returns the hub REST base URL that sessions receive as
-// AGENT_HUB_URL. An explicit api_url wins; otherwise it is derived from
+// AGENT_HUB_URL. An explicit api_url wins (it must be http(s) with a host and
+// no credentials, query or fragment); otherwise it is derived from
 // hub.url: ws -> http, wss -> https (http/https are kept), a trailing
 // /ws/agent is replaced with /api/v1 (any other path is kept as a prefix),
 // and userinfo, query and fragment are dropped so no credentials leak into
@@ -124,7 +125,11 @@ func (h *HubConfig) ResolveAPIURL() (string, error) {
 		if u.User != nil {
 			return "", fmt.Errorf("hub.api_url must not contain credentials")
 		}
-		return strings.TrimRight(h.APIURL, "/"), nil
+		if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return "", fmt.Errorf("hub.api_url must not contain a query or fragment")
+		}
+		out := url.URL{Scheme: u.Scheme, Host: u.Host, Path: strings.TrimRight(u.Path, "/")}
+		return out.String(), nil
 	}
 	u, err := url.Parse(h.URL)
 	if err != nil {

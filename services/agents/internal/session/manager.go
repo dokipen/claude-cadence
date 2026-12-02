@@ -58,7 +58,9 @@ type Manager struct {
 	ptyOwnsProcess func(id string) bool
 }
 
-// reservedEnvKeys are set by agentd itself and cannot be supplied via request env.
+// reservedEnvKeys are set by agentd itself and cannot be supplied via request
+// env (matched case-insensitively). AGENT_HUB_URL is reserved even without a
+// hub, so a request can never point agent-hub-mcp at another host.
 var reservedEnvKeys = map[string]bool{
 	"AGENTD_SESSION_ID": true,
 	"AGENT_HUB_URL":     true,
@@ -317,7 +319,7 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 
 	// Request env vars (validate keys before creating session).
 	for k, v := range req.Env {
-		if reservedEnvKeys[k] {
+		if reservedEnvKeys[strings.ToUpper(k)] {
 			errMsg := fmt.Sprintf("env var key %q is reserved and cannot be set via request env", k)
 			_ = m.store.Transition(sessionID, StateError, func(s *Session) {
 				s.ErrorMessage = errMsg
