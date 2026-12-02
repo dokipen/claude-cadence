@@ -131,7 +131,7 @@ func warnIfAuthDisabled(logger *slog.Logger, mode, addr string) {
 	if mode != "none" {
 		return
 	}
-	logger.Warn("AUTHENTICATION DISABLED: auth.mode is \"none\"; all /api/v1 endpoints are unauthenticated, "+
+	logger.Warn("AUTHENTICATION DISABLED: auth.mode is \"none\"; /api/v1 endpoints and the terminal WebSocket are unauthenticated, "+
 		"including agent messaging, which types into session terminals",
 		"auth_mode", mode, "addr", addr)
 }

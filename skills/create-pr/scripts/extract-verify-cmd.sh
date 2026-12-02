@@ -12,9 +12,13 @@
 #   - If it contains a fenced block, the command is the first non-empty line
 #     inside the first such block (so a lead-in like "Run this:" is skipped).
 #   - Otherwise the command is the first non-empty bare line, skipping HTML
-#     comments (single- or multi-line) and prose sentences (a capitalised
-#     word and a space, ending in "." or ":", e.g. "Run the tests first:").
-#     Env-prefixed commands such as "GOFLAGS=x go test ./..." are kept.
+#     comments (single- or multi-line), "<placeholder>" lines, list/quote
+#     lines (starting with -, *, +, > or "N."), lead-ins ending in ":", and
+#     prose sentences (a capitalised word and a space, ending in "."). Lines
+#     merely ending in "." are kept, so commands like "pytest ." and
+#     "GOFLAGS=x go test ./..." work. Skipped lines do not stop the scan, so
+#     "Run these:" followed by "make test" gives "make test", and a
+#     prose-only section gives no command.
 #   - A trailing "<!-- ... -->" comment is stripped from the command.
 # Only one line is returned; multi-line commands are not supported. Fence
 # detection accepts any indentation (it does not model CommonMark's
@@ -87,10 +91,14 @@ awk '
     if ($0 ~ /^#+[[:space:]]/) { result = bare; done = 1; exit }
     line = trim($0)
     if (in_comment) { if (line ~ /-->/) in_comment = 0; next }
-    if (line ~ /^<!--/) { if (line !~ /-->/) in_comment = 1; next }
-    if (line ~ /^[A-Z][a-z]+[[:space:]].*[.:]$/) next
+    if (bare != "" || line == "") next
+    if (line ~ /^<!--/) { if (line !~ /-->/) in_comment = 1; next }  # HTML comment
+    if (line ~ /^<[^>]*>$/) next                                      # <placeholder>
+    if (line ~ /^([-*+>]|[0-9]+\.)/) next                             # list item / quote
+    if (line ~ /:$/) next                                             # lead-in
+    if (line ~ /^[A-Z][a-z]+[[:space:]].*\.$/) next                   # prose sentence
     line = strip_comment(line)
-    if (bare == "" && line != "") bare = line
+    if (line != "") bare = line
   }
   END {
     if (!done && in_verify) result = bare

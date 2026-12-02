@@ -9,6 +9,7 @@ Python 3 stdlib only (optional `websockets` for `peek`).
 """
 import argparse
 import collections
+import itertools
 import json
 import os
 import re
@@ -243,29 +244,265 @@ def blocked_files(ctx):
 
 # Sensitive permission prompts are HELD for a human, never approved (#725).
 # Matched (case-sensitively) against the dialog body returned by
-# prompt_command(): the command/file shown and the question line, never the
-# PreToolUse hook hint ("... settings.json to update hooks"). Best effort:
-# a deny-list on screen text cannot see through quoting, eval or scripts.
-# Start of a command word: after a separator, or after a path ("/usr/bin/").
-_W = r"(?:(?<![\w./-])|(?<=/))"
-_SEP = r"[^|;&\n]*"   # rest of the same simple command
+# prompt_dialog() (and its joins of hard-wrapped lines): the command/file
+# shown and the question line, never the PreToolUse hook hint ("...
+# settings.json to update hooks"). Command patterns match a command word
+# (`_cmd`; `_cmdpos` for words common in prose) and flags as whole tokens
+# (`(?<!\S)`). Code-execution config paths (hooks, MCP, shell rc, CI
+# workflows) are held when a Bash command writes them and in any file
+# edit/create dialog; `.ssh` and the settings files on any mention. Body
+# lines are capped at MAX_LINE_LEN chars so matching time stays bounded; a
+# capped dialog is held. Best effort: a deny-list on screen text cannot see
+# through quoting, variables or scripts.
+#
+# Matching time: the dialog text is ONE whitespace-joined line (up to 60
+# lines of MAX_LINE_LEN chars). Every pattern starts with a literal, so
+# `re` finds candidate starts with its fast prefix search (a leading
+# lookbehind made it test every position, ~100x slower); the
+# start-of-word check is a lookbehind placed after the literal.
+#
+# The rest of a simple command is scanned by _run(word): chars that are not
+# a command separator (`|;&`; the `\n` in the stop sets never fires, since
+# the text and joins are single lines: line breaks are NOT separators, as a
+# terminal wrap is indistinguishable from one and could hide a flag), one
+# run per lookahead (two in sequence was cubic),
+# with no length cap (a cap lost flags at the end of long or wrapped
+# commands). A run stops where the same command word starts again
+# (`rm -r x rm -f`, `x/rm`, a bare `git` argument): exactly where the regex
+# will start its next attempt, so each char is scanned from one start only
+# and "rm -r rm -r ..." stays linear. The stop drops nothing: a pattern
+# needing a single thing after the word finds it from the last start
+# before it. A pattern needing two things (`rm` -r and -f, `git` push and
+# -f) has a branch per order in _pairs(): the first need must be found
+# before the stop; the second before it, or past up to _HOPS more stops,
+# and reaching the stop after the last hop is enough (fail closed). From
+# the last start before the earlier of the two needles, that holds
+# whenever the unstopped scan would match. No alternation inside a repeat
+# may let two branches match the same char (see _run, _WRAP): that made a
+# failing match exponential.
+MAX_LINE_LEN = 1000  # chars of one dialog line matched; longer is held
+# Stops a second need may look past before failing closed: a commit message
+# naming `git` again ("git commit -m 'push the git fix'") is not held.
+_HOPS = 3
+# A path that is the whole name, or a directory followed by "/...".
+_DIR = r"(?:/|(?![\w.-]))"
+
+
+def _cmd(word):
+    """Literal `word` at the start of a command word: not preceded by
+    [\\w.-], so after a separator, a space or a path ("/usr/bin/sudo")."""
+    return r"%s(?<![\w.-]%s)" % (re.escape(word), "." * len(word))
+
+
+def _path(name):
+    """Literal `name` (".ssh", ".mcp.json") at the start of a path
+    component ("~/.ssh", "x/.bashrc"), not inside a name ("foo.profile")."""
+    return r"%s(?<![\w.-]%s)" % (re.escape(name), "." * len(name))
+
+
+def _tok(lit, quote=False):
+    """Literal `lit` at the start of a whitespace-separated token (after an
+    opening quote too, if `quote`); literal first, see above."""
+    e = re.escape(lit)
+    if quote:
+        return r"%s(?:(?<=\s%s)|(?<=\s['\"]%s))" % (e, e, e)
+    return r"%s(?<=\s%s)" % (e, e)
+
+
+def _word(lit):
+    """Literal `lit` as a whole word (like \\blit\\b), literal first."""
+    return r"%s(?<!\w%s)\b" % (re.escape(lit), "." * len(lit))
+
+
+_GID = itertools.count()
+
+
+def _run(word, need, first, tail=r"\s", stop=r"|;&\n"):
+    """Rest of the simple command after command word `word`, up to the
+    first place `need` (which can only start with a char in `first`)
+    matches, or else up to a `stop` char or where `word` + `tail` starts
+    again as a command word (see above); follow it with `need` or with
+    the stop test.
+
+    Linear by construction: the run is an unrolled loop
+    `[^F..]*(?:X[^F..]*)*`, F the word's first letter and X one char (an F
+    that does not start the word again, or a `first` char where `need`
+    does not match), whose parts are disjoint, so no char can be matched
+    two ways (an overlapping alternation here was exponential in the count
+    of F letters). It is also atomic (a lookahead captures it and a backref
+    takes it, so nothing backtracks into it): `need` is tried once per
+    `first` char, not at every char."""
+    f = word[0]
+    assert f not in first
+    plain = r"[^%s%s%s]*" % (f, stop, re.escape(first))
+    step = r"(?:(?<=[\w.-])%s|(?<![\w.-])%s(?!%s%s)|(?!%s)[%s])" % (
+        f, f, re.escape(word[1:]), tail, need, re.escape(first))
+    g = "r%d" % next(_GID)
+    return r"(?=(?P<%s>%s(?:%s%s)*))(?P=%s)" % (g, plain, step, plain, g)
+
+
+def _after(word, need, first, tail=r"\s", stop=r"|;&\n"):
+    """Command word `word` (+ `tail`) followed, in the same simple command,
+    by text matching `need`, which can only start with a char in
+    `first`."""
+    return r"%s%s(?=%s%s)" % (_cmd(word), tail,
+                              _run(word, need, first, tail, stop), need)
+
+
+def _pairs(word, *pairs, fail_closed=True, hops=_HOPS):
+    """Command word `word` followed, in the same simple command, by both
+    needs of any one of `pairs` ((a, first_a), (b, first_b)), in either
+    order. Each order is a branch (see above): the first need found before
+    the stop; the second before it or past up to `hops` stops, and reaching
+    the stop after the last hop fails closed (unless not `fail_closed`). A
+    guard first requires any need at all before the stop, so a command
+    with none costs one run, not two per branch."""
+    head = _cmd(word) + r"\s"
+    needs = [n for p in pairs for n in p]
+    anyneed = r"(?:%s)" % "|".join(n for n, _ in needs)
+    anyfirst = "".join(sorted(set("".join(f for _, f in needs))))
+    last = r"(?=%s)" % head if fail_closed else r"(?!)"
+
+    def second(y, fy, left=hops):
+        nxt = last if not left else head + second(y, fy, left - 1)
+        return r"%s(?:%s|%s)" % (_run(word, y, fy), y, nxt)
+
+    branches = [r"(?=%s%s)(?=%s)" % (_run(word, x, fx), x, second(y, fy))
+                for a, b in pairs for (x, fx), (y, fy) in ((a, b), (b, a))]
+    return r"%s(?=%s%s)(?:%s)" % (
+        head, _run(word, anyneed, anyfirst), anyneed, "|".join(branches))
+
+
+# Command position, for words that are common in prose (`eval`, `su`, `dd`):
+# the start of a line, after a separator `; & | ( { !` (so `$(`, `<(`, a
+# backtick, `&&`, `||` too) and one optional space, a path ("/bin/su"),
+# `-c "` (`sh -c "eval ..."`), or a prefix command such as `sudo`. Not
+# after `then`/`do`/`else`/`time`: as English words they made prose holds
+# ("refactor: do eval later"). The dialog text is whitespace-joined, so
+# line starts are seen in `joins`, which hold each body line on its own.
+_PREFIX = ("sudo", "doas", "env", "xargs", "exec", "nohup", "command",
+           "builtin")
+_CTX = ([r"^", r"[;&|(`{!]", r"[;&|(`{!]\s", r"/", r"-c\s['\"]"]
+        + [r"(?<![\w.-])%s\s" % p for p in _PREFIX])
+
+
+def _cmdpos(word, after=r"(?![\w.-])"):
+    """Literal `word` in command position (see _CTX)."""
+    e = re.escape(word)
+    return r"%s%s(?:%s)" % (e, after, "|".join(
+        r"(?<=%s%s)" % (c, e) for c in _CTX))
+
+
+_FLAG = _tok("-")
+# Optional `\` and path before a command name ("\sh", "/usr/bin/curl").
+_PFX = r"\\?(?:[^\s|;&()<>`'\"]*/)?"
+# Wrapper commands before the real one, each with its -flags / VAR=x args
+# (`sudo -E`, `/usr/bin/env FOO=1`, `xargs`, `command`, `busybox`, ...).
+# Each part starts with a distinct char class, so the repeats cannot split
+# the same text two ways.
+_WRAP = (_PFX + r"(?:sudo|doas|env|xargs|nohup|exec|command|builtin|busybox"
+         r"|time)(?:\s+(?:-\S*|\w+=\S*))*\s+")
+_WRAPS = r"(?:%s)*" % _WRAP
+_SH = ("sh", "bash", "zsh", "dash", "ksh", "fish", "tcsh", "csh")
+_INTERP = ("perl", "ruby", "node", "deno", "php", "pwsh")
+# What a remote script must not be piped into (`|` or `|&`): a shell, an
+# interpreter (which can read and run its stdin even with -c/-e: `python3
+# -c 'exec(input())'`; only `python -m json.tool` is exempt), `source` or
+# `.` of /dev/stdin, or `awk -f -`.
+_INTO = (r"\|&?\s*" + _WRAPS + _PFX + r"(?:(?:%s)(?![\w.-])" % "|".join(
+    _SH + _INTERP)
+    # (no \b after json.tool: a no-space join glues the next line on)
+    + r"|(?:python|pypy)[\d.]*(?![\w.-])(?!\s+-m\s*json\.tool)"
+    r"|(?:source|\.)\s+/dev/stdin\b|awk\s+-f\s*-(?!\S))")
+# A download run as code by command substitution: $(curl u), `curl u`,
+# <(curl u), with spaces, a path or wrappers (`<(command /usr/bin/curl`).
+_FETCH = _WRAPS + _PFX + r"(?:curl|wget)\b"
+_SUBST = r"(?:\$\(|`)\s*" + _FETCH
+_CH_PATH = r"(?:%s)" % "|".join(
+    _tok(p, quote=True) for p in ("/", "~", "$", ".."))
+_CH_REC = _FLAG + r"(?:[a-zA-Z]*R|-recursive\b)"
+# Config that runs code (hooks, MCP servers, shell rc, CI workflows).
+# Held in Bash dialogs only when the command writes it (_CFG_WRITE), and
+# always in file edit/create dialogs (_CFG_FILE). `.ssh` and the settings
+# files are held on any mention.
+_RC = (".bashrc", ".bash_profile", ".bash_login", ".zshrc", ".zshenv",
+       ".zprofile", ".zlogin", ".profile")
+_CFG = r"(?:%s)" % "|".join(
+    [r"\.claude/hooks" + _DIR, r"\.git/hooks" + _DIR,
+     r"\.github/workflows" + _DIR, _path(".mcp.json") + r"(?![\w.])"]
+    + [_path(rc) + r"(?![\w.-])" for rc in _RC])
+_CFG_WRITE = (
+    # redirect target: > x, >> x, >| x, &> x, 2> x
+    r">[>|]?\s*['\"]?[^\s'\"<>|;&]*" + _CFG,
+) + tuple(_after(c, _CFG, ".") for c in (
+    "cp", "mv", "ln", "install", "rsync", "tee", "touch", "truncate", "rm",
+    "chmod", "chown", "vi", "vim", "nvim", "nano", "emacs", "code")) + (
+    # -i and the path between two `sed`s, not fail closed: a script of many
+    # `sed -i` lines (joined into one line in the text) is common
+    _pairs("sed", ((_FLAG + r"(?:[a-zA-Z]*i|-in-place\b)", "-"),
+                   (_CFG, ".")), fail_closed=False, hops=0),
+    # downloads and extractions into it
+    _pairs("curl", ((_FLAG + r"(?:[a-zA-Z]*[oO]|-output\b|-remote-name)",
+                     "-"), (_CFG, "."))),
+    _pairs("wget", ((_FLAG + r"(?:[a-zA-Z]*[OP]|-output-document\b"
+                     r"|-directory-prefix\b)", "-"), (_CFG, "."))),
+    _pairs("tar", ((_FLAG + r"(?:[a-zA-Z]*C|-directory\b)", "-"),
+                   (_CFG, "."))),
+    _pairs("unzip", ((_FLAG + r"d\b", "-"), (_CFG, "."))),
+    # git checkout/restore of it; git settings that run code
+    _pairs("git", ((_word("checkout"), "c"), (_CFG, ".")),
+           ((_word("restore"), "r"), (_CFG, ".")),
+           ((_word("init"), "i"), (_FLAG + r"-template\b", "-"))),
+    r"(?i:hookspath)(?<!\w.{9})\b",
+    r"(?i:core\.(?:fsmonitor|sshcommand))\b",
+) + tuple(
+    # an interpreter command naming it (`python3 -c "open('.zshrc','a')"`)
+    _after(c, _CFG, ".") for c in ("node", "perl", "ruby")) + tuple(
+    _after(c, _CFG, ".", tail=r"[\d.]*\s") for c in ("python", "pypy"))
+_CFG_FILE = (r"^(?i:(?:edit|create|write|overwrite) file|notebook edit)\b"
+             r"(?=.{0,%d}?%s)" % (3 * MAX_LINE_LEN, _CFG))
 DEFAULT_HOLD = (
-    _W + r"(?:sudo|doas)\b",
-    _W + r"rm\s" + _SEP + r"(?<!\S)-[a-zA-Z]*(?:[rR][a-zA-Z]*f|f[a-zA-Z]*[rR])",
-    _W + r"rm\s" + _SEP + r"(?<!\S)-[rR]\b" + _SEP + r"(?<!\S)-f\b",
-    _W + r"rm\s" + _SEP + r"(?<!\S)-f\b" + _SEP + r"(?<!\S)-[rR]\b",
-    # force push (-f, +ref, src:+dst) and remote ref deletion (--delete, :ref)
-    _W + r"git\s" + _SEP + r"\bpush\b" + _SEP
-    + r"(?<!\S)(?:-f\b|-d\b|--delete\b|--mirror\b|\+\S|:\S|\S*:\+\S)",
-    r"(?<!\S)--force\b",
+    _cmd("sudo") + r"\b",
+    _cmd("doas") + r"\b",
+    # rm with -r/-R/--recursive and -f, in one flag cluster (-rf) or apart
+    _pairs("rm", ((_FLAG + r"(?:[a-zA-Z]*[rR]|-recursive\b)", "-"),
+                  (_FLAG + r"[a-zA-Z]*f", "-"))),
+    # force push (-f, +ref, src:+dst), remote ref deletion (--delete,
+    # :ref), reset --hard, clean -f
+    _pairs("git",
+           ((_word("push"), "p"),
+            (r"(?:%s(?:f|d|-delete|-mirror)\b|%s\S|%s\S|:\+\S)"
+             % (_FLAG, _tok("+"), _tok(":")), "-+:")),
+           ((_word("reset"), "r"), (_FLAG + r"-hard\b", "-")),
+           ((_word("clean"), "c"), (_FLAG + r"[a-zA-Z]*f", "-"))),
+    r"--force\b(?<!\S--force)",
     # recursive chmod/chown on a path outside the repo (absolute, ~, $VAR, ..)
-    _W + r"ch(?:mod|own)\s" + _SEP + r"(?<!\S)(?:-[a-zA-Z]*R|--recursive\b)"
-    + _SEP + r"(?<!\S)['\"]?(?:/|~|\$|\.\.)",
-    _W + r"find\s" + _SEP + r"(?<!\S)-delete\b",
+    _pairs("chmod", ((_CH_REC, "-"), (_CH_PATH, "/~$."))),
+    _pairs("chown", ((_CH_REC, "-"), (_CH_PATH, "/~$."))),
+    _after("find", _FLAG + r"delete\b", "-"),
+    # common in prose, so only in command position (`x; su -`, `sudo dd`)
+    _cmdpos("dd"),
+    _cmdpos("su"),
+    _cmdpos("eval"),
+    _cmd("shred") + r"(?![\w.-])",
+    _cmd("mkfs") + r"(?:\.\w+)?(?![\w.-])",
+    # remote script run as code: curl u | sh, wget -qO- u | sudo bash,
+    # curl u |& python3 -c ..., bash <(curl u), sh -c "$(curl u)"
+    _after("curl", _INTO, "|", tail=r"\b", stop=r";\n"),
+    _after("wget", _INTO, "|", tail=r"\b", stop=r";\n"),
+    r"<\(\s*" + _FETCH,
+) + tuple(_after(s, _SUBST, "$`") for s in _SH + _INTERP) + tuple(
+    _after(s, _SUBST, "$`", tail=r"[\d.]*\s") for s in ("python", "pypy")) + (
     r"settings\.local\.json(?![\w.])",
     r"\.claude/settings[\w.-]*\.json(?![\w.])",
-    _W + r"(?:launchctl|systemctl)\b",
-    _W + r"(?:kill|pkill|killall)(?![\w-])",
+    _CFG_FILE,
+) + _CFG_WRITE + (
+    _path(".ssh") + _DIR,
+    _cmd("launchctl") + r"\b",
+    _cmd("systemctl") + r"\b",
+    _cmd("kill") + r"(?![\w-])",
+    _cmd("pkill") + r"(?![\w-])",
+    _cmd("killall") + r"(?![\w-])",
 )
 # A line that is ONLY the hook hint ("[settings] settings.json to update
 # hooks" or "Edit .claude/settings.json to update hooks"); a command that
@@ -286,23 +523,49 @@ _FILE_HEADER = re.compile(
     r"Notebook edit)\b", re.I)
 
 
-Dialog = collections.namedtuple("Dialog", "text top_found joins")
+# Chars of each side of a line wrap kept in joins: at least a run, so a
+# join sees as much of a wrapped command as the text does.
+_JOIN_SPAN = MAX_LINE_LEN
+_LINE_HEAD = 80  # chars of each body line also matched alone (see joins)
+_BOX_EDGE = re.compile(r"^([ \t\xa0]*)[│┃][ \t\xa0]*")
+
+Dialog = collections.namedtuple("Dialog", "text top_found joins too_long",
+                                defaults=(False,))
+
+
+def _indent(line):
+    """Leading whitespace width, after stripping one leading box char and
+    the whitespace that follows it."""
+    s = _BOX_EDGE.sub(r"\1", line, count=1)
+    return len(s) - len(s.lstrip(" \t\xa0"))
 
 
 def prompt_dialog(ctx, max_lines=60):
-    """Dialog(text, top_found, joins) for the last permission dialog. `text`
-    is what the hold list is matched against, whitespace-collapsed: from the
-    dialog's top
-    (a long rule line followed by a tool header such as 'Bash command')
-    through the 'Do you want to …' question. Lines that are only the hook
-    hint are dropped. For file edit/create dialogs only the header, the path
-    line and the question are used, not the diff. When no top is found within
+    """Dialog(text, top_found, joins, too_long) for the last permission
+    dialog. `text` is what the hold list is matched against,
+    whitespace-collapsed: from the dialog's top (a long rule line followed
+    by a tool header such as 'Bash command', nearest above the question and
+    indented at most one column deeper than the question line) through the
+    'Do you want to …' question. The indentation check stops a command body
+    (drawn two or more columns deeper than the question) that contains a
+    rule + header line from moving the top below its own first lines; the
+    one column of slack accepts layouts with the header at col 1 and the
+    question at col 0. Lines that are only the hook hint are
+    dropped. For file edit/create dialogs only the header, the path line and
+    the question are used, not the diff. When no top is found within
     `max_lines` above the question, `top_found` is False and `text` is those
     `max_lines` lines: the start of the command may be cut off (the hub's
     prompt context is only the last lines of the screen), so the caller must
     not approve on it alone. `joins` holds each pair of adjacent body lines
-    concatenated without a space, so a token the terminal hard-wrapped
-    (".claude/sett" + "ings.json") can still be matched."""
+    (the last/first _JOIN_SPAN chars) concatenated without a space, so a
+    token the terminal hard-wrapped (".claude/sett" + "ings.json") can
+    still be matched; the head of each body line on its own (whole tokens
+    up to about _LINE_HEAD chars), so its start and end are seen as word
+    boundaries (command-position patterns: `su` alone on a line); and, for a file dialog whose path wrapped onto a second bare
+    path-like line, the header + " " + the path line joined with it
+    (file-dialog patterns are anchored on the header). Body lines longer
+    than MAX_LINE_LEN are cut to it and
+    `too_long` is True: the caller must not approve on the cut text."""
     lines = _clean_tail(ctx or "").replace("\r\n", "\n").replace(
         "\r", "\n").split("\n")
     q = None
@@ -313,20 +576,43 @@ def prompt_dialog(ctx, max_lines=60):
     if q is None:
         return Dialog("", False, [])
     start = max(0, q - max_lines)
+    qind = _indent(lines[q])
     top = None
     for i in range(q - 1, start - 1, -1):
-        if _HEADER.match(lines[i]) and i > 0 and _RULE.match(lines[i - 1]):
+        if _HEADER.match(lines[i]) and i > 0 and _RULE.match(lines[i - 1]) \
+                and _indent(lines[i]) <= qind + 1:
             top = i
             break
     window = lines[(start if top is None else top):q + 1]
+    extra = []
     if top is not None and _FILE_HEADER.match(lines[top]):
         rest = [x for x in lines[top + 1:q] if x.strip()]
         window = [lines[top]] + rest[:1] + [lines[q]]
+        if len(rest) >= 2:
+            cont = rest[1].strip(" │┃\t\xa0")
+            if _PATH.match(cont[:MAX_LINE_LEN]):
+                # Keep the header in front: file-dialog-only patterns
+                # (_CFG_FILE) are anchored on it.
+                extra.append(lines[top].strip(" │┃\t\xa0") + " "
+                             + rest[0].strip(" │┃\t\xa0") + cont)
     body = [x.strip(" │┃\t") for x in window if not _HOOK_HINT.match(x)]
     body = [x for x in body if x]
-    joins = [a + b for a, b in zip(body, body[1:])]
+    too_long = any(len(x) > MAX_LINE_LEN for x in body + extra)
+    body = [x[:MAX_LINE_LEN] for x in body]
+    extra = [x[:2 * MAX_LINE_LEN] for x in extra]
+    # Only the ends meet at a wrap: keep matching time bounded.
+    # Plus each line's head alone (up to the first space past col 80, so
+    # whole tokens): its start and end are word boundaries there (`su`
+    # alone on a line), which neither the space-joined text nor a no-space
+    # join shows. Only command-position patterns need it, at a line start.
+    heads = []
+    for x in body:
+        cut = x.find(" ", _LINE_HEAD)
+        heads.append(x if cut < 0 else x[:cut])
+    joins = [a[-_JOIN_SPAN:] + b[:_JOIN_SPAN]
+             for a, b in zip(body, body[1:])] + heads + extra
     return Dialog(re.sub(r"\s+", " ", " ".join(body)).strip(),
-                  top is not None, joins)
+                  top is not None, joins, too_long)
 
 
 def prompt_command(ctx, max_lines=60):
@@ -597,11 +883,19 @@ class Watcher:
                  clock=time.time, log=None, peek=None, orphans=True,
                  nudge_after=10, sleep=time.sleep, refine_idle_reap=5,
                  orphan_grace=10, merged_pr=None, worked=None,
-                 self_login=None, hold=DEFAULT_HOLD):
+                 self_login=None, hold=DEFAULT_HOLD, local_work=None,
+                 activity_window=30, repo=None):
         if merged_pr is None and orphans and mode == "lead":
             merged_pr = gh_merged_pr
         if worked is None and mode == "lead":
             worked = WorkSignals()
+        if local_work is None and orphans and mode == "lead":
+            local_work = LocalWorkSignals(clock=clock, window=activity_window,
+                                          repo=repo)
+        # local_work(n, ours) -> reason when #n looks worked outside a lead
+        # session on this machine (worktree/process/commit activity), else
+        # None. Raises when unknown (fail closed). Orphans only (#762).
+        self.local_work = local_work
         assert mode in ("refine", "lead")
         self.mode, self.hub, self.issues = mode, hub, issues
         self.host, self.profile, self.prefix = host, profile, prefix
@@ -622,6 +916,7 @@ class Watcher:
         # regexes; a permission prompt whose command matches is never approved
         self.hold = [re.compile(p) for p in hold]
         self._worked_reason = {}  # n -> reason last logged (in memory)
+        self._all_sessions = None  # hub.all_sessions(), cached per tick
         self.sleep = sleep
         self.peek = peek  # peek(host, sid) -> raw screen; may raise PeekUnavailable
         self.state_dir = state_dir
@@ -695,9 +990,11 @@ class Watcher:
     # -- tick
     def tick(self):
         self._peeks = 0
-        new_tick = getattr(self.worked, "new_tick", None)
-        if new_tick:
-            new_tick()
+        for sig in (self.worked, self.local_work):
+            new_tick = getattr(sig, "new_tick", None)
+            if new_tick:
+                new_tick()
+        self._all_sessions = None
         self._auth_hit = False
         self._net_hit = False
         self._net_unknown = False
@@ -874,6 +1171,9 @@ class Watcher:
                 continue  # grace period (no peeks, no gh calls)
             if not self._orphan_not_merged(n):
                 continue
+            if self._worked_outside(n):
+                del cands[str(n)]  # worked: restart the grace
+                continue
             if same:
                 res = self._orphan_clear_dead(n, same, prev_dead, now)
                 if res == "alive":
@@ -909,6 +1209,59 @@ class Watcher:
                           "relaunching (close the ticket)" % (n, pr))
             return False
         return True
+
+    def _worked_outside(self, n):
+        """True when orphan candidate n looks worked outside a
+        watcher-launched session (#762): a live session on any host whose
+        name or worktree references #n (other than our own `<prefix>-lead-N`
+        name, which the caller handles), or local worktree/process/commit
+        activity (local_work). Logged once per ticket and reason. Any error
+        fails closed (True: no relaunch)."""
+        ours = self.s["launches"].get(str(n), 0) > 0
+        try:
+            reason = self._session_ref(n)
+            if reason is None and self.local_work:
+                reason = self.local_work(n, ours)
+        except AuthExpired:
+            raise
+        except Exception as e:
+            self.log_once(("localerr", n, repr(e)),
+                          "#%d orphan: outside-work check failed (%r), not "
+                          "relaunching" % (n, e))
+            return True
+        if reason is None:
+            return False
+        # Key on the subject (before " ("): details such as the newest file
+        # or a pid change between checks and must not log again.
+        self.log_once(("worked-outside", n, reason.split(" (", 1)[0]),
+                      "#%d looks worked outside a lead session (%s), not "
+                      "relaunching" % (n, reason))
+        return True
+
+    def _session_ref(self, n):
+        """Reason when a live (not stopped/error) session on any agentd host
+        references #n. Our own lead name on our host is the caller's job;
+        other sessions with our `<prefix>-` names (refine sessions, other
+        tickets' leads) are this watcher's own and never count. A live
+        session blocks for as long as it is live."""
+        if self._all_sessions is None:
+            self._all_sessions = self.hub.all_sessions()
+        own = self.name(n)
+        for a in self._all_sessions:
+            here = (a.get("agent_name") or a.get("name")) == self.host
+            for s in a.get("sessions") or []:
+                nm = s.get("name") or ""
+                if nm == own and here:
+                    continue  # our own lead name here: the caller's job
+                if nm != own and nm.startswith(self.prefix + "-"):
+                    continue  # this watcher's other sessions
+                if s.get("state") in ("stopped", "error"):
+                    continue
+                if _session_refs_ticket(s, n):
+                    return "session %s on %s references it" % (
+                        s.get("name") or s.get("id"),
+                        a.get("agent_name") or a.get("name") or "?")
+        return None
 
     def _orphan_clear_dead(self, n, same, prev_dead, now):
         """Hub-stopped same-name sessions of an orphan (hub `stopped` is not
@@ -1305,6 +1658,10 @@ class Watcher:
                         dlg = fdlg
             if held_match(dlg.text, self.hold, dlg.joins):
                 held = dlg.text
+            elif dlg.too_long:
+                # Fail closed: a line was cut to MAX_LINE_LEN, the rest of
+                # it was never matched.
+                held, held_why = dlg.text, "line too long"
             elif not dlg.top_found:
                 # Fail closed: the whole command could not be read.
                 held, held_why = dlg.text, "dialog top not found"
@@ -1647,6 +2004,261 @@ class WorkSignals:
         return None
 
 
+def _wt_ticket_num(path, branch):
+    """Ticket number of a worktree: branch `N-...`, else dir name `N-...`."""
+    num = _ticket_branch_num(branch)
+    if num is None:
+        num = _ticket_branch_num(os.path.basename((path or "").rstrip("/")))
+    return num
+
+
+def _session_refs_ticket(s, n):
+    """A hub session references ticket n by name (`N` as a whole token, as
+    in `qa-761` or `bob-761-fix`) or by a worktree dir `N-...`."""
+    tok = r"(?:^|[^0-9A-Za-z])%d(?:$|[^0-9A-Za-z])" % n
+    if re.search(tok, s.get("name") or ""):
+        return True
+    wt = (s.get("worktree_path") or "").rstrip("/")
+    return bool(wt) and _ticket_branch_num(os.path.basename(wt)) == n
+
+
+class LocalWorkSignals:
+    """local(n, ours) for orphan relaunch (#762): reason string when ticket
+    n looks worked outside a watcher-launched session on this machine, else
+    None. Checks the ticket's local worktree(s) (`git worktree list`; branch
+    or dir `N-...`) and its branch:
+
+    - uncommitted changes (not for `ours`: our own dead lead leaves them)
+    - a changed/untracked file (or untracked dir) modified within `window`
+      minutes; an untracked tree too large to scan (WALK_CAP entries)
+      counts as worked (fail closed)
+    - a process whose command line references the worktree, or whose cwd
+      is inside it (not `ours`: our dead lead may leave QA services behind)
+    - a commit on `N-...` (local or origin) within `window` minutes
+
+    Prunable worktrees (dir gone) are skipped. The worktree list, process
+    table and process cwds are read at most once per tick (new_tick() drops
+    the cache). Raises when git/ps fails (fail closed). Reasons read
+    `<subject> (<detail>)`; the part before " (" is stable across ticks
+    (the watcher logs once per that key)."""
+
+    WALK_CAP = 2000  # entries (files and dirs) looked at per untracked dir
+    STATUS_TIMEOUT = 15  # seconds for `git status` of one worktree
+
+    def __init__(self, run=subprocess.run, clock=time.time, window=30,
+                 own_pid=None, lstat=os.lstat, walk=os.walk, repo=None,
+                 cwds=None):
+        self.run, self.clock, self.window = run, clock, window
+        self.repo = repo  # git commands run here (default: our cwd)
+        self.own_pid = os.getpid() if own_pid is None else own_pid
+        self.lstat, self.walk = lstat, walk
+        self._cwds_fn = cwds or self._read_cwds
+        self._wts = None
+        self._ps = None
+        self._cwds = None
+
+    def new_tick(self):
+        self._wts = self._ps = self._cwds = None
+
+    def _call(self, argv, timeout=60):
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        r = self.run(argv, capture_output=True, text=True, timeout=timeout,
+                     env=env, cwd=self.repo)
+        if r.returncode != 0:
+            raise RuntimeError("%s failed: %s" % (" ".join(argv[:3]),
+                               (r.stderr or "").strip()[:200]))
+        return r.stdout or ""
+
+    def worktrees(self):
+        """{n: [(path, branch)]} from `git worktree list --porcelain -z`;
+        prunable entries and missing dirs are skipped."""
+        if self._wts is None:
+            out = {}
+            raw = self._call(["git", "worktree", "list", "--porcelain",
+                              "-z"])
+            path, branch, prunable = None, "", False
+            for f in raw.split("\0") + [""]:
+                if f.startswith("worktree "):
+                    path, branch, prunable = f[len("worktree "):], "", False
+                elif f.startswith("branch ") and path:
+                    branch = f[len("branch "):]
+                    if branch.startswith("refs/heads/"):
+                        branch = branch[len("refs/heads/"):]
+                elif f.startswith("prunable"):
+                    prunable = True
+                elif not f and path:
+                    num = _wt_ticket_num(path, branch)
+                    if num is not None and not prunable \
+                            and os.path.isdir(path):
+                        out.setdefault(num, []).append((path, branch))
+                    path = None
+            self._wts = out
+        return self._wts
+
+    def processes(self):
+        """[(pid, command)] from `ps`, without our own process."""
+        if self._ps is None:
+            rows = []
+            for line in self._call(["ps", "-axww", "-o",
+                                    "pid=,command="]).splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) == 2 and parts[0].isdigit() \
+                        and int(parts[0]) != self.own_pid:
+                    rows.append((int(parts[0]), parts[1]))
+            self._ps = rows
+        return self._ps
+
+    def _read_cwds(self):
+        """[(pid, cwd)] of running processes: /proc on Linux, else `lsof`.
+        Best effort (the command-line match is the primary signal): an
+        unavailable lsof yields []."""
+        rows = []
+        if os.path.isdir("/proc/self"):
+            for d in os.listdir("/proc"):
+                if d.isdigit():
+                    try:
+                        rows.append((int(d), os.readlink("/proc/%s/cwd" % d)))
+                    except OSError:
+                        continue
+            return rows
+        try:
+            r = self.run(["lsof", "-w", "-n", "-d", "cwd", "-Fpn"],
+                         capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return rows
+        pid = None
+        # lsof exits 1 when it could not inspect some processes: keep the rest
+        for line in (r.stdout or "").splitlines():
+            if line.startswith("p") and line[1:].isdigit():
+                pid = int(line[1:])
+            elif line.startswith("n") and pid is not None:
+                rows.append((pid, line[1:]))
+        return rows
+
+    def cwds(self):
+        if self._cwds is None:
+            self._cwds = [(p, c) for p, c in self._cwds_fn()
+                          if p != self.own_pid]
+        return self._cwds
+
+    def dirty(self, path):
+        """Paths (relative) from `git status --porcelain -z` of the worktree
+        (renames give the new name). --no-optional-locks: our status call
+        must not touch the index."""
+        out = self._call(["git", "--no-optional-locks", "-C", path, "status",
+                          "--porcelain", "-z"], timeout=self.STATUS_TIMEOUT)
+        files, recs, i = [], out.split("\0"), 0
+        while i < len(recs):
+            rec = recs[i]
+            i += 1
+            if len(rec) < 4:
+                continue
+            files.append(rec[3:])
+            if "R" in rec[:2] or "C" in rec[:2]:  # index or worktree column
+                i += 1  # the next record is the rename/copy source
+        return files
+
+    def recent_file(self, path, files, strict=True):
+        """(kind, relpath) for a changed/untracked file under path, or an
+        untracked dir or anything under it, modified within the window
+        (kind "recent"); ("too-large", dir) when an untracked dir has more
+        than WALK_CAP entries (fail closed) and `strict`; without `strict`
+        (our own dead lead's leftovers) the rest of that dir is skipped.
+        Else None. lstat: symlinks are not followed."""
+        cutoff = self.clock() - self.window * 60
+
+        def recent(p):
+            try:
+                return self.lstat(p).st_mtime >= cutoff
+            except OSError:
+                return False  # deleted since `git status`: nothing to stat
+
+        for f in files:
+            full = os.path.join(path, f)
+            if recent(full):
+                return "recent", f
+            if not f.endswith("/"):
+                continue
+            hit = self._walk_recent(path, full, recent)
+            if hit == "too-large":
+                if strict:
+                    return "too-large", f
+            elif hit:
+                return "recent", hit
+        return None
+
+    def _walk_recent(self, path, full, recent):
+        """relpath of a recent entry under untracked dir `full`, the string
+        "too-large" past WALK_CAP entries, else None."""
+        seen = 0
+        for root, dirs, names in self.walk(full):
+            for x in dirs + names:
+                seen += 1
+                if seen > self.WALK_CAP:
+                    return "too-large"
+                p = os.path.join(root, x)
+                if recent(p):
+                    return os.path.relpath(p, path)
+        return None
+
+    def process_in(self, path):
+        """(pid, how) for a running process whose command line references
+        the worktree by its full path or as `.worktrees/<dir>` (a relative
+        launch), or whose cwd is inside the worktree."""
+        p = path.rstrip("/")
+        pats = [re.escape(p),
+                re.escape(".worktrees/" + os.path.basename(p))]
+        rx = re.compile(r"(?:%s)(?:/|\s|$)" % "|".join(pats))
+        for pid, cmd in self.processes():
+            if rx.search(cmd):
+                return pid, "command line"
+        real = os.path.realpath(p)
+        for pid, cwd in self.cwds():
+            for q in (p, real):
+                if cwd == q or cwd.startswith(q + "/"):
+                    return pid, "cwd"
+        return None
+
+    def recent_commit(self, branch):
+        """Newest commit time on refs/heads/<branch> or origin/<branch> when
+        it is within the window, else None."""
+        if not branch:
+            return None
+        out = self._call(["git", "for-each-ref",
+                          "--format=%(committerdate:unix)",
+                          "refs/heads/" + branch,
+                          "refs/remotes/origin/" + branch])
+        times = [int(x) for x in out.split() if x.isdigit()]
+        if times and max(times) >= self.clock() - self.window * 60:
+            return max(times)
+        return None
+
+    def __call__(self, n, ours=False):
+        for path, branch in self.worktrees().get(n, []):
+            name = os.path.basename(path.rstrip("/"))
+            files = self.dirty(path)
+            if files and not ours:
+                return "worktree %s has uncommitted changes (%d files)" % (
+                    name, len(files))
+            hit = self.recent_file(path, files, strict=not ours)
+            if hit and hit[0] == "recent":
+                return ("worktree %s has files modified in the last %g min "
+                        "(newest seen: %s)" % (name, self.window, hit[1]))
+            if hit:
+                return ("worktree %s has an untracked dir too large to scan "
+                        "(%s, over %d entries)" % (name, hit[1],
+                                                   self.WALK_CAP))
+            if not ours:
+                proc = self.process_in(path)
+                if proc:
+                    return "worktree %s has a running process (pid %d, %s)" \
+                        % (name, proc[0], proc[1])
+            if self.recent_commit(branch):
+                return "branch %s has a commit in the last %g min" % (
+                    branch, self.window)
+        return None
+
+
 def issues_self_login(run=subprocess.run):
     """Our issues-api login (from `issues auth whoami`), or None."""
     try:
@@ -1697,6 +2309,10 @@ def main(argv=None):
     ap.add_argument("--orphan-grace", type=float, default=10,
                     help="lead mode: minutes a ticket must be an orphan "
                          "before it is relaunched (default 10)")
+    ap.add_argument("--activity-window", type=float, default=30,
+                    help="lead mode: an orphan whose worktree has a file "
+                         "change or whose branch has a commit within this "
+                         "many minutes is not relaunched (default 30)")
     ap.add_argument("--self-login",
                     help="lead mode: our issues login; tickets assigned to "
                          "anyone else are not launched (default: from "
@@ -1761,6 +2377,12 @@ def main(argv=None):
             re.compile(p)
     except re.error as e:
         sys.exit("bad --hold regex: %s" % e)
+    # The orphan outside-work checks (#762) read this checkout's worktrees.
+    repo_top = subprocess.run(["git", "rev-parse", "--show-toplevel"],
+                              capture_output=True, text=True).stdout.strip()
+    if args.mode == "lead" and not args.no_orphans and not repo_top:
+        sys.exit("lead mode with orphan relaunch must run inside the repo "
+                 "checkout (its worktrees are checked); or pass --no-orphans")
     if not os.path.isdir(args.state_dir):
         os.makedirs(args.state_dir, mode=0o700, exist_ok=True)
     with open(os.path.join(args.state_dir, "pid"), "w") as f:
@@ -1770,6 +2392,7 @@ def main(argv=None):
                 orphans=not args.no_orphans, nudge_after=args.nudge_after,
                 refine_idle_reap=args.refine_idle_reap,
                 orphan_grace=args.orphan_grace, merged_pr=gh_merged_pr,
+                activity_window=args.activity_window, repo=repo_top,
                 self_login=(args.self_login or issues_self_login())
                 if args.mode == "lead" else None,
                 hold=hold,

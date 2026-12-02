@@ -54,7 +54,13 @@ type Manager struct {
 	// tests; defaults to killProcessGroupDefault). Callers must confirm the
 	// process identity (agentIdentityConfirmed) first. nil disables killing.
 	killProcessGroup func(pid int) error
-	ptyReconnect     func(id, holderSocket string, pid, holderPID int) error // injectable for tests; defaults to m.pty.Reconnect
+	// listSessionMembers, sessionMarker and killVerified back
+	// reapSessionJobs (injectable for tests; NewManager sets the platform
+	// defaults). Any of them nil disables the session-job scan.
+	listSessionMembers func(leader int) ([]sessionMember, error)
+	sessionMarker      func(pid int, sessionID string) (bool, error)
+	killVerified       func(pid int, verify func() bool) error
+	ptyReconnect       func(id, holderSocket string, pid, holderPID int) error // injectable for tests; defaults to m.pty.Reconnect
 	// reconnectTried rate-limits holder reconnect retries from reconcile for
 	// restored sessions whose first reconnect failed.
 	reconnectMu    sync.Mutex
@@ -149,6 +155,9 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 	m.noPTYSince = make(map[string]time.Time)
 	m.identCacheTTL = defaultIdentCacheTTL
 	m.killProcessGroup = killProcessGroupDefault
+	m.listSessionMembers = listSessionMembersDefault
+	m.sessionMarker = hasSessionMarkerDefault
+	m.killVerified = killVerifiedDefault
 	if ptyManager != nil {
 		m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
 			return m.pty.Reconnect(id, holderSocket, pid, holderPID)
@@ -438,7 +447,9 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 
 	// Inject AGENTD_SESSION_ID so agents running inside the session can reference
 	// their own session ID for traceability and resumption via `claude --resume`.
-	envSlice = append(envSlice, fmt.Sprintf("AGENTD_SESSION_ID=%s", sessionID))
+	// Background jobs inherit it; reapSessionJobs relies on that to find a
+	// session's jobs once its leader has exited.
+	envSlice = append(envSlice, sessionMarkerEnv+"="+sessionID)
 
 	// Inject AGENT_HUB_URL (hub REST base) so agent-hub-mcp can reach the hub
 	// without per-profile config. Appended last so it overrides inherited and
@@ -904,8 +915,14 @@ func isProcessAlive(pid int) bool {
 // reapAgentGroup SIGKILLs the process group of sess's agent process, but only
 // when the recorded PID is positively confirmed to be the process agentd
 // spawned (agentIdentityConfirmed: matching start token, not a zombie). Any
-// doubt means no signal: the PID may have been recycled. reason is used for
-// logging only.
+// doubt means no group signal: the PID may have been recycled.
+//
+// Some jobs are outside the group: jobs started under job control run in
+// their own groups within the leader's session. Others outlive the leader
+// itself (exited, reaped, or a zombie). reapSessionJobs then kills only the
+// processes it can verify as this session's. It runs after a confirmed group
+// kill, and on its own when the leader cannot be confirmed. reason is used
+// for logging only.
 func (m *Manager) reapAgentGroup(sess *Session, reason string) {
 	if sess.AgentPID <= 0 || m.killProcessGroup == nil {
 		return
@@ -915,12 +932,14 @@ func (m *Manager) reapAgentGroup(sess *Session, reason string) {
 			slog.Warn("failed to kill agent process group",
 				"id", sess.ID, "pid", sess.AgentPID, "reason", reason, "error", err)
 		}
+		m.reapSessionJobs(sess, reason, true)
 		return
 	}
 	if m.processAlive != nil && m.processAlive(sess.AgentPID) {
 		slog.Warn("not killing agent process: identity not confirmed",
 			"id", sess.ID, "pid", sess.AgentPID, "reason", reason)
 	}
+	m.reapSessionJobs(sess, reason, false)
 }
 
 // skippedRestore is a record RestoreFromPersister skipped (invalid, too-long
