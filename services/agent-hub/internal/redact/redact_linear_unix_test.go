@@ -56,6 +56,10 @@ func timeShortFlags(t *testing.T, s string, argv []any) time.Duration {
 // slowdowns like -race or a slow machine. To keep it immune to load too, it
 // measures CPU time rather than wall time, and the two sizes are timed
 // interleaved, each keeping its fastest run.
+//
+// Under -race the race detector's per-access overhead dominates at the small
+// sizes calibration picks there, so the ratio only catches heavy quadratics.
+// The guard that counts is the non-race run, which is how CI runs it.
 func TestShortFlagsLinear(t *testing.T) {
 	const (
 		growth   = 8
