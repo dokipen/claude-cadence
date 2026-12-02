@@ -188,33 +188,53 @@ def dialog_at_tail(ctx):
 # Sensitive permission prompts are HELD for a human, never approved (#725).
 # Matched (case-sensitively) against the dialog body returned by
 # prompt_command(): the command/file shown and the question line, never the
-# PreToolUse hook hint ("... settings.json to update hooks").
-_W = r"(?<![\w./-])"  # start of a command word
+# PreToolUse hook hint ("... settings.json to update hooks"). Best effort:
+# a deny-list on screen text cannot see through quoting, eval or scripts.
+# Start of a command word: after a separator, or after a path ("/usr/bin/").
+_W = r"(?:(?<![\w./-])|(?<=/))"
 _SEP = r"[^|;&\n]*"   # rest of the same simple command
 DEFAULT_HOLD = (
-    _W + r"sudo\b",
+    _W + r"(?:sudo|doas)\b",
     _W + r"rm\s" + _SEP + r"(?<!\S)-[a-zA-Z]*(?:[rR][a-zA-Z]*f|f[a-zA-Z]*[rR])",
     _W + r"rm\s" + _SEP + r"(?<!\S)-[rR]\b" + _SEP + r"(?<!\S)-f\b",
     _W + r"rm\s" + _SEP + r"(?<!\S)-f\b" + _SEP + r"(?<!\S)-[rR]\b",
-    _W + r"git\s" + _SEP + r"\bpush\b" + _SEP + r"(?<!\S)(?:-f\b|\+\S)",
+    # force push (-f, +ref, src:+dst) and remote ref deletion (--delete, :ref)
+    _W + r"git\s" + _SEP + r"\bpush\b" + _SEP
+    + r"(?<!\S)(?:-f\b|-d\b|--delete\b|\+\S|:\S|\S*:\+\S)",
     r"(?<!\S)--force\b",
     # recursive chmod/chown on a path outside the repo (absolute, ~, $VAR, ..)
-    _W + r"ch(?:mod|own)\s" + _SEP + r"(?<!\S)-[a-zA-Z]*R" + _SEP
-    + r"(?<!\S)['\"]?(?:/|~|\$|\.\.)",
+    _W + r"ch(?:mod|own)\s" + _SEP + r"(?<!\S)(?:-[a-zA-Z]*R|--recursive\b)"
+    + _SEP + r"(?<!\S)['\"]?(?:/|~|\$|\.\.)",
+    _W + r"find\s" + _SEP + r"(?<!\S)-delete\b",
     r"settings\.local\.json(?![\w.])",
     r"\.claude/settings[\w.-]*\.json(?![\w.])",
     _W + r"(?:launchctl|systemctl)\b",
     _W + r"(?:kill|pkill|killall)(?![\w-])",
 )
-_HOOK_HINT = re.compile(r"settings\.json\s+to\s+update\s+hooks", re.I)
-_RULE = re.compile(r"^[\s─━═╌┄╭╮╰╯│┃-]+$")
+# A line that is ONLY the hook hint ("[settings] settings.json to update
+# hooks"); a command that merely contains the phrase is still matched.
+_HOOK_HINT = re.compile(
+    r"^\s*(?:\[\w+\]\s*)?(?:\w+\s+)?[\w./~-]*settings\.json\s+to\s+update"
+    r"\s+hooks\.?\s*$", re.I)
+# The dialog's top border: a long horizontal rule, then a tool header.
+_RULE = re.compile(r"^\s*[─━═]{10,}\s*$")
+_HEADER = re.compile(
+    r"^\s*(?:Bash command|Edit file|Create file|Write file|Overwrite file|"
+    r"Read file|Fetch|Web ?search|Tool use|Notebook edit|Hook)\b", re.I)
+_FILE_HEADER = re.compile(
+    r"^\s*(?:Edit file|Create file|Write file|Overwrite file|Notebook edit)\b",
+    re.I)
 
 
-def prompt_command(ctx, max_lines=25):
-    """The body of the last permission dialog: the lines from the dialog's
-    top rule (or up to `max_lines` above) through the 'Do you want to …'
-    question, whitespace-collapsed. Hook hint lines are dropped, so the hold
-    list never matches `[settings] settings.json to update hooks`."""
+def prompt_command(ctx, max_lines=60):
+    """The text of the last permission dialog that the hold list is matched
+    against, whitespace-collapsed: from the dialog's top (a long rule line
+    followed by a tool header such as 'Bash command') through the 'Do you
+    want to …' question. Lines that are only the hook hint are dropped. With
+    no recognised top within `max_lines`, the whole screen up to the question
+    is used (fail closed: a stale match holds, it never approves). For file
+    edit/create dialogs only the header, the path line and the question are
+    used, not the diff."""
     lines = _clean_tail(ctx or "").replace("\r\n", "\n").replace(
         "\r", "\n").split("\n")
     q = None
@@ -224,14 +244,17 @@ def prompt_command(ctx, max_lines=25):
             break
     if q is None:
         return ""
-    body = []
-    for line in reversed(lines[max(0, q - max_lines):q + 1]):
-        if _RULE.match(line) and line.strip():
+    top = 0
+    for i in range(q - 1, max(-1, q - max_lines - 1), -1):
+        if _HEADER.match(lines[i]) and i > 0 and _RULE.match(lines[i - 1]):
+            top = i
             break
-        if _HOOK_HINT.search(line):
-            continue
-        body.append(line.strip(" │┃\t"))
-    return re.sub(r"\s+", " ", " ".join(reversed(body))).strip()
+    window = lines[top:q + 1]
+    if top and _FILE_HEADER.match(lines[top]):
+        rest = [x for x in lines[top + 1:q] if x.strip()]
+        window = [lines[top]] + rest[:1] + [lines[q]]
+    body = [x.strip(" │┃\t") for x in window if not _HOOK_HINT.match(x)]
+    return re.sub(r"\s+", " ", " ".join(body)).strip()
 
 
 def held_match(command, patterns):
@@ -1149,11 +1172,16 @@ class Watcher:
             cmd = prompt_command(ctx)
             if held_match(cmd, self.hold):
                 held = cmd
-        if held is None:
-            tr["held"] = None
+        if held is None and tr.get("held") is not None:
+            # Forget the held prompt only after two polls without it, so a
+            # one-poll misread (stale peek) does not log it again.
+            tr["held_miss"] = tr.get("held_miss", 0) + 1
+            if tr["held_miss"] >= 2:
+                tr["held"] = None
         if held is not None:
             # Sensitive: never approved; left for the human / monitoring
             # agent. Counts as a human wait; logged once per distinct prompt.
+            tr["held_miss"] = 0
             if tr.get("human_since") is None:
                 tr["human_since"] = now
             if tr.get("held") != held:

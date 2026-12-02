@@ -448,9 +448,24 @@ def test_held_prompt_relogged_after_it_clears(tmp_path):
     wt.tick()
     hub.sess[sid].update(waiting_for_input=False, prompt_context="")
     wt.tick()
+    wt.tick()  # gone for two polls: forgotten
     hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
     wt.tick()
     assert sum("HELD" in m for m in logs) == 2
+    assert hub.sent == []
+
+
+def test_held_prompt_not_relogged_after_one_poll_blip(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    ctx = _bash_prompt("sudo true")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    hub.sess[sid].update(waiting_for_input=False, prompt_context="")
+    wt.tick()  # one-poll misread
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    assert sum("HELD" in m for m in logs) == 1
     assert hub.sent == []
 
 
