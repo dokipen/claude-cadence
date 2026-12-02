@@ -89,6 +89,8 @@ Bump the `version` field in `.claude-plugin/plugin.json` only when preparing a r
 
 Path patterns (relative to repo root) that require manual QA when touched by a PR. Used by Phase 6 of `/lead`. Consuming projects should define their own patterns matching their stack; omit this section entirely to skip Phase 6 for all PRs.
 
+QA for services that host or run agent sessions happens on throwaway instances that the lead starts itself: its own config, port, data dir and service label, with throwaway sessions only. It never redeploys or restarts installed or production services, because that kills live sessions, including the lead's own. Deploy scripts are QA'd with PATH stubs, never with a real deploy. For agentd/agent-hub, see `commands/lead/scripts/qa-agent-services.sh` and Phase 6 of `/lead`. Consuming projects should state the same rule for their own long-running services.
+
 ### Agent-service changes
 - `services/agents/`
 - `services/agent-hub/`
