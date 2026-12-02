@@ -256,15 +256,32 @@ def blocked_files(ctx):
 # lines of MAX_LINE_LEN chars). Every pattern starts with a literal, so
 # `re` finds candidate starts with its fast prefix search (a leading
 # lookbehind made it test every position, ~100x slower); the
-# start-of-word check is a lookbehind placed after the literal. The rest of
-# a simple command is scanned by _run(): at most _SEP_MAX chars, and it
-# stops before the next occurrence of the same command word, so each char
-# is scanned from one start only and "rm -r rm -r ..." stays linear (an
-# unbounded run was quadratic, two in sequence cubic). A pattern uses at
-# most one run per lookahead, never two in sequence.
-_SEP_MAX = 400
+# start-of-word check is a lookbehind placed after the literal.
+#
+# The rest of a simple command is scanned by _run(word): up to _SEP_MAX
+# chars that are not a command separator, one run per lookahead (two in
+# sequence was cubic). A run also stops where the same command word starts
+# again (`rm -r x rm -f`, `x/rm`, a bare `git` argument): exactly where the
+# regex will start its next attempt, so each char is scanned from one start
+# only and "rm -r rm -r ..." stays linear (without the stop it was
+# starts x _SEP_MAX, ~0.2-1 s CPU for a 60-line window). The stop drops
+# nothing: a pattern needing a single thing after the word finds it from
+# the last start before it. A pattern needing two things (`rm` -r and -f,
+# `git` push and -f) has a branch per order in _pairs(): the first need
+# must be found before the stop; the second before it, or past up to
+# _HOPS more stops, and reaching the stop after the last hop is enough
+# (fail closed). From the last start before the earlier of the two
+# needles, that holds whenever the unstopped scan would match.
+MAX_LINE_LEN = 1000  # chars of one dialog line matched; longer is held
+# A run reaches a whole (capped) line, so a flag at the far end of a long
+# command line is still seen.
+_SEP_MAX = MAX_LINE_LEN
+# Stops a second need may look past before failing closed: a commit message
+# naming `git` again ("git commit -m 'push the git fix'") is not held.
+_HOPS = 3
 # A path that is the whole name, or a directory followed by "/...".
 _DIR = r"(?:/|(?![\w.-]))"
+_SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "fish")
 
 
 def _cmd(word):
@@ -279,51 +296,99 @@ def _path(name):
     return r"%s(?<![\w.-]%s)" % (re.escape(name), "." * len(name))
 
 
-def _run(word, stop=r"|;&\n"):
-    """Rest of the simple command after `word`: up to _SEP_MAX chars that
-    are not `stop`, ending before the next command-word `word`."""
+def _tok(lit, quote=False):
+    """Literal `lit` at the start of a whitespace-separated token (after an
+    opening quote too, if `quote`); literal first, see above."""
+    e = re.escape(lit)
+    if quote:
+        return r"%s(?:(?<=\s%s)|(?<=\s['\"]%s))" % (e, e, e)
+    return r"%s(?<=\s%s)" % (e, e)
+
+
+def _word(lit):
+    """Literal `lit` as a whole word (like \\blit\\b), literal first."""
+    return r"%s(?<!\w%s)\b" % (re.escape(lit), "." * len(lit))
+
+
+def _run(word, tail=r"\s", stop=r"|;&\n"):
+    """Rest of the simple command after command word `word`: up to
+    _SEP_MAX chars that are not `stop`, ending where `word` + `tail` starts
+    again as a command word (see above)."""
     f = word[0]
-    return r"(?:[^%s%s]|(?<=[\w.-])%s|%s(?!%s\b)){0,%d}" % (
-        f, stop, f, f, re.escape(word[1:]), _SEP_MAX)
+    return r"(?:[^%s%s]|(?<=[\w.-])%s|%s(?!%s%s)){0,%d}" % (
+        f, stop, f, f, re.escape(word[1:]), tail, _SEP_MAX)
 
 
-def _after(word, *needs):
-    """Command word `word` followed, in the same simple command, by text
-    matching each regex in `needs` (in any order)."""
-    return _cmd(word) + r"\s" + "".join(
-        r"(?=%s%s)" % (_run(word), n) for n in needs)
+def _after(word, need, tail=r"\s", stop=r"|;&\n"):
+    """Command word `word` (+ `tail`) followed, in the same simple command,
+    by text matching `need`."""
+    return r"%s%s(?=%s%s)" % (_cmd(word), tail, _run(word, tail, stop), need)
 
 
+def _pairs(word, *pairs):
+    """Command word `word` followed, in the same simple command, by both
+    needs of any one of `pairs` (a, b), in either order. Each order is a
+    branch (see above): the first need found before the stop, the second
+    before it or the stop reached. A guard first requires any need at all
+    before the stop, so a command with none costs one run, not two per
+    branch."""
+    head, run = _cmd(word) + r"\s", _run(word)
+    needs = [n for p in pairs for n in p]
+
+    def second(y, hops=_HOPS):
+        # y before the stop; or continue past up to `hops` stops; past the
+        # last one, reaching a stop is enough (fail closed).
+        if not hops:
+            return r"(?:%s|(?=%s))" % (y, head)
+        return r"(?:%s|%s%s%s)" % (y, head, run, second(y, hops - 1))
+
+    branches = [r"(?=%s%s)(?=%s%s)" % (run, x, run, second(y))
+                for a, b in pairs for x, y in ((a, b), (b, a))]
+    return r"%s(?=%s(?:%s))(?:%s)" % (
+        head, run, "|".join(needs), "|".join(branches))
+
+
+_FLAG = _tok("-")
+# What a remote script must not be piped into: a shell, or an interpreter
+# reading the program from stdin (not `python3 -c ...`, `perl -ne ...`,
+# `node -e/-p ...`, `python -m json.tool`, which only read data).
+_INTO = (r"\|\s*(?:(?:sudo|doas|env)(?:\s+-\S*)*\s+)?(?:\S*/)?"
+         r"(?:(?:sh|bash|zsh|dash|ksh|fish)(?![\w.-])"
+         r"|(?:python[\d.]*|node|perl|ruby)(?![\w.-])"
+         r"(?!\s+-[a-zA-Z]*[cemp]\b))")
+_CH_PATH = r"(?:%s)" % "|".join(
+    _tok(p, quote=True) for p in ("/", "~", "$", ".."))
+_CH_REC = _FLAG + r"(?:[a-zA-Z]*R|-recursive\b)"
 DEFAULT_HOLD = (
     _cmd("sudo") + r"\b",
     _cmd("doas") + r"\b",
     # rm with -r/-R/--recursive and -f, in one flag cluster (-rf) or apart
-    _after("rm", r"(?<!\S)(?:-[a-zA-Z]*[rR]|--recursive\b)",
-           r"(?<!\S)-[a-zA-Z]*f"),
-    # force push (-f, +ref, src:+dst) and remote ref deletion (--delete, :ref)
-    _after("git", r"\bpush\b",
-           r"(?<!\S)(?:-f\b|-d\b|--delete\b|--mirror\b|\+\S|:\S|\S*:\+\S)"),
-    _after("git", r"\breset\b", r"(?<!\S)--hard\b"),
-    _after("git", r"\bclean\b", r"(?<!\S)-[a-zA-Z]*f"),
+    _pairs("rm", (_FLAG + r"(?:[a-zA-Z]*[rR]|-recursive\b)",
+                  _FLAG + r"[a-zA-Z]*f")),
+    # force push (-f, +ref, src:+dst), remote ref deletion (--delete,
+    # :ref), reset --hard, clean -f
+    _pairs("git",
+           (_word("push"), r"(?:%s(?:f|d|-delete|-mirror)\b|%s\S|%s\S|:\+\S)"
+            % (_FLAG, _tok("+"), _tok(":"))),
+           (_word("reset"), _FLAG + r"-hard\b"),
+           (_word("clean"), _FLAG + r"[a-zA-Z]*f")),
     r"--force\b(?<!\S--force)",
     # recursive chmod/chown on a path outside the repo (absolute, ~, $VAR, ..)
-    _after("chmod", r"(?<!\S)(?:-[a-zA-Z]*R|--recursive\b)",
-           r"(?<!\S)['\"]?(?:/|~|\$|\.\.)"),
-    _after("chown", r"(?<!\S)(?:-[a-zA-Z]*R|--recursive\b)",
-           r"(?<!\S)['\"]?(?:/|~|\$|\.\.)"),
-    _after("find", r"(?<!\S)-delete\b"),
+    _pairs("chmod", (_CH_REC, _CH_PATH)),
+    _pairs("chown", (_CH_REC, _CH_PATH)),
+    _after("find", _FLAG + r"delete\b"),
     _cmd("dd") + r"(?![\w.-])",
     _cmd("su") + r"(?![\w.-])",
     _cmd("eval") + r"(?![\w.-])",
     _cmd("shred") + r"(?![\w.-])",
     _cmd("mkfs") + r"(?:\.\w+)?(?![\w.-])",
-    # remote script piped into a shell (curl u | sh, wget -qO- u | sudo bash)
-    _cmd("curl") + r"\b(?=" + _run("curl", r";\n") + r"\|\s*"
-    r"(?:(?:sudo|doas|env)(?:\s+-\S*)*\s+)?(?:\S*/)?"
-    r"(?:sh|bash|zsh|dash|ksh|fish)(?![\w.-]))",
-    _cmd("wget") + r"\b(?=" + _run("wget", r";\n") + r"\|\s*"
-    r"(?:(?:sudo|doas|env)(?:\s+-\S*)*\s+)?(?:\S*/)?"
-    r"(?:sh|bash|zsh|dash|ksh|fish)(?![\w.-]))",
+    # remote script run by a shell: curl u | sh, wget -qO- u | sudo bash,
+    # curl u | python3, bash <(curl u), sh -c "$(curl u)"
+    _after("curl", _INTO, tail=r"\b", stop=r";\n"),
+    _after("wget", _INTO, tail=r"\b", stop=r";\n"),
+    r"curl(?<=<\(curl)\b",
+    r"wget(?<=<\(wget)\b",
+) + tuple(_after(s, r"\$\(\s*(?:curl|wget)\b") for s in _SHELLS) + (
     r"settings\.local\.json(?![\w.])",
     r"\.claude/settings[\w.-]*\.json(?![\w.])",
     # config that runs code: hooks, MCP servers, shell rc, ssh, CI workflows
@@ -360,8 +425,9 @@ _FILE_HEADER = re.compile(
     r"Notebook edit)\b", re.I)
 
 
-MAX_LINE_LEN = 1000  # chars of one dialog line matched; longer is held
-_JOIN_SPAN = 300     # chars of each side of a line wrap kept in joins
+# Chars of each side of a line wrap kept in joins: at least a run, so a
+# join sees as much of a wrapped command as the text does.
+_JOIN_SPAN = _SEP_MAX
 _BOX_EDGE = re.compile(r"^([ \t\xa0]*)[│┃][ \t\xa0]*")
 
 Dialog = collections.namedtuple("Dialog", "text top_found joins too_long",
