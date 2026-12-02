@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -26,7 +27,35 @@ type Config struct {
 	// MaxAgentConnections caps concurrently online agent connections. Each may
 	// hold up to 16 MiB of transient read buffer. Default 32.
 	MaxAgentConnections int `yaml:"max_agent_connections"`
+	// ConfigWrite enables the agentd config write/revert endpoints for an
+	// allow-list of named principals. Empty disables remote config writes.
+	ConfigWrite ConfigWriteConfig `yaml:"config_write"`
+	// Audit configures the persistent audit log for config writes.
+	Audit AuditConfig `yaml:"audit"`
 }
+
+// ConfigWriteConfig is the allow-list for agentd config writes.
+type ConfigWriteConfig struct {
+	Principals []PrincipalConfig `yaml:"principals"`
+}
+
+// PrincipalConfig maps a named identity to a write token held in an env var.
+// The name is recorded as the actor in the audit log. Tokens are only read
+// from the environment so they never live in the config file.
+type PrincipalConfig struct {
+	Name        string `yaml:"name"`
+	TokenEnvVar string `yaml:"token_env_var"`
+}
+
+// AuditConfig holds audit log settings.
+type AuditConfig struct {
+	// Path is the append-only JSONL audit file (created with mode 0600).
+	// Required when config_write.principals is non-empty.
+	Path string `yaml:"path"`
+}
+
+// principalNameRe restricts principal names to a safe, log-friendly charset.
+var principalNameRe = regexp.MustCompile(`^[A-Za-z0-9._@-]{1,64}$`)
 
 // TerminalConfig holds terminal proxy settings.
 type TerminalConfig struct {
@@ -272,6 +301,23 @@ func validate(cfg *Config) error {
 	}
 	if cfg.Terminal.IdleTimeout < 0 {
 		return fmt.Errorf("terminal.idle_timeout must not be negative")
+	}
+
+	seen := make(map[string]bool)
+	for i, p := range cfg.ConfigWrite.Principals {
+		if !principalNameRe.MatchString(p.Name) {
+			return fmt.Errorf("config_write.principals[%d].name must match %s", i, principalNameRe.String())
+		}
+		if seen[p.Name] {
+			return fmt.Errorf("config_write.principals: duplicate name %q", p.Name)
+		}
+		seen[p.Name] = true
+		if p.TokenEnvVar == "" {
+			return fmt.Errorf("config_write.principals[%d].token_env_var required", i)
+		}
+	}
+	if len(cfg.ConfigWrite.Principals) > 0 && cfg.Audit.Path == "" {
+		return fmt.Errorf("audit.path required when config_write.principals is set")
 	}
 
 	return nil

@@ -655,3 +655,39 @@ func TestLoad_MaxAgentConnections(t *testing.T) {
 		t.Error("expected error for negative max_agent_connections")
 	}
 }
+
+func TestValidateConfigWrite(t *testing.T) {
+	base := func() *Config {
+		c := &Config{Host: "127.0.0.1", Auth: AuthConfig{Mode: "token", Token: "t"}, HubAuth: HubAuthConfig{Token: "h"}}
+		applyDefaults(c)
+		if err := parseDurations(c); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	ok := base()
+	ok.ConfigWrite.Principals = []PrincipalConfig{{Name: "alice", TokenEnvVar: "A"}, {Name: "ops-bot", TokenEnvVar: "B"}}
+	ok.Audit.Path = "/var/lib/agent-hub/audit.jsonl"
+	if err := validate(ok); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	for name, mutate := range map[string]func(*Config){
+		"no audit path":  func(c *Config) { c.Audit.Path = "" },
+		"empty name":     func(c *Config) { c.ConfigWrite.Principals[0].Name = "" },
+		"bad name":       func(c *Config) { c.ConfigWrite.Principals[0].Name = "a b" },
+		"duplicate name": func(c *Config) { c.ConfigWrite.Principals[1].Name = "alice" },
+		"no env var":     func(c *Config) { c.ConfigWrite.Principals[0].TokenEnvVar = "" },
+	} {
+		c := base()
+		c.ConfigWrite.Principals = []PrincipalConfig{{Name: "alice", TokenEnvVar: "A"}, {Name: "ops-bot", TokenEnvVar: "B"}}
+		c.Audit.Path = "/x"
+		mutate(c)
+		if err := validate(c); err == nil {
+			t.Errorf("%s: expected error", name)
+		}
+	}
+	// No principals: audit path not required.
+	if err := validate(base()); err != nil {
+		t.Fatalf("default config: %v", err)
+	}
+}

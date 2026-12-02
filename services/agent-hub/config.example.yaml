@@ -35,3 +35,26 @@ rate_limit:
 log:
   level: "info"
   format: "json"
+
+# Remote agentd config writes (PUT /api/v1/agents/{name}/config and
+# POST /api/v1/agents/{name}/config/revert). Disabled unless principals are
+# listed. Each principal has its own write token, read from an env var (never
+# put tokens in this file). The shared auth token above can read config but
+# gets 403 on writes. The principal name is recorded as the actor in the audit
+# log. The target agentd must also set hub.allow_config_write: true.
+# Write tokens must be at least 32 characters and must not reuse the auth,
+# hub_auth or terminal tokens; otherwise the principal is disabled at startup
+# (e.g. generate with: openssl rand -hex 32).
+#
+# Writes are refused (409) while the agentd has live sessions unless the
+# request sets force (body "force": true or ?force=true), because applying the
+# change needs an agentd restart, which kills live sessions.
+#config_write:
+#  principals:
+#    - name: "alice"
+#      token_env_var: "HUB_CONFIG_WRITE_TOKEN_ALICE"
+
+# Append-only JSONL audit log of config writes/reverts (mode 0600). Required
+# when config_write.principals is set. Records hold only redacted values.
+#audit:
+#  path: "/var/lib/agent-hub/config-audit.jsonl"
