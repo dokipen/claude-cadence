@@ -108,6 +108,10 @@ Each command has a specific intent — do not conflate them:
 - `/refine N` — **Refine** issue N to quality standards; do not start implementation
 - `/create-ticket` — **Create the ticket only**; do not start implementation unless explicitly asked
 
+### Claim Before Implementing
+
+Any session that starts implementation work on a ticket **outside `/lead`** (e.g. running the ticket text as a prompt, or working it by hand) must claim the ticket first: assign it and move it to `IN_PROGRESS`. `/lead` does this in its claim step. An unclaimed `REFINED` ticket is fair game for `/lead-watch`, which would otherwise launch a second session on the same ticket and branch.
+
 ### Target Project Confirmation
 
 When a prompt is ambiguous about which project to target (no `project_id` configured in `CLAUDE.md` and no project specified in the prompt), **ask the user which project to use** before creating tickets or starting work. The default project for this repo is `claude-cadence`. For `/create-ticket`, project collection happens in the information-gathering step (step 1) — once the project is known, no additional confirmation prompt is needed.

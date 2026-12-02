@@ -397,6 +397,7 @@ class Issues:
 
 def _norm(t):
     return {"number": t["number"], "state": t["state"],
+            "assignee": (t.get("assignee") or {}).get("login"),
             "blockers": [{"number": b.get("number"), "state": b.get("state"),
                           "id": b.get("id"), "title": b.get("title")}
                          for b in (t.get("blockedBy") or [])]}
@@ -436,9 +437,12 @@ class Watcher:
                  max_sessions=None, include=(), include_all=False,
                  clock=time.time, log=None, peek=None, orphans=True,
                  nudge_after=10, sleep=time.sleep, refine_idle_reap=5,
-                 orphan_grace=10, merged_pr=None):
+                 orphan_grace=10, merged_pr=None, worked=None,
+                 self_login=None):
         if merged_pr is None and orphans and mode == "lead":
             merged_pr = gh_merged_pr
+        if worked is None and mode == "lead":
+            worked = WorkSignals()
         assert mode in ("refine", "lead")
         self.mode, self.hub, self.issues = mode, hub, issues
         self.host, self.profile, self.prefix = host, profile, prefix
@@ -452,6 +456,11 @@ class Watcher:
         self.refine_idle_reap = refine_idle_reap  # minutes
         self.orphan_grace = orphan_grace  # minutes
         self.merged_pr = merged_pr  # merged_pr(n) -> merged PR number or None
+        # worked(n) -> reason string when a remote `n-*` branch or an open PR
+        # for #n exists, else None. Raises when unknown (fail closed).
+        self.worked = worked
+        self.self_login = self_login  # our issues login (assignee check)
+        self._worked_reason = {}  # n -> reason last logged (in memory)
         self.sleep = sleep
         self.peek = peek  # peek(host, sid) -> raw screen; may raise PeekUnavailable
         self.state_dir = state_dir
@@ -523,6 +532,9 @@ class Watcher:
     # -- tick
     def tick(self):
         self._peeks = 0
+        new_tick = getattr(self.worked, "new_tick", None)
+        if new_tick:
+            new_tick()
         self._auth_hit = False
         self._net_hit = False
         self._net_unknown = False
@@ -873,6 +885,8 @@ class Watcher:
                 self.s["queue"].remove(n)
                 self._drop_orphan(n)
                 return
+            if self._being_worked(n, t):
+                return  # stays queued; re-checked every tick
         r = self.hub.create(self.host, self.profile, name,
                             "/%s %d" % (self.mode, n))
         sid = (r or {}).get("id") or ((r or {}).get("session") or {}).get("id")
@@ -891,6 +905,43 @@ class Watcher:
             "last_nudge": None}
         existing.add(name)
         self.log("launched #%d as %s (%s)" % (n, name, sid))
+
+    def _being_worked(self, n, t):
+        """True when ticket n is already being worked outside this watcher:
+        a remote `n-*` branch, an open PR referencing #n, or an assignee
+        other than us. Logged once per reason; once it clears the ticket
+        launches normally. An error in the branch/PR check fails closed."""
+        reason = None
+        who = t.get("assignee")
+        if who:
+            if not self.self_login:
+                self.log_once(("noself",), "own issues login unknown: the "
+                              "assignee check is skipped (pass --self-login)")
+            elif who != self.self_login:
+                reason = "assigned to %s" % who
+        if reason is None and self.worked:
+            try:
+                reason = self.worked(n)
+            except AuthExpired:
+                raise
+            except Exception as e:
+                self._note_net(e)
+                self.log_once(("workederr", n, repr(e)),
+                              "#%d: already-worked check failed (%r), not "
+                              "launching" % (n, e))
+                return True
+        prev = self._worked_reason.get(n)
+        if reason is None:
+            if prev is not None:
+                del self._worked_reason[n]
+                self.log("#%d no longer being worked (%s cleared)"
+                         % (n, prev))
+            return False
+        if reason != prev:
+            self._worked_reason[n] = reason
+            self.log("#%d already being worked: %s, not launching"
+                     % (n, reason))
+        return True
 
     def _drop_orphan(self, n):
         if n in self.s["orphans"]:
@@ -1267,6 +1318,82 @@ def gh_merged_pr(n, run=subprocess.run):
     return None
 
 
+def _ticket_branch_num(branch):
+    m = re.match(r"(?:refs/heads/)?(\d+)-", branch or "")
+    return int(m.group(1)) if m else None
+
+
+def pr_references(pr, n):
+    """An open PR is working ticket n: branch `n-...`, or `#n` anywhere in
+    its title or body (any reference, closing or not)."""
+    if _ticket_branch_num(pr.get("headRefName")) == n:
+        return True
+    text = "%s\n%s" % (pr.get("title") or "", pr.get("body") or "")
+    return bool(re.search(r"(?<![\w#&])#%d(?!\d)" % n, text))
+
+
+class WorkSignals:
+    """worked(n) for lead mode: a remote branch `n-*` (`git ls-remote
+    --heads origin`) or an open PR referencing #n (`gh pr list`). Both are
+    fetched at most once per tick (new_tick() drops the cache). Raises when
+    git or gh fails, so callers fail closed."""
+
+    def __init__(self, run=subprocess.run):
+        self.run = run
+        self._branches = None
+        self._prs = None
+
+    def new_tick(self):
+        self._branches = self._prs = None
+
+    def _call(self, argv):
+        r = self.run(argv, capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError("%s failed: %s" % (" ".join(argv[:3]),
+                               (r.stderr or "").strip()[:200]))
+        return r.stdout or ""
+
+    def branches(self):
+        if self._branches is None:
+            out = {}
+            for line in self._call(["git", "ls-remote", "--heads",
+                                    "origin"]).splitlines():
+                ref = line.split("\t", 1)[-1].strip()
+                num = _ticket_branch_num(ref)
+                if num is not None:
+                    out.setdefault(num, ref[len("refs/heads/"):]
+                                   if ref.startswith("refs/heads/") else ref)
+            self._branches = out
+        return self._branches
+
+    def prs(self):
+        if self._prs is None:
+            self._prs = json.loads(self._call(
+                ["gh", "pr", "list", "--state", "open", "--limit", "200",
+                 "--json", "number,title,body,headRefName"]) or "[]")
+        return self._prs
+
+    def __call__(self, n):
+        br = self.branches().get(n)
+        if br:
+            return "remote branch %s exists" % br
+        for pr in self.prs():
+            if pr_references(pr, n):
+                return "open PR #%s references it" % pr.get("number")
+        return None
+
+
+def issues_self_login(run=subprocess.run):
+    """Our issues-api login (from `issues auth whoami`), or None."""
+    try:
+        r = run(["issues", "auth", "whoami"], capture_output=True, text=True,
+                timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"^\s*Login:\s*(\S+)", r.stdout or "", re.M)
+    return m.group(1) if m else None
+
+
 def cmd_peek(args):
     api = os.environ.get("CADENCE_API_URL", "").rstrip("/")
     hub_url = args.hub or (api + "/api/v1" if api else "")
@@ -1306,6 +1433,10 @@ def main(argv=None):
     ap.add_argument("--orphan-grace", type=float, default=10,
                     help="lead mode: minutes a ticket must be an orphan "
                          "before it is relaunched (default 10)")
+    ap.add_argument("--self-login",
+                    help="lead mode: our issues login; tickets assigned to "
+                         "anyone else are not launched (default: from "
+                         "`issues auth whoami`)")
     ap.add_argument("--nudge-after", type=float, default=10,
                     help="lead mode: minutes idle before nudging (default 10)")
     ap.add_argument("--refine-idle-reap", type=float, default=5,
@@ -1362,6 +1493,8 @@ def main(argv=None):
                 orphans=not args.no_orphans, nudge_after=args.nudge_after,
                 refine_idle_reap=args.refine_idle_reap,
                 orphan_grace=args.orphan_grace, merged_pr=gh_merged_pr,
+                self_login=(args.self_login or issues_self_login())
+                if args.mode == "lead" else None,
                 peek=lambda h, s: peek_screen(hub_url, h, s))
     w.log("watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds"
           % (project, args.mode, host, profile, prefix, w.max, args.poll))
