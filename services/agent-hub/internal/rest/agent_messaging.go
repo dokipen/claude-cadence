@@ -1,0 +1,537 @@
+package rest
+
+// Agent-to-agent discovery and messaging (issue #723).
+//
+//   GET  /api/v1/agent-sessions?project=&ticket=&state=
+//   POST /api/v1/sessions/{id}/messages   {"from": "...", "text": "..."}
+//
+// Discovery fans out listSessions to every online agent and flattens the
+// result into one list annotated with the project and ticket each session is
+// working on. Messaging locates the target session by the same fan-out and
+// types a framed, sanitized line into its PTY via sendInput, followed by a
+// separate "\r" to submit it.
+
+import (
+	"container/list"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/dokipen/claude-cadence/services/agent-hub/internal/hub"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/time/rate"
+)
+
+const (
+	// MaxAgentMessageTextSize caps the decoded message text (bytes).
+	MaxAgentMessageTextSize = 4096
+
+	// maxAgentMessageBodySize caps the raw request body. It leaves room for
+	// JSON escaping of a maximum-size text (\u00XX is 6 bytes per input byte)
+	// while staying far below the generic REST body limit.
+	maxAgentMessageBodySize = 32 << 10
+
+	// defaultMessageSender is used when the request omits "from".
+	defaultMessageSender = "unknown"
+
+	// messageLimiterMaxEntries bounds each per-key limiter map.
+	messageLimiterMaxEntries = 1024
+
+	// sessionStateRunning is the agentd state a session must be in to
+	// receive messages.
+	sessionStateRunning = "running"
+)
+
+// safeIDPattern matches session IDs and sender identifiers: short, printable
+// and free of anything a terminal could interpret.
+var safeIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
+var (
+	ticketFromSessionName = regexp.MustCompile(`-(?:lead|refine)-(\d+)$`)
+	ticketFromWorktree    = regexp.MustCompile(`^(\d+)-`)
+)
+
+// wireSession is the subset of agentd's sessionInfo used here.
+type wireSession struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	AgentProfile    string `json:"agent_profile"`
+	State           string `json:"state"`
+	WorktreePath    string `json:"worktree_path,omitempty"`
+	RepoURL         string `json:"repo_url,omitempty"`
+	WaitingForInput bool   `json:"waiting_for_input"`
+}
+
+// agentSessionView is one entry of the discovery response.
+type agentSessionView struct {
+	SessionID       string `json:"session_id"`
+	AgentName       string `json:"agent_name"`
+	SessionName     string `json:"session_name"`
+	Profile         string `json:"profile"`
+	Project         string `json:"project"`
+	Ticket          *int   `json:"ticket"`
+	State           string `json:"state"`
+	WaitingForInput bool   `json:"waiting_for_input"`
+}
+
+// agentFanOutError reports a per-agent failure during fan-out.
+type agentFanOutError struct {
+	AgentName string `json:"agent_name"`
+	Error     string `json:"error"`
+}
+
+// repoBasename returns the final path component of a repository reference
+// without a ".git" suffix. It accepts URLs (https://host/o/r), SCP-style
+// remotes (git@host:o/r.git), bare "o/r" and plain names. Empty if none.
+func repoBasename(repo string) string {
+	s := strings.TrimSpace(repo)
+	s = strings.TrimRight(s, "/")
+	s = strings.TrimSuffix(s, ".git")
+	s = strings.TrimRight(s, "/")
+	if i := strings.LastIndexAny(s, "/:"); i >= 0 {
+		s = s[i+1:]
+	}
+	return s
+}
+
+// deriveProject picks the project name for a session: the basename of the
+// profile repo, else of the session's repo_url, else the profile name.
+func deriveProject(profileRepo, sessionRepoURL, profileName string) string {
+	if p := repoBasename(profileRepo); p != "" {
+		return p
+	}
+	if p := repoBasename(sessionRepoURL); p != "" {
+		return p
+	}
+	return profileName
+}
+
+// deriveTicket extracts the ticket number from the session name
+// ("...-lead-123" / "...-refine-123") or else the worktree directory name
+// ("123-some-description"). Returns nil when neither yields a positive int.
+func deriveTicket(sessionName, worktreePath string) *int {
+	if m := ticketFromSessionName.FindStringSubmatch(sessionName); m != nil {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+			return &n
+		}
+	}
+	wt := strings.TrimRight(strings.TrimSpace(worktreePath), "/")
+	if wt == "" {
+		return nil
+	}
+	if i := strings.LastIndex(wt, "/"); i >= 0 {
+		wt = wt[i+1:]
+	}
+	if m := ticketFromWorktree.FindStringSubmatch(wt); m != nil {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+			return &n
+		}
+	}
+	return nil
+}
+
+// sanitizeMessageText replaces every character a terminal could act on
+// (C0/C1 controls including \n, \r, \t and ESC, DEL, Unicode format chars
+// such as bidi overrides and zero-width joiners, and line/paragraph
+// separators) with a space, so a message cannot submit early, inject escape
+// sequences or visually reorder text.
+func sanitizeMessageText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) ||
+			unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Zl, r) ||
+			unicode.Is(unicode.Zp, r) {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// formatAgentMessage frames sanitized text with its sender.
+func formatAgentMessage(from, text string) string {
+	return "[agent message from " + from + "] " + sanitizeMessageText(text)
+}
+
+// agentSessionsResult is the sessions reported by one agent.
+type agentSessionsResult struct {
+	agentName string
+	profiles  map[string]hub.ProfileInfo
+	sessions  []wireSession
+}
+
+// fanOutListSessions calls listSessions on every online agent (bounded by
+// MaxAgentFanOut and listAllSessionsDeadline). Offline agents and failed
+// calls are reported in the returned errors instead of failing the request.
+func fanOutListSessions(ctx context.Context, h *hub.Hub) ([]agentSessionsResult, []agentFanOutError) {
+	agents := h.List()
+
+	var (
+		mu      sync.Mutex
+		results = make([]agentSessionsResult, 0, len(agents))
+		errs    = []agentFanOutError{}
+		done    = make(map[string]bool, len(agents))
+	)
+	addErr := func(name, msg string) {
+		mu.Lock()
+		errs = append(errs, agentFanOutError{AgentName: name, Error: msg})
+		done[name] = true
+		mu.Unlock()
+	}
+
+	fanOutCtx, cancel := context.WithTimeout(ctx, listAllSessionsDeadline)
+	defer cancel()
+	eg, egCtx := errgroup.WithContext(fanOutCtx)
+	sem := make(chan struct{}, MaxAgentFanOut)
+
+	var online []hub.AgentInfo
+loop:
+	for _, info := range agents {
+		if info.Status != hub.StatusOnline {
+			addErr(info.Name, "agent offline")
+			continue
+		}
+		agent, ok := h.Get(info.Name)
+		if !ok {
+			continue
+		}
+		online = append(online, info)
+		select {
+		case sem <- struct{}{}:
+		case <-egCtx.Done():
+			break loop
+		}
+		eg.Go(func() error {
+			defer func() { <-sem }()
+			callCtx, callCancel := context.WithTimeout(egCtx, listAllSessionsTimeout)
+			defer callCancel()
+
+			raw, err := h.Call(callCtx, agent, "listSessions", map[string]any{})
+			if err != nil {
+				slog.Debug("agent-sessions: listSessions failed", "agent", info.Name, "error", err)
+				addErr(info.Name, err.Error())
+				return nil
+			}
+			var parsed struct {
+				Sessions []wireSession `json:"sessions"`
+			}
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				addErr(info.Name, "invalid listSessions response")
+				return nil
+			}
+			mu.Lock()
+			results = append(results, agentSessionsResult{
+				agentName: info.Name,
+				profiles:  info.Profiles,
+				sessions:  parsed.Sessions,
+			})
+			done[info.Name] = true
+			mu.Unlock()
+			return nil
+		})
+	}
+	eg.Wait() //nolint:errcheck // goroutines only return nil
+
+	// Online agents never reached because the overall deadline expired.
+	for _, info := range online {
+		if !done[info.Name] {
+			errs = append(errs, agentFanOutError{AgentName: info.Name, Error: "fan-out deadline exceeded"})
+		}
+	}
+	return results, errs
+}
+
+// toSessionView annotates a wire session with project and ticket.
+func toSessionView(agentName string, profiles map[string]hub.ProfileInfo, s wireSession) agentSessionView {
+	profile := profiles[s.AgentProfile]
+	return agentSessionView{
+		SessionID:       s.ID,
+		AgentName:       agentName,
+		SessionName:     s.Name,
+		Profile:         s.AgentProfile,
+		Project:         deriveProject(profile.Repo, s.RepoURL, s.AgentProfile),
+		Ticket:          deriveTicket(s.Name, s.WorktreePath),
+		State:           s.State,
+		WaitingForInput: s.WaitingForInput,
+	}
+}
+
+// handleListAgentSessions serves GET /api/v1/agent-sessions.
+func handleListAgentSessions(h *hub.Hub) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		project := strings.TrimSpace(q.Get("project"))
+		state := strings.TrimSpace(q.Get("state"))
+		if len(project) > maxRepoParamLen || len(state) > 64 {
+			writeJSONError(w, http.StatusBadRequest, "query parameter too long")
+			return
+		}
+		var ticket int
+		if t := strings.TrimSpace(q.Get("ticket")); t != "" {
+			n, err := strconv.Atoi(t)
+			if err != nil || n <= 0 {
+				writeJSONError(w, http.StatusBadRequest, "ticket must be a positive integer")
+				return
+			}
+			ticket = n
+		}
+
+		results, errs := fanOutListSessions(r.Context(), h)
+
+		sessions := []agentSessionView{}
+		for _, res := range results {
+			for _, s := range res.sessions {
+				v := toSessionView(res.agentName, res.profiles, s)
+				if project != "" && !strings.EqualFold(v.Project, project) {
+					continue
+				}
+				if ticket != 0 && (v.Ticket == nil || *v.Ticket != ticket) {
+					continue
+				}
+				if state != "" && v.State != state {
+					continue
+				}
+				sessions = append(sessions, v)
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"sessions": sessions,
+			"errors":   errs,
+		}); err != nil {
+			slog.Error("failed to encode agent-sessions response", "error", err)
+		}
+	}
+}
+
+// keyedLimiter is a bounded, LRU-evicting map of token buckets.
+type keyedLimiter struct {
+	mu      sync.Mutex
+	limit   rate.Limit
+	burst   int
+	max     int
+	entries map[string]*list.Element
+	lru     *list.List
+}
+
+type keyedLimiterEntry struct {
+	key string
+	lim *rate.Limiter
+}
+
+func newKeyedLimiter(limit rate.Limit, burst, maxEntries int) *keyedLimiter {
+	return &keyedLimiter{
+		limit:   limit,
+		burst:   burst,
+		max:     maxEntries,
+		entries: make(map[string]*list.Element),
+		lru:     list.New(),
+	}
+}
+
+// allow consumes one token for key at time now.
+func (k *keyedLimiter) allow(key string, now time.Time) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if el, ok := k.entries[key]; ok {
+		k.lru.MoveToFront(el)
+		return el.Value.(*keyedLimiterEntry).lim.AllowN(now, 1)
+	}
+	for len(k.entries) >= k.max {
+		back := k.lru.Back()
+		if back == nil {
+			break
+		}
+		k.lru.Remove(back)
+		delete(k.entries, back.Value.(*keyedLimiterEntry).key)
+	}
+	e := &keyedLimiterEntry{key: key, lim: rate.NewLimiter(k.limit, k.burst)}
+	k.entries[key] = k.lru.PushFront(e)
+	return e.lim.AllowN(now, 1)
+}
+
+func (k *keyedLimiter) len() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return len(k.entries)
+}
+
+// messageLimiter applies per-sender and per-target rate limits to agent
+// messages. now is injectable for tests.
+type messageLimiter struct {
+	sender *keyedLimiter
+	target *keyedLimiter
+	now    func() time.Time
+}
+
+// newMessageLimiter returns the production limits: 10/min burst 5 per
+// sender, 20/min burst 10 per target session.
+func newMessageLimiter() *messageLimiter {
+	return &messageLimiter{
+		sender: newKeyedLimiter(rate.Every(time.Minute/10), 5, messageLimiterMaxEntries),
+		target: newKeyedLimiter(rate.Every(time.Minute/20), 10, messageLimiterMaxEntries),
+		now:    time.Now,
+	}
+}
+
+func (m *messageLimiter) allowSender(key string) bool { return m.sender.allow(key, m.now()) }
+func (m *messageLimiter) allowTarget(key string) bool { return m.target.allow(key, m.now()) }
+
+// senderKey identifies the sender for rate limiting: the declared sender, or
+// the client IP when the sender is anonymous.
+func senderKey(from string, r *http.Request) string {
+	if from != defaultMessageSender {
+		return "from:" + from
+	}
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		ip = r.RemoteAddr
+	}
+	return "ip:" + ip
+}
+
+// writeDeliveryError maps a sendInput failure. Agent-reported "not found",
+// "failed precondition" and "invalid argument" keep their usual mapping; any
+// other failure to deliver is an upstream problem (502), as is an
+// unreachable agent.
+func writeDeliveryError(w http.ResponseWriter, err error) {
+	var callErr *hub.CallError
+	if errors.As(err, &callErr) {
+		switch callErr.RPCError.Code {
+		case hub.RPCErrNotFound, hub.RPCErrFailedPrecondition, hub.RPCErrInvalidArgument:
+			writeRPCError(w, err)
+		default:
+			writeJSONError(w, http.StatusBadGateway, "agent failed to deliver message: "+callErr.RPCError.Message)
+		}
+		return
+	}
+	writeRPCError(w, err)
+}
+
+// handleSendAgentMessage serves POST /api/v1/sessions/{id}/messages.
+func handleSendAgentMessage(h *hub.Hub, limits *messageLimiter) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		sessionID := r.PathValue("id")
+		if !safeIDPattern.MatchString(sessionID) {
+			writeJSONError(w, http.StatusBadRequest, "invalid session id")
+			return
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, maxAgentMessageBodySize)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
+				return
+			}
+			writeJSONError(w, http.StatusBadRequest, "failed to read request body")
+			return
+		}
+
+		var req struct {
+			From string `json:"from"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+
+		if len(req.Text) > MaxAgentMessageTextSize {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "text exceeds 4096 bytes")
+			return
+		}
+		if strings.TrimSpace(sanitizeMessageText(req.Text)) == "" {
+			writeJSONError(w, http.StatusBadRequest, "text must not be empty")
+			return
+		}
+
+		from := req.From
+		if from == "" {
+			from = defaultMessageSender
+		} else if !safeIDPattern.MatchString(from) {
+			writeJSONError(w, http.StatusBadRequest, "invalid from: must be 1-128 characters of [A-Za-z0-9._:-]")
+			return
+		}
+		if from == sessionID {
+			writeJSONError(w, http.StatusBadRequest, "a session cannot message itself")
+			return
+		}
+
+		if !limits.allowSender(senderKey(from, r)) {
+			writeJSONError(w, http.StatusTooManyRequests, "sender rate limit exceeded")
+			return
+		}
+
+		// Locate the target session across all online agents.
+		results, _ := fanOutListSessions(r.Context(), h)
+		var (
+			agentName string
+			target    *wireSession
+		)
+	find:
+		for _, res := range results {
+			for i := range res.sessions {
+				if res.sessions[i].ID == sessionID {
+					agentName = res.agentName
+					target = &res.sessions[i]
+					break find
+				}
+			}
+		}
+		if target == nil {
+			writeJSONError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		if target.State != sessionStateRunning {
+			writeJSONError(w, http.StatusConflict, "session is not running (state: "+target.State+")")
+			return
+		}
+
+		if !limits.allowTarget(sessionID) {
+			writeJSONError(w, http.StatusTooManyRequests, "target session rate limit exceeded")
+			return
+		}
+
+		agent, ok := h.Get(agentName)
+		if !ok || agent.Status() != hub.StatusOnline {
+			writeJSONError(w, http.StatusBadGateway, "agent offline")
+			return
+		}
+
+		// Type the framed line, then submit it with a separate "\r" (the
+		// watcher pattern: a combined write can be swallowed by paste mode).
+		for _, text := range []string{formatAgentMessage(from, req.Text), "\r"} {
+			callCtx, cancel := context.WithTimeout(r.Context(), rpcCallTimeout)
+			_, err := h.Call(callCtx, agent, "sendInput", map[string]any{"session_id": sessionID, "text": text})
+			cancel()
+			if err != nil {
+				slog.Warn("agent message delivery failed", "agent", agentName, "session_id", sessionID, "error", err)
+				writeDeliveryError(w, err)
+				return
+			}
+		}
+
+		slog.Info("agent message delivered", "agent", agentName, "session_id", sessionID, "from", from, "bytes", len(req.Text))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		if err := json.NewEncoder(w).Encode(map[string]string{
+			"status":     "delivered",
+			"session_id": sessionID,
+			"agent_name": agentName,
+		}); err != nil {
+			slog.Error("failed to encode message response", "error", err)
+		}
+	}
+}
