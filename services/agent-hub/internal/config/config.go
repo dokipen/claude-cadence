@@ -87,19 +87,24 @@ type PrincipalConfig struct {
 
 // AuditConfig holds audit log settings.
 type AuditConfig struct {
-	// Path is the append-only JSONL audit file (created with mode 0600).
-	// Required when config_write.principals is non-empty.
+	// Path is the append-only JSONL audit file for change records (created
+	// with mode 0600); denied records go to Path+".denied". Required when
+	// config_write.principals is non-empty.
 	Path string `yaml:"path"`
-	// MaxBytes is the size at which the audit file is rotated to path.1.
+	// MaxBytes is the size at which each audit log is rotated to <name>.1.
 	// Default 16 MiB.
 	MaxBytes int64 `yaml:"max_bytes"`
-	// MaxFiles is how many rotated files (path.1 .. path.N) are kept; older
-	// ones are removed. Default 4.
+	// MaxFiles is how many rotated files (<name>.1 .. <name>.N) each log
+	// keeps; older ones are removed. Default 4.
 	MaxFiles int `yaml:"max_files"`
 }
 
 // minAuditMaxBytes keeps rotation from churning on every record.
 const minAuditMaxBytes = 64 << 10
+
+// maxAuditMaxFiles matches audit.MaxMaxFiles: <path>.1 .. <path>.100 are the
+// names the hub manages (and prunes beyond max_files).
+const maxAuditMaxFiles = 100
 
 // principalNameRe restricts principal names to a safe, log-friendly charset.
 var principalNameRe = regexp.MustCompile(`^[A-Za-z0-9._@-]{1,64}$`)
@@ -378,6 +383,9 @@ func validate(cfg *Config) error {
 	}
 	if cfg.Audit.MaxFiles < 0 {
 		return fmt.Errorf("audit.max_files must be at least 1")
+	}
+	if cfg.Audit.MaxFiles > maxAuditMaxFiles {
+		return fmt.Errorf("audit.max_files must be at most %d", maxAuditMaxFiles)
 	}
 
 	nets, err := ParseTrustedProxies(cfg.TrustedProxies)

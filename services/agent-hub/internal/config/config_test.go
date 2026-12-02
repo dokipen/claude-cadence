@@ -743,7 +743,7 @@ func TestLoad_AuditRotation(t *testing.T) {
 	if cfg.Audit.MaxBytes != 1<<20 || cfg.Audit.MaxFiles != 2 {
 		t.Fatalf("audit = %+v", cfg.Audit)
 	}
-	for _, bad := range []string{"max_bytes: 1024", "max_bytes: -1", "max_files: -1"} {
+	for _, bad := range []string{"max_bytes: 1024", "max_bytes: -1", "max_files: -1", "max_files: 101"} {
 		_, err := Load(writeConfig(t, validYAML()+"audit:\n  path: /x/audit.jsonl\n  "+bad+"\n"))
 		if err == nil || !strings.Contains(err.Error(), "audit.max_") {
 			t.Errorf("%s: err = %v", bad, err)
