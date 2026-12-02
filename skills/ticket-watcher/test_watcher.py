@@ -47,6 +47,7 @@ class FakeIssues:
         self.tickets = {}
         self.auth = False
         self.auth_get = False
+        self.auth_nums = set()  # get(n) raises AuthExpired for these
 
     def set(self, n, state, blockers=(), assignee=None):
         bl = []
@@ -64,7 +65,7 @@ class FakeIssues:
         return [t for t in self.tickets.values() if t["state"] == state]
 
     def get(self, n):
-        if self.auth or self.auth_get:
+        if self.auth or self.auth_get or n in self.auth_nums:
             raise w.AuthExpired()
         return self.tickets[n]
 
@@ -1305,6 +1306,46 @@ def test_launch_persisted_when_auth_fails_later_in_tick(tmp_path):
     assert sum("AUTH EXPIRED" in m for m in logs) == 1
 
 
+def test_auth_error_on_one_tracked_ticket_does_not_stop_others(tmp_path):
+    # #769: AuthExpired servicing #1 must not skip #2 in the same tick.
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    sid1 = wt.s["tracked"]["1"]["sid"]
+    sid2 = wt.s["tracked"]["2"]["sid"]
+    iss.auth_nums = {1}
+    iss.set(2, "REFINED")
+    for sid in (sid1, sid2):
+        hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    wt.tick()
+    wt.tick()
+    assert sid2 in hub.deleted and "2" not in wt.s["tracked"]
+    assert sid1 not in hub.deleted and "1" in wt.s["tracked"]
+    assert sum("AUTH EXPIRED" in m for m in logs) == 1
+
+
+def test_service_loop_survives_auth_error_from_any_session(tmp_path):
+    # #769: whatever raises AuthExpired inside one session's servicing, the
+    # loop goes on to the rest and logs AUTH EXPIRED once.
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.s["tracked"] = {"1": {}, "2": {}, "3": {}}
+    done = []
+
+    def one(key, tr):
+        if key == "1":
+            raise w.AuthExpired()
+        done.append(key)
+    wt._service_one = one
+    wt._service_tracked()
+    wt._service_tracked()
+    assert done == ["2", "3", "2", "3"]
+    assert sum("AUTH EXPIRED" in m for m in logs) == 1
+
+
 def test_one_launch_failure_does_not_abort_tick(tmp_path):
     mk, iss, hub, clk, logs = make(tmp_path)
     wt = mk()
@@ -1467,6 +1508,35 @@ def test_issues_auth_and_errors(monkeypatch):
     monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp("[oops"))
     with pytest.raises(w.IssuesError):
         w.issues_json(["x"], opener="[")
+
+
+def test_issues_auth_phrase_in_successful_stdout_is_not_auth_error(
+        monkeypatch):
+    # #769: a ticket whose text quotes the CLI's auth error must still load.
+    phrase = "Authentication" + " required"
+    t = {"number": 766, "state": "REFINED", "blockedBy": [],
+         "description": "CLI printed:\nError: %s\n%s" % (phrase, phrase)}
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+        "⠋ Loading...\n" + json.dumps(t)))
+    assert w.Issues("p").get(766)["state"] == "REFINED"
+
+
+def test_issues_auth_error_needs_failure_and_stderr_line(monkeypatch):
+    phrase = "Authentication" + " required"
+    # Real CLI failure: exit 1, error line on stderr (maybe coloured).
+    for err in ("Error: %s\nYour session has expired.\n" % phrase,
+                "\x1b[31mError: %s\x1b[39m\n" % phrase):
+        monkeypatch.setattr(w.subprocess, "run",
+                            lambda *a, **k: _cp("", 1, err))
+        with pytest.raises(w.AuthExpired):
+            w.Issues("p").get(1)
+    # Phrase only on stdout, or mid-line on stderr: a plain failure.
+    for out, err in (("Error: %s" % phrase, "boom"),
+                     ("", "Error: ticket says '%s'" % phrase)):
+        monkeypatch.setattr(w.subprocess, "run",
+                            lambda *a, **k: _cp(out, 1, err))
+        with pytest.raises(w.IssuesError):
+            w.Issues("p").get(1)
 
 
 def test_project_list_parses_from_first_bracket(monkeypatch):
