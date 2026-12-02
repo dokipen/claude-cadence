@@ -29,6 +29,8 @@ jobs:
       issues-ui: ${{ steps.filter.outputs.issues-ui }}
       agent-service: ${{ steps.filter.outputs.agent-service }}
       agent-hub: ${{ steps.filter.outputs.agent-hub }}
+      issues-mcp: ${{ steps.filter.outputs.issues-mcp }}
+      agent-hub-mcp: ${{ steps.filter.outputs.agent-hub-mcp }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,6 +49,12 @@ jobs:
               - 'services/agents/**'
             agent-hub:
               - 'services/agent-hub/**'
+            issues-mcp:
+              - 'services/issues-mcp/**'
+              - '.github/workflows/ci.yml'
+            agent-hub-mcp:
+              - 'services/agent-hub-mcp/**'
+              - '.github/workflows/ci.yml'
       - name: Cleanup workspace
         if: always()
         run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
@@ -267,6 +275,56 @@ jobs:
         if: always()
         run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
 
+  issues-mcp-test:
+    needs: changes
+    if: needs.changes.outputs.issues-mcp == 'true'
+    # fork → ubuntu-latest; internal → self-hosted (see SECURITY comment above)
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || fromJSON('["self-hosted","Linux","X64"]') }}
+    defaults:
+      run:
+        working-directory: services/issues-mcp
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+          cache-dependency-path: services/issues-mcp/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Cleanup workspace
+        if: always()
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+  agent-hub-mcp-test:
+    needs: changes
+    if: needs.changes.outputs.agent-hub-mcp == 'true'
+    # fork → ubuntu-latest; internal → self-hosted (see SECURITY comment above)
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || fromJSON('["self-hosted","Linux","X64"]') }}
+    defaults:
+      run:
+        working-directory: services/agent-hub-mcp
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+          cache-dependency-path: services/agent-hub-mcp/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Cleanup workspace
+        if: always()
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
   shellcheck:
     # fork → ubuntu-latest; internal → self-hosted (see SECURITY comment above)
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || fromJSON('["self-hosted","Linux","X64"]') }}
@@ -292,6 +350,8 @@ jobs:
       - issues-ui-ci
       - agent-service-test
       - agent-hub-test
+      - issues-mcp-test
+      - agent-hub-mcp-test
       - shellcheck
     runs-on: ubuntu-latest
     steps:
@@ -304,6 +364,8 @@ jobs:
           ISSUES_UI: ${{ needs.issues-ui-ci.result }}
           AGENT_TEST: ${{ needs.agent-service-test.result }}
           AGENT_HUB_TEST: ${{ needs.agent-hub-test.result }}
+          ISSUES_MCP_TEST: ${{ needs.issues-mcp-test.result }}
+          AGENT_HUB_MCP_TEST: ${{ needs.agent-hub-mcp-test.result }}
           SHELLCHECK: ${{ needs.shellcheck.result }}
         run: |
           echo "Changes:        $CHANGES"
@@ -313,10 +375,12 @@ jobs:
           echo "Issues UI:      $ISSUES_UI"
           echo "Agent service:  $AGENT_TEST"
           echo "Agent hub:      $AGENT_HUB_TEST"
+          echo "Issues MCP:     $ISSUES_MCP_TEST"
+          echo "Agent hub MCP:  $AGENT_HUB_MCP_TEST"
           echo "Shellcheck:     $SHELLCHECK"
 
           # Fail if any job failed or was cancelled (skipped is OK — means path filter excluded it)
-          for result in "$CHANGES" "$ISSUES_TEST" "$ISSUES_CLI" "$ISSUES_DOCKER" "$ISSUES_UI" "$AGENT_TEST" "$AGENT_HUB_TEST" "$SHELLCHECK"; do
+          for result in "$CHANGES" "$ISSUES_TEST" "$ISSUES_CLI" "$ISSUES_DOCKER" "$ISSUES_UI" "$AGENT_TEST" "$AGENT_HUB_TEST" "$ISSUES_MCP_TEST" "$AGENT_HUB_MCP_TEST" "$SHELLCHECK"; do
             if [[ "$result" == "failure" || "$result" == "cancelled" ]]; then
               echo "::error::One or more CI jobs failed or were cancelled"
               exit 1
