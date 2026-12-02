@@ -75,9 +75,57 @@ expect pass "new job with canonical expression" "$WORK/newjob-ok.yml"
 awk '/^  shellcheck:/ { s = 1 } s && /^    steps:/ { print; print "      - run: |"; print "          echo runs-on: ubuntu-latest"; s = 0; next } { print }' "$CI" >"$WORK/nested.yml"
 expect pass "runs-on text inside a step" "$WORK/nested.yml"
 
-# ci-status is exempt: changing it must not fail.
-sed '/^  ci-status:/,$ s/runs-on: ubuntu-latest/runs-on: windows-latest/' "$CI" >"$WORK/exempt.yml"
-expect pass "ci-status exempt" "$WORK/exempt.yml"
+# Insert a line right after the Nth job-level runs-on line (1-based).
+insert_after_nth() {
+  local n="$1" text="$2" out="$3"
+  awk -v n="$n" -v text="$text" '{ print } /^    runs-on:/ { c++; if (c == n) print text }' "$CI" >"$out"
+}
+
+# A second runs-on hidden behind another spelling of the same YAML key.
+insert_after_nth 2 '    "runs-on": [self-hosted]' "$WORK/dup-quoted.yml"
+expect fail "duplicate runs-on, quoted key" "$WORK/dup-quoted.yml" "not a plain lowercase key"
+insert_after_nth 2 "    'runs-on': [self-hosted]" "$WORK/dup-squoted.yml"
+expect fail "duplicate runs-on, single-quoted key" "$WORK/dup-squoted.yml" "not a plain lowercase key"
+insert_after_nth 2 '    runs-on : [self-hosted]' "$WORK/dup-space.yml"
+expect fail "duplicate runs-on, space before colon" "$WORK/dup-space.yml" "not a plain lowercase key"
+insert_after_nth 2 '    Runs-On: [self-hosted]' "$WORK/dup-case.yml"
+expect fail "duplicate runs-on, other casing" "$WORK/dup-case.yml" "not a plain lowercase key"
+insert_after_nth 2 '    runs-on: [self-hosted]' "$WORK/dup-plain.yml"
+expect fail "duplicate runs-on, same spelling" "$WORK/dup-plain.yml" "has 2 runs-on lines"
+
+# A merge key could pull runs-on in from an anchor.
+insert_after_nth 2 '    <<: *runner' "$WORK/merge.yml"
+expect fail "merge key in a job" "$WORK/merge.yml" "not a plain lowercase key"
+
+# A multi-line plain scalar: the first line is canonical, the value is not.
+insert_after_nth 3 '      && 1' "$WORK/continued.yml"
+expect fail "runs-on continued on next line" "$WORK/continued.yml" "continues onto another line"
+
+# A reusable-workflow job has no runs-on of its own.
+awk '/^  ci-status:/ { print "  reusable:"; print "    uses: ./.github/workflows/other.yml"; print "" } { print }' "$CI" >"$WORK/uses.yml"
+expect fail "reusable-workflow job" "$WORK/uses.yml" "job \"reusable\" has no runs-on"
+
+# A flow-mapping job cannot be parsed, so it fails closed.
+awk '/^  ci-status:/ { print "  flow: { runs-on: [self-hosted], steps: [ { run: true } ] }"; print "" } { print }' "$CI" >"$WORK/flow.yml"
+expect fail "flow-mapping job" "$WORK/flow.yml" "cannot parse job key"
+
+# Triggers under which the fork check does not apply.
+for trig in pull_request_target workflow_run issue_comment; do
+  awk -v t="$trig" '{ print } /^on:/ { print "  " t ":" }' "$CI" >"$WORK/trig-$trig.yml"
+  expect fail "forbidden trigger $trig" "$WORK/trig-$trig.yml" "forbidden trigger"
+done
+
+# CRLF line endings do not change the verdict.
+awk '{ printf "%s\r\n", $0 }' "$CI" >"$WORK/crlf.yml"
+expect pass "CRLF line endings" "$WORK/crlf.yml"
+
+# ci-status is hosted-only: ubuntu-latest exactly, no checkout, no uses:.
+sed '/^  ci-status:/,$ s/runs-on: ubuntu-latest/runs-on: [self-hosted]/' "$CI" >"$WORK/hosted-selfhosted.yml"
+expect fail "ci-status on self-hosted" "$WORK/hosted-selfhosted.yml" "required ubuntu-latest"
+awk '{ print } /^  ci-status:/ { s = 1 } s && /^    steps:/ { print "      - uses: actions/checkout@v4"; s = 0 }' "$CI" >"$WORK/hosted-checkout.yml"
+expect fail "ci-status checks out code" "$WORK/hosted-checkout.yml" "must not check out code"
+awk '{ print } /^  ci-status:/ { print "    uses: ./.github/workflows/other.yml" }' "$CI" >"$WORK/hosted-uses.yml"
+expect fail "ci-status as reusable workflow" "$WORK/hosted-uses.yml" "must not be a reusable-workflow"
 
 echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
