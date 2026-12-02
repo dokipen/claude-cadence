@@ -9,6 +9,7 @@ Python 3 stdlib only (optional `websockets` for `peek`).
 """
 import argparse
 import collections
+import hashlib
 import itertools
 import json
 import os
@@ -858,6 +859,11 @@ def blocker_label(b):
 IDLE, WORKING, PERMISSION, HUMAN, UNKNOWN = (
     "idle", "working", "permission", "human", "unknown")
 MAX_PEEKS_PER_TICK = 10
+# The hub's "running, not waiting" is unreliable (#765): a session can sit on
+# a permission dialog or an idle box while the hub says it is working. Peek
+# such a session at most this often (seconds); peek it every tick while its
+# screen shows it stalled at the idle box.
+WORK_PEEK_INTERVAL = 60
 NUDGE_INTERVAL = 10 * 60  # seconds between nudges to one session
 HOLD_REMIND = 30 * 60  # seconds between "launches still on hold" reminders
 NUDGE_TEXT = (
@@ -1495,9 +1501,11 @@ class Watcher:
             return ticket_state != "BACKLOG"
         return ticket_state == "CLOSED"
 
-    def _classify(self, sess, ctx, stopped):
+    def _classify(self, sess, ctx, stopped, screen_check=False):
+        """screen_check: ctx is a peek of a session the hub reports as
+        working (#765); classify it from the screen instead of the flag."""
         waiting = bool(sess.get("waiting_for_input"))
-        if not waiting and not stopped:
+        if not waiting and not stopped and not screen_check:
             return WORKING
         if not ctx.strip():
             return UNKNOWN if waiting else WORKING
@@ -1518,6 +1526,7 @@ class Watcher:
         if self._peeks >= MAX_PEEKS_PER_TICK:
             return None
         self._peeks += 1
+        tr["peeked_at"] = self.clock()
         try:
             return strip_ansi(drop_ghost(self.peek(self.host, tr["sid"])))
         except PeekUnavailable:
@@ -1537,7 +1546,11 @@ class Watcher:
                           "relaunch workaround is disabled")
 
     def _service_tracked(self):
-        for key in list(self.s["tracked"]):
+        # Least recently peeked first, so the per-tick peek cap rotates
+        # round-robin over every tracked session (#765).
+        order = sorted(self.s["tracked"], key=lambda k: (
+            self.s["tracked"][k].get("peeked_at") or 0))
+        for key in order:
             tr = self.s["tracked"].get(key)
             if tr is None:
                 continue
@@ -1575,9 +1588,34 @@ class Watcher:
 
         down = state in ("stopped", "error")  # hub state is unreliable
 
+        # Hub says working (#765): its flag can be stale while the screen
+        # sits on a permission dialog or the idle box. Peek it every
+        # WORK_PEEK_INTERVAL, and every tick while it looks stalled idle.
+        hub_working = not down and not waiting
+        work_peek = False
+        if not hub_working:
+            tr["work_digest"] = None
+            tr["work_idle"] = tr["work_stuck"] = False
+            tr["work_peek_at"] = None
+        elif self.peek is not None:
+            if tr.get("work_peek_at") is None:
+                tr["work_peek_at"] = now  # first check one interval from now
+            work_peek = bool(tr.get("work_idle")) or \
+                now - tr["work_peek_at"] >= WORK_PEEK_INTERVAL
+
         screen = None
-        if down or (waiting and not hub_ctx.strip()):
+        if down or (waiting and not hub_ctx.strip()) or work_peek:
             screen = self._peek(tr)
+        screen_check = work_peek and screen is not None and bool(
+            screen.strip())
+        stalled = False
+        if screen_check:
+            tr["work_peek_at"] = now
+            digest = hashlib.sha1(screen.encode("utf-8", "replace")).hexdigest()
+            # An unchanged screen across two peeks is not working: a live
+            # turn redraws its spinner and elapsed time.
+            stalled = tr.get("work_digest") == digest
+            tr["work_digest"] = digest
         from_peek = False
         if down:
             # Act only on a peeked, non-blank screen; never on stale hub ctx.
@@ -1588,7 +1626,7 @@ class Watcher:
                 self.log_once(("nopeekact", key),
                               "#%d hub says %s but screen unavailable/blank; "
                               "no action" % (n, state))
-        elif screen is not None and not hub_ctx.strip():
+        elif screen_check or (screen is not None and not hub_ctx.strip()):
             ctx, from_peek = screen, True
         else:
             ctx = hub_ctx
@@ -1598,9 +1636,32 @@ class Watcher:
             if self._handle_stopped(n, key, tr, now, dead, state):
                 return
 
-        kind = self._classify(sess, ctx, down)
+        kind = self._classify(sess, ctx, down, screen_check)
         if kind == PERMISSION and from_peek and not dialog_at_tail(ctx):
             kind = HUMAN if waiting else WORKING
+        if screen_check:
+            # The footer shows under the input box while a turn runs too, and
+            # a running turn can print dialog-like text, so act on an idle box
+            # or a dialog behind a "working" hub only once the same screen
+            # was seen on two peeks in a row (and, for idle, with no live
+            # spinner). Until then, peek it every tick.
+            looks = kind in (IDLE, PERMISSION) and not (
+                kind == IDLE and "esctointerrupt" in re.sub(
+                    r"\s+", "", _clean_tail(ctx)[-600:]).lower())
+            if not looks:
+                tr["work_digest"] = None  # two looking peeks in a row
+            if kind in (IDLE, PERMISSION) and not (looks and stalled):
+                kind = WORKING
+            stuck = kind in (IDLE, PERMISSION)
+            if stuck and not tr.get("work_stuck"):
+                self.log("#%d hub reports working but screen is %s"
+                         % (n, "idle" if kind == IDLE else
+                            "a permission dialog"))
+            tr["work_stuck"] = stuck
+            tr["work_idle"] = looks
+        # A stalled session whose peek failed this tick (cap, error, blank):
+        # nothing new is known, so keep its idle clock for the nudge.
+        peek_missed = work_peek and not screen_check and tr.get("work_idle")
         unsent = idle_input_text(ctx) if kind == IDLE else ""
         # Idle via the done-line path (#716) has no footer, so the input box
         # cannot be read: never nudge unless a peek shows a readable box.
@@ -1623,7 +1684,7 @@ class Watcher:
         if kind == IDLE:
             if tr.get("idle_since") is None:
                 tr["idle_since"] = now
-        else:
+        elif not peek_missed:
             tr["idle_since"] = None
         files = (blocked_files(ctx)
                  if kind == IDLE and self.mode == "lead" else None)
@@ -1724,7 +1785,7 @@ class Watcher:
                 tr["unsent"] = unsent
                 self.log("#%d needs human: unsent text in input box: %s"
                          % (n, unsent[:160]))
-        else:
+        elif not peek_missed:  # a missed peek tells nothing new
             tr["human_since"] = None
             tr["human_logged"] = False
         if kind != IDLE or not unsent:
