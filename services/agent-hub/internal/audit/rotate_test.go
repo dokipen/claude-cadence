@@ -10,8 +10,14 @@ import (
 	"time"
 )
 
+// fillRec is a completed change record (change log) used to fill files.
+func fillRec(i int) Record {
+	return Record{ID: fmt.Sprintf("d%d", i), Time: time.Unix(int64(1000+i), 0).UTC(), Principal: "alice",
+		Agent: "a", Action: ActionWrite, Outcome: OutcomeSucceeded}
+}
+
 func deniedRec(i int) Record {
-	return Record{ID: fmt.Sprintf("d%d", i), Time: time.Unix(int64(1000+i), 0).UTC(), Principal: PrincipalReadToken,
+	return Record{ID: fmt.Sprintf("x%d", i), Time: time.Unix(int64(5000+i), 0).UTC(), Principal: PrincipalReadToken,
 		Agent: "a", Action: ActionWrite, Outcome: OutcomeDenied, Reason: ReasonNotAllowed}
 }
 
@@ -48,7 +54,7 @@ func TestRotationCapsSizeKeepsNFilesAndModes(t *testing.T) {
 	}
 	defer s.Close()
 	for i := 0; i < 200; i++ {
-		if err := s.Append(deniedRec(i)); err != nil {
+		if err := s.Append(fillRec(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -57,7 +63,7 @@ func TestRotationCapsSizeKeepsNFilesAndModes(t *testing.T) {
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
-	if strings.Join(names, ",") != "audit.jsonl,audit.jsonl.1,audit.jsonl.2" {
+	if strings.Join(names, ",") != "audit.jsonl,audit.jsonl.1,audit.jsonl.2,audit.jsonl.denied" {
 		t.Fatalf("files = %v", names)
 	}
 	for _, n := range names {
@@ -105,13 +111,13 @@ func TestRotationReopenExistingFileContinuesSize(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
 	s, _ := Open(path, WithMaxBytes(600), WithMaxFiles(1))
 	for i := 0; i < 3; i++ {
-		s.Append(deniedRec(i))
+		s.Append(fillRec(i))
 	}
 	s.Close()
 	s, _ = Open(path, WithMaxBytes(600), WithMaxFiles(1))
 	defer s.Close()
 	for i := 3; i < 6; i++ {
-		s.Append(deniedRec(i))
+		s.Append(fillRec(i))
 	}
 	if _, err := os.Stat(path + ".1"); err != nil {
 		t.Fatalf("size of the reopened file was not counted: %v", err)
@@ -137,7 +143,7 @@ func TestRotationKeepsInFlightAttempted(t *testing.T) {
 	// A flood of denied records rotates many times over: with one rotated
 	// file kept, the original attempted line is long gone.
 	for i := 0; i < 150; i++ {
-		if err := s.Append(deniedRec(i)); err != nil {
+		if err := s.Append(fillRec(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -173,7 +179,7 @@ func TestRotationKeepsInFlightAttempted(t *testing.T) {
 		t.Fatalf("chg records = %v", pair)
 	}
 	for i := 150; i < 300; i++ {
-		s.Append(deniedRec(i))
+		s.Append(fillRec(i))
 	}
 	got, _ = s.List("a", 0)
 	for _, r := range got {
@@ -192,16 +198,16 @@ func TestPendingIsBounded(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		s.Append(Record{ID: fmt.Sprint(i), Agent: "a", Outcome: OutcomeAttempted})
 	}
-	if len(s.pending) != 3 {
-		t.Fatalf("pending = %d", len(s.pending))
+	if len(s.changes.pending) != 3 {
+		t.Fatalf("pending = %d", len(s.changes.pending))
 	}
 	for _, id := range []string{"7", "8", "9"} {
-		if _, ok := s.pending[id]; !ok {
+		if _, ok := s.changes.pending[id]; !ok {
 			t.Fatalf("newest pending %s evicted", id)
 		}
 	}
 	s.Append(Record{ID: "9", Agent: "a", Outcome: OutcomeFailed})
-	if _, ok := s.pending["9"]; ok {
+	if _, ok := s.changes.pending["9"]; ok {
 		t.Fatal("terminal record did not clear pending")
 	}
 }
@@ -209,7 +215,7 @@ func TestPendingIsBounded(t *testing.T) {
 func TestClosedStoreRefusesAppend(t *testing.T) {
 	s, _ := Open(filepath.Join(t.TempDir(), "audit.jsonl"))
 	s.Close()
-	if err := s.Append(deniedRec(0)); err == nil {
+	if err := s.Append(fillRec(0)); err == nil {
 		t.Fatal("append after close should fail")
 	}
 }
@@ -232,7 +238,7 @@ func TestConcurrentAppendListDuringRotation(t *testing.T) {
 		defer close(stop)
 		// ~12 records per 2 KiB file: 400 records rotate ~30 times.
 		for i := 0; i < 400; i++ {
-			if err := s.Append(deniedRec(i)); err != nil {
+			if err := s.Append(fillRec(i)); err != nil {
 				t.Error(err)
 				return
 			}
@@ -283,11 +289,11 @@ func TestRotationFailureKeepsAuditingAndBacksOff(t *testing.T) {
 	}
 	defer s.Close()
 	for i := 0; i < 10; i++ {
-		if err := s.Append(deniedRec(i)); err != nil {
+		if err := s.Append(fillRec(i)); err != nil {
 			t.Fatalf("append %d after failed rotation: %v", i, err)
 		}
 	}
-	if !s.rotateRetryAt.After(time.Now()) {
+	if !s.changes.rotateRetryAt.After(time.Now()) {
 		t.Fatal("failed rotation did not back off")
 	}
 	got, err := s.List("", 0)
@@ -301,10 +307,10 @@ func TestRotationFailureKeepsAuditingAndBacksOff(t *testing.T) {
 	if err := os.RemoveAll(path + ".1"); err != nil {
 		t.Fatal(err)
 	}
-	s.mu.Lock()
-	s.rotateRetryAt = time.Time{}
-	s.mu.Unlock()
-	if err := s.Append(deniedRec(10)); err != nil {
+	s.changes.mu.Lock()
+	s.changes.rotateRetryAt = time.Time{}
+	s.changes.mu.Unlock()
+	if err := s.Append(fillRec(10)); err != nil {
 		t.Fatal(err)
 	}
 	if st, err := os.Stat(path + ".1"); err != nil || !st.Mode().IsRegular() {
@@ -319,13 +325,13 @@ func TestOutcomeWriteFailureKeepsAttemptedPinned(t *testing.T) {
 	s, _ := Open(filepath.Join(t.TempDir(), "audit.jsonl"))
 	defer s.Close()
 	s.Append(Record{ID: "chg", Agent: "a", Outcome: OutcomeAttempted})
-	s.mu.Lock()
-	s.f.Close() // the next write fails
-	s.mu.Unlock()
+	s.changes.mu.Lock()
+	s.changes.f.Close() // the next write fails
+	s.changes.mu.Unlock()
 	if err := s.Append(Record{ID: "chg", Agent: "a", Outcome: OutcomeSucceeded}); err == nil {
 		t.Fatal("write to closed handle should fail")
 	}
-	if _, ok := s.pending["chg"]; !ok {
+	if _, ok := s.changes.pending["chg"]; !ok {
 		t.Fatal("attempted record unpinned although its outcome was not written")
 	}
 }
@@ -339,18 +345,18 @@ func TestLargePendingDoesNotChurnHistory(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		s.Append(Record{ID: fmt.Sprintf("chg%d", i), Time: time.Unix(int64(i), 0), Agent: "a", Outcome: OutcomeAttempted, Diff: big})
 	}
-	if s.pendingBytes > maxBytes/4 && len(s.pending) > 1 {
-		t.Fatalf("pending not byte-capped: %d bytes in %d entries", s.pendingBytes, len(s.pending))
+	if s.changes.pendingBytes > maxBytes/4 && len(s.changes.pending) > 1 {
+		t.Fatalf("pending not byte-capped: %d bytes in %d entries", s.changes.pendingBytes, len(s.changes.pending))
 	}
 	for i := 0; i < 100; i++ {
-		if err := s.Append(deniedRec(i)); err != nil {
+		if err := s.Append(fillRec(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	got, _ := s.List("", 0)
 	denied := 0
 	for _, r := range got {
-		if r.Outcome == OutcomeDenied {
+		if r.Outcome == OutcomeSucceeded {
 			denied++
 		}
 	}
@@ -366,14 +372,14 @@ func TestOversizedRecordIsWrittenAndBounded(t *testing.T) {
 	s, _ := Open(path, WithMaxBytes(300), WithMaxFiles(2))
 	defer s.Close()
 	for i := 0; i < 5; i++ {
-		rec := deniedRec(i)
+		rec := fillRec(i)
 		rec.Error = strings.Repeat("e", 1000)
 		if err := s.Append(rec); err != nil {
 			t.Fatal(err)
 		}
 	}
 	got, _ := s.List("", 0)
-	if ids(got) != "d2:denied,d3:denied,d4:denied" {
+	if ids(got) != "d2:succeeded,d3:succeeded,d4:succeeded" {
 		t.Fatalf("List = %s", ids(got))
 	}
 	if _, err := os.Stat(path + ".3"); err == nil {
@@ -388,7 +394,7 @@ func TestListBudgetEndsInsideRotatedFile(t *testing.T) {
 	s, _ := Open(path, WithMaxBytes(1000), WithMaxFiles(3))
 	defer s.Close()
 	for i := 0; i < 40; i++ {
-		s.Append(deniedRec(i))
+		s.Append(fillRec(i))
 	}
 	cur, _ := os.Stat(path)
 	r1, _ := os.Stat(path + ".1")
@@ -429,7 +435,7 @@ func TestListSameFileAndMissingCurrent(t *testing.T) {
 	path := filepath.Join(dir, "audit.jsonl")
 	s, _ := Open(path)
 	for i := 0; i < 5; i++ {
-		s.Append(deniedRec(i))
+		s.Append(fillRec(i))
 	}
 	s.Close()
 	// The same file visible under two names (as during a racing rotation)
@@ -459,13 +465,13 @@ func TestListLimitIgnoresCarriedCopies(t *testing.T) {
 	defer s.Close()
 	s.Append(Record{ID: "chg", Time: time.Unix(1, 0), Agent: "a", Outcome: OutcomeAttempted})
 	for i := 0; i < 20; i++ {
-		s.Append(deniedRec(i))
+		s.Append(fillRec(i))
 	}
 	if !strings.Contains(mustRead(t, path), `"carried":true`) {
 		t.Fatal("expected a carried copy in the current file")
 	}
 	got, _ := s.List("", 3)
-	if ids(got) != "d17:denied,d18:denied,d19:denied" {
+	if ids(got) != "d17:succeeded,d18:succeeded,d19:succeeded" {
 		t.Fatalf("List(limit 3) = %s", ids(got))
 	}
 	all, _ := s.List("", 0)

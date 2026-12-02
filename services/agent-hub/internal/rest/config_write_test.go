@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -257,26 +259,34 @@ func doJSON(t *testing.T, method, url, token string, body any) (int, map[string]
 	return resp.StatusCode, m, string(raw)
 }
 
+// readAudit reads the change log and the denied log raw and returns their
+// records merged in time order.
 func readAudit(t *testing.T, path string) []audit.Record {
 	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(data, []byte(rawSecret)) || bytes.Contains(data, []byte("NEW-ROTATED-SECRET")) {
-		t.Fatalf("audit log contains raw secret: %s", data)
-	}
 	var out []audit.Record
-	for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
-		if len(line) == 0 {
+	for _, p := range []string{path, path + audit.DeniedSuffix} {
+		data, err := os.ReadFile(p)
+		if errors.Is(err, os.ErrNotExist) && p != path {
 			continue
 		}
-		var r audit.Record
-		if err := json.Unmarshal(line, &r); err != nil {
-			t.Fatalf("bad audit line %q: %v", line, err)
+		if err != nil {
+			t.Fatal(err)
 		}
-		out = append(out, r)
+		if bytes.Contains(data, []byte(rawSecret)) || bytes.Contains(data, []byte("NEW-ROTATED-SECRET")) {
+			t.Fatalf("audit log contains raw secret: %s", data)
+		}
+		for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+			if len(line) == 0 {
+				continue
+			}
+			var r audit.Record
+			if err := json.Unmarshal(line, &r); err != nil {
+				t.Fatalf("bad audit line %q: %v", line, err)
+			}
+			out = append(out, r)
+		}
 	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
 	return out
 }
 

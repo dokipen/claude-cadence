@@ -207,8 +207,10 @@ func TestListDoesNotTakeAppendLock(t *testing.T) {
 	if err := s.Append(Record{ID: "1"}); err != nil {
 		t.Fatal(err)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.changes.mu.Lock()
+	defer s.changes.mu.Unlock()
+	s.denied.mu.Lock()
+	defer s.denied.mu.Unlock()
 	done := make(chan []Record, 1)
 	go func() {
 		got, _ := s.List("", 0)
