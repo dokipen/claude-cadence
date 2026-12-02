@@ -87,13 +87,23 @@ elif [ "$STATUS" -ne 0 ]; then
 fi
 
 # Delete the PR's remote branch without touching any local checkout.
-# Best-effort: the repo may auto-delete merged branches.
+# Best-effort: the repo may auto-delete merged branches. Skips fork PRs (the
+# head branch is not on origin, and a same-named origin branch must not be
+# deleted) and never deletes the default branch.
 delete_remote_branch() {
-  local head_ref
-  head_ref=$(gh pr view --json headRefName --jq '.headRefName' 2>/dev/null || true)
-  if [ -n "$head_ref" ]; then
-    git push origin --delete "$head_ref" >/dev/null 2>&1 || true
+  local pr_info head_ref cross_repo default_branch
+  pr_info=$(gh pr view --json headRefName,isCrossRepository \
+    --jq '[.headRefName, (.isCrossRepository | tostring)] | @tsv' 2>/dev/null || true)
+  head_ref=$(printf '%s' "$pr_info" | cut -f1)
+  cross_repo=$(printf '%s' "$pr_info" | cut -f2)
+  if [ -z "$head_ref" ] || [ "$cross_repo" != "false" ]; then
+    return 0
   fi
+  default_branch=$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name' 2>/dev/null || true)
+  if [ -z "$default_branch" ] || [ "$head_ref" = "$default_branch" ]; then
+    return 0
+  fi
+  git push origin --delete "$head_ref" >/dev/null 2>&1 || true
 }
 
 # Step 3: merge. No --delete-branch: from a linked worktree gh tries to check

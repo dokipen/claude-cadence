@@ -42,6 +42,7 @@ Using the outline from Plan Phase 1, delegate to a `general-purpose` agent to wr
    The script auto-selects `gtimeout` (macOS with GNU coreutils) or `timeout` (Linux) internally. (`--watch` returns immediately if checks are already green.) It first waits up to 60s for checks to register, and merges without `--delete-branch` (which fails inside a worktree), deleting the remote branch with `git push origin --delete` instead.
 
    - If checks pass: the merge proceeds automatically; continue to Plan Phase 3
+   - Exit code 1 covers several causes (no checks registered, failed checks, a failed merge); read the script's stderr to tell them apart
    - If no checks register in time: report "no checks reported" to the user and **abort the workflow**
    - If checks fail: report the specific failed check(s) to the user and **abort the workflow** — do not create sub-tickets against an unmerged plan doc
    - If timeout is exceeded: report the timeout and the still-pending check(s) to the user and **abort the workflow**

@@ -159,6 +159,7 @@ docker compose -p <PROJECT_NAME> down
    The script auto-selects `gtimeout` (macOS with GNU coreutils) or `timeout` (Linux) internally. It first waits up to 60s (`CHECKS_REGISTER_TIMEOUT`) for checks to register, so it is safe to run right after a push. It merges without `--delete-branch` (which fails inside a worktree) and deletes the remote branch with `git push origin --delete` instead.
 
    - If checks pass: the merge proceeds automatically
+   - Exit code 1 covers several causes (no checks registered, failed checks, a failed merge); read the script's stderr to tell them apart
    - If no checks register in time: report "no checks reported" to the user (check that CI is configured for the branch)
    - If checks fail: report the specific failed check(s) to the user
    - If timeout is exceeded: report the timeout and the still-pending check(s) to the user
