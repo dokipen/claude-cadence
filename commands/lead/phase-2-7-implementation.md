@@ -165,7 +165,7 @@ docker compose -p <PROJECT_NAME> down
 
 ### Phase 7: Merge and Cleanup
 
-> **Merging ends the session's useful life.** The merge closes the ticket, and the lead watcher then deletes the session of a lead whose ticket is closed, so steps 2–6 below are best-effort and may be cut off. All work, follow-ups included, must be in the PR before step 1. Do not start anything new after the merge.
+> **Merging ends the session's useful life.** The ticket closes on the merge (GitHub `Fixes #N`) or at step 2 (issues-api), and the lead watcher then deletes the session of a lead whose ticket is closed, so the steps after the close are best-effort and may be cut off. All work, follow-ups included, must be in the PR before step 1. Do not start anything new after the merge.
 
 1. Wait for PR checks to pass, then merge. Use a 10-minute timeout to avoid blocking on stuck checks (`--watch` returns immediately if checks are already green):
    ```bash
