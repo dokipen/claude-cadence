@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/audit"
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/config"
@@ -450,7 +452,7 @@ func (cw *configWriter) change(w http.ResponseWriter, r *http.Request, action, m
 		if err := cw.store.Append(rec); err != nil {
 			slog.Error("failed to write audit record", "agent", name, "action", action, "error", err)
 		}
-		slog.Warn("config change failed", "agent", name, "action", action, "principal", who)
+		slog.Warn("config change failed", append([]any{"agent", name, "action", action, "principal", who}, agentErrorLogAttrs(redactedErr{callErr})...)...)
 		writeConfigRPCError(w, callErr, action)
 		return
 	}
@@ -481,12 +483,44 @@ func (cw *configWriter) change(w http.ResponseWriter, r *http.Request, action, m
 	}
 }
 
-// writeConfigRPCError maps writeConfig/revertConfig errors to HTTP. agentd
-// messages for these methods are safe to return (they never carry values).
+// redactedErr redacts secret-looking values from an error's text (for logs)
+// while keeping it unwrappable, so agentErrorLogAttrs still finds the RPC code.
+type redactedErr struct{ error }
+
+func (e redactedErr) Error() string { return redact.String(e.error.Error()) }
+func (e redactedErr) Unwrap() error { return e.error }
+
+// maxClientConfigErrorLen caps agentd's config error text in responses.
+const maxClientConfigErrorLen = 200
+
+// clientConfigErrorText makes agentd's writeConfig/revertConfig error text
+// fit for a response. Unlike other agent RPC errors (writeRPCError), this text
+// is passed through, because a config validation message ("field X must be
+// ...") is what the person editing the config needs to see. Because the agent
+// controls it, it is redacted, stripped of control characters and capped.
+func clientConfigErrorText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, redact.String(s))
+	if len(s) <= maxClientConfigErrorLen {
+		return s
+	}
+	cut := maxClientConfigErrorLen
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
+}
+
+// writeConfigRPCError maps writeConfig/revertConfig errors to HTTP. agentd's
+// validation message is returned in a bounded form (clientConfigErrorText).
 func writeConfigRPCError(w http.ResponseWriter, err error, action string) {
 	var ce *hub.CallError
-	if errors.As(err, &ce) {
-		msg := redact.String(ce.RPCError.Message)
+	if errors.As(err, &ce) && ce.RPCError != nil {
+		msg := clientConfigErrorText(ce.RPCError.Message)
 		switch ce.RPCError.Code {
 		case hub.RPCErrInvalidArgument:
 			writeJSONError(w, http.StatusBadRequest, msg)

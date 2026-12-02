@@ -28,6 +28,7 @@ func (c *Config) Redacted() map[string]any {
 			"vault_secret": secret(p.VaultSecret),
 			"plugin_dir":   p.PluginDir,
 			"type":         p.Type,
+			"inherit_env":  p.InheritEnv,
 		}
 	}
 

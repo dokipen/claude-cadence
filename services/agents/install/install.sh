@@ -269,16 +269,26 @@ install_binary() {
 
     if [[ -f "$service_dir/agentd" ]]; then
         info "Installing pre-built binary to $INSTALL_DIR/$BINARY_NAME..."
-        sudo cp "$service_dir/agentd" "$INSTALL_DIR/$BINARY_NAME"
     elif command -v go >/dev/null 2>&1 && [[ -f "$service_dir/go.mod" ]]; then
         info "Building agentd from source..."
         (cd "$service_dir" && go build -ldflags "-X github.com/dokipen/claude-cadence/services/agents/internal/hub.Version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)" -o agentd ./cmd/agentd)
-        sudo cp "$service_dir/agentd" "$INSTALL_DIR/$BINARY_NAME"
     else
         error "No agentd binary found and Go is not installed. Build first with 'make build'."
     fi
 
-    sudo chmod 755 "$INSTALL_DIR/$BINARY_NAME"
+    # Copy to a temp name, then rename: never write the live file in place.
+    # The running agentd and its PTY holders (`agentd __pty-holder`) execute
+    # it. Linux refuses the write (ETXTBSY), and on macOS it invalidates the
+    # code signature, so the next exec of that inode is SIGKILLed.
+    # mktemp: an unpredictable name, so a planted symlink can't redirect the
+    # root-owned copy when $INSTALL_DIR is writable by others.
+    local tmp_bin
+    tmp_bin="$(sudo mktemp "$INSTALL_DIR/.$BINARY_NAME.new.XXXXXX")" || error "Cannot create a temp file in $INSTALL_DIR."
+    if ! { sudo cp "$service_dir/agentd" "$tmp_bin" && sudo chmod 755 "$tmp_bin" &&
+        sudo mv -f "$tmp_bin" "$INSTALL_DIR/$BINARY_NAME"; }; then
+        sudo rm -f "$tmp_bin"
+        error "Failed to install $INSTALL_DIR/$BINARY_NAME."
+    fi
     info "Binary installed to $INSTALL_DIR/$BINARY_NAME"
 }
 
@@ -494,7 +504,9 @@ main() {
             --force) FORCE="true"; shift ;;
             -h|--help)
                 echo "Usage: $(basename "$0") [--force]"
-                echo "  --force  Proceed even if live agent sessions exist (restart terminates them)."
+                echo "  --force  Proceed even if live sessions without a PTY holder exist (the restart"
+                echo "           closes their terminal; Claude Code exits). Sessions with a live holder"
+                echo "           keep running and never block."
                 exit 0
                 ;;
             *) error "Unknown argument: $1" ;;

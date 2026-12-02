@@ -668,6 +668,41 @@ func TestRestoreFromPersister_DuplicateName(t *testing.T) {
 	}
 }
 
+// TestLoadAll_DuplicateIDWithoutCanonicalFileKeepsFirst checks that when no
+// file is named <id>.json, the first file in directory order wins and later
+// copies with the same ID are dropped.
+func TestLoadAll_DuplicateIDWithoutCanonicalFileKeepsFirst(t *testing.T) {
+	dir := t.TempDir()
+	sess := makeSession(StateStopped)
+	for _, f := range []struct{ file, name string }{{"a-copy.json", "first"}, {"b-copy.json", "second"}} {
+		s := *sess
+		s.Name = f.name
+		data, err := json.Marshal(sessionToRecord(s))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, f.file), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := NewPersister(dir)
+	if err != nil {
+		t.Fatalf("NewPersister: %v", err)
+	}
+	defer p.Stop()
+
+	got, err := p.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("LoadAll returned %d sessions, want 1", len(got))
+	}
+	if got[0].Name != "first" {
+		t.Errorf("LoadAll kept %q, want \"first\"", got[0].Name)
+	}
+}
+
 func TestRestoreFromPersister_InvalidName(t *testing.T) {
 	dir := t.TempDir()
 

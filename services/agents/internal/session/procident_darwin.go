@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -34,6 +35,31 @@ func readProcIdentity(pid int) (ProcIdentity, error) {
 		return ProcIdentity{}, err
 	}
 	return parsePSOutput(string(out))
+}
+
+// readBootID returns "uuid:<kern.bootsessionuuid>", a UUID fixed for each
+// boot. It falls back to "boottime:<kern.boottime seconds>", which is derived
+// from the wall clock and can shift when the clock is stepped, so it is only
+// used when the UUID is unavailable. The prefix names the source, so
+// bootIDsDiffer never compares a UUID with a boottime.
+func readBootID() (string, error) {
+	if id, err := syscall.Sysctl("kern.bootsessionuuid"); err == nil {
+		if id = strings.TrimSpace(id); id != "" {
+			return "uuid:" + id, nil
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), psTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/sbin/sysctl", "-n", "kern.boottime")
+	cmd.Env = []string{"LC_ALL=C"}
+	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("sysctl timed out after %s: %w", psTimeout, ctx.Err())
+	}
+	if err != nil {
+		return "", err
+	}
+	return parseBootTime(string(out))
 }
 
 // parsePSOutput parses `ps -o stat=,lstart=` output produced under LC_ALL=C

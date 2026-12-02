@@ -73,6 +73,28 @@ vault:
 			keep: []string{"--token " + RedactedPlaceholder, "--model opus", "GITHUB_TOKEN=" + RedactedPlaceholder, "vault_secret: " + quotedPlaceholder, "description: plain text"},
 		},
 		{
+			name: "#748 vocabulary: keys, comments and short flags",
+			in: `vault:
+  passphrase: s3cr3t-pp
+  wifi_psk: s3cr3t-psk
+  jwt_issuer: keep-iss
+  otp_enabled: true
+auth:
+  jwt: s3cr3t-jwt
+  otp: 123456
+  sig: s3cr3t-sig
+# old_pw: s3cr3t-cpw
+# sig_alg: keep-alg
+profiles:
+  p:
+    command: mysql -u root -ps3cr3t-my db && ssh -p 2222 h
+  q:
+    command: claude -p keep-prompt
+`,
+			leak: []string{"s3cr3t-pp", "s3cr3t-psk", "s3cr3t-jwt", "123456", "s3cr3t-sig", "s3cr3t-cpw", "s3cr3t-my"},
+			keep: []string{"jwt_issuer: keep-iss", "otp_enabled: true", "# sig_alg: keep-alg", "ssh -p 2222 h", "claude -p keep-prompt"},
+		},
+		{
 			name: "url userinfo scrubbed",
 			in:   "vault:\n  address: https://admin:hunter2pw@vault.example.com:8200\n",
 			leak: []string{"hunter2pw", "admin:"},

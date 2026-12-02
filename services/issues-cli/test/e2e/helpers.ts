@@ -1,5 +1,5 @@
 import { spawn, execSync, type ChildProcess } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -18,6 +18,31 @@ export const TEST_PROJECT_ID = "e2e-cli-project";
 export const TEST_PROJECT_NAME = "E2E CLI Project";
 export const TEST_PROJECT_REPO = "e2e-org/cli-repo";
 
+/**
+ * Create a throwaway HOME for child processes. The CLI keeps credentials in
+ * homedir()/.issues-cli (src/config.ts), so passing the real HOME through lets
+ * tests such as `auth logout` delete the developer's real login.
+ */
+export function createIsolatedHome(): string {
+  return mkdtempSync(join(tmpdir(), "issues-e2e-home-"));
+}
+
+/**
+ * process.env with HOME (and USERPROFILE on Windows) pointed at `home`, and
+ * without ISSUES_AUTH_TOKEN / ISSUES_REFRESH_TOKEN. src/config.ts reads those
+ * env vars ahead of the auth file, so ambient tokens from the developer's shell
+ * would make `unauthenticatedCli` authenticated and send the real token to the
+ * test server. Callers that want auth set ISSUES_AUTH_TOKEN explicitly.
+ */
+function isolatedEnv(home: string): Record<string, string> {
+  const {
+    ISSUES_AUTH_TOKEN: _authToken,
+    ISSUES_REFRESH_TOKEN: _refreshToken,
+    ...rest
+  } = process.env as Record<string, string>;
+  return { ...rest, HOME: home, USERPROFILE: home };
+}
+
 export interface TestServer {
   url: string;
   authToken: string;
@@ -31,6 +56,8 @@ export interface TestServer {
  */
 export async function createTestServer(): Promise<TestServer> {
   const tmpDir = mkdtempSync(join(tmpdir(), "issues-e2e-"));
+  const home = join(tmpDir, "home");
+  mkdirSync(home);
   const dbPath = join(tmpDir, "test.db");
   const databaseUrl = `file:${dbPath}`;
 
@@ -46,7 +73,7 @@ export async function createTestServer(): Promise<TestServer> {
   }
 
   const env = {
-    ...process.env,
+    ...isolatedEnv(home),
     DATABASE_URL: databaseUrl,
     PORT: "0",
     JWT_SECRET: TEST_JWT_SECRET,
@@ -137,14 +164,9 @@ export interface CliResult {
  * Run the issues CLI as a child process pointing at the given server URL.
  * Optionally pass an auth token via ISSUES_AUTH_TOKEN env var.
  */
-export function runCli(
-  serverUrl: string,
-  args: string[],
-  authToken?: string,
-  cwd?: string,
-): Promise<CliResult> {
+export function runCli(serverUrl: string, args: string[], opts: ExecCliOptions): Promise<CliResult> {
   return new Promise((resolve) => {
-    const child = execCliProcess(serverUrl, args, { authToken, cwd });
+    const child = execCliProcess(serverUrl, args, opts);
 
     let stdout = "";
     let stderr = "";
@@ -167,16 +189,18 @@ export function runCli(
   });
 }
 
-interface ExecCliOptions {
+export interface ExecCliOptions {
+  /** Temp HOME for the CLI (from createIsolatedHome). Required: never the real one. */
+  home: string;
   authToken?: string;
   cwd?: string;
 }
 
-function execCliProcess(serverUrl: string, args: string[], opts: ExecCliOptions = {}): ChildProcess {
+function execCliProcess(serverUrl: string, args: string[], opts: ExecCliOptions): ChildProcess {
 
   // Disable chalk colors and ora spinners for predictable output
   const env: Record<string, string> = {
-    ...(process.env as Record<string, string>),
+    ...isolatedEnv(opts.home),
     ISSUES_API_URL: serverUrl,
     FORCE_COLOR: "0",
     NO_COLOR: "1",
@@ -204,10 +228,10 @@ export function runCliWithStdin(
   serverUrl: string,
   args: string[],
   stdinData: string,
-  authToken?: string,
+  opts: ExecCliOptions,
 ): Promise<CliResult> {
   return new Promise((resolve) => {
-    const child = execCliProcess(serverUrl, args, { authToken });
+    const child = execCliProcess(serverUrl, args, opts);
 
     let stdout = "";
     let stderr = "";
@@ -236,6 +260,8 @@ export function runCliWithStdin(
 export interface TestSuite {
   url: string;
   authToken: string;
+  /** Temp HOME every CLI call in this suite runs with. */
+  home: string;
   cleanup: () => void;
   cli: (...args: string[]) => Promise<CliResult>;
   cliInDir: (cwd: string, ...args: string[]) => Promise<CliResult>;
@@ -252,10 +278,17 @@ export interface TestSuite {
  *   afterAll(() => suite.cleanup());
  */
 export async function setupTestSuite(): Promise<TestSuite> {
-  const { url, authToken, cleanup } = await createTestServer();
-  const cli = (...args: string[]) => runCli(url, args, authToken);
-  const cliInDir = (cwd: string, ...args: string[]) => runCli(url, args, authToken, cwd);
-  const unauthenticatedCli = (...args: string[]) => runCli(url, args);
-  const cliWithStdin = (stdinData: string, ...args: string[]) => runCliWithStdin(url, args, stdinData);
-  return { url, authToken, cleanup, cli, cliInDir, unauthenticatedCli, cliWithStdin };
+  const server = await createTestServer();
+  const { url, authToken } = server;
+  const home = createIsolatedHome();
+  const cli = (...args: string[]) => runCli(url, args, { home, authToken });
+  const cliInDir = (cwd: string, ...args: string[]) => runCli(url, args, { home, authToken, cwd });
+  const unauthenticatedCli = (...args: string[]) => runCli(url, args, { home });
+  const cliWithStdin = (stdinData: string, ...args: string[]) =>
+    runCliWithStdin(url, args, stdinData, { home });
+  const cleanup = () => {
+    server.cleanup();
+    rmSync(home, { recursive: true, force: true });
+  };
+  return { url, authToken, home, cleanup, cli, cliInDir, unauthenticatedCli, cliWithStdin };
 }
