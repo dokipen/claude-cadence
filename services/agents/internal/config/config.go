@@ -128,7 +128,7 @@ func (h *HubConfig) ResolveAPIURL() (string, error) {
 		if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 			return "", fmt.Errorf("hub.api_url must not contain a query or fragment")
 		}
-		out := url.URL{Scheme: u.Scheme, Host: u.Host, Path: strings.TrimRight(u.Path, "/")}
+		out := url.URL{Scheme: u.Scheme, Host: u.Host, Path: strings.TrimRight(u.Path, "/"), RawPath: strings.TrimRight(u.RawPath, "/")}
 		return out.String(), nil
 	}
 	u, err := url.Parse(h.URL)
