@@ -152,8 +152,9 @@ curl -s -H "Authorization: Bearer $HUB_API_TOKEN" \
 
 Restarting agentd terminates **every** live session, including the one doing the
 deploy. A foreground `services/agents/install/deploy.sh` run from a session dies
-partway through and can leave agentd stopped, so `deploy.sh` refuses when
-`$AGENTD_SESSION_ID` is set unless `--detach` is given:
+partway through and can leave agentd stopped. So when `$AGENTD_SESSION_ID` is
+set, `deploy.sh` refuses a local deploy, or a `--host` deploy to the host
+running your session, unless `--detach` is given:
 
 ```bash
 bash services/agents/install/deploy.sh --name mac --detach --force
@@ -165,7 +166,7 @@ session will end if the deploy restarts the agentd hosting it. Check the log fro
 a new session.
 
 - **Never** use `launchctl submit` to background a deploy (or any one-shot job). Submitted jobs are KeepAlive and re-run the command until removed, restarting agentd in a loop.
-- **Never** run a deploy against the installed agentd to "test" something. Use the sandbox overrides documented in `deploy.sh` (throwaway `AGENTD_LABEL`, dirs, config and hub URL) and `install/test-deploy.sh`.
+- **Never** run a deploy against the installed agentd to "test" something. Use the sandbox overrides documented in `deploy.sh`: all five `AGENTD_*` path and label overrides, a throwaway config with an unreachable hub URL, and `AGENTD_DEPLOY_HUB_TOKEN`. Or run `install/test-deploy.sh`.
 
 ## Error Codes
 

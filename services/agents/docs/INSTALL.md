@@ -498,8 +498,9 @@ with a 5-second restart delay. Logs go to the journal (`SyslogIdentifier=agentd`
 
 Agents run inside agentd sessions, so a foreground `deploy.sh` kills its own
 caller when it stops agentd. If the script dies between "stop" and "install",
-agentd stays down. When `$AGENTD_SESSION_ID` is set, `deploy.sh` refuses to run
-without `--detach`:
+agentd stays down. When `$AGENTD_SESSION_ID` is set, a local `deploy.sh` refuses
+to run without `--detach`. A remote deploy (`--host`) is refused only when the
+caller's own session is live on that host:
 
 ```bash
 bash install/deploy.sh --name mac --detach --force
@@ -525,12 +526,19 @@ when agentd restarts. Read the log from a new session afterwards.
 > deploy restarts agentd in a loop (27 times in one incident), killing every
 > session each time, until the job is removed with `launchctl remove`.
 
-For testing, deploy.sh honors sandbox overrides (`AGENTD_LABEL`, `AGENTD_BIN_DIR`,
-`AGENTD_CONFIG_DIR`, `AGENTD_ROOT_DIR`, `AGENTD_PLIST_DIR`, `AGENTD_DEPLOY_LABEL`,
-`AGENTD_DEPLOY_LOG_DIR`, a preset `HUB_AGENT_TOKEN`). These keep a test deploy
-away from the installed agentd; see the header of `install/deploy.sh`.
-`install/test-deploy.sh` covers the detach path with stubbed `launchctl` and
-`systemd-run`.
+The guard only checks the `$AGENTD_SESSION_ID` environment variable. Anything
+that clears it (`env -i`, `sudo`, `ssh localhost`) bypasses the refusal and
+leaves only the live-session check, which `--force` overrides.
+
+For testing, deploy.sh honors sandbox overrides. Set all five of `AGENTD_LABEL`,
+`AGENTD_BIN_DIR`, `AGENTD_CONFIG_DIR`, `AGENTD_ROOT_DIR` and `AGENTD_PLIST_DIR`,
+or none of them; a partial set is refused. With the overrides set, the
+stale-process kill only matches the sandbox binary. `AGENTD_DEPLOY_LABEL` and
+`AGENTD_DEPLOY_LOG_DIR` move the detach job, and `AGENTD_DEPLOY_HUB_TOKEN` skips
+the ssh token read; `--detach` hands that token to the child in a 0600 file,
+never through argv or the environment. See the header of `install/deploy.sh`.
+`install/test-deploy.sh` covers all of this with stubbed `launchctl`,
+`systemd-run`, `ssh` and `make`.
 
 ### Uninstalling
 
