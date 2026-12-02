@@ -45,10 +45,11 @@ func TestCleaner_ImmediateDestroyOnProcessExit(t *testing.T) {
 }
 
 func TestCleaner_ImmediateDestroyOnPTYGone(t *testing.T) {
-	// Session is Running but the PTY session is gone (e.g., daemon restart killed it).
-	// Cleaner should destroy it immediately.
+	// Session is Running, the PTY session is gone and the agent process is dead
+	// (e.g., daemon restart killed it). Cleaner should destroy it immediately.
+	// (A live process with a missing PTY handle is NOT destroyed; see #704.)
 	ptySessions := map[string]bool{} // sess-2 is not in PTY manager
-	alivePIDs := map[int]bool{42: true}
+	alivePIDs := map[int]bool{}
 
 	m := newTestManager(ptySessions, alivePIDs)
 	sess := &Session{
@@ -430,5 +431,37 @@ func TestCleaner_ErrorSessionTTL_LatencyBaseline(t *testing.T) {
 	}
 	if _, ok := m.store.Get("before-ttl"); !ok {
 		t.Error("session 1ms before errorSessionTTL boundary must survive to the next tick")
+	}
+}
+
+// Regression for #704: a Stopped session whose agent process is still alive
+// must not be destroyed by the stale-TTL pass; it is restored to Running.
+func TestCleaner_StoppedSessionWithLiveProcessIsRestoredNotDestroyed(t *testing.T) {
+	ptySessions := map[string]bool{}
+	alivePIDs := map[int]bool{42: true}
+
+	m := newTestManager(ptySessions, alivePIDs)
+	sess := &Session{
+		ID:        "sess-704a",
+		Name:      "test-704a",
+		State:     StateStopped,
+		AgentPID:  42,
+		CreatedAt: time.Now().Add(-3 * time.Hour),
+		StoppedAt: time.Now().Add(-2 * time.Hour), // older than TTL
+	}
+	m.store.Add(sess)
+
+	cleaner := NewCleaner(m, time.Hour, time.Minute, 0, 0)
+	cleaner.cleanup()
+
+	got, ok := m.store.Get("sess-704a")
+	if !ok {
+		t.Fatal("live-process session was destroyed by stale-TTL pass")
+	}
+	if got.State != StateRunning {
+		t.Errorf("state = %s, want %s", got.State, StateRunning)
+	}
+	if !got.StoppedAt.IsZero() {
+		t.Errorf("StoppedAt = %v, want zero", got.StoppedAt)
 	}
 }

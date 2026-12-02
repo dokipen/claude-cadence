@@ -1165,3 +1165,67 @@ func TestCreate_ListDuringCreateLeavesSessionRunning(t *testing.T) {
 		t.Errorf("store state after Create() = %s, want %s", stored.State, StateRunning)
 	}
 }
+
+// Regression for #704: a Running session (not restored from disk) whose PTY
+// handle is missing but whose agent process is alive must not be marked Stopped.
+func TestReconcile_RunningNoPTYButProcessAliveStaysRunning(t *testing.T) {
+	m := newTestManager(map[string]bool{}, map[int]bool{42: true})
+	sess := &Session{
+		ID:        "sess-704b",
+		Name:      "test-704b",
+		State:     StateRunning,
+		AgentPID:  42,
+		CreatedAt: time.Now(),
+	}
+	m.store.Add(sess)
+
+	m.reconcile(sess)
+
+	got, _ := m.store.Get("sess-704b")
+	if got.State != StateRunning {
+		t.Errorf("state = %s, want %s", got.State, StateRunning)
+	}
+	if !got.StoppedAt.IsZero() {
+		t.Errorf("StoppedAt = %v, want zero", got.StoppedAt)
+	}
+}
+
+// Reconcile right after create: Running, PID set, PTY present -> stays Running.
+func TestReconcile_ImmediatelyAfterCreateStaysRunning(t *testing.T) {
+	m := newTestManager(map[string]bool{"sess-704c": true}, map[int]bool{42: true})
+	sess := &Session{
+		ID:        "sess-704c",
+		Name:      "test-704c",
+		State:     StateRunning,
+		AgentPID:  42,
+		CreatedAt: time.Now(),
+	}
+	m.store.Add(sess)
+
+	m.reconcile(sess)
+
+	got, _ := m.store.Get("sess-704c")
+	if got.State != StateRunning {
+		t.Errorf("state = %s, want %s", got.State, StateRunning)
+	}
+}
+
+// A Creating session with no PID is owned by the in-flight Create; reconcile
+// must leave it alone.
+func TestReconcile_CreatingWithoutPIDIsLeftAlone(t *testing.T) {
+	m := newTestManager(map[string]bool{}, map[int]bool{})
+	sess := &Session{
+		ID:        "sess-704d",
+		Name:      "test-704d",
+		State:     StateCreating,
+		CreatedAt: time.Now(),
+	}
+	m.store.Add(sess)
+
+	m.reconcile(sess)
+
+	got, _ := m.store.Get("sess-704d")
+	if got.State != StateCreating {
+		t.Errorf("state = %s, want %s", got.State, StateCreating)
+	}
+}

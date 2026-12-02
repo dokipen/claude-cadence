@@ -271,6 +271,7 @@ func TestStore_Transition_ValidPaths(t *testing.T) {
 		{StateRunning, StateStopped},
 		{StateRunning, StateDestroying},
 		{StateStopped, StateDestroying},
+		{StateStopped, StateRunning},
 		{StateError, StateDestroying},
 	}
 	for _, tc := range cases {
@@ -296,7 +297,6 @@ func TestStore_Transition_InvalidPaths(t *testing.T) {
 		{StateRunning, StateCreating},
 		{StateRunning, StateError},
 		{StateStopped, StateCreating},
-		{StateStopped, StateRunning},
 		{StateStopped, StateError},
 		{StateError, StateCreating},
 		{StateError, StateRunning},
