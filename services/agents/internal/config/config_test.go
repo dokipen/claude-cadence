@@ -156,6 +156,36 @@ func TestValidate_Hub_Valid_WithToken(t *testing.T) {
 	}
 }
 
+func TestValidate_Hub_APIURL(t *testing.T) {
+	for _, tt := range []struct {
+		apiURL  string
+		wantErr bool
+	}{
+		{"", false},
+		{"https://hub.example.com/api/v1", false},
+		{"wss://hub.example.com/api/v1", true},
+		{"https://user:pw@hub.example.com/api/v1", true},
+		{"https:///api/v1", true},
+	} {
+		cfg := &Config{
+			Auth:     AuthConfig{Mode: "none"},
+			Profiles: validProfiles(),
+			Cleanup:  validCleanup(),
+			PTY:      validPTY(),
+			Hub: &HubConfig{
+				URL:    "wss://hub.example.com/ws/agent",
+				Name:   "test-agent",
+				Token:  "secret",
+				APIURL: tt.apiURL,
+			},
+		}
+		err := validate(cfg)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("api_url %q: validate() error = %v, wantErr %v", tt.apiURL, err, tt.wantErr)
+		}
+	}
+}
+
 func TestValidate_Hub_Valid_WithTokenEnvVar(t *testing.T) {
 	cfg := &Config{
 		Auth:     AuthConfig{Mode: "none"},

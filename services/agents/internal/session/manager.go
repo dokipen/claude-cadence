@@ -33,6 +33,7 @@ type Manager struct {
 	vault         *vault.Client
 	profiles      map[string]config.Profile
 	maxSessions   int
+	hubAPIURL     string               // injected into sessions as AGENT_HUB_URL when non-empty
 	ptyHasSession func(id string) bool // injectable for tests; defaults to checking pty.PID
 	processAlive  func(pid int) bool
 	procIdentity  func(pid int) (ProcIdentity, error) // injectable; nil disables identity/zombie checks
@@ -55,6 +56,18 @@ type Manager struct {
 	// in this agentd run (injectable for tests; defaults to
 	// m.pty.OwnsProcess, or false without a PTY manager or when nil).
 	ptyOwnsProcess func(id string) bool
+}
+
+// reservedEnvKeys are set by agentd itself and cannot be supplied via request env.
+var reservedEnvKeys = map[string]bool{
+	"AGENTD_SESSION_ID": true,
+	"AGENT_HUB_URL":     true,
+}
+
+// SetHubAPIURL sets the hub REST base URL injected into new sessions as
+// AGENT_HUB_URL. An empty string disables injection.
+func (m *Manager) SetHubAPIURL(u string) {
+	m.hubAPIURL = u
 }
 
 // NewManager creates a new session Manager.
@@ -304,8 +317,8 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 
 	// Request env vars (validate keys before creating session).
 	for k, v := range req.Env {
-		if k == "AGENTD_SESSION_ID" {
-			errMsg := "env var key \"AGENTD_SESSION_ID\" is reserved and cannot be set via request env"
+		if reservedEnvKeys[k] {
+			errMsg := fmt.Sprintf("env var key %q is reserved and cannot be set via request env", k)
 			_ = m.store.Transition(sessionID, StateError, func(s *Session) {
 				s.ErrorMessage = errMsg
 			})
@@ -368,6 +381,13 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	// Inject AGENTD_SESSION_ID so agents running inside the session can reference
 	// their own session ID for traceability and resumption via `claude --resume`.
 	envSlice = append(envSlice, fmt.Sprintf("AGENTD_SESSION_ID=%s", sessionID))
+
+	// Inject AGENT_HUB_URL (hub REST base) so agent-hub-mcp can reach the hub
+	// without per-profile config. Appended last so it overrides inherited and
+	// vault values. HUB_API_TOKEN is deliberately not injected.
+	if m.hubAPIURL != "" {
+		envSlice = append(envSlice, fmt.Sprintf("AGENT_HUB_URL=%s", m.hubAPIURL))
+	}
 
 	// Build PTY command: wrap the shell command string via bash -c so that
 	// the rendered cmdStr (which may include shell operators) is interpreted

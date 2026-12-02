@@ -50,6 +50,9 @@ profiles:
 #   url: "wss://hub.example.com/ws/agent"
 #   name: "my-agentd"
 #   token_env_var: "HUB_AGENT_TOKEN"
+#   # Hub REST base injected into sessions as AGENT_HUB_URL (for agent-hub-mcp).
+#   # Optional: derived from url when omitted (wss://h/ws/agent -> https://h/api/v1).
+#   # api_url: "https://hub.example.com/api/v1"
 #   # Let the hub replace this config remotely (writeConfig/revertConfig RPCs).
 #   # The config controls the commands agentd runs, so this is off by default.
 #   # Changes take effect on the next agentd restart; the previous config is

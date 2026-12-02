@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -88,6 +89,62 @@ type HubConfig struct {
 	// commands agentd runs). Off by default; only the local operator can turn
 	// it on, since a remote write can only keep or clear it.
 	AllowConfigWrite bool `yaml:"allow_config_write,omitempty"`
+	// APIURL is the hub's REST base URL (http(s), including /api/v1) that
+	// agentd injects into sessions as AGENT_HUB_URL. Optional: when empty it
+	// is derived from URL (see ResolveAPIURL).
+	APIURL string `yaml:"api_url,omitempty"`
+}
+
+// hubAgentWSPath is the agent WebSocket endpoint path on the hub; it is
+// stripped from hub.url when deriving the REST base URL.
+const hubAgentWSPath = "/ws/agent"
+
+// hubAPIPath is the hub's REST API prefix.
+const hubAPIPath = "/api/v1"
+
+// ResolveAPIURL returns the hub REST base URL that sessions receive as
+// AGENT_HUB_URL. An explicit api_url wins; otherwise it is derived from
+// hub.url: ws -> http, wss -> https (http/https are kept), a trailing
+// /ws/agent is replaced with /api/v1 (any other path is kept as a prefix),
+// and userinfo, query and fragment are dropped so no credentials leak into
+// the session environment. Returns an error when neither yields a usable
+// http(s) URL.
+func (h *HubConfig) ResolveAPIURL() (string, error) {
+	if h.APIURL != "" {
+		u, err := url.Parse(h.APIURL)
+		if err != nil {
+			return "", fmt.Errorf("hub.api_url is not a valid URL")
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return "", fmt.Errorf("hub.api_url must use http or https (got %q)", u.Scheme)
+		}
+		if u.Host == "" {
+			return "", fmt.Errorf("hub.api_url must include a host")
+		}
+		if u.User != nil {
+			return "", fmt.Errorf("hub.api_url must not contain credentials")
+		}
+		return strings.TrimRight(h.APIURL, "/"), nil
+	}
+	u, err := url.Parse(h.URL)
+	if err != nil {
+		return "", fmt.Errorf("hub.url is not a valid URL")
+	}
+	switch u.Scheme {
+	case "ws", "http":
+		u.Scheme = "http"
+	case "wss", "https":
+		u.Scheme = "https"
+	default:
+		return "", fmt.Errorf("cannot derive hub REST URL from hub.url scheme %q; set hub.api_url", u.Scheme)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("cannot derive hub REST URL: hub.url has no host; set hub.api_url")
+	}
+	prefix := strings.TrimRight(u.Path, "/")
+	prefix = strings.TrimSuffix(prefix, hubAgentWSPath)
+	out := url.URL{Scheme: u.Scheme, Host: u.Host, Path: prefix + hubAPIPath}
+	return out.String(), nil
 }
 
 // ResolveToken returns the hub token, preferring the env var if set.
@@ -485,6 +542,11 @@ func validate(cfg *Config) error {
 		}
 		if cfg.Hub.KeepaliveInterval != 0 && cfg.Hub.KeepaliveInterval < time.Second {
 			return fmt.Errorf("hub.keepalive_interval must be >= 1s or 0 (disabled), got %v", cfg.Hub.KeepaliveInterval)
+		}
+		if cfg.Hub.APIURL != "" {
+			if _, err := cfg.Hub.ResolveAPIURL(); err != nil {
+				return err
+			}
 		}
 	}
 

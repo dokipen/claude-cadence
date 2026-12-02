@@ -34,9 +34,9 @@ All configuration comes from environment variables. The server reads them on eac
 
 | Variable | Required | Description |
 |---|---|---|
-| `AGENT_HUB_URL` | one of these two | agent-hub REST base, including `/api/v1` (e.g. `https://cadence.example.com/api/v1`). Takes precedence. |
+| `AGENT_HUB_URL` | one of these two | agent-hub REST base, including `/api/v1` (e.g. `https://cadence.example.com/api/v1`). Takes precedence. Set automatically by agentd when it has a hub configured. |
 | `CADENCE_API_URL` | one of these two | Cadence base URL (e.g. `https://cadence.example.com`); `/api/v1` is appended. |
-| `HUB_API_TOKEN` | no | Sent as `Authorization: Bearer <token>` when set. Never logged. |
+| `HUB_API_TOKEN` | no | Sent as `Authorization: Bearer <token>` when set. Never logged. Not injected by agentd. |
 | `AGENTD_SESSION_ID` | no | The caller's own session id, set by agentd. Sent as the message `from` field, and used to refuse messages to yourself. |
 
 URLs must use `http` or `https`; trailing slashes are stripped. Requests time out after 30 seconds.

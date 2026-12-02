@@ -115,6 +115,14 @@ vault:
   secret_id: ""
   secret_id_env_var: ""   # env var override for secret_id
 
+# Agent hub (optional — omit entire block if unused; see section 10)
+hub:
+  url: "wss://hub.example.com/ws/agent"
+  name: "my-agentd"
+  token_env_var: "HUB_AGENT_TOKEN"
+  api_url: ""            # optional — hub REST base injected into sessions as AGENT_HUB_URL;
+                         # derived from url when empty
+
 # Agent profiles
 profiles:
   my-agent:
@@ -350,6 +358,27 @@ hub:
 ```
 
 The `token_env_var` field names an environment variable that holds the hub authentication token. This avoids embedding secrets directly in the config file. You can also set `token` inline (not recommended for production).
+
+### Session environment: `AGENT_HUB_URL`
+
+When a hub is configured, agentd sets `AGENT_HUB_URL` in every new session's environment, alongside `AGENTD_SESSION_ID`. It holds the hub REST base URL (including `/api/v1`), which the `agent-hub-mcp` tools (`agent_session_find`, `agent_session_send`) use to reach the hub without per-profile configuration.
+
+The value comes from `hub.api_url` when set. Otherwise agentd derives it from `hub.url`:
+
+| `hub.url` | `AGENT_HUB_URL` |
+|-----------|-----------------|
+| `wss://hub.example.com/ws/agent` | `https://hub.example.com/api/v1` |
+| `ws://127.0.0.1:4200/ws/agent` | `http://127.0.0.1:4200/api/v1` |
+| `wss://hub.example.com/prefix/ws/agent` | `https://hub.example.com/prefix/api/v1` |
+
+`ws` becomes `http` and `wss` becomes `https` (`http`/`https` are kept). A trailing `/ws/agent` is replaced with `/api/v1`, and any path before it is kept as a prefix. Credentials, query and fragment are dropped. Set `hub.api_url` (an `http(s)` URL without credentials) when the REST API is served somewhere the derivation cannot predict; agentd refuses to start if it is invalid. If `hub.url` cannot be converted, agentd logs a warning and does not inject the variable.
+
+Notes:
+
+- Without a `hub:` block, agentd does not set `AGENT_HUB_URL` (a value already in agentd's own environment is still inherited, as with any variable).
+- `AGENT_HUB_URL` is reserved like `AGENTD_SESSION_ID`: a create-session request that sets it in `env` is rejected, and the injected value overrides inherited and Vault-provided values.
+- `HUB_API_TOKEN` is **not** injected. agentd's hub token is an agent credential and stays out of session environments. If your hub requires a token for its REST API, provide `HUB_API_TOKEN` to sessions yourself (e.g. from a Vault secret or agentd's service environment).
+- `hub.api_url`, like `hub.url`, cannot be changed through remote config writes; edit it on the agentd host.
 
 ### Installing with hub support
 
