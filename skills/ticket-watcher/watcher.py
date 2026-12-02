@@ -1864,16 +1864,17 @@ class LocalWorkSignals:
             if len(rec) < 4:
                 continue
             files.append(rec[3:])
-            if rec[0] in "RC":
+            if "R" in rec[:2] or "C" in rec[:2]:  # index or worktree column
                 i += 1  # the next record is the rename/copy source
         return files
 
-    def recent_file(self, path, files):
+    def recent_file(self, path, files, strict=True):
         """(kind, relpath) for a changed/untracked file under path, or an
         untracked dir or anything under it, modified within the window
         (kind "recent"); ("too-large", dir) when an untracked dir has more
-        than WALK_CAP entries (fail closed); else None. lstat: symlinks are
-        not followed."""
+        than WALK_CAP entries (fail closed) and `strict`; without `strict`
+        (our own dead lead's leftovers) the rest of that dir is skipped.
+        Else None. lstat: symlinks are not followed."""
         cutoff = self.clock() - self.window * 60
 
         def recent(p):
@@ -1888,15 +1889,26 @@ class LocalWorkSignals:
                 return "recent", f
             if not f.endswith("/"):
                 continue
-            seen = 0
-            for root, dirs, names in self.walk(full):
-                for x in dirs + names:
-                    seen += 1
-                    if seen > self.WALK_CAP:
-                        return "too-large", f
-                    p = os.path.join(root, x)
-                    if recent(p):
-                        return "recent", os.path.relpath(p, path)
+            hit = self._walk_recent(path, full, recent)
+            if hit == "too-large":
+                if strict:
+                    return "too-large", f
+            elif hit:
+                return "recent", hit
+        return None
+
+    def _walk_recent(self, path, full, recent):
+        """relpath of a recent entry under untracked dir `full`, the string
+        "too-large" past WALK_CAP entries, else None."""
+        seen = 0
+        for root, dirs, names in self.walk(full):
+            for x in dirs + names:
+                seen += 1
+                if seen > self.WALK_CAP:
+                    return "too-large"
+                p = os.path.join(root, x)
+                if recent(p):
+                    return os.path.relpath(p, path)
         return None
 
     def process_in(self, path):
@@ -1938,7 +1950,7 @@ class LocalWorkSignals:
             if files and not ours:
                 return "worktree %s has uncommitted changes (%d files)" % (
                     name, len(files))
-            hit = self.recent_file(path, files)
+            hit = self.recent_file(path, files, strict=not ours)
             if hit and hit[0] == "recent":
                 return ("worktree %s has files modified in the last %g min "
                         "(newest seen: %s)" % (name, self.window, hit[1]))

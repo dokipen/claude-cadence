@@ -3247,11 +3247,41 @@ def test_local_untracked_dir_too_large_fails_closed(repo, monkeypatch):
     for x in files:
         open(x, "w").close()
     _age(big, *files)
-    assert sig(761, ours=True) == (WT + " has an untracked dir too large "
-                                   "to scan (big/, over 3 entries)")
+    assert sig.recent_file(p, ["big/"]) == ("too-large", "big/")
+    # ours: our dead lead's build output never blocks its relaunch
+    assert sig.recent_file(p, ["big/"], strict=False) is None
+    assert sig(761, ours=True) is None
     os.remove(files[0])
     _age(big)
-    assert sig(761, ours=True) is None  # 3 entries: scanned, all old
+    assert sig.recent_file(p, ["big/"]) is None  # 3 entries, all old
+
+
+def test_local_too_large_reason(repo, monkeypatch):
+    sig = _sig(repo)
+    monkeypatch.setattr(sig, "dirty", lambda p: ["big/"])
+    monkeypatch.setattr(sig, "recent_file",
+                        lambda p, f, strict=True: ("too-large", "big/")
+                        if strict else None)
+    # not ours: uncommitted changes decide first
+    assert sig(761) == WT + " has uncommitted changes (1 files)"
+    monkeypatch.setattr(sig, "dirty", lambda p: [])
+    assert sig(761) == (WT + " has an untracked dir too large to scan "
+                        "(big/, over 2000 entries)")
+    assert sig(761, ours=True) is None
+
+
+def test_local_worktree_column_rename(repo):
+    p = _wt_path(_sig(repo))
+    os.makedirs(os.path.join(p, "old"))
+    os.rename(os.path.join(p, "a.txt"), os.path.join(p, "old", "name.py"))
+    _git(p, "add", "-N", "old/name.py")
+    out = subprocess.run(["git", "-C", p, "status", "--porcelain", "-z"],
+                         capture_output=True, text=True).stdout
+    sig = _sig(repo)
+    files = sig.dirty(p)
+    if out.startswith(" R"):  # git shows it as a worktree-column rename
+        assert files == ["old/name.py"]
+    assert "/name.py" not in files and "txt" not in files
 
 
 def test_local_quoted_and_renamed_paths(repo):
