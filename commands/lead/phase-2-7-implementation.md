@@ -119,17 +119,27 @@ Run **both** applicable sub-sections below. A PR that touches both agent-service
    ```bash
    bash "$CADENCE_ROOT/commands/lead/scripts/qa-agent-services.sh" up "$WORKTREE_DIR"
    ```
-   The script builds `agentd` and `agent-hub` from the worktree into `$WORKTREE_DIR/.qa-agents/` (gitignored) and runs them as plain background processes. They are not launchd/systemd services. The pair gets its own config, a free loopback port (starting at 14200), freshly generated tokens, and its own `root_dir`, session dir and logs. agentd registers with the QA hub as `qa-<port>` and has a `shell` profile for throwaway sessions. Inherited `AGENTD_SESSION_ID` and production tokens are stripped from the environment.
+   The script builds `agentd` and `agent-hub` from the worktree into `$WORKTREE_DIR/.qa-agents/` (gitignored) and runs them as plain background processes. They are not launchd/systemd services. The pair gets its own config, a free loopback port (starting at 14200), freshly generated tokens, and its own `root_dir`, session dir and logs. agentd registers with the QA hub as `qa-<port>` and has a `shell` profile for throwaway sessions. The processes start with an allowlisted environment, so the caller's `AGENTD_SESSION_ID`, production tokens and other credentials are not inherited. If the start fails, the script stops whatever did come up.
 
-2. **Exercise the change against the pair** with throwaway sessions only:
+2. **Exercise the change against the pair** with throwaway sessions only. The API token is in `.qa-agents/curl.cfg` (mode 600). Pass it with `curl -K` so it never shows on a command line or lands in your shell environment:
    ```bash
-   . "$WORKTREE_DIR/.qa-agents/env"   # QA_HUB_URL, QA_HUB_API_TOKEN, QA_AGENT_NAME
-   curl -X POST -H "Authorization: Bearer $QA_HUB_API_TOKEN" -H 'Content-Type: application/json' \
+   QA="$WORKTREE_DIR/.qa-agents"
+   QA_HUB_URL=$(cat "$QA/hub_url"); QA_AGENT_NAME=$(cat "$QA/agent_name")
+   curl -K "$QA/curl.cfg" -X POST -H 'Content-Type: application/json' \
      -d '{"agent_profile":"shell","session_name":"qa-1"}' "$QA_HUB_URL/api/v1/agents/$QA_AGENT_NAME/sessions"
    ```
-   Logs are in `$WORKTREE_DIR/.qa-agents/logs/`. To test restart or crash behaviour, stop or kill only the QA pids (`qa-agent-services.sh status` prints them). To test config, add profiles or settings to `.qa-agents/agentd.yaml` or `.qa-agents/hub.yaml` and restart the pair. If the UI needs to talk to the pair, run `start-qa-env.sh` (below) and point it at `$QA_HUB_URL`, never at the production hub.
+   - **Logs** are in `.qa-agents/logs/`.
+   - **Restart or crash behaviour:** stop or kill only the QA pids, which `qa-agent-services.sh status` prints.
+   - **Config:** edit `.qa-agents/agentd.yaml` or `.qa-agents/hub.yaml`, then run `qa-agent-services.sh restart "$WORKTREE_DIR"`. `restart` rebuilds both binaries and keeps the configs, tokens and sessions dir. `up` always starts from fresh state.
+   - **UI:** if the UI needs to talk to the pair, point the `start-qa-env.sh` stack (below) at `$QA_HUB_URL` and the QA token. Never give it the production hub URL or production tokens.
 
-3. **Install/deploy-script changes** (`services/agents/install/`, `deploy-agent`/`deploy-hub` make targets) are QA'd with PATH stubs, never with a real deploy. Follow the pattern in [`services/agents/install/test-deploy.sh`](../../services/agents/install/test-deploy.sh): copy the service tree into a temp dir; stub `launchctl`, `systemctl`, `systemd-run`, `ssh`, `scp`, `pgrep`, `pkill` and `make` on `PATH`, with a canary that checks every stub resolves first; and override `AGENTD_LABEL`, `AGENTD_BIN_DIR`, `AGENTD_CONFIG_DIR` and `AGENTD_ROOT_DIR` to throwaway values. Extend that test, or add a sibling, for the new behaviour, and run it.
+3. **Install/deploy-script changes** (`services/agents/install/`, `deploy-agent`/`deploy-hub` make targets) are QA'd with PATH stubs, never with a real deploy. Follow the pattern in [`services/agents/install/test-deploy.sh`](../../services/agents/install/test-deploy.sh):
+   - Copy the service tree into a temp dir.
+   - Stub `launchctl`, `systemctl`, `systemd-run`, `ssh`, `scp`, `pgrep`, `pkill` and `make` on `PATH`, with a canary that checks every stub resolves first.
+   - Set all of `deploy.sh`'s sandbox overrides to throwaway values. It refuses a partial set. The list is `AGENTD_LABEL`, `AGENTD_BIN_DIR`, `AGENTD_CONFIG_DIR`, `AGENTD_ROOT_DIR` and `AGENTD_PLIST_DIR`, plus `AGENTD_DEPLOY_LABEL` and `AGENTD_DEPLOY_LOG_DIR`, which otherwise default to real names.
+   - Copy `run()` in `test-deploy.sh`, which already does all of this.
+
+   Extend that test, or add a sibling, for the new behaviour, and run it.
 
 4. **If the UI also changed**, start the compose stack. If the Visual/UI section above already ran `start-qa-env.sh`, that stack is already running, so reuse it. Otherwise:
    ```bash
@@ -142,7 +152,7 @@ Run **both** applicable sub-sections below. A PR that touches both agent-service
 
 #### Teardown (after QA is confirmed)
 
-Stop the throwaway agent-service pair. This destroys its sessions, stops only processes running from `.qa-agents/`, and removes the state dir:
+Stop the throwaway agent-service pair. This destroys its sessions through the QA hub, stops the QA hub and agentd (matched by pidfile and `.qa-agents/bin/` path), stops any session processes that survived, and removes the state dir:
 
 ```bash
 bash "$CADENCE_ROOT/commands/lead/scripts/qa-agent-services.sh" down "$WORKTREE_DIR"
