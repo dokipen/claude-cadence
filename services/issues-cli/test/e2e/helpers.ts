@@ -27,9 +27,20 @@ export function createIsolatedHome(): string {
   return mkdtempSync(join(tmpdir(), "issues-e2e-home-"));
 }
 
-/** process.env with HOME (and USERPROFILE on Windows) pointed at `home`. */
+/**
+ * process.env with HOME (and USERPROFILE on Windows) pointed at `home`, and
+ * without ISSUES_AUTH_TOKEN / ISSUES_REFRESH_TOKEN. src/config.ts reads those
+ * env vars ahead of the auth file, so ambient tokens from the developer's shell
+ * would make `unauthenticatedCli` authenticated and send the real token to the
+ * test server. Callers that want auth set ISSUES_AUTH_TOKEN explicitly.
+ */
 function isolatedEnv(home: string): Record<string, string> {
-  return { ...(process.env as Record<string, string>), HOME: home, USERPROFILE: home };
+  const {
+    ISSUES_AUTH_TOKEN: _authToken,
+    ISSUES_REFRESH_TOKEN: _refreshToken,
+    ...rest
+  } = process.env as Record<string, string>;
+  return { ...rest, HOME: home, USERPROFILE: home };
 }
 
 export interface TestServer {

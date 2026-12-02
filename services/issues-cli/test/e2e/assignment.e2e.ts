@@ -72,26 +72,53 @@ describe("Assignment Management", () => {
     expect(result.stderr).toBe("");
   });
 
+  /** Unassign first and confirm it took, so a no-op assign can't pass. */
+  async function unassignAndConfirm(): Promise<void> {
+    const unassign = await suite.cli("unassign", ticketId);
+    expect(unassign.exitCode).toBe(0);
+    const view = await suite.cli("ticket", "view", ticketId);
+    expect(view.exitCode).toBe(0);
+    expect(view.stdout).not.toContain("@testuser");
+  }
+
+  async function expectAssignedToTestUser(): Promise<void> {
+    const view = await suite.cli("ticket", "view", ticketId);
+    expect(view.exitCode).toBe(0);
+    expect(view.stdout).toContain("@testuser");
+    expect(view.stdout).toContain("Test User");
+  }
+
   it("should assign with --user me", async () => {
+    await unassignAndConfirm();
     const result = await suite.cli("assign", ticketId, "--user", "me");
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("@testuser");
+    await expectAssignedToTestUser();
   });
 
   it("should assign with --user set to the caller's own login", async () => {
+    await unassignAndConfirm();
     const result = await suite.cli("assign", ticketId, "--user", "testuser");
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("@testuser");
+    await expectAssignedToTestUser();
   });
 
-  it("should reject another user's login", async () => {
+  it("should reject another user's login and leave the assignee unchanged", async () => {
+    // The previous test left the ticket assigned to testuser.
+    await expectAssignedToTestUser();
     const result = await suite.cli("assign", ticketId, "--user", "someone-else");
     expect(result.exitCode).not.toBe(0);
     expect(result.stdout + result.stderr).toContain("User not found");
+    await expectAssignedToTestUser();
   });
 
   it("should reject unauthenticated assign --user me", async () => {
     const result = await suite.unauthenticatedCli("assign", ticketId, "--user", "me");
     expect(result.exitCode).not.toBe(0);
+    // The server's auth guard rejects the me lookup (UNAUTHENTICATED), so
+    // handleError prints its auth message rather than resolve-user's
+    // "Not authenticated" (which is only for a null me).
+    expect(result.stdout + result.stderr).toContain("Error: Authentication required");
   });
 });

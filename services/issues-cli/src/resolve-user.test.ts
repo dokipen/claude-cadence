@@ -6,30 +6,9 @@ vi.mock("./client.js", () => ({
   getClient: () => ({ request: mockRequest }),
 }));
 
-// project-resolver imports git.js; stub it so the module loads without a repo.
-vi.mock("./git.js", () => ({
-  getRepoSlugFromOrigin: () => null,
-}));
-
-import { isCuid } from "./project-resolver.js";
 import { resolveUserId } from "./resolve-user.js";
 
 const ME = { id: "cmmrvxhuh0000qy01brfrcipg", login: "dokipen" };
-
-describe("isCuid", () => {
-  it("accepts CUIDs", () => {
-    expect(isCuid("cmx5tljhf04lrny014h9glvbh")).toBe(true);
-    expect(isCuid("cmmrvxhuh0000qy01brfrcipg")).toBe(true);
-    expect(isCuid("cmx606ipv04rnny012uv8ow1t")).toBe(true);
-  });
-
-  it("rejects logins and short strings", () => {
-    expect(isCuid("dokipen")).toBe(false);
-    expect(isCuid("me")).toBe(false);
-    expect(isCuid("cabc")).toBe(false);
-    expect(isCuid("test-user-id-000")).toBe(false);
-  });
-});
 
 describe("resolveUserId", () => {
   beforeEach(() => {
@@ -63,6 +42,7 @@ describe("resolveUserId", () => {
   });
 
   it("treats '@me' as a login, not the keyword", async () => {
+    // `@me` and `@alice`-style values that don't match the caller are passed through deliberately, with the `@` kept.
     await expect(resolveUserId("@me", async () => ME)).resolves.toBe("@me");
     const userNamedMe = { id: "cmeuser00000qy01brfrcipgx", login: "me" };
     await expect(resolveUserId("@me", async () => userNamedMe)).resolves.toBe(userNamedMe.id);
@@ -121,6 +101,12 @@ describe("resolveUserId", () => {
     it("errors on 'me' when the server returns null", async () => {
       mockRequest.mockResolvedValueOnce({ me: null });
       await expect(resolveUserId("me")).rejects.toThrow(/Not authenticated/);
+    });
+
+    it("passes a non-me, non-CUID value through when the me request rejects", async () => {
+      mockRequest.mockRejectedValueOnce(new Error("Authentication required"));
+      await expect(resolveUserId("test-user-id-000")).resolves.toBe("test-user-id-000");
+      expect(mockRequest).toHaveBeenCalledTimes(1);
     });
 
     it("does not call getClient for a CUID", async () => {

@@ -93,6 +93,7 @@ describe("Auth", () => {
     it("should reject unauthenticated whoami --json", async () => {
       const result = await suite.unauthenticatedCli("auth", "whoami", "--json");
       expect(result.exitCode).not.toBe(0);
+      expect(result.stdout + result.stderr).toContain("Error: Authentication required");
     });
   });
 

@@ -1,6 +1,6 @@
 import { gql } from "graphql-request";
 import { getClient } from "./client.js";
-import { isCuid } from "./project-resolver.js";
+import { isCuid } from "./cuid.js";
 
 export interface MeUser {
   id: string;
@@ -61,7 +61,9 @@ export async function resolveUserId(
   try {
     me = await getMe();
   } catch {
-    // The value may be an explicit id; let the server decide.
+    // The value may be an explicit id: pass it through unchanged. If the
+    // lookup failed for a real reason (e.g. not authenticated), the server
+    // surfaces that error on the actual request.
   }
 
   const login = value.replace(/^@/, "");
