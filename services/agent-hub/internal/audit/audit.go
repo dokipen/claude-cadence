@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -102,41 +103,162 @@ type Record struct {
 // so tests can shrink it.
 var maxLineBytes = 4 << 20
 
-// Store is an append-only JSONL audit file.
+// Default retention: rotate the current file once it would exceed
+// DefaultMaxBytes, keeping DefaultMaxFiles rotated files (path.1 newest ..
+// path.N oldest).
+const (
+	DefaultMaxBytes int64 = 16 << 20
+	DefaultMaxFiles       = 4
+)
+
+// maxPending caps the in-flight attempted records carried across rotations,
+// so attempted records whose outcome was never written cannot grow it without
+// bound. A variable so tests can shrink it.
+var maxPending = 1024
+
+// Store is a size-capped, append-only JSONL audit file. When an append would
+// push the current file past maxBytes, the file is rotated to path.1 (older
+// files shift up, the oldest beyond maxFiles is removed) and a fresh file is
+// started.
 type Store struct {
-	mu   sync.Mutex
-	path string
-	f    *os.File
+	mu       sync.Mutex
+	path     string
+	f        *os.File // nil after a failed rotation; reopened on next Append
+	closed   bool
+	size     int64
+	maxBytes int64 // 0 disables rotation
+	maxFiles int
+
+	// pending holds the encoded lines of attempted records with no terminal
+	// record yet. They are re-written at the head of every fresh file, so an
+	// in-flight change's attempted record is never rotated away before its
+	// outcome is recorded.
+	pending    map[string]pendingLine
+	pendingSeq uint64
 }
+
+type pendingLine struct {
+	seq  uint64
+	line []byte
+}
+
+// Option configures a Store.
+type Option func(*Store)
+
+// WithMaxBytes sets the size at which the current file is rotated. 0
+// disables rotation.
+func WithMaxBytes(n int64) Option { return func(s *Store) { s.maxBytes = n } }
+
+// WithMaxFiles sets how many rotated files are kept.
+func WithMaxFiles(n int) Option { return func(s *Store) { s.maxFiles = n } }
 
 // Open opens (creating if needed) the audit file with mode 0600 and its
 // directory with mode 0700. An existing file's mode is tightened to 0600.
-func Open(path string) (*Store, error) {
+// Without options the file is rotated at DefaultMaxBytes, keeping
+// DefaultMaxFiles rotated files.
+func Open(path string, opts ...Option) (*Store, error) {
 	if path == "" {
 		return nil, errors.New("audit path is empty")
+	}
+	s := &Store{path: path, maxBytes: DefaultMaxBytes, maxFiles: DefaultMaxFiles, pending: map[string]pendingLine{}}
+	for _, o := range opts {
+		o(s)
+	}
+	if s.maxBytes < 0 {
+		return nil, errors.New("audit max bytes must not be negative")
+	}
+	if s.maxBytes > 0 && s.maxFiles < 1 {
+		return nil, errors.New("audit max files must be at least 1 when rotation is enabled")
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create audit dir: %w", err)
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err := s.openCurrent(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// openCurrent opens the current file for append (mode 0600) and records its
+// size. Caller holds mu (or has exclusive access).
+func (s *Store) openCurrent() error {
+	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("open audit file: %w", err)
+		return fmt.Errorf("open audit file: %w", err)
 	}
 	if err := f.Chmod(0o600); err != nil {
 		f.Close()
-		return nil, fmt.Errorf("chmod audit file: %w", err)
+		return fmt.Errorf("chmod audit file: %w", err)
 	}
-	return &Store{path: path, f: f}, nil
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return fmt.Errorf("stat audit file: %w", err)
+	}
+	s.f, s.size = f, fi.Size()
+	return nil
+}
+
+// rotatedPath returns the path of the i-th rotated file (1 = newest).
+func (s *Store) rotatedPath(i int) string { return fmt.Sprintf("%s.%d", s.path, i) }
+
+// rotate shifts path.i to path.i+1 (removing the oldest), renames the current
+// file to path.1, opens a fresh current file and re-writes the pending
+// attempted records into it. Caller holds mu. On error s.f may be nil; the
+// next Append retries opening the current file.
+func (s *Store) rotate() error {
+	if err := s.f.Close(); err != nil {
+		return fmt.Errorf("close audit file: %w", err)
+	}
+	s.f = nil
+	if err := os.Remove(s.rotatedPath(s.maxFiles)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove oldest audit file: %w", err)
+	}
+	for i := s.maxFiles - 1; i >= 1; i-- {
+		if err := os.Rename(s.rotatedPath(i), s.rotatedPath(i+1)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("shift audit file: %w", err)
+		}
+	}
+	if err := os.Rename(s.path, s.rotatedPath(1)); err != nil {
+		return fmt.Errorf("rotate audit file: %w", err)
+	}
+	if err := s.openCurrent(); err != nil {
+		return err
+	}
+	if len(s.pending) == 0 {
+		return nil
+	}
+	lines := make([]pendingLine, 0, len(s.pending))
+	for _, p := range s.pending {
+		lines = append(lines, p)
+	}
+	sort.Slice(lines, func(i, j int) bool { return lines[i].seq < lines[j].seq })
+	var buf []byte
+	for _, p := range lines {
+		buf = append(buf, p.line...)
+	}
+	if _, err := s.f.Write(buf); err != nil {
+		return fmt.Errorf("carry in-flight audit records: %w", err)
+	}
+	s.size += int64(len(buf))
+	return nil
 }
 
 // Close closes the audit file.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.f.Close()
+	s.closed = true
+	if s.f == nil {
+		return nil
+	}
+	err := s.f.Close()
+	s.f = nil
+	return err
 }
 
-// Append writes rec as one JSON line and syncs it to disk. Error strings are
+// Append writes rec as one JSON line and syncs it to disk, rotating first if
+// the line would push the current file past the size cap. Error strings are
 // scrubbed and diff values re-redacted before writing, as defense in depth.
 func (s *Store) Append(rec Record) error {
 	rec.Error = redact.String(rec.Error)
@@ -154,13 +276,58 @@ func (s *Store) Append(rec Record) error {
 	line = append(line, '\n')
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("audit store is closed")
+	}
+	if rec.Outcome != OutcomeAttempted {
+		// The change is no longer in flight: its attempted record need not
+		// be carried into a fresh file (it stays in a rotated one).
+		delete(s.pending, rec.ID)
+	}
+	if s.f == nil {
+		if err := s.openCurrent(); err != nil {
+			return err
+		}
+	}
+	if s.maxBytes > 0 && s.size > 0 && s.size+int64(len(line)) > s.maxBytes {
+		if err := s.rotate(); err != nil {
+			// Keep auditing even if rotation failed: losing a record is
+			// worse than overshooting the cap.
+			slog.Error("failed to rotate audit file", "path", s.path, "error", err)
+			if s.f == nil {
+				if err := s.openCurrent(); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	if _, err := s.f.Write(line); err != nil {
 		return fmt.Errorf("write audit record: %w", err)
 	}
+	s.size += int64(len(line))
 	if err := s.f.Sync(); err != nil {
 		return fmt.Errorf("sync audit record: %w", err)
 	}
+	if rec.Outcome == OutcomeAttempted {
+		s.addPending(rec.ID, line)
+	}
 	return nil
+}
+
+// addPending records an in-flight attempted line, evicting the oldest entry
+// when the set is full. Caller holds mu.
+func (s *Store) addPending(id string, line []byte) {
+	if _, ok := s.pending[id]; !ok && len(s.pending) >= maxPending {
+		oldest, oldestSeq := "", uint64(0)
+		for k, p := range s.pending {
+			if oldest == "" || p.seq < oldestSeq {
+				oldest, oldestSeq = k, p.seq
+			}
+		}
+		delete(s.pending, oldest)
+	}
+	s.pendingSeq++
+	s.pending[id] = pendingLine{seq: s.pendingSeq, line: line}
 }
 
 // listChunkBytes is the read size when scanning the log backwards, and
@@ -173,26 +340,63 @@ var (
 )
 
 // List returns up to limit most recent records, oldest first, optionally
-// filtered by agent name (empty = all). limit <= 0 means no limit (still
-// bounded by maxListScanBytes). Lines that fail to parse or exceed
-// maxLineBytes are skipped.
+// filtered by agent name (empty = all), reading the current file and then
+// the rotated files newest to oldest. limit <= 0 means no limit (still
+// bounded by maxListScanBytes across all files). Lines that fail to parse or
+// exceed maxLineBytes are skipped. A record repeated in a fresh file after
+// rotation (an in-flight attempted record) is returned once.
 //
-// List does not take the append mutex: it reads through its own handle,
-// backwards from the file size observed at the start, so concurrent Appends
-// are never blocked. A trailing line without its newline (an append in
-// progress) is ignored.
+// List does not take the append mutex: it opens every file up front and
+// reads through its own handles, backwards from the sizes observed then, so
+// concurrent Appends and rotations are never blocked. A file that a
+// concurrent rotation made visible under two names is read once. A trailing
+// line without its newline (an append in progress) is ignored.
 func (s *Store) List(agent string, limit int) ([]Record, error) {
-	f, err := os.Open(s.path)
-	if err != nil {
-		return nil, fmt.Errorf("open audit file: %w", err)
+	type openFile struct {
+		f    *os.File
+		size int64
 	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat audit file: %w", err)
+	var files []openFile
+	defer func() {
+		for _, of := range files {
+			of.f.Close()
+		}
+	}()
+	paths := []string{s.path}
+	for i := 1; i <= s.maxFiles; i++ {
+		paths = append(paths, s.rotatedPath(i))
+	}
+	for _, p := range paths {
+		f, err := os.Open(p)
+		if err != nil {
+			// The current file is briefly missing mid-rotation; rotated
+			// files may not exist yet.
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("open audit file: %w", err)
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return nil, fmt.Errorf("stat audit file: %w", err)
+		}
+		dup := false
+		for _, of := range files {
+			if ofi, err := of.f.Stat(); err == nil && os.SameFile(ofi, fi) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			f.Close()
+			continue
+		}
+		files = append(files, openFile{f: f, size: fi.Size()})
 	}
 
 	var newest []Record // newest first
+	seen := map[string]bool{}
 	done := func() bool { return limit > 0 && len(newest) >= limit }
 	handle := func(line []byte) {
 		if len(line) == 0 || len(line) > maxLineBytes {
@@ -208,23 +412,55 @@ func (s *Store) List(agent string, limit int) ([]Record, error) {
 			}
 		}
 		var rec Record
-		if json.Unmarshal(line, &rec) == nil {
-			newest = append(newest, rec)
+		if json.Unmarshal(line, &rec) != nil {
+			return
 		}
+		key := rec.ID + "\x00" + rec.Outcome
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		newest = append(newest, rec)
 	}
 
+	budget := maxListScanBytes
+	buf := make([]byte, listChunkBytes)
+	for _, of := range files {
+		if budget <= 0 || done() {
+			break
+		}
+		scanned, err := scanBackward(of.f, of.size, budget, buf, handle, done)
+		if err != nil {
+			return nil, err
+		}
+		budget -= scanned
+	}
+
+	out := make([]Record, len(newest))
+	for i, rec := range newest {
+		out[len(newest)-1-i] = rec
+	}
+	// A carried-forward attempted record sits after later records in the
+	// file; restore chronological order.
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
+	return out, nil
+}
+
+// scanBackward feeds the complete lines of f[0:size] to handle, newest first,
+// reading at most budget bytes from the end and stopping early once done
+// reports true. It returns the number of bytes read.
+func scanBackward(f *os.File, size, budget int64, buf []byte, handle func([]byte), done func() bool) (int64, error) {
 	// tail holds bytes after pos that end at a line boundary (terminator
 	// stripped) but whose line start has not been read yet. aligned is false
 	// while skipping the bytes of a line that cannot be used: the partial
 	// line at EOF, or one longer than maxLineBytes.
 	var tail []byte
 	aligned := false
-	pos := fi.Size()
-	floor := pos - maxListScanBytes
+	pos := size
+	floor := pos - budget
 	if floor < 0 {
 		floor = 0
 	}
-	buf := make([]byte, listChunkBytes)
 	for pos > floor && !done() {
 		n := int64(listChunkBytes)
 		if n > pos-floor {
@@ -232,7 +468,7 @@ func (s *Store) List(agent string, limit int) ([]Record, error) {
 		}
 		pos -= n
 		if _, err := f.ReadAt(buf[:n], pos); err != nil {
-			return nil, fmt.Errorf("read audit file: %w", err)
+			return size - pos, fmt.Errorf("read audit file: %w", err)
 		}
 		data := make([]byte, 0, int(n)+len(tail))
 		data = append(append(data, buf[:n]...), tail...)
@@ -263,12 +499,7 @@ func (s *Store) List(agent string, limit int) ([]Record, error) {
 	if pos == 0 && aligned && !done() {
 		handle(tail)
 	}
-
-	out := make([]Record, len(newest))
-	for i, rec := range newest {
-		out[len(newest)-1-i] = rec
-	}
-	return out, nil
+	return size - pos, nil
 }
 
 // Diff compares two redacted config trees. Maps are compared key by key;
