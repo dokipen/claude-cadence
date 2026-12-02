@@ -279,6 +279,10 @@ type AgentInfo struct {
 	Profiles map[string]ProfileInfo `json:"profiles"`
 	Status   AgentStatus            `json:"status"`
 	LastSeen time.Time              `json:"last_seen"`
+	Version  string                 `json:"version"`
+	Hostname string                 `json:"hostname"`
+	OS       string                 `json:"os"`
+	Arch     string                 `json:"arch"`
 }
 
 // List returns a snapshot of all registered agents.
@@ -288,11 +292,16 @@ func (h *Hub) List() []AgentInfo {
 
 	list := make([]AgentInfo, 0, len(h.agents))
 	for _, agent := range h.agents {
+		meta := agent.Meta()
 		list = append(list, AgentInfo{
 			Name:     agent.Name,
 			Profiles: agent.Profiles,
 			Status:   agent.Status(),
 			LastSeen: agent.LastSeen(),
+			Version:  meta.Version,
+			Hostname: meta.Hostname,
+			OS:       meta.OS,
+			Arch:     meta.Arch,
 		})
 	}
 	return list

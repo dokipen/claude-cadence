@@ -82,6 +82,49 @@ export async function fetchAgents(repo?: string): Promise<{ agents: Agent[] }> {
   return hubFetch(path, undefined, validateAgentsResponse);
 }
 
+export interface AgentConfigReport {
+  name: string;
+  status: string;
+  lastSeen: string;
+  version: string;
+  hostname: string;
+  os: string;
+  arch: string;
+  path: string;
+  /** Redacted config as reported by agentd; null when the agent has not reported one. */
+  config: Record<string, unknown> | null;
+}
+
+function str(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
+function validateAgentConfigReport(data: unknown): AgentConfigReport {
+  if (!isRecord(data) || typeof data.name !== "string") {
+    throw new HubError(502, "Invalid agent config response: expected object with name");
+  }
+  const config = data.config;
+  if (config != null && !isRecord(config)) {
+    throw new HubError(502, 'Invalid agent config response: "config" must be an object or null');
+  }
+  return {
+    name: data.name,
+    status: str(data.status),
+    lastSeen: str(data.last_seen),
+    version: str(data.version),
+    hostname: str(data.hostname),
+    os: str(data.os),
+    arch: str(data.arch),
+    path: str(data.path),
+    config: config ?? null,
+  };
+}
+
+/** Fetch the read-only, hub-redacted config of an agentd instance. */
+export async function fetchAgentConfig(name: string): Promise<AgentConfigReport> {
+  return hubFetch(`/agents/${encodeURIComponent(name)}/config`, undefined, validateAgentConfigReport);
+}
+
 export const VALID_SESSION_STATES = ["creating", "running", "stopped", "error", "destroying"] as const;
 
 function parseSession(data: unknown): Session {

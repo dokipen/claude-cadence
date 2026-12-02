@@ -270,7 +270,7 @@ install_binary() {
         sudo cp "$service_dir/agentd" "$INSTALL_DIR/$BINARY_NAME"
     elif command -v go >/dev/null 2>&1 && [[ -f "$service_dir/go.mod" ]]; then
         info "Building agentd from source..."
-        (cd "$service_dir" && go build -o agentd ./cmd/agentd)
+        (cd "$service_dir" && go build -ldflags "-X github.com/dokipen/claude-cadence/services/agents/internal/hub.Version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)" -o agentd ./cmd/agentd)
         sudo cp "$service_dir/agentd" "$INSTALL_DIR/$BINARY_NAME"
     else
         error "No agentd binary found and Go is not installed. Build first with 'make build'."

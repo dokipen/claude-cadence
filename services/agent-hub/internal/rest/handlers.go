@@ -240,13 +240,49 @@ func handleGetAgent(h *hub.Hub) http.HandlerFunc {
 			profiles = info[0].Profiles
 		}
 
+		meta := agent.Meta()
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
 			"name":      agent.Name,
 			"profiles":  profiles,
 			"status":    agent.Status(),
 			"last_seen": agent.LastSeen(),
+			"version":   meta.Version,
+			"hostname":  meta.Hostname,
+			"os":        meta.OS,
+			"arch":      meta.Arch,
 		})
+	}
+}
+
+// handleGetAgentConfig returns the agent's reported metadata and its redacted
+// effective config. Read-only; config is null if the agent never reported one.
+func handleGetAgentConfig(h *hub.Hub) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		agent, ok := h.Get(r.PathValue("name"))
+		if !ok {
+			writeJSONError(w, http.StatusNotFound, "agent not found")
+			return
+		}
+		rep := agent.Config()
+		var cfg any // nil -> JSON null
+		if rep.Config != nil {
+			cfg = rep.Config
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"name":      agent.Name,
+			"status":    agent.Status(),
+			"last_seen": agent.LastSeen(),
+			"version":   rep.Meta.Version,
+			"hostname":  rep.Meta.Hostname,
+			"os":        rep.Meta.OS,
+			"arch":      rep.Meta.Arch,
+			"path":      rep.Path,
+			"config":    cfg,
+		}); err != nil {
+			slog.Error("failed to encode agent config response", "error", err)
+		}
 	}
 }
 

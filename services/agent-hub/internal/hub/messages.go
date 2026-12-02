@@ -31,6 +31,16 @@ type RegisterParams struct {
 	Name     string                 `json:"name"`
 	Profiles map[string]ProfileInfo `json:"profiles"`
 	Ttyd     TtydInfo               `json:"ttyd"`
+
+	// Optional agent metadata and effective config report (issue #706).
+	// Config is raw agentd-reported JSON: it is redacted before storage and
+	// must never be logged.
+	Version    string          `json:"version,omitempty"`
+	Hostname   string          `json:"hostname,omitempty"`
+	OS         string          `json:"os,omitempty"`
+	Arch       string          `json:"arch,omitempty"`
+	ConfigPath string          `json:"config_path,omitempty"`
+	Config     json.RawMessage `json:"config,omitempty"`
 }
 
 // ProfileInfo describes an agent profile.

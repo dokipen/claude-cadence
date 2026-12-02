@@ -11,7 +11,8 @@ COPY agents/go.mod agents/go.sum ./
 RUN go mod download
 
 COPY agents/ .
-RUN CGO_ENABLED=0 GOOS=linux go build -o agentd ./cmd/agentd
+ARG VERSION=dev
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags "-X github.com/dokipen/claude-cadence/services/agents/internal/hub.Version=${VERSION}" -o agentd ./cmd/agentd
 
 # Runtime stage
 FROM alpine:3.21

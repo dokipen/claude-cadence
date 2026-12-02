@@ -7,6 +7,7 @@ import { KanbanBoard } from "./components/KanbanBoard";
 import { FilterBar } from "./components/FilterBar";
 import { TicketDetail } from "./components/TicketDetail";
 import { AgentManager } from "./components/AgentManager";
+import { AgentdInstances } from "./components/AgentdInstances";
 import { ProjectSelector } from "./components/ProjectSelector";
 import { useProjects } from "./hooks/useProjects";
 import type { TicketFilters } from "./hooks/useTickets";
@@ -108,7 +109,7 @@ export function AppShell() {
     } catch { return null; }
   });
   const [filters, setFilters] = useState<TicketFilters>({});
-  const showFilters = projectId && !projectIdInvalid && !location.pathname.startsWith("/ticket/") && !location.pathname.startsWith("/agents");
+  const showFilters = projectId && !projectIdInvalid && !location.pathname.startsWith("/ticket/") && !location.pathname.startsWith("/agents") && !location.pathname.startsWith("/agentd");
 
   useEffect(() => {
     if (projectId && !projectIdInvalid) {
@@ -158,6 +159,9 @@ export function AppShell() {
           <Link to="/agents" className={layoutStyles.navLink} data-testid="agents-nav-link">
             Agents
           </Link>
+          <Link to="/agentd" className={layoutStyles.navLink} data-testid="agentd-nav-link">
+            Agentd
+          </Link>
         </div>
         <div className={layoutStyles.headerRight}>
           {user && (
@@ -180,6 +184,7 @@ export function AppShell() {
       )}
       <main className={layoutStyles.main}>
         <Routes>
+          <Route path="/agentd" element={<AgentdInstances sessions={sessions} />} />
           <Route path="/agents" element={<AgentManager sessions={sessions} sessionsLoaded={!sessionsLoading} selectedProject={selectedProject} />} />
           <Route
             path="/projects/:projectId/*"

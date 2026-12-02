@@ -36,6 +36,7 @@ vi.mock("./components/KanbanBoard", () => ({
 }));
 vi.mock("./components/FilterBar", () => ({ FilterBar: () => null }));
 vi.mock("./components/AgentManager", () => ({ AgentManager: () => null }));
+vi.mock("./components/AgentdInstances", () => ({ AgentdInstances: () => <div data-testid="agentd-instances-stub" /> }));
 vi.mock("./components/ProjectSelector", () => ({ ProjectSelector: () => null }));
 vi.mock("./components/NotificationDropdown", () => ({ NotificationDropdown: () => null }));
 vi.mock("./components/UpdateBanner", () => ({ UpdateBanner: () => null }));
@@ -164,5 +165,22 @@ describe("AppShell URL param validation", () => {
     );
     expect(getByTestId("kanban-board")).toBeTruthy();
     expect(queryByTestId("invalid-project-id-error")).toBeNull();
+  });
+});
+
+describe("AppShell agentd route", () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  it("shows the Agentd nav link and renders the page at /agentd", () => {
+    const { getByTestId } = render(
+      <MemoryRouter initialEntries={["/agentd"]}>
+        <AppShell />
+      </MemoryRouter>
+    );
+    expect(getByTestId("agentd-nav-link").getAttribute("href")).toBe("/agentd");
+    expect(getByTestId("agentd-instances-stub")).toBeTruthy();
   });
 });

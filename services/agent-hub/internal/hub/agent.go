@@ -1,12 +1,15 @@
 package hub
 
 import (
+	"encoding/json"
 	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
+
+	"github.com/dokipen/claude-cadence/services/agent-hub/internal/redact"
 )
 
 // AgentStatus represents the connection status of an agent.
@@ -36,6 +39,9 @@ type ConnectedAgent struct {
 	conn                   *websocket.Conn
 	pending                map[string]chan *Response
 	consecutiveRPCFailures int
+	meta                   AgentMeta
+	configPath             string
+	configReport           map[string]any // already redacted; nil if none reported
 
 	terminalMu       sync.Mutex
 	terminalChannels map[uuid.UUID]*terminalRelay
@@ -59,9 +65,65 @@ func (r *terminalRelay) close() {
 	r.closeOnce.Do(func() { close(r.ch) })
 }
 
+// MaxConfigReportBytes caps the agent-reported config accepted at
+// registration. Larger reports are ignored (registration still succeeds).
+const MaxConfigReportBytes = 256 * 1024
+
+// AgentMeta is build/host metadata reported by agentd at registration.
+type AgentMeta struct {
+	Version  string `json:"version"`
+	Hostname string `json:"hostname"`
+	OS       string `json:"os"`
+	Arch     string `json:"arch"`
+}
+
+// ConfigReport is a redacted snapshot of an agent's effective config.
+type ConfigReport struct {
+	Meta   AgentMeta
+	Path   string
+	Config map[string]any // nil if the agent never reported config
+}
+
+// Config returns the agent's reported metadata and redacted config.
+func (a *ConnectedAgent) Config() ConfigReport {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return ConfigReport{Meta: a.meta, Path: a.configPath, Config: a.configReport}
+}
+
+// Meta returns the agent's reported metadata.
+func (a *ConnectedAgent) Meta() AgentMeta {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.meta
+}
+
+// setReport stores metadata and redacts + stores the config report. The raw
+// config is never retained or logged. Oversized or malformed config is dropped.
+func (a *ConnectedAgent) setReport(params *RegisterParams) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.meta = AgentMeta{Version: redact.String(params.Version), Hostname: redact.String(params.Hostname), OS: redact.String(params.OS), Arch: redact.String(params.Arch)}
+	a.configPath = redact.String(params.ConfigPath)
+	a.configReport = nil
+	if len(params.Config) == 0 {
+		return
+	}
+	if len(params.Config) > MaxConfigReportBytes {
+		slog.Warn("ignoring oversized agent config report", "agent", a.Name, "bytes", len(params.Config))
+		return
+	}
+	var tree map[string]any
+	if err := json.Unmarshal(params.Config, &tree); err != nil || tree == nil {
+		slog.Warn("ignoring malformed agent config report", "agent", a.Name)
+		return
+	}
+	a.configReport, _ = redact.Tree(tree).(map[string]any)
+}
+
 // NewConnectedAgent creates a new agent entry.
 func NewConnectedAgent(name string, conn *websocket.Conn, params *RegisterParams) *ConnectedAgent {
-	return &ConnectedAgent{
+	a := &ConnectedAgent{
 		Name:             name,
 		Profiles:         params.Profiles,
 		status:           StatusOnline,
@@ -71,6 +133,8 @@ func NewConnectedAgent(name string, conn *websocket.Conn, params *RegisterParams
 		pending:          make(map[string]chan *Response),
 		terminalChannels: make(map[uuid.UUID]*terminalRelay),
 	}
+	a.setReport(params)
+	return a
 }
 
 // Conn returns the agent's WebSocket connection.

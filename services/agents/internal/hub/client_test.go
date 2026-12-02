@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -989,5 +990,65 @@ func TestConnectEnforcesHubReadLimit(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("connect() did not fail on over-limit frame")
+	}
+}
+
+func TestClientRegisterIncludesMetadataAndConfig(t *testing.T) {
+	got := make(chan registerParams, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		_, data, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		var req request
+		_ = json.Unmarshal(data, &req)
+		var p registerParams
+		_ = json.Unmarshal(req.Params, &p)
+		select {
+		case got <- p:
+		default:
+		}
+		ack, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"accepted": true}})
+		_ = conn.Write(r.Context(), websocket.MessageText, ack)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	hcfg := config.HubConfig{
+		URL:               "ws" + strings.TrimPrefix(srv.URL, "http"),
+		Name:              "meta-agent",
+		Token:             "literal-hub-token",
+		ReconnectInterval: 50 * time.Millisecond,
+	}
+	full := &config.Config{
+		Hub:      &hcfg,
+		Profiles: map[string]config.Profile{"p": {Command: "claude"}},
+	}
+	client := NewClient(hcfg, full.Profiles, config.TtydConfig{}, &stubDispatcher{})
+	client.SetConfigReport("/etc/agentd/config.yaml", full)
+	client.Start()
+	t.Cleanup(client.Stop)
+
+	select {
+	case p := <-got:
+		if p.Version == "" || p.OS != runtime.GOOS || p.Arch != runtime.GOARCH {
+			t.Errorf("metadata missing: %+v", p)
+		}
+		if p.ConfigPath != "/etc/agentd/config.yaml" {
+			t.Errorf("config_path = %q", p.ConfigPath)
+		}
+		if len(p.Config) == 0 || strings.Contains(string(p.Config), "literal-hub-token") {
+			t.Errorf("config missing or leaks token: %s", p.Config)
+		}
+		if !strings.Contains(string(p.Config), "[REDACTED]") {
+			t.Errorf("config not redacted: %s", p.Config)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no register frame received")
 	}
 }
