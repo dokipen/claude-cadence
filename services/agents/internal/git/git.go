@@ -28,8 +28,46 @@ type Credentials struct {
 
 // Client wraps git CLI operations for repo cloning and worktree management.
 type Client struct {
-	rootDir   string
-	cloneMu   sync.Map // keyed by clone path → *sync.Mutex
+	rootDir  string
+	cloneMu  sync.Map        // keyed by clone path → *sync.Mutex
+	stripEnv map[string]bool // agentd's own credential env vars, kept from git subprocesses
+}
+
+// SetStripEnv sets env var names (agentd's own credentials, see
+// config.Config.CredentialEnvVars) that git subprocesses, and the hooks and
+// credential helpers they run, do not inherit. Names match exactly.
+func (c *Client) SetStripEnv(names []string) {
+	set := make(map[string]bool, len(names))
+	for _, n := range names {
+		if n != "" {
+			set[n] = true
+		}
+	}
+	c.stripEnv = set
+}
+
+// baseEnv returns agentd's environment minus the stripped credential vars.
+func (c *Client) baseEnv() []string {
+	environ := os.Environ()
+	if len(c.stripEnv) == 0 {
+		return environ
+	}
+	out := make([]string, 0, len(environ))
+	for _, e := range environ {
+		k, _, _ := strings.Cut(e, "=")
+		if !c.stripEnv[k] {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// gitCmd returns a git command that runs with baseEnv, so neither git nor
+// the hooks it runs inherit agentd's own credentials.
+func (c *Client) gitCmd(args ...string) *exec.Cmd {
+	cmd := exec.Command("git", args...)
+	cmd.Env = c.baseEnv()
+	return cmd
 }
 
 // NewClient creates a git client that stores repos and worktrees under rootDir.
@@ -85,7 +123,7 @@ func (c *Client) EnsureClone(repoURL string, creds *Credentials) (string, error)
 		return "", fmt.Errorf("creating repo parent dir: %w", err)
 	}
 
-	cmd := exec.Command("git", "clone", repoURL, cloneDir)
+	cmd := c.gitCmd("clone", repoURL, cloneDir)
 	cleanup := c.applyCredentials(cmd, repoURL, creds)
 	defer cleanup()
 	if output, err := cmd.CombinedOutput(); err != nil {
@@ -97,12 +135,12 @@ func (c *Client) EnsureClone(repoURL string, creds *Credentials) (string, error)
 
 // DefaultBranch returns the default branch name for the repo at cloneDir.
 func (c *Client) DefaultBranch(cloneDir string) (string, error) {
-	cmd := exec.Command("git", "-C", cloneDir, "symbolic-ref", "refs/remotes/origin/HEAD")
+	cmd := c.gitCmd("-C", cloneDir, "symbolic-ref", "refs/remotes/origin/HEAD")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		// Fallback: try common names.
 		for _, name := range []string{"main", "master"} {
-			check := exec.Command("git", "-C", cloneDir, "rev-parse", "--verify", "refs/remotes/origin/"+name)
+			check := c.gitCmd("-C", cloneDir, "rev-parse", "--verify", "refs/remotes/origin/"+name)
 			if check.Run() == nil {
 				return name, nil
 			}
@@ -171,7 +209,7 @@ func (c *Client) RemoveWorktree(worktreePath string) error {
 
 	// Run from within the worktree so git can locate the main repo via the
 	// .git file that a linked worktree contains.
-	cmd := exec.Command("git", "-C", absPath, "worktree", "remove", "--force", absPath)
+	cmd := c.gitCmd("-C", absPath, "worktree", "remove", "--force", absPath)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git worktree remove: %w: %s", err, strings.TrimSpace(string(output)))
 	}
@@ -185,9 +223,9 @@ func (c *Client) pullDefaultBranch(cloneDir string, creds *Credentials) error {
 	}
 
 	// Fetch then update the local branch ref to match origin.
-	fetch := exec.Command("git", "-C", cloneDir, "fetch", "origin", branch)
+	fetch := c.gitCmd("-C", cloneDir, "fetch", "origin", branch)
 	// Determine repo URL for credential type detection.
-	urlCmd := exec.Command("git", "-C", cloneDir, "remote", "get-url", "origin")
+	urlCmd := c.gitCmd("-C", cloneDir, "remote", "get-url", "origin")
 	var cleanup func()
 	if urlOut, err := urlCmd.Output(); err == nil {
 		cleanup = c.applyCredentials(fetch, strings.TrimSpace(string(urlOut)), creds)
@@ -200,7 +238,7 @@ func (c *Client) pullDefaultBranch(cloneDir string, creds *Credentials) error {
 		return fmt.Errorf("git fetch: %w: %s", err, string(output))
 	}
 
-	checkout := exec.Command("git", "-C", cloneDir, "checkout", "-f", branch)
+	checkout := c.gitCmd("-C", cloneDir, "checkout", "-f", branch)
 	if output, err := checkout.CombinedOutput(); err != nil {
 		return fmt.Errorf("git checkout: %w: %s", err, string(output))
 	}
@@ -211,7 +249,7 @@ func (c *Client) pullDefaultBranch(cloneDir string, creds *Credentials) error {
 	// share this working tree; any uncommitted changes a session writes before
 	// calling /new-work could be discarded by a subsequent pull. The workflow
 	// contract (agents call /new-work immediately) keeps this window small.
-	reset := exec.Command("git", "-C", cloneDir, "reset", "--hard", "refs/remotes/origin/"+branch)
+	reset := c.gitCmd("-C", cloneDir, "reset", "--hard", "refs/remotes/origin/"+branch)
 	if output, err := reset.CombinedOutput(); err != nil {
 		return fmt.Errorf("git reset: %w: %s", err, string(output))
 	}
@@ -241,7 +279,7 @@ func ensureOnPath(env []string, dir string) []string {
 // applyCredentials sets environment variables on a git command for authentication.
 // Returns a cleanup function that removes any temporary credential files.
 func (c *Client) applyCredentials(cmd *exec.Cmd, repoURL string, creds *Credentials) func() {
-	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	env := append(c.baseEnv(), "GIT_TERMINAL_PROMPT=0")
 
 	if ghPath, err := exec.LookPath("gh"); err == nil {
 		env = ensureOnPath(env, filepath.Dir(ghPath))

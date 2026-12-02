@@ -118,10 +118,27 @@ func main() {
 			slog.Info("PTY holders enabled: sessions survive agentd restarts", "holder_dir", holderDir)
 		}
 	}
+	// Remember every holder dir used with this session dir, so changing
+	// pty.holder_dir does not strand holders in the old one: they are still
+	// reconnected or swept. (Holders under a previous session.dir are not
+	// tracked: their sessions are not restored either. Stop them by hand.)
+	var previousHolderDirs []string
+	if holderDir != "" && cfg.Session.Dir != "" {
+		// Not .json: the persister loads every *.json in session.dir as a session.
+		prev, err := pty.RecordHolderDir(filepath.Join(cfg.Session.Dir, "holder-dirs.state"), holderDir)
+		if err != nil {
+			slog.Warn("could not update the PTY holder dir record", "error", err)
+		}
+		if len(prev) > 0 {
+			slog.Info("PTY holder dirs from earlier runs will be swept", "dirs", prev)
+		}
+		previousHolderDirs = prev
+	}
 	ptyManager := pty.NewPTYManager(pty.PTYConfig{
-		BufferSize:  cfg.PTY.BufferSize,
-		MaxSessions: cfg.PTY.MaxSessions,
-		HolderDir:   holderDir,
+		BufferSize:         cfg.PTY.BufferSize,
+		MaxSessions:        cfg.PTY.MaxSessions,
+		HolderDir:          holderDir,
+		PreviousHolderDirs: previousHolderDirs,
 	})
 	var store *session.Store
 	if persister != nil {
@@ -132,6 +149,7 @@ func main() {
 	var gitClient *git.Client
 	if cfg.RootDir != "" {
 		gitClient = git.NewClient(cfg.RootDir)
+		gitClient.SetStripEnv(cfg.CredentialEnvVars())
 	}
 	var vaultClient *vault.Client
 	if cfg.Vault != nil {
@@ -144,6 +162,7 @@ func main() {
 	}
 	manager := session.NewManager(store, ptyManager, gitClient, vaultClient, cfg.Profiles, cfg.PTY.MaxSessions)
 	manager.SetNoPTYHold(cfg.Cleanup.NoPTYHold)
+	manager.SetCredentialEnvVars(cfg.CredentialEnvVars())
 	if cfg.Hub != nil {
 		manager.SetHubAgentName(cfg.Hub.Name)
 		if hubAPIURL, err := cfg.Hub.ResolveAPIURL(); err != nil {
@@ -245,8 +264,14 @@ func main() {
 
 	if sessions, err := manager.List(""); err != nil {
 		slog.Debug("could not list sessions during shutdown", "error", err)
-	} else if live := session.LiveSessions(sessions); len(live) > 0 {
-		slog.Warn("shutting down with live sessions; they will be terminated", "count", len(live), "sessions", live)
+	} else {
+		detached, terminated := session.LiveSessions(sessions)
+		if len(detached) > 0 {
+			slog.Info("detaching from live sessions; their PTY holders keep them running", "count", len(detached), "sessions", detached)
+		}
+		if len(terminated) > 0 {
+			slog.Warn("shutting down with live sessions that have no PTY holder; their terminal closes (Claude Code exits; other processes are orphaned)", "count", len(terminated), "sessions", terminated)
+		}
 	}
 
 	if hubClient != nil {

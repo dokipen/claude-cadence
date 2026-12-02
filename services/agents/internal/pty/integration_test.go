@@ -321,8 +321,10 @@ func TestServeTerminal_BinaryFrameType(t *testing.T) {
 	m := internalpty.NewPTYManager(internalpty.PTYConfig{})
 
 	// Emit non-UTF-8 bytes followed by a newline so the PTY flushes promptly.
+	// Octal escapes are POSIX; \x is not, and dash (Debian/Ubuntu sh) prints
+	// it literally.
 	err := m.Create("binary-frame-test", t.TempDir(),
-		[]string{"sh", "-c", "printf '\\x80\\x81\\x82\\n'; sleep 30"},
+		[]string{"sh", "-c", "printf '\\200\\201\\202\\n'; sleep 30"},
 		nil, 80, 24)
 	if err != nil {
 		t.Fatalf("Create failed: %v", err)

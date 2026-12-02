@@ -13,10 +13,11 @@ import (
 // process group is agentd's own; signalling it would kill the daemon.
 var errOwnProcessGroup = errors.New("refusing to signal agentd's own process group")
 
-// getpgid, getpgrp and sysKill are indirections so tests can exercise the
-// guards without signalling anything.
+// getpgid, getsid, getpgrp and sysKill are indirections so tests can
+// exercise the guards without signalling anything.
 var (
 	getpgid = syscall.Getpgid
+	getsid  = getsidImpl
 	getpgrp = syscall.Getpgrp
 	sysKill = syscall.Kill
 )

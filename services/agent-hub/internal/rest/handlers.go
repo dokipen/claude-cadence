@@ -596,18 +596,31 @@ func callAgent(ctx context.Context, h *hub.Hub, agent *hub.ConnectedAgent, metho
 
 	result, err := h.Call(callCtx, agent, method, params)
 	if err != nil {
+		// The client gets a fixed message (writeRPCError); the agent's own
+		// error text is recorded here only. Client-caused outcomes (4xx:
+		// not found, invalid argument, ...) log at Info so routine misses
+		// do not flood Warn; agent failures, timeouts and transport errors
+		// stay at Warn.
+		level := slog.LevelWarn
+		var callErr *hub.CallError
+		if errors.As(err, &callErr) && callErr.RPCError != nil && rpcCodeToHTTPStatus(callErr.RPCError.Code) < http.StatusInternalServerError {
+			level = slog.LevelInfo
+		}
+		slog.Log(ctx, level, "agent RPC failed", append([]any{"agent", agent.Name, "method", method}, agentErrorLogAttrs(err)...)...)
 		writeRPCError(w, err)
 		return nil, err
 	}
 	return result, nil
 }
 
-// writeRPCError maps an RPC error to an HTTP status code and writes the response.
+// writeRPCError maps an RPC error to an HTTP status code and writes the
+// response. The body is always a fixed message: the agent's RPC error text is
+// agent-controlled and is never echoed to clients (callers log it).
 func writeRPCError(w http.ResponseWriter, err error) {
 	var callErr *hub.CallError
-	if errors.As(err, &callErr) {
-		status := rpcCodeToHTTPStatus(callErr.RPCError.Code)
-		writeJSONError(w, status, callErr.RPCError.Message)
+	if errors.As(err, &callErr) && callErr.RPCError != nil {
+		code := callErr.RPCError.Code
+		writeJSONError(w, rpcCodeToHTTPStatus(code), rpcCodeClientMessage(code))
 		return
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -615,6 +628,23 @@ func writeRPCError(w http.ResponseWriter, err error) {
 		return
 	}
 	writeJSONError(w, http.StatusBadGateway, "agent communication error")
+}
+
+// rpcCodeClientMessage returns the fixed client-facing message for a JSON-RPC
+// error code reported by an agent.
+func rpcCodeClientMessage(code int) string {
+	switch code {
+	case hub.RPCErrNotFound:
+		return "not found"
+	case hub.RPCErrAlreadyExists:
+		return "already exists"
+	case hub.RPCErrInvalidArgument:
+		return "invalid request"
+	case hub.RPCErrFailedPrecondition:
+		return "request conflicts with current state"
+	default:
+		return "agent request failed"
+	}
 }
 
 // rpcCodeToHTTPStatus maps JSON-RPC error codes to HTTP status codes.

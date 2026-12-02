@@ -52,7 +52,16 @@ type AuditConfig struct {
 	// Path is the append-only JSONL audit file (created with mode 0600).
 	// Required when config_write.principals is non-empty.
 	Path string `yaml:"path"`
+	// MaxBytes is the size at which the audit file is rotated to path.1.
+	// Default 16 MiB.
+	MaxBytes int64 `yaml:"max_bytes"`
+	// MaxFiles is how many rotated files (path.1 .. path.N) are kept; older
+	// ones are removed. Default 4.
+	MaxFiles int `yaml:"max_files"`
 }
+
+// minAuditMaxBytes keeps rotation from churning on every record.
+const minAuditMaxBytes = 64 << 10
 
 // principalNameRe restricts principal names to a safe, log-friendly charset.
 var principalNameRe = regexp.MustCompile(`^[A-Za-z0-9._@-]{1,64}$`)
@@ -194,6 +203,12 @@ func applyDefaults(cfg *Config) {
 	if cfg.Log.Format == "" {
 		cfg.Log.Format = "json"
 	}
+	if cfg.Audit.MaxBytes == 0 {
+		cfg.Audit.MaxBytes = 16 << 20
+	}
+	if cfg.Audit.MaxFiles == 0 {
+		cfg.Audit.MaxFiles = 4
+	}
 }
 
 func parseDurations(cfg *Config) error {
@@ -318,6 +333,13 @@ func validate(cfg *Config) error {
 	}
 	if len(cfg.ConfigWrite.Principals) > 0 && cfg.Audit.Path == "" {
 		return fmt.Errorf("audit.path required when config_write.principals is set")
+	}
+	// Zero values are replaced by applyDefaults.
+	if cfg.Audit.MaxBytes != 0 && cfg.Audit.MaxBytes < minAuditMaxBytes {
+		return fmt.Errorf("audit.max_bytes must be at least %d", minAuditMaxBytes)
+	}
+	if cfg.Audit.MaxFiles < 0 {
+		return fmt.Errorf("audit.max_files must be at least 1")
 	}
 
 	return nil

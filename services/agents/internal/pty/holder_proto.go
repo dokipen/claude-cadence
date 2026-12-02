@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -60,6 +61,15 @@ var (
 	holderKillWait = 5 * time.Second
 )
 
+// maxConcurrentHolderDials bounds dialHolder calls in flight (see dialHolder).
+const maxConcurrentHolderDials = 4
+
+var holderDialSem = make(chan struct{}, maxConcurrentHolderDials)
+
+// maxHolderLog caps what a holder writes to its log file itself. A Go runtime
+// crash report also goes to the file and is not counted.
+const maxHolderLog = 64 << 10
+
 // holderSpec is what agentd sends a new holder on its stdin. It travels over
 // a pipe rather than argv so the child's environment stays out of ps.
 type holderSpec struct {
@@ -70,6 +80,9 @@ type holderSpec struct {
 	Rows       uint16   `json:"rows"`
 	BufferSize int      `json:"buffer_size"`
 	Socket     string   `json:"socket"`
+	// LingerMS is how long the holder waits, once its child has exited, for
+	// a client to collect the exit status. Zero means holderLinger's default.
+	LingerMS int64 `json:"linger_ms,omitempty"`
 }
 
 // holderReady is what the holder reports on its ready pipe (fd 3) once its
@@ -153,6 +166,31 @@ func readFrameMax(r io.Reader, limit uint32) (byte, []byte, error) {
 func holderSocketPath(dir, id string) string {
 	sum := sha256.Sum256([]byte(id))
 	return filepath.Join(dir, hex.EncodeToString(sum[:8])+".sock")
+}
+
+// isHolderFileName reports whether name is what holderSocketPath (ext
+// ".sock") or holderLogPath (ext ".log") produce: 16 lowercase hex digits
+// and ext. agentd dials, kills or removes only files named like this, so a
+// holder dir that also holds other files (a misconfigured pty.holder_dir)
+// does not lose them.
+func isHolderFileName(name, ext string) bool {
+	stem, ok := strings.CutSuffix(name, ext)
+	if !ok || len(stem) != 16 {
+		return false
+	}
+	for _, c := range stem {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// holderLogPath returns the log file of the holder listening on socket. The
+// holder's stderr goes there, so its own errors and Go runtime crash reports
+// are not lost.
+func holderLogPath(socket string) string {
+	return strings.TrimSuffix(socket, ".sock") + ".log"
 }
 
 // HolderDirFits reports whether holder sockets in dir fit within the unix

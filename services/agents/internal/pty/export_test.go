@@ -21,6 +21,17 @@ func SetRepaintResizeWaitForTest(d time.Duration) func() {
 	return func() { repaintResizeWait = old }
 }
 
+// DisplaceHolderClientForTest connects to the holder at socket and hangs up.
+// The connection displaces agentd's, which then redials.
+func DisplaceHolderClientForTest(socket string) error {
+	hc, err := dialHolder(socket)
+	if err != nil {
+		return err
+	}
+	hc.close()
+	return nil
+}
+
 // HolderCommandForTest is the holder argv for tests: this test binary, whose
 // TestMain dispatches HolderArg to HolderMain.
 func HolderCommandForTest() []string {

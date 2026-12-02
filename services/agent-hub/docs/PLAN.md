@@ -292,7 +292,7 @@ The browser never needs direct network access to agent machines.
 - **Two separate tokens**: REST client → hub (`auth.token`) and agentd → hub (`hub_auth.token`). Rotatable independently.
 - **agentd initiates outbound**: No inbound ports needed on agent machines (except ttyd for terminal proxying, restrictable to hub IP via firewall).
 - **TLS via Caddy**: All external connections use `wss://` and `https://`.
-- **Terminal auth**: Browser terminal WebSocket goes through hub's REST auth middleware. No unauthenticated terminal access.
+- **Terminal auth**: Browser terminal WebSocket goes through hub's REST auth middleware. No unauthenticated terminal access in `auth.mode: token`; with `auth.mode: none` the terminal WebSocket is unauthenticated, and the hub logs a startup warning saying so.
 - **Constant-time token comparison**: Same pattern as existing agentd auth.
 
 ## Disconnect/Reconnect Behavior

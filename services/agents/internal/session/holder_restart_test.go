@@ -194,3 +194,86 @@ func TestHolderSession_DestroyAfterFailedReconnectKillsHolder(t *testing.T) {
 	waitUntil(t, "agent exit", func() bool { return syscall.Kill(pid, 0) != nil })
 	waitUntil(t, "holder exit", func() bool { return syscall.Kill(holderPID, 0) != nil })
 }
+
+// TestHolderSession_SweepsHoldersOfStoppedAndErroredSessions covers holders
+// still running for sessions persisted as Stopped or Error (for example an
+// agentd that recorded the state and then died before stopping the holder).
+// After a restart, RestoreFromPersister keeps those records, and SweepHolders
+// does not count them as claims: their holders and agents are stopped and
+// their sockets removed, while a Running session's holder is kept.
+func TestHolderSession_SweepsHoldersOfStoppedAndErroredSessions(t *testing.T) {
+	root, err := os.MkdirTemp("", "hs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	sessDir := filepath.Join(root, "s")
+	holderDir := filepath.Join(sessDir, "holders")
+	profiles := map[string]config.Profile{"cat": {Command: "exec cat", Type: "shell"}}
+
+	p1, err := NewPersister(sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pty1 := newHolderPTY(t, holderDir)
+	m1 := NewManager(NewStoreWithPersister(p1), pty1, nil, nil, profiles, 0)
+	created := map[string]*Session{}
+	for _, name := range []string{"running", "stopped", "errored"} {
+		sess, err := m1.Create(CreateRequest{AgentProfile: "cat", SessionName: name})
+		if err != nil {
+			t.Fatalf("Create %s: %v", name, err)
+		}
+		pid, holderPID := sess.AgentPID, sess.HolderPID
+		t.Cleanup(func() { _ = syscall.Kill(holderPID, syscall.SIGKILL); _ = syscall.Kill(pid, syscall.SIGKILL) })
+		created[name] = sess
+	}
+	if err := m1.store.Transition(created["stopped"].ID, StateStopped); err != nil {
+		t.Fatal(err)
+	}
+	if err := m1.store.Transition(created["errored"].ID, StateError); err != nil {
+		t.Fatal(err)
+	}
+	pty1.Detach()
+	p1.Stop()
+
+	p2, err := NewPersister(sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Stop()
+	pty2 := newHolderPTY(t, holderDir)
+	m2 := NewManager(NewStoreWithPersister(p2), pty2, nil, nil, profiles, 0)
+	if err := m2.RestoreFromPersister(p2); err != nil {
+		t.Fatalf("RestoreFromPersister: %v", err)
+	}
+	for _, name := range []string{"stopped", "errored"} {
+		if _, ok := m2.store.Get(created[name].ID); !ok {
+			t.Fatalf("%s session was not restored", name)
+		}
+	}
+	m2.SweepHolders()
+
+	for _, name := range []string{"stopped", "errored"} {
+		s := created[name]
+		waitUntil(t, name+" agent exit", func() bool { return syscall.Kill(s.AgentPID, 0) != nil })
+		waitUntil(t, name+" holder exit", func() bool { return syscall.Kill(s.HolderPID, 0) != nil })
+		if _, err := os.Lstat(s.HolderSocket); err == nil {
+			t.Errorf("%s holder socket %s survived the sweep", name, s.HolderSocket)
+		}
+		logPath := strings.TrimSuffix(s.HolderSocket, ".sock") + ".log"
+		if _, err := os.Lstat(logPath); err == nil {
+			t.Errorf("%s holder log %s survived the sweep", name, logPath)
+		}
+	}
+	run := created["running"]
+	if syscall.Kill(run.HolderPID, 0) != nil || syscall.Kill(run.AgentPID, 0) != nil {
+		t.Fatal("sweep stopped the running session's holder")
+	}
+	if p, err := pty2.PID(run.ID); err != nil || p != run.AgentPID {
+		t.Errorf("running session not reconnected: pid %d, %v", p, err)
+	}
+	if err := m2.Destroy(run.ID, true); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+	waitUntil(t, "running holder exit", func() bool { return syscall.Kill(run.HolderPID, 0) != nil })
+}

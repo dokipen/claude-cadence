@@ -1,9 +1,13 @@
 package rest
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -548,8 +552,13 @@ func TestListAgentSessions_AgentErrorsReported(t *testing.T) {
 	for _, e := range resp.Errors {
 		errs[e.AgentName] = e.Error
 	}
-	if errs["agent-broken"] != "boom" {
-		t.Errorf("expected agent-broken error 'boom', got %v", errs)
+	if errs["agent-broken"] != "agent request failed" {
+		t.Errorf("expected generic agent-broken error, got %v", errs)
+	}
+	for name, msg := range errs {
+		if strings.Contains(msg, "boom") {
+			t.Errorf("error for %s leaks agent RPC text: %q", name, msg)
+		}
 	}
 	if errs["agent-off"] != "agent offline" {
 		t.Errorf("expected agent-off offline error, got %v", errs)
@@ -973,6 +982,202 @@ func TestSendAgentMessage_RPCFailureReturns502(t *testing.T) {
 	if rw.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502, got %d: %s", rw.Code, rw.Body.String())
 	}
+	if msg := errorText(t, rw); msg != "agent failed to deliver message" {
+		t.Errorf("expected generic delivery error, got %q", msg)
+	}
+}
+
+// Agent-reported errors keep their status code but never their text.
+func TestSendAgentMessage_RPCErrorTextNotLeaked(t *testing.T) {
+	const secret = "secret-agent-detail /home/someone/.config"
+	cases := []struct {
+		code   int
+		status int
+		msg    string
+	}{
+		{hub.RPCErrNotFound, http.StatusNotFound, "session not found by agent"},
+		{hub.RPCErrFailedPrecondition, http.StatusConflict, "session cannot accept input"},
+		{hub.RPCErrInvalidArgument, http.StatusBadRequest, "agent rejected the message"},
+		{hub.RPCErrInternal, http.StatusBadGateway, "agent failed to deliver message"},
+	}
+	for _, tc := range cases {
+		h, _ := setupTwoAgents(t, &hub.RPCError{Code: tc.code, Message: secret})
+		rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"s-other","text":"hi"}`)
+		if rw.Code != tc.status {
+			t.Errorf("rpc code %d: expected %d, got %d: %s", tc.code, tc.status, rw.Code, rw.Body.String())
+		}
+		if strings.Contains(rw.Body.String(), secret) {
+			t.Errorf("rpc code %d: response leaks agent error text: %s", tc.code, rw.Body.String())
+		}
+		if msg := errorText(t, rw); msg != tc.msg {
+			t.Errorf("rpc code %d: expected message %q, got %q", tc.code, tc.msg, msg)
+		}
+	}
+}
+
+// logCapture is a mutex-guarded log sink. Hub and fake-agent goroutines may
+// still be logging while a test reads it, so all access goes through the lock.
+type logCapture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *logCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+// String returns a snapshot of everything logged so far.
+func (c *logCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+// captureSlog routes slog.Default to a JSON log capture for the rest of the
+// test. Tests using it must not be parallel: slog.Default is process-global.
+func captureSlog(t *testing.T) *logCapture {
+	t.Helper()
+	c := &logCapture{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(c, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return c
+}
+
+// findLogRecord returns the first JSON log record with the given message.
+func findLogRecord(t *testing.T, logs *logCapture, msg string) map[string]any {
+	t.Helper()
+	snapshot := logs.String()
+	for _, line := range strings.Split(strings.TrimSpace(snapshot), "\n") {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil {
+			continue
+		}
+		if rec["msg"] == msg {
+			return rec
+		}
+	}
+	t.Fatalf("no log record %q in:\n%s", msg, snapshot)
+	return nil
+}
+
+// The agent's error text is withheld from clients but logged, with the RPC code.
+func TestSendAgentMessage_DeliveryFailureLogged(t *testing.T) {
+	logs := captureSlog(t)
+	const detail = "pty write failed: secret-agent-detail"
+	h, _ := setupTwoAgents(t, &hub.RPCError{Code: hub.RPCErrFailedPrecondition, Message: detail})
+	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"s-other","text":"hi"}`)
+	if rw.Code != http.StatusConflict {
+		t.Fatalf("expected 409, got %d: %s", rw.Code, rw.Body.String())
+	}
+
+	rec := findLogRecord(t, logs, "agent message delivery failed")
+	if rec["agent"] != "agent-a" {
+		t.Errorf("agent = %v, want agent-a", rec["agent"])
+	}
+	if rec["session_id"] != "s-lead" {
+		t.Errorf("session_id = %v, want s-lead", rec["session_id"])
+	}
+	if code, _ := rec["rpc_code"].(float64); int(code) != hub.RPCErrFailedPrecondition {
+		t.Errorf("rpc_code = %v, want %d", rec["rpc_code"], hub.RPCErrFailedPrecondition)
+	}
+	if rec["error"] != detail {
+		t.Errorf("error = %v, want %q", rec["error"], detail)
+	}
+	if _, ok := rec["error_truncated"]; ok {
+		t.Errorf("short error should not be marked truncated: %v", rec)
+	}
+}
+
+func TestSendAgentMessage_LongDeliveryErrorTruncatedInLog(t *testing.T) {
+	logs := captureSlog(t)
+	long := strings.Repeat("x", 10*maxLoggedAgentErrorLen)
+	h, _ := setupTwoAgents(t, &hub.RPCError{Code: hub.RPCErrInternal, Message: long})
+	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"s-other","text":"hi"}`)
+	if rw.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d: %s", rw.Code, rw.Body.String())
+	}
+
+	rec := findLogRecord(t, logs, "agent message delivery failed")
+	got, _ := rec["error"].(string)
+	if got != long[:maxLoggedAgentErrorLen] {
+		t.Errorf("logged error has %d bytes, want first %d bytes of the agent text", len(got), maxLoggedAgentErrorLen)
+	}
+	if rec["error_truncated"] != true {
+		t.Errorf("error_truncated = %v, want true", rec["error_truncated"])
+	}
+	if code, _ := rec["rpc_code"].(float64); int(code) != hub.RPCErrInternal {
+		t.Errorf("rpc_code = %v, want %d", rec["rpc_code"], hub.RPCErrInternal)
+	}
+}
+
+func TestAgentErrorLogAttrs_TruncatesOnRuneBoundary(t *testing.T) {
+	// 255 ASCII bytes then a 3-byte rune straddling the 256-byte cap.
+	msg := strings.Repeat("a", maxLoggedAgentErrorLen-1) + "€" + "tail"
+	attrs := agentErrorLogAttrs(errors.New(msg))
+	if len(attrs) < 2 || attrs[0] != "error" {
+		t.Fatalf("unexpected attrs %v", attrs)
+	}
+	got := attrs[1].(string)
+	if got != strings.Repeat("a", maxLoggedAgentErrorLen-1) {
+		t.Errorf("expected cut before the split rune, got %d bytes", len(got))
+	}
+	for i := 0; i < len(attrs); i += 2 {
+		if attrs[i] == "rpc_code" {
+			t.Errorf("plain error must not carry rpc_code: %v", attrs)
+		}
+	}
+}
+
+// A listSessions call that outlives its timeout is reported as "agent timeout".
+// The per-call timeout (listAllSessionsTimeout, 5s) is a shared const, so the
+// call is bounded here by a 1s fan-out deadline instead (long enough for the
+// healthy agent on a loaded runner): the per-call context derives from it and
+// expires with context.DeadlineExceeded. The elapsed bound stays under 5s so
+// the fan-out deadline, not listAllSessionsTimeout, must be what cut the call.
+func TestFanOutListSessions_TimeoutReported(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(cadenceSessions, nil))
+	release := make(chan struct{})
+	connectFakeAgent(t, h, wsURL, "agent-slow", otherProfiles, func(string, json.RawMessage) (any, *hub.RPCError) {
+		<-release
+		return map[string]any{"sessions": []wireSession{}}, nil
+	})
+	t.Cleanup(func() { close(release) })
+
+	start := time.Now()
+	out := fanOutListSessions(context.Background(), h, fanOutOptions{deadline: time.Second})
+	results, errs := out.results, out.errs
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("fan-out took %v, expected it to stop at the deadline", elapsed)
+	}
+	if len(results) != 1 || results[0].agentName != "agent-a" {
+		t.Errorf("expected results from agent-a only, got %+v", results)
+	}
+	want := []agentFanOutError{{AgentName: "agent-slow", Error: "agent timeout"}}
+	if len(errs) != 1 || errs[0] != want[0] {
+		t.Errorf("errs = %+v, want %+v", errs, want)
+	}
+}
+
+func TestFanOutCallError(t *testing.T) {
+	tests := []struct {
+		err  error
+		want string
+	}{
+		{context.DeadlineExceeded, "agent timeout"},
+		{fmt.Errorf("write request: %w", context.DeadlineExceeded), "agent timeout"},
+		{context.Canceled, "agent request failed"},
+		{&hub.CallError{RPCError: &hub.RPCError{Code: hub.RPCErrInternal, Message: "boom"}}, "agent request failed"},
+		{errors.New("agent offline"), "agent request failed"},
+	}
+	for _, tt := range tests {
+		if got := fanOutCallError(tt.err); got != tt.want {
+			t.Errorf("fanOutCallError(%v) = %q, want %q", tt.err, got, tt.want)
+		}
+	}
 }
 
 func TestSendAgentMessage_PTYNotFoundReturns404(t *testing.T) {
@@ -1103,6 +1308,60 @@ func TestSendAgentMessage_RefusesShellSession(t *testing.T) {
 	}
 }
 
+// Agent-supplied listSessions metadata (profile name, state) must not be
+// reflected into 403/409 messages; unknown states become "unknown". (Profile
+// types are already validated at registration; knownLabel guards them too.)
+func TestSendAgentMessage_AgentMetadataNotReflected(t *testing.T) {
+	const inj = "INJECTED-secret-agent-detail"
+	h, wsURL := newMessagingTestHub(t)
+	_, calls := connectFakeAgent(t, h, wsURL, "agent-a", map[string]hub.ProfileInfo{
+		"cadence": {Type: "agent"},
+	}, sessionsHandler([]wireSession{
+		{ID: "s-from", Name: "a", AgentProfile: "cadence", State: "running"},
+		{ID: "s-unreg", Name: "c", AgentProfile: inj, State: "running"},
+		{ID: "s-odd-state", Name: "d", AgentProfile: "cadence", State: inj},
+		{ID: "s-stopped", Name: "e", AgentProfile: "cadence", State: "stopped"},
+	}, nil))
+	mux := messagingMux(h, generousLimiter())
+
+	cases := []struct {
+		id     string
+		status int
+		msg    string
+	}{
+		{"s-unreg", http.StatusForbidden, "cannot determine session type: the session's profile is not registered by agent agent-a"},
+		{"s-odd-state", http.StatusConflict, "session is not running (state: unknown)"},
+		{"s-stopped", http.StatusConflict, "session is not running (state: stopped)"},
+	}
+	for _, tc := range cases {
+		rw := doMessage(t, mux, tc.id, `{"from":"s-from","text":"hi"}`)
+		if rw.Code != tc.status {
+			t.Errorf("%s: expected %d, got %d: %s", tc.id, tc.status, rw.Code, rw.Body.String())
+		}
+		if strings.Contains(rw.Body.String(), "INJECTED") {
+			t.Errorf("%s: response reflects agent-supplied text: %s", tc.id, rw.Body.String())
+		}
+		if msg := errorText(t, rw); msg != tc.msg {
+			t.Errorf("%s: expected %q, got %q", tc.id, tc.msg, msg)
+		}
+	}
+	if sends := sendInputs(calls); len(sends) != 0 {
+		t.Fatalf("refused sessions must not receive input, got %+v", sends)
+	}
+}
+
+func TestKnownLabel(t *testing.T) {
+	if got := knownLabel("shell", knownProfileTypes); got != "shell" {
+		t.Errorf("known type: got %q", got)
+	}
+	if got := knownLabel("rm -rf /", knownProfileTypes); got != "unknown" {
+		t.Errorf("unknown type: got %q", got)
+	}
+	if got := knownLabel("", knownSessionStates); got != "unknown" {
+		t.Errorf("empty state: got %q", got)
+	}
+}
+
 func TestSendAgentMessage_UnreachableAgentReturns502(t *testing.T) {
 	h, wsURL := newMessagingTestHub(t)
 	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(cadenceSessions, nil))
@@ -1116,6 +1375,8 @@ func TestSendAgentMessage_UnreachableAgentReturns502(t *testing.T) {
 	}
 	if msg := errorText(t, rw); !strings.Contains(msg, "agent-broken") {
 		t.Errorf("error should name the unreachable agent, got %q", msg)
+	} else if strings.Contains(msg, "boom") {
+		t.Errorf("error leaks agent RPC text: %q", msg)
 	}
 
 	// A sender whose token names an agent that fails the verify RPC is also

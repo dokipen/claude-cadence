@@ -1,5 +1,6 @@
 import { gql } from "graphql-request";
 import { getClient } from "./client.js";
+import { isCuid } from "./cuid.js";
 
 export interface MeUser {
   id: string;
@@ -15,12 +16,8 @@ const ME_ID = gql`
   }
 `;
 
-// CUIDs are 25 lowercase alphanumerics starting with "c" (e.g. "cmmrvxhuh0000qy01brfrcipg").
-const CUID_RE = /^c[a-z0-9]{24}$/;
-
-export function isCuid(value: string): boolean {
-  return CUID_RE.test(value);
-}
+/** The keyword that `--user` accepts to mean the authenticated caller. */
+export const ME_KEYWORD = "me";
 
 async function fetchMe(): Promise<MeUser | null> {
   const data = await getClient().request<{ me: MeUser | null }>(ME_ID);
@@ -28,12 +25,22 @@ async function fetchMe(): Promise<MeUser | null> {
 }
 
 /**
- * Resolve a `--user` value to a user CUID.
+ * Resolve a `--user` value to a user id.
  *
- * `me` or the caller's own login (with or without a leading `@`) resolves to
- * the caller's id. Anything else is returned unchanged and treated as a user
- * id by the server. The API has no lookup by login, so another user's login
- * fails server-side with "User not found".
+ * - A CUID is returned unchanged without contacting the server.
+ * - The bare keyword `me` (case-insensitive) resolves to the caller's id and
+ *   fails if the caller isn't authenticated. `@me` is not the keyword: it is
+ *   treated as a login, so a real user named `me` isn't shadowed.
+ * - The caller's own login (with or without a leading `@`, case-insensitive)
+ *   resolves to the caller's id.
+ * - Anything else is returned unchanged and treated as a user id by the
+ *   server. IDs aren't always cuid-shaped (e.g. seeded test users), and the
+ *   API has no lookup by login, so another user's login fails server-side
+ *   with "User not found".
+ *
+ * Because ids and logins can't always be told apart, a failing or null `me`
+ * lookup never blocks a value that isn't the `me` keyword: it is passed
+ * through for the server to decide.
  */
 export async function resolveUserId(
   user: string,
@@ -42,17 +49,26 @@ export async function resolveUserId(
   const value = user.trim();
   if (isCuid(value)) return value;
 
-  const me = await getMe();
-  if (!me) {
-    throw new Error("Not authenticated. Run `issues auth login` first.");
-  }
-
-  const login = value.replace(/^@/, "");
-  if (login.toLowerCase() === "me" || login.toLowerCase() === me.login.toLowerCase()) {
+  if (value.toLowerCase() === ME_KEYWORD) {
+    const me = await getMe();
+    if (!me) {
+      throw new Error("Not authenticated. Run `issues auth login` first.");
+    }
     return me.id;
   }
 
-  // Anything else is passed through as a user ID: IDs aren't guaranteed to be
-  // cuid-shaped (e.g. seeded test users), so let the server decide.
+  let me: MeUser | null = null;
+  try {
+    me = await getMe();
+  } catch {
+    // The value may be an explicit id: pass it through unchanged. If the
+    // lookup failed for a real reason (e.g. not authenticated), the server
+    // surfaces that error on the actual request.
+  }
+
+  const login = value.replace(/^@/, "");
+  if (me && login.toLowerCase() === me.login.toLowerCase()) {
+    return me.id;
+  }
   return value;
 }
