@@ -924,6 +924,60 @@ func TestSendAgentMessage_RefusesShellSession(t *testing.T) {
 	}
 }
 
+// Agent-supplied listSessions metadata (profile name, state) must not be
+// reflected into 403/409 messages; unknown states become "unknown". (Profile
+// types are already validated at registration; knownLabel guards them too.)
+func TestSendAgentMessage_AgentMetadataNotReflected(t *testing.T) {
+	const inj = "INJECTED-secret-agent-detail"
+	h, wsURL := newMessagingTestHub(t)
+	_, calls := connectFakeAgent(t, h, wsURL, "agent-a", map[string]hub.ProfileInfo{
+		"cadence": {Type: "agent"},
+	}, sessionsHandler([]wireSession{
+		{ID: "s-from", Name: "a", AgentProfile: "cadence", State: "running"},
+		{ID: "s-unreg", Name: "c", AgentProfile: inj, State: "running"},
+		{ID: "s-odd-state", Name: "d", AgentProfile: "cadence", State: inj},
+		{ID: "s-stopped", Name: "e", AgentProfile: "cadence", State: "stopped"},
+	}, nil))
+	mux := messagingMux(h, generousLimiter())
+
+	cases := []struct {
+		id     string
+		status int
+		msg    string
+	}{
+		{"s-unreg", http.StatusForbidden, "cannot determine session type: the session's profile is not registered by agent agent-a"},
+		{"s-odd-state", http.StatusConflict, "session is not running (state: unknown)"},
+		{"s-stopped", http.StatusConflict, "session is not running (state: stopped)"},
+	}
+	for _, tc := range cases {
+		rw := doMessage(t, mux, tc.id, `{"from":"s-from","text":"hi"}`)
+		if rw.Code != tc.status {
+			t.Errorf("%s: expected %d, got %d: %s", tc.id, tc.status, rw.Code, rw.Body.String())
+		}
+		if strings.Contains(rw.Body.String(), "INJECTED") {
+			t.Errorf("%s: response reflects agent-supplied text: %s", tc.id, rw.Body.String())
+		}
+		if msg := errorText(t, rw); msg != tc.msg {
+			t.Errorf("%s: expected %q, got %q", tc.id, tc.msg, msg)
+		}
+	}
+	if sends := sendInputs(calls); len(sends) != 0 {
+		t.Fatalf("refused sessions must not receive input, got %+v", sends)
+	}
+}
+
+func TestKnownLabel(t *testing.T) {
+	if got := knownLabel("shell", knownProfileTypes); got != "shell" {
+		t.Errorf("known type: got %q", got)
+	}
+	if got := knownLabel("rm -rf /", knownProfileTypes); got != "unknown" {
+		t.Errorf("unknown type: got %q", got)
+	}
+	if got := knownLabel("", knownSessionStates); got != "unknown" {
+		t.Errorf("empty state: got %q", got)
+	}
+}
+
 func TestSendAgentMessage_UnreachableAgentReturns502(t *testing.T) {
 	h, wsURL := newMessagingTestHub(t)
 	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(cadenceSessions, nil))

@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -382,11 +383,7 @@ func agentErrorLogAttrs(err error) []any {
 	msg := err.Error()
 	attrs := make([]any, 0, 6)
 	if len(msg) > maxLoggedAgentErrorLen {
-		cut := maxLoggedAgentErrorLen
-		for cut > 0 && !utf8.RuneStart(msg[cut]) {
-			cut--
-		}
-		attrs = append(attrs, "error", msg[:cut], "error_truncated", true)
+		attrs = append(attrs, "error", truncateForLog(msg), "error_truncated", true)
 	} else {
 		attrs = append(attrs, "error", msg)
 	}
@@ -395,6 +392,35 @@ func agentErrorLogAttrs(err error) []any {
 		attrs = append(attrs, "rpc_code", callErr.RPCError.Code)
 	}
 	return attrs
+}
+
+// truncateForLog cuts an agent-supplied string to maxLoggedAgentErrorLen bytes
+// on a UTF-8 boundary, so a misbehaving agent cannot bloat the log.
+func truncateForLog(s string) string {
+	if len(s) <= maxLoggedAgentErrorLen {
+		return s
+	}
+	cut := maxLoggedAgentErrorLen
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// Agent-supplied values that may appear in client-facing error messages.
+// Anything else is reported as "unknown", so an agent cannot inject text
+// into hub responses.
+var (
+	knownProfileTypes  = []string{"agent", "shell"}
+	knownSessionStates = []string{"creating", "running", "stopped", "error", "destroying"}
+)
+
+// knownLabel returns v if it is one of known, otherwise "unknown".
+func knownLabel(v string, known []string) string {
+	if slices.Contains(known, v) {
+		return v
+	}
+	return "unknown"
 }
 
 // toSessionView annotates a wire session with project and ticket.
@@ -725,15 +751,16 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 		// (stale registration, renamed profile) could be a shell.
 		profile, ok := res.profiles[target.AgentProfile]
 		if !ok {
-			writeJSONError(w, http.StatusForbidden, "cannot determine session type: profile "+strconv.Quote(target.AgentProfile)+" is not registered by agent "+agentName)
+			slog.Warn("agent message refused: unregistered profile", "agent", agentName, "session_id", sessionID, "profile", truncateForLog(target.AgentProfile))
+			writeJSONError(w, http.StatusForbidden, "cannot determine session type: the session's profile is not registered by agent "+agentName)
 			return
 		}
 		if t := profile.Type; t != "" && t != profileTypeAgent {
-			writeJSONError(w, http.StatusForbidden, "target session is a "+t+" session; messages can only be sent to agent sessions")
+			writeJSONError(w, http.StatusForbidden, "target session is a "+knownLabel(t, knownProfileTypes)+" session; messages can only be sent to agent sessions")
 			return
 		}
 		if target.State != sessionStateRunning {
-			writeJSONError(w, http.StatusConflict, "session is not running (state: "+target.State+")")
+			writeJSONError(w, http.StatusConflict, "session is not running (state: "+knownLabel(target.State, knownSessionStates)+")")
 			return
 		}
 
