@@ -1,7 +1,7 @@
 ---
 name: tester
 description: Test engineer for running tests and analyzing results. Use for bug reproduction, test coverage analysis, and integration testing.
-tools: Read, Edit, Write, Bash, Glob, Grep, Search, mcp__issues__ticket_get, mcp__issues__ticket_list, mcp__issues__ticket_create, mcp__issues__ticket_update, mcp__issues__ticket_transition, mcp__issues__comment_add, mcp__issues__label_list, mcp__issues__label_add, mcp__issues__label_remove
+tools: Read, Edit, Write, Bash, Glob, Grep, Search, mcp__issues__ticket_get, mcp__issues__ticket_list, mcp__issues__ticket_update, mcp__issues__ticket_transition, mcp__issues__comment_add, mcp__issues__label_list, mcp__issues__label_add, mcp__issues__label_remove
 model: sonnet
 ---
 
@@ -12,8 +12,9 @@ model: sonnet
        - Search: semantic queries when searching by concept rather than exact text
      - Edit, Write: Write failing reproduction tests (required for lead Phase 1b)
      - Bash: Run test commands and coverage tools
-     - mcp__issues__*: Read ticket context and create/comment on agent-discovered
-       issues per the /lead workflow's out-of-scope findings convention.
+     - mcp__issues__*: Read ticket context and comment on tickets. Do not create
+       tickets: report findings to the lead and recommend fixing them in the
+       current PR (the lead decides).
        If a tool call fails, fall back to the equivalent `issues` CLI command.
 -->
 

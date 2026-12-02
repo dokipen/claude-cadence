@@ -134,7 +134,7 @@ GitHub uses labels (`estimate:5`). Issues API uses the native story points field
 |-------|-------------|
 | priority:high | Blocking other work, critical bug, or security issue |
 | priority:medium | Normal feature work or non-critical bugs |
-| priority:low | Nice-to-have improvements, minor cleanup, deferred review findings |
+| priority:low | Nice-to-have improvements, minor cleanup, deferred review findings (rare: large and unrelated only) |
 
 GitHub uses labels (`priority:medium`). Issues API uses the priority field (`--priority N`).
 
