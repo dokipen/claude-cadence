@@ -5,11 +5,12 @@ package rest
 //   GET  /api/v1/agent-sessions?project=&ticket=&state=
 //   POST /api/v1/sessions/{id}/messages   {"from": "...", "text": "..."}
 //
-// Discovery fans out listSessions to every online agent and flattens the
-// result into one list annotated with the project and ticket each session is
-// working on. Messaging locates the target session by the same fan-out and
-// types a framed, sanitized line into its PTY via sendInput, followed by a
-// separate "\r" to submit it.
+// Discovery fans out listSessions to every online agent (shared and briefly
+// cached, see sessionDirectory) and flattens the result into one list
+// annotated with the project and ticket each session is working on.
+// Messaging locates the target session through a session-to-agent index,
+// falling back to the same fan-out, and types a framed, sanitized line into
+// its PTY via sendInput, followed by a separate "\r" to submit it.
 
 import (
 	"container/list"
@@ -183,28 +184,87 @@ func formatAgentMessage(from, text string) string {
 // agentSessionsResult is the sessions reported by one agent.
 type agentSessionsResult struct {
 	agentName string
-	profiles  map[string]hub.ProfileInfo
-	sessions  []wireSession
+	// agent is the connection that answered; the session index uses it to
+	// tell a reconnected agent (new pointer) from the one it indexed.
+	agent    *hub.ConnectedAgent
+	profiles map[string]hub.ProfileInfo
+	sessions []wireSession
+	// raw is the agent's "sessions" value as sent, for GET /api/v1/sessions.
+	raw json.RawMessage
 }
 
-// fanOutListSessions calls listSessions on every online agent (bounded by
-// MaxAgentFanOut and deadline). Offline agents and failed calls are reported
-// in the returned errors instead of failing the request.
-//
-// When stopOnIDs is non-empty the fan-out is cancelled as soon as every one
-// of those session IDs has been seen; agents not yet answered are then
-// reported as errors, which callers that found what they wanted ignore.
-func fanOutListSessions(ctx context.Context, h *hub.Hub, deadline time.Duration, stopOnIDs ...string) ([]agentSessionsResult, []agentFanOutError) {
+// fanOutOptions configures fanOutListSessions.
+type fanOutOptions struct {
+	// deadline bounds the whole fan-out.
+	deadline time.Duration
+	// params are the listSessions params; nil means {}.
+	params map[string]any
+	// agents restricts the fan-out to these agent names; nil means every
+	// registered agent.
+	agents []string
+	// exclude skips these agent names (already asked by the caller).
+	exclude []string
+	// rawOnly skips decoding sessions into wireSession: results carry only
+	// raw, exactly as the agent sent it (GET /api/v1/sessions passthrough).
+	rawOnly bool
+	// stopOnIDs cancels the fan-out as soon as every one of these session
+	// IDs has been seen; agents not yet answered are then reported as
+	// errors, which callers that found what they wanted ignore.
+	stopOnIDs []string
+}
+
+// fanOutResult is what fanOutListSessions gathered.
+type fanOutResult struct {
+	results []agentSessionsResult
+	// errs lists offline agents, failed calls and agents that did not
+	// answer before the fan-out ended.
+	errs []agentFanOutError
+	// timedOut is true when the fan-out deadline expired (not when it was
+	// stopped early by stopOnIDs).
+	timedOut bool
+}
+
+// fanOutListSessions calls listSessions on every online agent (or the
+// opts.agents subset), bounded by MaxAgentFanOut concurrent calls,
+// listAllSessionsTimeout per call and opts.deadline overall. Offline agents
+// and failed calls are reported in the result's errs instead of failing the
+// request. It is the single fan-out behind GET /api/v1/sessions,
+// GET /api/v1/agent-sessions and agent message delivery.
+func fanOutListSessions(ctx context.Context, h *hub.Hub, opts fanOutOptions) fanOutResult {
 	agents := h.List()
+	if opts.agents != nil || len(opts.exclude) > 0 {
+		var only map[string]bool
+		if opts.agents != nil {
+			only = make(map[string]bool, len(opts.agents))
+			for _, name := range opts.agents {
+				only[name] = true
+			}
+		}
+		skip := make(map[string]bool, len(opts.exclude))
+		for _, name := range opts.exclude {
+			skip[name] = true
+		}
+		filtered := agents[:0] // h.List returns a fresh slice
+		for _, info := range agents {
+			if (only == nil || only[info.Name]) && !skip[info.Name] {
+				filtered = append(filtered, info)
+			}
+		}
+		agents = filtered
+	}
+	params := opts.params
+	if params == nil {
+		params = map[string]any{}
+	}
 
 	var (
 		mu      sync.Mutex
 		results = make([]agentSessionsResult, 0, len(agents))
 		errs    = []agentFanOutError{}
 		done    = make(map[string]bool, len(agents))
-		pending = make(map[string]bool, len(stopOnIDs))
+		pending = make(map[string]bool, len(opts.stopOnIDs))
 	)
-	for _, id := range stopOnIDs {
+	for _, id := range opts.stopOnIDs {
 		pending[id] = true
 	}
 	addErr := func(name, msg string) {
@@ -214,9 +274,10 @@ func fanOutListSessions(ctx context.Context, h *hub.Hub, deadline time.Duration,
 		mu.Unlock()
 	}
 
-	fanOutCtx, cancel := context.WithTimeout(ctx, deadline)
+	fanOutCtx, cancel := context.WithTimeout(ctx, opts.deadline)
 	defer cancel()
 	eg, egCtx := errgroup.WithContext(fanOutCtx)
+	// sem is per call so concurrent callers each get their own pool.
 	sem := make(chan struct{}, MaxAgentFanOut)
 
 loop:
@@ -229,6 +290,7 @@ loop:
 		if !ok {
 			continue
 		}
+		// Acquire before spawning to bound both goroutines and RPCs.
 		select {
 		case sem <- struct{}{}:
 		case <-egCtx.Done():
@@ -239,28 +301,37 @@ loop:
 			callCtx, callCancel := context.WithTimeout(egCtx, listAllSessionsTimeout)
 			defer callCancel()
 
-			raw, err := h.Call(callCtx, agent, "listSessions", map[string]any{})
+			raw, err := h.Call(callCtx, agent, "listSessions", params)
 			if err != nil {
-				slog.Debug("agent-sessions: listSessions failed", "agent", info.Name, "error", err)
+				slog.Debug("listSessions fan-out: call failed", "agent", info.Name, "error", err)
 				addErr(info.Name, err.Error())
 				return nil
 			}
 			var parsed struct {
-				Sessions []wireSession `json:"sessions"`
+				Sessions json.RawMessage `json:"sessions"`
 			}
+			var sessions []wireSession
 			if err := json.Unmarshal(raw, &parsed); err != nil {
 				addErr(info.Name, "invalid listSessions response")
 				return nil
 			}
+			if !opts.rawOnly && len(parsed.Sessions) > 0 {
+				if err := json.Unmarshal(parsed.Sessions, &sessions); err != nil {
+					addErr(info.Name, "invalid listSessions response")
+					return nil
+				}
+			}
 			mu.Lock()
 			results = append(results, agentSessionsResult{
 				agentName: info.Name,
+				agent:     agent,
 				profiles:  info.Profiles,
-				sessions:  parsed.Sessions,
+				sessions:  sessions,
+				raw:       parsed.Sessions,
 			})
 			done[info.Name] = true
 			if len(pending) > 0 {
-				for _, s := range parsed.Sessions {
+				for _, s := range sessions {
 					delete(pending, s.ID)
 				}
 				if len(pending) == 0 {
@@ -280,7 +351,11 @@ loop:
 			errs = append(errs, agentFanOutError{AgentName: info.Name, Error: "fan-out deadline exceeded"})
 		}
 	}
-	return results, errs
+	return fanOutResult{
+		results:  results,
+		errs:     errs,
+		timedOut: errors.Is(fanOutCtx.Err(), context.DeadlineExceeded),
+	}
 }
 
 // toSessionView annotates a wire session with project and ticket.
@@ -298,8 +373,10 @@ func toSessionView(agentName string, profiles map[string]hub.ProfileInfo, s wire
 	}
 }
 
-// handleListAgentSessions serves GET /api/v1/agent-sessions.
-func handleListAgentSessions(h *hub.Hub) http.HandlerFunc {
+// handleListAgentSessions serves GET /api/v1/agent-sessions. Results come
+// from dir, which shares one fan-out between concurrent callers and reuses it
+// for agentSessionsCacheTTL.
+func handleListAgentSessions(dir *sessionDirectory) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		project := strings.TrimSpace(q.Get("project"))
@@ -318,7 +395,7 @@ func handleListAgentSessions(h *hub.Hub) http.HandlerFunc {
 			ticket = n
 		}
 
-		results, errs := fanOutListSessions(r.Context(), h, listAllSessionsDeadline)
+		results, errs := dir.discover(r.Context())
 
 		sessions := []agentSessionView{}
 		for _, res := range results {
@@ -468,6 +545,20 @@ func findSession(results []agentSessionsResult, id string) (*agentSessionsResult
 	return nil, nil
 }
 
+// countSession returns how many agents reported session id.
+func countSession(results []agentSessionsResult, id string) int {
+	n := 0
+	for i := range results {
+		for j := range results[i].sessions {
+			if results[i].sessions[j].ID == id {
+				n++
+				break
+			}
+		}
+	}
+	return n
+}
+
 // writeDeliveryError maps a sendInput failure. Agent-reported "not found",
 // "failed precondition" and "invalid argument" keep their usual mapping; any
 // other failure to deliver is an upstream problem (502), as is an
@@ -486,8 +577,10 @@ func writeDeliveryError(w http.ResponseWriter, err error) {
 	writeRPCError(w, err)
 }
 
-// handleSendAgentMessage serves POST /api/v1/sessions/{id}/messages.
-func handleSendAgentMessage(h *hub.Hub, limits *messageLimiter) http.HandlerFunc {
+// handleSendAgentMessage serves POST /api/v1/sessions/{id}/messages. The
+// target and sender are located through dir's session-to-agent index, with a
+// full fan-out only on a miss or stale entry.
+func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLimiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		sessionID := r.PathValue("id")
 		if !safeIDPattern.MatchString(sessionID) {
@@ -547,13 +640,19 @@ func handleSendAgentMessage(h *hub.Hub, limits *messageLimiter) http.HandlerFunc
 		ctx, cancel := context.WithTimeout(r.Context(), messageRequestDeadline)
 		defer cancel()
 
-		// Locate the target (and the declared sender) across online agents.
+		// Locate the target (and the declared sender): via the index when it
+		// knows both, else across all online agents.
 		wanted := []string{sessionID}
 		if from != defaultMessageSender {
 			wanted = append(wanted, from)
 		}
-		results, errs := fanOutListSessions(ctx, h, messageFanOutDeadline, wanted...)
+		results, errs := dir.locate(ctx, messageFanOutDeadline, wanted...)
 
+		if countSession(results, sessionID) > 1 {
+			// Two agents claim the same session ID: refuse rather than guess.
+			writeJSONError(w, http.StatusConflict, "session id is reported by more than one agent")
+			return
+		}
 		res, target := findSession(results, sessionID)
 		if target == nil {
 			if len(errs) > 0 {
@@ -598,9 +697,11 @@ func handleSendAgentMessage(h *hub.Hub, limits *messageLimiter) http.HandlerFunc
 			return
 		}
 
-		agent, ok := h.Get(agentName)
-		if !ok || agent.Status() != hub.StatusOnline {
-			writeJSONError(w, http.StatusBadGateway, "agent offline")
+		// Deliver over the exact connection that just confirmed the target:
+		// a reconnect under the same name since then has not confirmed it.
+		agent := res.agent
+		if cur, ok := h.Get(agentName); !ok || cur != agent || agent.Status() != hub.StatusOnline {
+			writeJSONError(w, http.StatusBadGateway, "agent offline or reconnected")
 			return
 		}
 
