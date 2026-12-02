@@ -381,6 +381,51 @@ func TestWarnLookupFailure_OncePerSessionPID(t *testing.T) {
 	}
 }
 
+func TestAgentAlive_DeadWarningsOncePerSessionPID(t *testing.T) {
+	tests := []struct {
+		name string
+		id   ProcIdentity
+		msg  string
+	}{
+		{"recycled", ProcIdentity{StartToken: "200"}, "agent PID reused by a different process"},
+		{"zombie", ProcIdentity{StartToken: "100", Zombie: true}, "agent process is a zombie"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			old := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			defer slog.SetDefault(old)
+
+			m := newTestManager(nil, map[int]bool{5: true, 6: true})
+			m.procIdentity = func(int) (ProcIdentity, error) { return tt.id, nil }
+			sess := &Session{ID: "s", AgentPID: 5, AgentStartToken: "100"}
+			for i := 0; i < 3; i++ {
+				if m.agentAlive(sess) {
+					t.Fatal("agentAlive = true, want false")
+				}
+			}
+			if n := strings.Count(buf.String(), "level=WARN msg=\""+tt.msg); n != 1 {
+				t.Errorf("warn count = %d, want 1\n%s", n, buf.String())
+			}
+			if n := strings.Count(buf.String(), "level=DEBUG msg=\""+tt.msg); n != 2 {
+				t.Errorf("debug count = %d, want 2\n%s", n, buf.String())
+			}
+			// A new PID for the same session warns again.
+			m.agentAlive(&Session{ID: "s", AgentPID: 6, AgentStartToken: "100"})
+			if n := strings.Count(buf.String(), "level=WARN msg=\""+tt.msg); n != 2 {
+				t.Errorf("warn count after new pid = %d, want 2", n)
+			}
+			// forgetSession clears the marker.
+			m.forgetSession(sess)
+			m.agentAlive(sess)
+			if n := strings.Count(buf.String(), "level=WARN msg=\""+tt.msg); n != 3 {
+				t.Errorf("warn count after forgetSession = %d, want 3", n)
+			}
+		})
+	}
+}
+
 func TestForgetSession_ClearsState(t *testing.T) {
 	m := newTestManager(nil, nil)
 	sess := &Session{ID: "s", AgentPID: 5}

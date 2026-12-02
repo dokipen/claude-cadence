@@ -88,10 +88,25 @@ func (m *Manager) lookupIdentity(pid int) (ProcIdentity, error) {
 	return id, err
 }
 
-// warnLookupFailure logs an identity lookup failure at Warn once per
-// session/PID pair; repeats are logged at Debug.
-func (m *Manager) warnLookupFailure(sess *Session, err error) {
-	key := sess.ID + ":" + strconv.Itoa(sess.AgentPID)
+// Reasons for per-session/PID rate-limited liveness warnings.
+const (
+	warnReasonLookup = "lookup"
+	warnReasonZombie = "zombie"
+	warnReasonReused = "reused"
+)
+
+var warnReasons = [...]string{warnReasonLookup, warnReasonZombie, warnReasonReused}
+
+func identWarnKey(reason string, sess *Session) string {
+	return reason + ":" + sess.ID + ":" + strconv.Itoa(sess.AgentPID)
+}
+
+// warnOncePerPID logs msg at Warn the first time it is seen for a given
+// reason and session/PID pair; repeats are logged at Debug. This keeps
+// periodic liveness re-checks (e.g. the cleaner's recoverIfAlive tick) from
+// flooding the log.
+func (m *Manager) warnOncePerPID(sess *Session, reason, msg string, args ...any) {
+	key := identWarnKey(reason, sess)
 	m.identMu.Lock()
 	if m.identWarned == nil {
 		m.identWarned = make(map[string]struct{})
@@ -100,21 +115,27 @@ func (m *Manager) warnLookupFailure(sess *Session, err error) {
 	m.identWarned[key] = struct{}{}
 	m.identMu.Unlock()
 	if seen {
-		slog.Debug("process identity lookup failed; treating process as alive",
-			"id", sess.ID, "pid", sess.AgentPID, "error", err)
+		slog.Debug(msg, args...)
 		return
 	}
-	slog.Warn("process identity lookup failed; treating process as alive",
+	slog.Warn(msg, args...)
+}
+
+// warnLookupFailure logs an identity lookup failure at Warn once per
+// session/PID pair; repeats are logged at Debug.
+func (m *Manager) warnLookupFailure(sess *Session, err error) {
+	m.warnOncePerPID(sess, warnReasonLookup, "process identity lookup failed; treating process as alive",
 		"id", sess.ID, "pid", sess.AgentPID, "error", err)
 }
 
 // forgetSession drops per-session in-memory liveness state (no-PTY hold
-// timer and lookup-failure warning marker) once a session is removed.
+// timer and rate-limited warning markers) once a session is removed.
 func (m *Manager) forgetSession(sess *Session) {
 	m.clearNoPTY(sess.ID)
-	key := sess.ID + ":" + strconv.Itoa(sess.AgentPID)
 	m.identMu.Lock()
-	delete(m.identWarned, key)
+	for _, r := range warnReasons {
+		delete(m.identWarned, identWarnKey(r, sess))
+	}
 	m.identMu.Unlock()
 }
 
@@ -144,11 +165,12 @@ func (m *Manager) agentAlive(sess *Session) bool {
 		return true
 	}
 	if id.Zombie {
-		slog.Warn("agent process is a zombie; treating as dead", "id", sess.ID, "pid", sess.AgentPID)
+		m.warnOncePerPID(sess, warnReasonZombie, "agent process is a zombie; treating as dead",
+			"id", sess.ID, "pid", sess.AgentPID)
 		return false
 	}
 	if isNumericToken(sess.AgentStartToken) && id.StartToken != sess.AgentStartToken {
-		slog.Warn("agent PID reused by a different process; treating as dead",
+		m.warnOncePerPID(sess, warnReasonReused, "agent PID reused by a different process; treating as dead",
 			"id", sess.ID, "pid", sess.AgentPID,
 			"recorded_start", sess.AgentStartToken, "current_start", id.StartToken)
 		return false
