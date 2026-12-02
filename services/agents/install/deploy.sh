@@ -29,8 +29,9 @@ set -euo pipefail
 #
 # Sandbox overrides (testing only; defaults target the real install). Set all
 # five or none: a partial set is refused so a test deploy can never stop or
-# overwrite the installed agentd. With them set, the stale-process kill only
-# matches "<bin dir>/agentd --config".
+# overwrite the installed agentd. The stale-process kill always matches only
+# an agentd whose command line starts with "<agentd> --config <config file>";
+# with them set, <agentd> must also be "<bin dir>/agentd".
 #   AGENTD_LABEL            launchd label of agentd (default com.cadence.agentd)
 #   AGENTD_BIN_DIR          binary dir (default ~/bin)
 #   AGENTD_CONFIG_DIR       config dir (default ~/.config/agentd)
@@ -230,6 +231,10 @@ CONFIG_DIR="${AGENTD_CONFIG_DIR:-$HOME/.config/agentd}"
 ROOT_DIR="${AGENTD_ROOT_DIR:-$HOME/lib/agentd}"
 PLIST_DIR="${AGENTD_PLIST_DIR:-$HOME/Library/LaunchAgents}"
 REMOTE_CONFIG="/etc/agentd/config.yaml"
+KILLMODE_DROPIN_DIR="/etc/systemd/system/agentd.service.d"
+KILLMODE_DROPIN="# Managed by deploy.sh (#701): stop/restart signal only agentd, not session children.
+[Service]
+KillMode=process"
 
 # ===========================================================================
 # Detached deploy (--detach)
@@ -437,6 +442,14 @@ deploy_remote() {
     # Refuse to kill live sessions unless --force
     check_live_remote "$remote_config"
 
+    # KillMode=process, so stop/restart signal only agentd and leave session
+    # children alone (#701). A drop-in reaches units rendered before the template
+    # had it (this path never re-renders the unit). systemd stops a unit with the
+    # definition it has loaded, so daemon-reload must come BEFORE the stop below,
+    # or this first deploy would still kill every session in the cgroup.
+    info "Ensuring KillMode=process drop-in on $HOST..."
+    printf '%s\n' "$KILLMODE_DROPIN" | ssh -- "$HOST" "sudo mkdir -p \"$KILLMODE_DROPIN_DIR\" && sudo tee \"$KILLMODE_DROPIN_DIR/10-killmode.conf\" > /dev/null && sudo systemctl daemon-reload"
+
     # Stop service
     info "Stopping agentd on $HOST..."
     ssh "$HOST" "sudo systemctl stop agentd 2>/dev/null || true"
@@ -517,11 +530,21 @@ deploy_local() {
     local root_dir="$ROOT_DIR"
     local plist_dir="$PLIST_DIR"
     local plist_file="$plist_dir/$LABEL.plist"
-    # A sandbox deploy must never kill the real agentd.
-    local stale_pattern="agentd --config"
+    # Match only an agentd running on this deploy's config (the port-conflict
+    # case): argv0 anchored at the start, config path exact. Session children
+    # survive the bootout below (#701), and a bare "agentd --config" would also
+    # hit a session's `bash -c` wrapper or a QA/dev agentd a session runs.
+    # Not matched (the label bootout above still stops the launchd-managed one):
+    # an agentd whose binary path contains a space ([^ ]* cannot cross it, and
+    # .* would let the pattern reach into wrapper command lines again), and an
+    # install.sh agentd whose config dir differs from this deploy's.
+    # A sandbox deploy must never kill the real agentd: it also pins the binary.
+    local stale_bin='([^ ]*/)?agentd'
     if [[ "$SANDBOX" == "true" ]]; then
-        stale_pattern="$(ere_escape "$bin_dir/agentd") --config"
+        stale_bin="$(ere_escape "$bin_dir/agentd")"
     fi
+    local stale_pattern
+    stale_pattern="^$stale_bin --config $(ere_escape "$config_file")( |\$)"
 
     # Create directories
     mkdir -p "$bin_dir" "$config_dir" "$root_dir" "$plist_dir"
@@ -621,6 +644,9 @@ EOF
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <!-- No AbandonProcessGroup: session children have their own session and
+       process group, so bootout/kickstart -k do not reach them (#698/#701).
+       Keep in sync with agentd.plist.tmpl (#700 may need to add it to both). -->
   <key>WorkingDirectory</key>
   <string>$(xml_escape "$root_dir")</string>
   <key>StandardOutPath</key>

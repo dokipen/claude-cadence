@@ -400,10 +400,19 @@ install_systemd() {
     sudo cp "$rendered" "$unit_dest"
     rm -f "$rendered"
 
+    # Reload BEFORE any restart: systemd stops a unit with the definition it has
+    # loaded, so this is what makes the restart below use KillMode=process and
+    # spare session children even on a host whose old unit lacked it (#701).
     sudo systemctl daemon-reload
     sudo systemctl enable agentd
-    sudo systemctl start agentd
-    info "systemd service installed, enabled, and started."
+    if systemctl is-active --quiet agentd; then
+        # `start` is a no-op on a running service and would keep the old binary.
+        sudo systemctl restart agentd
+        info "systemd service installed, enabled, and restarted."
+    else
+        sudo systemctl start agentd
+        info "systemd service installed, enabled, and started."
+    fi
 }
 
 # --- Cleanup service installation ---
