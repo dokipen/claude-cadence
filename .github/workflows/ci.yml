@@ -19,6 +19,7 @@ permissions:
   # SECURITY: Fork PRs run on GitHub-hosted runners; internal PRs/pushes run on self-hosted.
   # This expression MUST be identical on every job below (except ci-status).
   # If you add a new job, copy this runs-on expression exactly.
+  # Enforced by .github/scripts/check-runs-on.sh (run in the shellcheck job).
 
 jobs:
   changes:
@@ -358,7 +359,11 @@ jobs:
       - name: Run shellcheck
         run: |
           shopt -s globstar
-          shellcheck commands/**/*.sh skills/**/*.sh scripts/**/*.sh
+          shellcheck commands/**/*.sh skills/**/*.sh scripts/**/*.sh .github/scripts/**/*.sh
+      - name: Check fork-safe runs-on in ci.yml
+        run: bash .github/scripts/check-runs-on.sh .github/workflows/ci.yml
+      - name: Test fork-safe runs-on check
+        run: bash .github/scripts/tests/test-check-runs-on.sh
       - name: Test pr-preflight verify-command parsing
         run: bash skills/create-pr/scripts/tests/test-pr-preflight-parsing.sh
       - name: Cleanup workspace
