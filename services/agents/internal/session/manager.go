@@ -559,11 +559,24 @@ func (m *Manager) recoverIfAlive(sess *Session) bool {
 	if err := m.store.Transition(sess.ID, StateRunning, func(s *Session) {
 		s.StoppedAt = time.Time{}
 	}); err != nil {
-		slog.Warn("recoverIfAlive: transition rejected", "id", sess.ID, "error", err)
+		var sessErr *Error
+		var transErr *InvalidTransitionError
+		if errors.As(err, &transErr) || (errors.As(err, &sessErr) && sessErr.Code == ErrNotFound) {
+			// Raced with another transition/removal; expected, not noteworthy.
+			slog.Debug("recoverIfAlive: session no longer stopped", "id", sess.ID, "error", err)
+		} else {
+			slog.Warn("recoverIfAlive: transition rejected", "id", sess.ID, "error", err)
+		}
 		return false
 	}
 	sess.State = StateRunning
 	sess.StoppedAt = time.Time{}
+	if sess.PTYSlavePath != "" && m.ptyReconnect != nil && !m.ptyHasSession(sess.ID) {
+		if err := m.ptyReconnect(sess.ID, sess.PTYSlavePath); err != nil {
+			slog.Warn("recoverIfAlive: PTY reconnect failed; keeping session running",
+				"id", sess.ID, "slavePath", sess.PTYSlavePath, "error", err)
+		}
+	}
 	slog.Warn("recovered stopped session: agent process still alive",
 		"id", sess.ID, "name", sess.Name, "pid", sess.AgentPID)
 	return true
