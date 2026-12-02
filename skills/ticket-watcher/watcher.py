@@ -185,6 +185,63 @@ def dialog_at_tail(ctx):
     return bool(lines) and bool(re.match(r"^[\s❯>]*\d+\.", lines[-1]))
 
 
+# Sensitive permission prompts are HELD for a human, never approved (#725).
+# Matched (case-sensitively) against the dialog body returned by
+# prompt_command(): the command/file shown and the question line, never the
+# PreToolUse hook hint ("... settings.json to update hooks").
+_W = r"(?<![\w./-])"  # start of a command word
+_SEP = r"[^|;&\n]*"   # rest of the same simple command
+DEFAULT_HOLD = (
+    _W + r"sudo\b",
+    _W + r"rm\s" + _SEP + r"(?<!\S)-[a-zA-Z]*(?:[rR][a-zA-Z]*f|f[a-zA-Z]*[rR])",
+    _W + r"rm\s" + _SEP + r"(?<!\S)-[rR]\b" + _SEP + r"(?<!\S)-f\b",
+    _W + r"rm\s" + _SEP + r"(?<!\S)-f\b" + _SEP + r"(?<!\S)-[rR]\b",
+    _W + r"git\s" + _SEP + r"\bpush\b" + _SEP + r"(?<!\S)(?:-f\b|\+\S)",
+    r"(?<!\S)--force\b",
+    # recursive chmod/chown on a path outside the repo (absolute, ~, $VAR, ..)
+    _W + r"ch(?:mod|own)\s" + _SEP + r"(?<!\S)-[a-zA-Z]*R" + _SEP
+    + r"(?<!\S)['\"]?(?:/|~|\$|\.\.)",
+    r"settings\.local\.json(?![\w.])",
+    r"\.claude/settings[\w.-]*\.json(?![\w.])",
+    _W + r"(?:launchctl|systemctl)\b",
+    _W + r"(?:kill|pkill|killall)(?![\w-])",
+)
+_HOOK_HINT = re.compile(r"settings\.json\s+to\s+update\s+hooks", re.I)
+_RULE = re.compile(r"^[\s─━═╌┄╭╮╰╯│┃-]+$")
+
+
+def prompt_command(ctx, max_lines=25):
+    """The body of the last permission dialog: the lines from the dialog's
+    top rule (or up to `max_lines` above) through the 'Do you want to …'
+    question, whitespace-collapsed. Hook hint lines are dropped, so the hold
+    list never matches `[settings] settings.json to update hooks`."""
+    lines = _clean_tail(ctx or "").replace("\r\n", "\n").replace(
+        "\r", "\n").split("\n")
+    q = None
+    for i in range(len(lines) - 1, -1, -1):
+        if "doyouwantto" in re.sub(r"\s+", "", lines[i]).lower():
+            q = i
+            break
+    if q is None:
+        return ""
+    body = []
+    for line in reversed(lines[max(0, q - max_lines):q + 1]):
+        if _RULE.match(line) and line.strip():
+            break
+        if _HOOK_HINT.search(line):
+            continue
+        body.append(line.strip(" │┃\t"))
+    return re.sub(r"\s+", " ", " ".join(reversed(body))).strip()
+
+
+def held_match(command, patterns):
+    """The first hold pattern that matches `command`, or None."""
+    for p in patterns:
+        if p.search(command):
+            return p.pattern
+    return None
+
+
 def snippet(ctx, n=160):
     flat = re.sub(r"\s+", " ", _clean_tail(ctx or "")).strip()
     return flat[-n:]
@@ -438,7 +495,7 @@ class Watcher:
                  clock=time.time, log=None, peek=None, orphans=True,
                  nudge_after=10, sleep=time.sleep, refine_idle_reap=5,
                  orphan_grace=10, merged_pr=None, worked=None,
-                 self_login=None):
+                 self_login=None, hold=DEFAULT_HOLD):
         if merged_pr is None and orphans and mode == "lead":
             merged_pr = gh_merged_pr
         if worked is None and mode == "lead":
@@ -460,6 +517,8 @@ class Watcher:
         # for #n exists, else None. Raises when unknown (fail closed).
         self.worked = worked
         self.self_login = self_login  # our issues login (assignee check)
+        # regexes; a permission prompt whose command matches is never approved
+        self.hold = [re.compile(p) for p in hold]
         self._worked_reason = {}  # n -> reason last logged (in memory)
         self.sleep = sleep
         self.peek = peek  # peek(host, sid) -> raw screen; may raise PeekUnavailable
@@ -1085,7 +1144,22 @@ class Watcher:
                 tr["idle_since"] = now
         else:
             tr["idle_since"] = None
+        held = None
         if kind == PERMISSION:
+            cmd = prompt_command(ctx)
+            if held_match(cmd, self.hold):
+                held = cmd
+        if held is None:
+            tr["held"] = None
+        if held is not None:
+            # Sensitive: never approved; left for the human / monitoring
+            # agent. Counts as a human wait; logged once per distinct prompt.
+            if tr.get("human_since") is None:
+                tr["human_since"] = now
+            if tr.get("held") != held:
+                tr["held"] = held
+                self.log("#%d HELD (sensitive): %s" % (n, held[:500]))
+        elif kind == PERMISSION:
             tr["human_since"] = None
             tr["human_logged"] = False
             if now - tr["last_approve"] >= 20:
@@ -1447,6 +1521,13 @@ def main(argv=None):
                     help="refine mode: minutes a session may sit idle with "
                          "its ticket still BACKLOG before it is deleted "
                          "(default 5)")
+    ap.add_argument("--hold", action="append", default=[], metavar="REGEX",
+                    help="extra regex for permission prompts to HOLD (never "
+                         "approve); matched against the command shown in the "
+                         "dialog. Repeatable")
+    ap.add_argument("--no-default-hold", action="store_true",
+                    help="drop the built-in hold list (sudo, rm -rf, "
+                         "--force, kill, ...); only --hold patterns apply")
     args = ap.parse_args(argv)
     if args.cmd == "peek":
         return cmd_peek(args)
@@ -1488,6 +1569,12 @@ def main(argv=None):
                                   if x.strip()]
     except ValueError:
         sys.exit("--include takes comma-separated ticket numbers or 'all'")
+    hold = ([] if args.no_default_hold else list(DEFAULT_HOLD)) + args.hold
+    try:
+        for p in args.hold:
+            re.compile(p)
+    except re.error as e:
+        sys.exit("bad --hold regex: %s" % e)
     if not os.path.isdir(args.state_dir):
         os.makedirs(args.state_dir, mode=0o700, exist_ok=True)
     with open(os.path.join(args.state_dir, "pid"), "w") as f:
@@ -1499,6 +1586,7 @@ def main(argv=None):
                 orphan_grace=args.orphan_grace, merged_pr=gh_merged_pr,
                 self_login=(args.self_login or issues_self_login())
                 if args.mode == "lead" else None,
+                hold=hold,
                 peek=lambda h, s: peek_screen(hub_url, h, s))
     w.log("watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds"
           % (project, args.mode, host, profile, prefix, w.max, args.poll))

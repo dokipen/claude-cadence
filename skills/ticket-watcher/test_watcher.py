@@ -353,6 +353,142 @@ def test_permission_variants(why):
     assert w.is_permission_dialog(ctx)
 
 
+# ------------------------------------------- sensitive prompts held (#725)
+
+def _bash_prompt(cmd, desc="Do the thing", extra=""):
+    return ("● Earlier output: rm -rf was discussed here\n"
+            "────────────────────────────────────────\n"
+            " Bash command\n\n   %s\n   %s\n%s\n Do you want to proceed?\n"
+            " ❯ 1. Yes\n   2. Yes, and don't ask again\n   3. No\n\n"
+            " Esc to cancel" % (cmd, desc, extra))
+
+
+HOOK_HINT = "[settings] settings.json to update hooks"
+HOOK_HINT2 = "Edit .claude/settings.json to update hooks"
+
+
+def test_prompt_command_extracts_dialog_body_only():
+    cmd = w.prompt_command(_bash_prompt("go test ./...", "Run tests"))
+    assert cmd == "Bash command go test ./... Run tests Do you want to proceed?"
+    assert "rm -rf" not in cmd  # scrollback above the dialog rule is ignored
+
+
+def test_prompt_command_drops_hook_hint():
+    ctx = _bash_prompt("go build ./...", "Build",
+                       "Hook PreToolUse:Bash requires confirmation\n" + HOOK_HINT
+                       + "\n" + HOOK_HINT2) + "\n" + HOOK_HINT
+    cmd = w.prompt_command(ctx)
+    assert "go build" in cmd and "hooks" not in cmd
+
+
+def _held(cmd):
+    return w.held_match(w.prompt_command(_bash_prompt(cmd)),
+                        [__import__("re").compile(p) for p in w.DEFAULT_HOLD])
+
+
+@pytest.mark.parametrize("cmd", [
+    "ssh bootsy 'echo ok; sudo -n true && echo sudo-ok'",
+    "sudo launchctl kickstart x",
+    "rm -rf build", "rm -fr /tmp/x", "rm -Rf x", "rm -r -f x", "rm -f -r x",
+    "cd a && rm -rf b",
+    "git push --force origin main", "git push -f", "git push origin +main",
+    "git push --force-with-lease", "npm install --force",
+    "chmod -R 777 /etc", "chown -R me ~/x", "chmod -R a+w ../other",
+    "cat .claude/settings.local.json", "vim settings.local.json",
+    "cp x .claude/settings.json",
+    "launchctl unload foo.plist", "systemctl restart agentd",
+    "kill 123", "pkill -f agentd", "killall node", "ps x | xargs kill",
+])
+def test_default_hold_matches(cmd):
+    assert _held(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "go test ./...", "rm x", "rm -r build", "rm -f x.o",
+    "git push origin 725-branch", "git push -u origin HEAD",
+    "chmod -R u+w ./build", "chmod +x script.sh", "chown me file",
+    "cat .claude/settings.json.example.md", "grep skill notes.md",
+    "timeout --kill-after=5 10 make", "pytest -k 'not kill_test'",
+    "shellcheck x.sh", "echo forced",
+])
+def test_default_hold_ignores(cmd):
+    assert not _held(cmd), cmd
+
+
+def test_edit_settings_local_question_held():
+    ctx = ("──────────\n Edit file\n .claude/settings.local.json\n"
+           " Do you want to make this edit to settings.local.json?\n"
+           " ❯ 1. Yes\n   2. No\n Esc to cancel")
+    assert w.held_match(w.prompt_command(ctx),
+                        [__import__("re").compile(p) for p in w.DEFAULT_HOLD])
+
+
+def test_sudo_prompt_held_never_approved_logged_once(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    ctx = _bash_prompt("ssh bootsy 'sudo -n true && echo sudo-ok'", "Check sudo")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    for _ in range(3):
+        wt.tick()
+        clk.t += 30
+    assert hub.sent == []
+    held = [m for m in logs if "HELD (sensitive)" in m]
+    assert len(held) == 1
+    assert held[0].startswith("#1 HELD (sensitive): ")
+    assert "ssh bootsy 'sudo -n true && echo sudo-ok'" in held[0]
+    assert not any("approved" in m or "needs human" in m for m in logs)
+    assert wt.s["tracked"]["1"]["human_since"] is not None
+
+
+def test_held_prompt_relogged_after_it_clears(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    ctx = _bash_prompt("sudo true")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    hub.sess[sid].update(waiting_for_input=False, prompt_context="")
+    wt.tick()
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    assert sum("HELD" in m for m in logs) == 2
+    assert hub.sent == []
+
+
+def test_hook_prompt_with_only_hint_match_approved(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    ctx = _bash_prompt("go build ./...", "Build",
+                       "Hook PreToolUse:Bash requires confirmation\n"
+                       + HOOK_HINT + "\n" + HOOK_HINT2)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+    assert not any("HELD" in m for m in logs)
+
+
+def test_plain_go_test_prompt_approved(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=_bash_prompt("go test ./...", "Run tests"))
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+    assert not any("HELD" in m for m in logs)
+
+
+def test_hold_list_configurable(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, hold=[r"\bgo test\b"])
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=_bash_prompt("go test ./..."))
+    wt.tick()
+    assert hub.sent == [] and any("HELD" in m for m in logs)
+    hub.sess[sid]["prompt_context"] = _bash_prompt("sudo true")
+    clk.t += 30
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]  # defaults replaced by the custom list
+
+
 def test_option3_switch_to_auto_mode_only_sends_enter(tmp_path):
     mk, iss, hub, clk, logs = make(tmp_path)
     wt = mk()
