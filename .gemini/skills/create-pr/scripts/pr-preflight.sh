@@ -58,21 +58,30 @@ echo "2. Running verification..."
 VERIFY_CMD=""
 
 # Look for verification command in CLAUDE.md. Accepts either the first line of a
-# fenced code block in the section, or (as in the documented template) a bare
-# command as the section's first non-blank line. HTML comments are skipped, and
-# a "## Verification" heading inside a fenced example block is ignored.
+# fenced code block (``` or ~~~, optionally indented) in the section, or (as in
+# the documented template) a bare command line. Within the section, HTML
+# comments (single- or multi-line) and prose sentences (capitalised, ending in
+# "." or ":") are skipped, and a trailing <!-- comment --> is stripped.
+# A "## Verification" heading inside a fenced example block is ignored.
 if [ -f "CLAUDE.md" ]; then
   VERIFY_CMD=$(awk '
-    BEGIN { in_verify=0; in_code=0; outer_code=0 }
-    !in_verify && /^```/ { outer_code=!outer_code; next }
+    BEGIN { in_verify=0; in_code=0; outer_code=0; in_comment=0 }
+    in_comment { if (/-->/) in_comment=0; next }
+    !in_verify && /^[[:space:]]*(```|~~~)/ { outer_code=!outer_code; next }
     !in_verify && outer_code { next }
     /^## Verification[[:space:]]*$/ { in_verify=1; next }
     in_verify && /^## / { exit }
-    in_verify && /^```/ { if (!in_code) { in_code=1; next } else { exit } }
+    in_verify && /^[[:space:]]*(```|~~~)/ { if (!in_code) { in_code=1; next } else { exit } }
     in_verify && in_code && /[^[:space:]]/ { print; exit }
-    in_verify && !in_code && /^[[:space:]]*<!--/ { next }
-    in_verify && !in_code && /[^[:space:]]/ { print; exit }
+    in_verify && /^[[:space:]]*<!--/ { if (!/-->/) in_comment=1; next }
+    in_verify && /^[A-Z][^`]*[.:][[:space:]]*$/ { next }
+    in_verify && /[^[:space:]]/ { line=$0; sub(/[[:space:]]*<!--.*-->[[:space:]]*$/, "", line); print line; exit }
   ' CLAUDE.md)
+fi
+
+if [ -z "$VERIFY_CMD" ] && [ -f "CLAUDE.md" ] && grep -q '^## Verification[[:space:]]*$' CLAUDE.md; then
+  echo "   Notice: CLAUDE.md has a ## Verification section but no command could be parsed from it"
+  echo "   (check for an unclosed code fence earlier in the file, or a section with only prose)"
 fi
 
 if [ -n "$VERIFY_CMD" ]; then

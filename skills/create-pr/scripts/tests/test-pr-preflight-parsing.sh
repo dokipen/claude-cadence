@@ -36,9 +36,16 @@ run_awk() {
         cd "$claude_dir" || exit 1
         VERIFY_CMD=""
         # The awk program spans several lines: extract from the assignment
-        # through the closing "' CLAUDE.md)" line, not just the first line.
-        # shellcheck disable=SC2094,SC2016
-        eval "$(sed -n '/VERIFY_CMD=\$(awk/,/CLAUDE\.md)/p' "$PREFLIGHT")"
+        # through the closing "  ' CLAUDE.md)" line, not just the first line.
+        local block
+        # shellcheck disable=SC2016
+        block="$(sed -n "/VERIFY_CMD=\$(awk '/,/^[[:space:]]*' CLAUDE\.md)/p" "$PREFLIGHT")"
+        if [[ -z "$block" ]] || ! grep -q "' CLAUDE\.md)" <<< "$block"; then
+            echo "HARNESS ERROR: could not extract the VERIFY_CMD awk block from $PREFLIGHT" >&2
+            exit 3
+        fi
+        # shellcheck disable=SC2094
+        eval "$block"
         echo "$VERIFY_CMD"
     )
 }
@@ -268,6 +275,72 @@ if [[ -z "$result_t9" ]]; then
 else
     fail "Test9: expected empty string, got '$result_t9'"
 fi
+
+# ---------------------------------------------------------------------------
+# Tests 10-15 — table-driven: prose, ~~~ fences, indented fences, comments
+# ---------------------------------------------------------------------------
+# check NAME EXPECTED CONTENT
+check() {
+    local name="$1" expected="$2" content="$3" dir result
+    dir="$(mktemp -d)"
+    CLEANUP_DIRS+=("$dir")
+    printf '%s\n' "$content" > "$dir/CLAUDE.md"
+    result="$(run_awk "$dir/CLAUDE.md")"
+    if [[ "$result" = "$expected" ]]; then
+        ok "$name"
+    else
+        fail "$name: expected '$expected', got '$result'"
+    fi
+}
+
+echo "--- Tests 10-15 ---"
+
+check "Test10: prose sentence is skipped, command after it is used" "make test" \
+'# Project
+
+## Verification
+Run the tests before every PR:
+make test'
+
+check "Test11: prose-only section yields no command" "" \
+'## Verification
+Run the tests before PR.
+
+## Build
+make'
+
+check "Test12: ~~~ fence inside section" "make check" \
+'## Verification
+~~~bash
+make check
+~~~'
+
+check "Test13: ## Verification inside ~~~ and indented example fences is ignored" "real-cmd" \
+'# Project
+
+~~~markdown
+## Verification
+<placeholder>
+~~~
+
+  ```
+## Verification
+indented-placeholder
+  ```
+
+## Verification
+real-cmd'
+
+check "Test14: multi-line HTML comment is skipped" "make lint" \
+'## Verification
+<!--
+foo
+-->
+make lint'
+
+check "Test15: trailing HTML comment is stripped" "make" \
+'## Verification
+make <!-- runs everything -->'
 
 # ---------------------------------------------------------------------------
 # Summary
