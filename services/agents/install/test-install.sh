@@ -26,6 +26,8 @@ mkdir -p "$STUBS"
 cat > "$STUBS/launchctl" <<'EOF'
 #!/usr/bin/env bash
 [[ "$1" == print ]] || exit 0
+# Only the agentd job in the user's gui domain answers.
+[[ "$2" == "gui/$(id -u)/com.cadence.agentd" ]] || { echo "Bad request: $2" >&2; exit 113; }
 case "${STUB_LAUNCHD:-absent}" in
     absent) echo "Could not find service" >&2; exit 113 ;;
     nopid)  printf '%s\n' "gui/501/com.cadence.agentd = {" "	state = waiting" "	last exit code = 9" "}" ;;
@@ -34,9 +36,11 @@ esac
 EOF
 cat > "$STUBS/systemctl" <<'EOF'
 #!/usr/bin/env bash
+# Only the agentd unit answers; anything else is an unknown unit.
+[[ "${*: -1}" == agentd ]] || exit 4
 case "$1" in
     is-active) [[ "${STUB_ACTIVE:-no}" == yes ]] ;;
-    show)      echo "${STUB_MAINPID:-0}" ;;
+    show)      [[ "$*" == "show -p MainPID agentd" ]] && echo "MainPID=${STUB_MAINPID:-0}" ;;
 esac
 EOF
 # PTY holders are always alive: the old `pgrep -x agentd` check would pass.
@@ -45,7 +49,8 @@ printf '#!/usr/bin/env bash\nexit 0\n' > "$STUBS/sleep"
 chmod +x "$STUBS"/*
 
 # Canary: stubs win on PATH.
-check "launchctl stub on PATH" "ok" "$(PATH="$STUBS:$PATH" STUB_LAUNCHD=pid bash -c 'launchctl print x | grep -q "pid = 4242" && echo ok')"
+check "launchctl stub on PATH" "ok" "$(PATH="$STUBS:$PATH" STUB_LAUNCHD=pid bash -c 'launchctl print "gui/$(id -u)/com.cadence.agentd" | grep -q "pid = 4242" && echo ok')"
+check "systemctl stub on PATH" "MainPID=4242" "$(PATH="$STUBS:$PATH" STUB_MAINPID=4242 systemctl show -p MainPID agentd)"
 
 run_health() { # os, then VAR=value stub settings; prints "<rc>|<output>"
     local os="$1"; shift

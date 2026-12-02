@@ -494,7 +494,9 @@ service_running() {
         linux)
             local main_pid
             systemctl is-active --quiet agentd || return 1
-            main_pid="$(systemctl show -p MainPID --value agentd 2>/dev/null || true)"
+            # `MainPID=N`; parsed here because `--value` needs systemd >= 230.
+            main_pid="$(systemctl show -p MainPID agentd 2>/dev/null || true)"
+            main_pid="${main_pid#MainPID=}"
             [[ "$main_pid" =~ ^[0-9]+$ && "$main_pid" != "0" ]]
             ;;
         *) return 1 ;;
