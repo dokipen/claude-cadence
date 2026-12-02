@@ -13,8 +13,9 @@ model: opus
      - Edit, Write: Create and modify agent prompts, skills, settings
      - Bash: Run shellcheck on scripts, verify configurations, test CLI commands
      - WebFetch, WebSearch: Research Claude Code docs and best practices
-     - mcp__issues__*: Read ticket context and create/comment on agent-discovered
-       issues per the /lead workflow's out-of-scope findings convention.
+     - mcp__issues__*: Read ticket context and comment on tickets. Do not create
+       tickets: report findings to the lead and recommend fixing them in the
+       current PR (the lead decides).
        If a tool call fails, fall back to the equivalent `issues` CLI command.
      - model: opus: Complex reasoning for prompt engineering and workflow design
      This agent is an implementer with full access to modify Claude Code

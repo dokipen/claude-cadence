@@ -48,27 +48,26 @@ For each task from the Phase 1 breakdown, delegate to an agent:
    - `security-engineer` — always for PRs that add or modify code, scripts, agent definitions, or workflow instructions; skip for purely informational doc changes
    - `performance-engineer` — when the PR touches DB queries, HTTP handlers, file I/O, memory allocation, resource lifecycle, async patterns, or loop-heavy algorithms; **skip** for docs-only, config-only, or agent/skill definition changes
    - `tester` — when the PR adds or modifies tests (validate test quality and coverage)
-2. Collect all findings, then triage by severity (Critical/Warning block merge, Suggestions don't)
+2. Collect all findings, then triage by severity (Critical/Warning block merge; Suggestions don't block, but are still fixed in this PR by default — see the convention below)
 3. Fix-review loop: assign fixes, push, re-review (max 3 cycles before escalation)
 4. Handle deferred findings using the convention below
 5. Once all blocking findings are resolved, proceed directly to Phase 7 (skip Phase 6 unless the PR touches paths listed in the project's `## QA Triggers` CLAUDE.md section)
 
 #### Deferred Findings Convention
 
-Before deferring a finding, ask: **is this quick to fix right now?** If a finding is low priority and low effort (a few lines of code, based on context the reviewer already has), fix it in the current PR rather than creating a ticket. Creating and tracking an issue costs more than a simple in-place fix.
+**The default is to fix every finding in this PR, Suggestions included.** Scope creep is fine: a ticket costs more than the fix, because every ticket filed is refined and worked by the watchers. Run the fix-review loop on them like any other finding.
 
-When a finding genuinely needs to be deferred (not blocking the current PR and not trivial to fix), decide where to track it:
+Deferring is the exception. Defer a finding only when it is **both large and unrelated** to this ticket (see [Discovering New Issues](coordination-protocol.md#discovering-new-issues)). Then:
 
-- **Add to an existing issue** when the finding naturally fits within a planned phase's scope (e.g., a missing validation that belongs in the API hardening ticket). Add it as a new acceptance criterion on that issue.
-- **Create a new issue** when the finding is independent work that doesn't fit any existing ticket. Label it `agent-discovered` and assign a priority using the project's ticket provider:
+- **Search for a duplicate first** (see ticket-provider skill — **Search / List Tickets** operation). If an existing issue covers it, or the finding fits a planned phase's scope, add it there (a comment or a new acceptance criterion) instead of creating a ticket.
+- **Create a new issue** only when nothing fits. Label it `agent-discovered` and assign a priority using the project's ticket provider:
   - **GitHub:** Add a priority label (`priority:high`, `priority:medium`, or `priority:low`)
   - **Issues API:** Set the native priority field (`--priority HIGH`, `MEDIUM`, or `LOW`)
 
   Deferred findings default to low priority unless the reviewer indicates higher severity.
+- Link back to the originating review: include "Discovered in #[PR-NUMBER] review" in the finding description.
 
-In both cases:
-- Link back to the originating review: include "Discovered in #[PR-NUMBER] review" in the finding description
-- Review agents should recommend a target (existing ticket or new issue) and a priority in their review output — the lead makes the final call
+Review agents recommend fixing in the PR and do not create tickets themselves; the lead makes the final call. Fix everything before merging: after the merge the ticket is closed and the lead watcher deletes the session, so do not start new work after the merge (see [Discovering New Issues](coordination-protocol.md#discovering-new-issues)).
 
 ### Phase 6: Manual QA (visual changes or agent-service changes)
 

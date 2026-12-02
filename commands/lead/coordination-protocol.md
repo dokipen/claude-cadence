@@ -19,11 +19,11 @@ When delegating to any agent, include all of the following:
 - If overlap needed, sequence the tasks
 
 ### Discovering New Issues
-When agents discover out-of-scope issues:
-- Create a NEW issue (not scope creep)
-- Label with `agent-discovered`
-- Assign a priority using the project's ticket provider:
+When agents discover related work outside the ticket's stated scope (a nearby bug, a flaky test, a review suggestion, a missing check):
+- **Fix it in the current PR.** Scope creep is fine. Every ticket filed gets refined and worked by the watchers, so a ticket costs more than the fix.
+- Mention the extra work in the PR body so reviewers know why the diff is wider than the ticket.
+- File a new ticket only when the work is **both large and unrelated** to this ticket. Before creating it, search for a duplicate (see ticket-provider skill — **Search / List Tickets** operation); if one exists, comment there instead. When you do create one, label it `agent-discovered` and assign a priority:
   - **GitHub:** Add a priority label (`priority:high`, `priority:medium`, or `priority:low`)
   - **Issues API:** Set the native priority field (`--priority HIGH`, `MEDIUM`, or `LOW`)
-- Default to low priority unless the finding warrants higher
-- Continue with original work
+- Specialist agents do not create tickets. They report the finding and recommend fixing it in the PR; the lead decides.
+- Fold follow-ups in **before** merging. Once the PR merges the ticket closes, and the lead watcher deletes the session of a lead whose ticket is closed, so anything started after the merge is cut off mid-work and any ticket it claimed is left `IN_PROGRESS` with no agent. Do not start new work after the merge: finish Phase 7 cleanup and stop. If something turns up after the merge, apply the rule above (comment on an existing ticket, or file one only if large and unrelated) and leave it for the watchers; do not claim it from this session.
