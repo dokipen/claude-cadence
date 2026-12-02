@@ -11,6 +11,14 @@ EnvironmentFile=-__ENV_PATH__
 WorkingDirectory=__ROOT_DIR__
 Restart=on-failure
 RestartSec=5
+# Signal only agentd itself on stop/restart. The default (control-group) kills
+# every session child in the cgroup, even though each runs in its own session
+# (#698/#701). Side effect: on start systemd logs "Found left-over process ...
+# in control group while starting unit. Ignoring." once per surviving child.
+# deploy.sh ships the same setting as a drop-in (agentd.service.d/10-killmode.conf)
+# for hosts whose unit predates this line. TimeoutStopSec stays at the default:
+# agentd's shutdown does not wait on children.
+KillMode=process
 
 StandardOutput=journal
 StandardError=journal

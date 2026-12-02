@@ -267,12 +267,18 @@ has "start.sh sources sandbox env" "source $(printf '%q' "$SB/config/env")" "$(c
 has "start.sh execs sandbox binary" "exec $(printf '%q' "$SB/bin/agentd") --config" "$(cat "$SB/config/start.sh")"
 c="$(calls)"
 sb_ere="$(printf '%s' "$SB" | sed 's/[][\.*^$+?(){}|]/\\&/g')"
-has "stale kill scoped and escaped" "pkill -f $sb_ere/bin/agentd --config" "$c"
+has "stale kill anchored, scoped and escaped" "pkill -f ^$sb_ere/bin/agentd --config $sb_ere/config/config\\.yaml( |\$)" "$c"
 has "stale ERE escapes '+'" 'sand\+box' "$c"
 lacks "never the bare stale pattern" "pkill -f agentd --config" "$c"
 has "boots out only the sandbox label" "launchctl bootout gui/$(id -u)/com.cadence.agentd-test" "$c"
 check "never touches the real label" 0 "$(printf '%s\n' "$c" | grep -cE '/com\.cadence\.agentd($| )' || true)"
 has "agentd plist in sandbox" "launchctl bootstrap gui/$(id -u) $SB/plists/com.cadence.agentd-test.plist" "$c"
+agentd_plist="$(tr -d ' \n' < "$SB/plists/com.cadence.agentd-test.plist")"
+lacks "agentd plist: no AbandonProcessGroup (#701)" "AbandonProcessGroup</key>" "$agentd_plist"
+has "agentd plist: KeepAlive kept" "<key>KeepAlive</key><true/>" "$agentd_plist"
+if command -v plutil >/dev/null 2>&1; then
+    check "agentd plist lints" 0 "$(plutil -lint -s "$SB/plists/com.cadence.agentd-test.plist" >/dev/null 2>&1; echo $?)"
+fi
 lacks "no ssh token read" "ssh" "$c"
 
 # 14. Bad token characters are refused before anything is written.
@@ -307,5 +313,46 @@ reset
 run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1
 check "remote deploy from another host allowed" 0 "$rc"
 has "remote deploy completes" "Deploy complete!" "$out"
+
+# 17. Remote: KillMode=process drop-in written and daemon-reloaded BEFORE the
+#     stop (#701), so the stop already uses it; idempotent on re-run.
+reset
+run AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1 --force
+check "remote deploy (drop-in) exit" 0 "$rc"
+c="$(calls)"
+dropin_line="$(printf '%s\n' "$c" | grep -n 'agentd.service.d/10-killmode.conf' | head -1 | cut -d: -f1)"
+stop_line="$(printf '%s\n' "$c" | grep -n 'systemctl stop agentd' | head -1 | cut -d: -f1)"
+has "drop-in written via tee" "sudo tee \"/etc/systemd/system/agentd.service.d/10-killmode.conf\"" "$c"
+has "drop-in step reloads systemd" "10-killmode.conf\" > /dev/null && sudo systemctl daemon-reload" "$c"
+check "drop-in + reload before stop" "yes" "$([[ -n "$dropin_line" && -n "$stop_line" && "$dropin_line" -lt "$stop_line" ]] && echo yes || echo no)"
+reset
+run AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1 --force
+check "remote deploy re-run exit" 0 "$rc"
+check "re-run writes the drop-in exactly once" 1 "$(calls | grep -c '10-killmode.conf' || true)"
+
+# 18. The drop-in content parses as KillMode=process (what ssh receives on stdin).
+dropin="$(sed -n '/^KILLMODE_DROPIN="/,/"$/p' "$DEPLOY")"
+has "drop-in has [Service]" "[Service]" "$dropin"
+has "drop-in sets KillMode=process" "KillMode=process\"" "$dropin"
+
+# 19. The real (non-sandbox) stale pattern, as pgrep/pkill -f apply it (an ERE
+#     over the space-joined command line): matches agentd on this deploy's
+#     config, spares session wrappers and agentds on other configs.
+reset
+run AGENTD_DEPLOY_HUB_TOKEN=tok -- --force
+pat="$(calls | sed -n 's/^pkill -f //p' | head -1)"
+# Swap the sandbox binary for the production form to exercise ([^ ]*/)?agentd.
+needle="$sb_ere/bin/agentd"
+pat="${pat/"$needle"/([^ ]*/)?agentd}"
+has "production argv0 form substituted" "^([^ ]*/)?agentd --config" "$pat"
+cfg="$SB/config/config.yaml"
+m() { if printf '%s\n' "$1" | grep -qE "$pat"; then echo match; else echo none; fi; }
+check "matches installed agentd on this config" match "$(m "/Users/u/bin/agentd --config $cfg")"
+check "matches bare argv0 agentd" match "$(m "agentd --config $cfg")"
+check "spares session bash -c wrapper" none "$(m "bash -c trap '' HUP; echo agentd --config $cfg")"
+check "spares claude prompt mentioning it" none "$(m "claude --model opus /lead x agentd --config $cfg")"
+check "spares agentd on another config (QA)" none "$(m "/w/services/agents/agentd --config /tmp/qa/config.yaml")"
+check "spares config path prefix" none "$(m "/Users/u/bin/agentd --config ${cfg}.bak")"
+check "spares agentd-foo binary" none "$(m "/x/agentd-spike698 --config $cfg")"
 
 if [[ $fails -eq 0 ]]; then echo "all passed"; else echo "$fails failed"; exit 1; fi

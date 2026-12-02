@@ -30,6 +30,11 @@
     <key>RunAtLoad</key>
     <true/>
 
+    <!-- No AbandonProcessGroup: session children run in their own session and
+         process group (creack/pty), so kickstart -k and bootout do not reach
+         them (#698/#701). If a PTY holder (#700) shares agentd's process group,
+         add AbandonProcessGroup here AND in deploy.sh's inline plist. -->
+
     <key>EnvironmentVariables</key>
     <dict>
         <key>HUB_AGENT_TOKEN</key>
