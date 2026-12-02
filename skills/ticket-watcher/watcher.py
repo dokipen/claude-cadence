@@ -29,7 +29,7 @@ def _clean_tail(ctx):
 
 # "✻ Brewed for 1m 21s · done 1:51 AM" with whitespace removed, lowercased.
 _DONE_LINE = re.compile(
-    r"✻[a-z]+for(?:\d+[hms])+·?done\d{1,2}:\d{2}(?:am|pm)?")
+    r"✻[^\W\d_]+for(?:\d+[dhms])+·?done\d{1,2}:\d{2}(?:am|pm)?")
 
 
 def is_idle_box(ctx):
@@ -43,7 +43,14 @@ def is_idle_box(ctx):
     i = max(flat.rfind(m) for m in markers)
     if i < 0:
         done = list(_DONE_LINE.finditer(flat))
-        if not done or not flat[done[-1].end():].startswith("❯"):
+        if not done:
+            return False
+        rest = flat[done[-1].end():].lstrip("─│")
+        # A prefilled suggestion, not a numbered menu/dialog option.
+        if not rest.startswith("❯") or re.match(r"❯\d+\.", rest):
+            return False
+        # Stale done line: more output/activity followed the suggestion.
+        if any(k in rest[1:] for k in ("❯", "⏺", "esctointerrupt")):
             return False
         i = done[-1].start()
     return not any(k in flat[i:] for k in ("entertoselect", "esctocancel"))

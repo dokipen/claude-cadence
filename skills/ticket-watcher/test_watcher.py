@@ -1048,3 +1048,35 @@ def test_done_line_without_suggestion_not_idle():
 
 def test_done_line_multi_unit_duration():
     assert w.is_idle_box("x\n✻ Cooked for 1m 5s · done 13:02 ❯ /lead 9")
+
+
+@pytest.mark.parametrize("ctx", [
+    "✻ Sautéed for 5s · done 1:51 AM ❯ /x",            # accented verb
+    "✻ Baked for 1h 2m 3s · done 1:51 pm ❯ /lead 3",   # hours, lowercase pm
+    "✻ Baked for 1d 2h · done 9:05 ❯ /lead 3",         # days, no AM/PM
+    "✻ Baked for 3s · done 9:05 AM\n────────\n❯ /lead 3",  # box border
+])
+def test_done_line_variants_idle(ctx):
+    assert w.is_idle_box(ctx)
+
+
+def test_done_line_followed_by_numbered_menu_not_idle():
+    ctx = "✻ Baked for 3s · done 1:51 AM ❯ 1. Yes 2. No"
+    assert not w.is_idle_box(ctx)
+
+
+def test_done_line_menu_marker_before_prompt_not_idle():
+    ctx = "✻ Baked for 3s · done 1:51 AM\n☐ Pick one\n❯ 1. A\n  2. B"
+    assert not w.is_idle_box(ctx)
+
+
+def test_stale_done_line_then_more_output_not_idle():
+    ctx = ("✻ Baked for 3s · done 1:51 AM ❯ /lead 3\n"
+           "⏺ Running more work…\n✶ Thinking… (esc to interrupt)")
+    assert not w.is_idle_box(ctx)
+
+
+def test_footer_path_takes_precedence_over_done_line():
+    ctx = "✻ Baked for 3s · done 1:51 AM\n❯ \n⏵⏵ auto mode on"
+    assert w.is_idle_box(ctx)
+    assert not w.is_idle_box(ctx + "\nEsc to cancel")
