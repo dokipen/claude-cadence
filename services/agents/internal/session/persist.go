@@ -67,7 +67,7 @@ func sessionToRecord(s Session) sessionRecord {
 		HolderSocket:    s.HolderSocket,
 		HolderPID:       s.HolderPID,
 		ProfileType:     s.ProfileType,
-
+		// #739: hash only; the token itself is never persisted.
 		MessageTokenHash: s.MessageTokenHash,
 	}
 }
@@ -95,7 +95,7 @@ func recordToSession(r sessionRecord) *Session {
 		HolderSocket:    r.HolderSocket,
 		HolderPID:       r.HolderPID,
 		ProfileType:     profileType,
-
+		// #739: restored so the session can still send after a restart.
 		MessageTokenHash: r.MessageTokenHash,
 	}
 }

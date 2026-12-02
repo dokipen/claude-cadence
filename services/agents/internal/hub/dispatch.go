@@ -491,17 +491,18 @@ func (d *Dispatcher) IsShellSession(sessionID string) bool {
 // VerifySessionToken handles the verifySessionToken JSON-RPC method (#739).
 // agent-hub calls it before delivering an agent-to-agent message to check
 // that the caller holds the messaging token of the session it sends as. The
-// result is {"valid": bool}; an unknown session is simply not valid, so the
-// method does not reveal more than listSessions already does.
+// hub sends the token's hex SHA-256, never the token. The result is
+// {"valid": bool}; an unknown session is simply not valid, so the method does
+// not reveal more than listSessions already does.
 func (d *Dispatcher) VerifySessionToken(params json.RawMessage) (json.RawMessage, *rpcError) {
 	var p struct {
-		SessionID string `json:"session_id"`
-		Token     string `json:"token"`
+		SessionID   string `json:"session_id"`
+		TokenSHA256 string `json:"token_sha256"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, mapUnmarshalError("VerifySessionToken", err)
 	}
-	return marshalResult(map[string]bool{"valid": d.manager.VerifyMessageToken(p.SessionID, p.Token)})
+	return marshalResult(map[string]bool{"valid": d.manager.VerifyMessageTokenHash(p.SessionID, p.TokenSHA256)})
 }
 
 // SendInput handles the sendInput JSON-RPC method.

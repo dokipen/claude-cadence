@@ -145,7 +145,8 @@ func (d *sessionDirectory) discover(ctx context.Context) ([]agentSessionsResult,
 // locate finds the sessions with the given IDs. When the index resolves
 // every ID to exactly one online agent, only those agents are asked; any ID
 // not found there (or not indexed, or ambiguous) is then looked for on the
-// remaining agents, stopping once every ID has been seen. The returned
+// remaining agents, all of which are waited for so that a duplicate claim is
+// always seen (#739). The returned
 // results come from live listSessions calls, never from the discovery cache.
 func (d *sessionDirectory) locate(ctx context.Context, deadline time.Duration, ids ...string) ([]agentSessionsResult, []agentFanOutError) {
 	ctx, cancel := context.WithTimeout(ctx, deadline)
@@ -156,7 +157,7 @@ func (d *sessionDirectory) locate(ctx context.Context, deadline time.Duration, i
 		errs    []agentFanOutError
 		asked   []string
 	)
-	agents, ok, ambiguous := d.lookup(ids)
+	agents, ok, _ := d.lookup(ids)
 	if ok {
 		fo := fanOutListSessions(ctx, d.h, fanOutOptions{deadline: deadline, agents: agents})
 		d.record(fo.results)
@@ -171,20 +172,12 @@ func (d *sessionDirectory) locate(ctx context.Context, deadline time.Duration, i
 		}
 	}
 
-	var missing []string
-	for _, id := range ids {
-		if _, s := findSession(results, id); s == nil {
-			missing = append(missing, id)
-		}
-	}
-	// An ID the index knows to be on several agents must be seen on all of
-	// them so the caller can refuse it, so that fan-out never stops early.
-	// (An ID never indexed as ambiguous is first-answer-wins, best effort.)
-	stopOn := missing
-	if ambiguous {
-		stopOn = nil
-	}
-	fo := fanOutListSessions(ctx, d.h, fanOutOptions{deadline: deadline, exclude: asked, stopOnIDs: stopOn})
+	// Never stop this fan-out early: an ID reported by more than one agent
+	// must be seen on all of them so the caller can refuse it, even when the
+	// duplicate answers last (#739). A rogue agent that wins the race would
+	// otherwise be asked to vouch for a sender it does not host. A hung
+	// agent costs at most one listAllSessionsTimeout here.
+	fo := fanOutListSessions(ctx, d.h, fanOutOptions{deadline: deadline, exclude: asked})
 	d.record(fo.results)
 	return append(results, fo.results...), append(errs, fo.errs...)
 }

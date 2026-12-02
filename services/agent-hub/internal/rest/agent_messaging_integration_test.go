@@ -2,6 +2,8 @@ package rest_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -115,11 +117,11 @@ func simulateSessionAgent(t *testing.T, baseURL, agentToken, name string) func()
 				}}
 			case "verifySessionToken":
 				var p struct {
-					SessionID string `json:"session_id"`
-					Token     string `json:"token"`
+					SessionID   string `json:"session_id"`
+					TokenSHA256 string `json:"token_sha256"`
 				}
 				json.Unmarshal(req.Params, &p)
-				result = map[string]bool{"valid": p.SessionID == "s-sender" && p.Token == "s-sender.good"}
+				result = map[string]bool{"valid": p.SessionID == "s-sender" && p.TokenSHA256 == goodTokenHash}
 			case "sendInput":
 				var p struct {
 					Text string `json:"text"`
@@ -189,3 +191,10 @@ func TestIntegration_AgentMessageDelivered(t *testing.T) {
 		t.Errorf("unexpected sendInput texts %q", got)
 	}
 }
+
+// goodTokenHash is the SHA-256 of "s-sender.good", the token the fake agent
+// accepts, as the hub sends it in verifySessionToken.
+var goodTokenHash = func() string {
+	sum := sha256.Sum256([]byte("s-sender.good"))
+	return hex.EncodeToString(sum[:])
+}()

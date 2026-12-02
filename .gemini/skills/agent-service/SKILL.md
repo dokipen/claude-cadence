@@ -190,7 +190,8 @@ Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `proj
 - Fire-and-forget: the text is written into the target's terminal as `[agent message from <sender>] <text>` followed by Enter. There is no reply channel. The target may be busy and act on it later, or not at all.
 - Newlines and control characters are flattened to spaces; send one line.
 - Only `agent`-type sessions can receive messages. Sessions from `shell` profiles are refused (403), because a shell would run any metacharacters in the text.
-- The sender is verified. agentd gives every session a secret token in `$AGENTD_SESSION_TOKEN` (format `<session-id>.<secret>`; agentd stores only its hash). The hub takes the sender's session id from the `X-Agent-Session-Token` header and asks the agentd hosting that session to verify the token before delivering, so a caller cannot send as another session. The optional body `from` must match the token's session (403 otherwise). The `<sender>` shown in the delivered frame is the verified session id.
+- The sender is verified. agentd gives every session a secret token in `$AGENTD_SESSION_TOKEN` (format `<session-id>.<secret>`; agentd stores only its hash). The hub takes the sender's session id from the `X-Agent-Session-Token` header and asks the agentd hosting that session to verify the token before delivering, so a caller cannot send as another session. Only the token's SHA-256 is sent to agentd, never the token itself. If more than one agent reports the same session id (sender or target), the hub refuses the message (409). The optional body `from` must match the token's session (403 otherwise). The `<sender>` shown in the delivered frame is the verified session id.
+- **Limit:** the token is in the session's process environment, and all sessions on a host run as the agentd user. A process on the same host can read another session's environment (`ps eww` on macOS, `/proc/<pid>/environ` on Linux) and send as that session. Verification stops spoofing from other hosts and from hub clients without a token. It does not isolate sessions on the same host from each other.
 - Messages can only be sent from inside an agentd session. Sessions created before verified messaging have no token and must be restarted to send. A sender whose agentd predates verified messaging gets a 502 ("cannot verify sender").
 - Never log, echo or paste `$AGENTD_SESSION_TOKEN`; anyone holding it can send as your session.
 - A 502 saying **partially delivered** means the text was typed into the target's input line but Enter was not sent. Do not resend; the target or a human may need to submit or clear the line. A 504 means the agent timed out and the message may or may not have arrived; resending may deliver it twice, so check with the recipient (or wait) rather than retrying immediately.
@@ -203,19 +204,19 @@ Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `proj
 | 401 | Missing/invalid `HUB_API_TOKEN` (when hub auth is enabled), or missing/malformed `X-Agent-Session-Token` |
 | 403 | Target is not an agent session (e.g. a shell) or its type cannot be determined; the session token is not valid for the session it names or names an unknown session; or `from` does not match the token |
 | 404 | Unknown session (every agent answered) |
-| 409 | Target session is not `running` |
+| 409 | Target session is not `running`, or more than one agent reports the target's or the sender's session id |
 | 413 | Text exceeds 4 KiB |
-| 429 | Rate limited: per sender 10/min (burst 5), per target 20/min (burst 10), plus a coarse per-client-IP flood cap of 300/min (burst 60; shared by all callers behind one proxy) |
+| 429 | Rate limited: per verified sender 10/min (burst 5), per target 20/min (burst 10), per client IP and claimed sender before verification 20/min (burst 10), plus a coarse per-client-IP flood cap of 300/min (burst 60; shared by all callers behind one proxy) |
 | 502 | Session not found but some agents were unreachable (named in the error), the sender's agentd could not verify the token, RPC failure, or partial delivery (see above) |
 | 504 | The target's agentd timed out |
 
 ### Configuration
 
-- `AGENT_HUB_URL` (e.g. `https://<HUB_URL>/api/v1`), or `CADENCE_API_URL` (`/api/v1` is appended).
+- `AGENT_HUB_URL` (e.g. `https://<HUB_URL>/api/v1`), or `CADENCE_API_URL` (`/api/v1` is appended). agentd injects `AGENT_HUB_URL` into sessions when it has a hub configured (from `hub.api_url`, or derived from `hub.url`).
 - `HUB_API_TOKEN`: optional bearer token (see Authentication above).
 - `AGENTD_SESSION_TOKEN`: injected by agentd; sent as `X-Agent-Session-Token` to prove the sender. Required to send.
 - `AGENTD_SESSION_ID`: injected by agentd; sent as the (optional) `from`.
-- agentd does not yet inject `AGENT_HUB_URL` or `HUB_API_TOKEN` into sessions. Set them in the agentd profile's environment (or the shell that launches agentd) for the tools to work.
+- agentd does not inject `HUB_API_TOKEN` (secrets stay out of session env). If the hub's REST API needs a token, provide it to sessions yourself (Vault secret or agentd's service environment).
 - Build: `cd services/agent-hub-mcp && npm ci && npm run build`.
 
 ### Etiquette

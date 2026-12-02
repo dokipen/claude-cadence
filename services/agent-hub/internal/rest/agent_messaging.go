@@ -22,6 +22,8 @@ package rest
 import (
 	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -75,8 +77,9 @@ const (
 	messageRequestDeadline = 25 * time.Second
 
 	// messageFanOutDeadline bounds locating the target and sender, leaving
-	// the rest of messageRequestDeadline for delivery.
-	messageFanOutDeadline = 15 * time.Second
+	// the rest of messageRequestDeadline for the sender's verifySessionToken
+	// call and both sendInput calls (3 x messageSendTimeout = 15s).
+	messageFanOutDeadline = 10 * time.Second
 
 	// messageSendTimeout bounds each sendInput call.
 	messageSendTimeout = 5 * time.Second
@@ -218,10 +221,8 @@ type fanOutOptions struct {
 	// rawOnly skips decoding sessions into wireSession: results carry only
 	// raw, exactly as the agent sent it (GET /api/v1/sessions passthrough).
 	rawOnly bool
-	// stopOnIDs cancels the fan-out as soon as every one of these session
-	// IDs has been seen; agents not yet answered are then reported as
-	// errors, which callers that found what they wanted ignore.
-	stopOnIDs []string
+	// There is deliberately no early stop: messaging must see every agent
+	// that claims a session id (#739).
 }
 
 // fanOutResult is what fanOutListSessions gathered.
@@ -230,8 +231,7 @@ type fanOutResult struct {
 	// errs lists offline agents, failed calls and agents that did not
 	// answer before the fan-out ended.
 	errs []agentFanOutError
-	// timedOut is true when the fan-out deadline expired (not when it was
-	// stopped early by stopOnIDs).
+	// timedOut is true when the fan-out deadline expired.
 	timedOut bool
 }
 
@@ -273,11 +273,7 @@ func fanOutListSessions(ctx context.Context, h *hub.Hub, opts fanOutOptions) fan
 		results = make([]agentSessionsResult, 0, len(agents))
 		errs    = []agentFanOutError{}
 		done    = make(map[string]bool, len(agents))
-		pending = make(map[string]bool, len(opts.stopOnIDs))
 	)
-	for _, id := range opts.stopOnIDs {
-		pending[id] = true
-	}
 	addErr := func(name, msg string) {
 		mu.Lock()
 		errs = append(errs, agentFanOutError{AgentName: name, Error: msg})
@@ -341,14 +337,6 @@ loop:
 				raw:       parsed.Sessions,
 			})
 			done[info.Name] = true
-			if len(pending) > 0 {
-				for _, s := range sessions {
-					delete(pending, s.ID)
-				}
-				if len(pending) == 0 {
-					cancel() // everything wanted has been found
-				}
-			}
 			mu.Unlock()
 			return nil
 		})
@@ -356,7 +344,7 @@ loop:
 	eg.Wait() //nolint:errcheck // goroutines only return nil
 
 	// Online agents that did not answer, or were never started because the
-	// deadline expired or the fan-out stopped early.
+	// deadline expired.
 	for _, info := range agents {
 		if info.Status == hub.StatusOnline && !done[info.Name] {
 			errs = append(errs, agentFanOutError{AgentName: info.Name, Error: "fan-out deadline exceeded"})
@@ -490,14 +478,21 @@ func (k *keyedLimiter) len() int {
 // messageLimiter applies per-client-IP, per-sender and per-target rate
 // limits to agent messages. now is injectable for tests.
 type messageLimiter struct {
-	ip     *keyedLimiter
+	ip *keyedLimiter
+	// claim bounds unverified attempts per (client IP, claimed sender)
+	// before the fan-out, so one well-formed token cannot buy a fan-out plus
+	// a verify RPC at the full IP rate. Keying on the IP too means a caller
+	// elsewhere cannot exhaust the real session's bucket.
+	claim  *keyedLimiter
 	sender *keyedLimiter
 	target *keyedLimiter
 	now    func() time.Time
 }
 
 // newMessageLimiter returns the production limits: 300/min burst 60 per
-// client IP, 10/min burst 5 per sender, 20/min burst 10 per target session.
+// client IP, 20/min burst 10 per (client IP, claimed sender) before
+// verification, 10/min burst 5 per verified sender, 20/min burst 10 per
+// target session.
 //
 // The IP limit is a coarse flood cap, not a per-caller limit: it keys on
 // RemoteAddr, so behind a reverse proxy every caller shares one bucket. It is
@@ -506,6 +501,7 @@ type messageLimiter struct {
 func newMessageLimiter() *messageLimiter {
 	return &messageLimiter{
 		ip:     newKeyedLimiter(rate.Every(time.Minute/300), 60, messageLimiterMaxEntries),
+		claim:  newKeyedLimiter(rate.Every(time.Minute/20), 10, messageLimiterMaxEntries),
 		sender: newKeyedLimiter(rate.Every(time.Minute/10), 5, messageLimiterMaxEntries),
 		target: newKeyedLimiter(rate.Every(time.Minute/20), 10, messageLimiterMaxEntries),
 		now:    time.Now,
@@ -513,6 +509,7 @@ func newMessageLimiter() *messageLimiter {
 }
 
 func (m *messageLimiter) allowIP(ip string) bool      { return m.ip.allow(ip, m.now()) }
+func (m *messageLimiter) allowClaim(key string) bool  { return m.claim.allow(key, m.now()) }
 func (m *messageLimiter) allowSender(key string) bool { return m.sender.allow(key, m.now()) }
 func (m *messageLimiter) allowTarget(key string) bool { return m.target.allow(key, m.now()) }
 
@@ -540,9 +537,24 @@ func senderFromToken(token string) string {
 	return id
 }
 
+// tokenSHA256 is the hex SHA-256 of a messaging token, as agentd stores it.
+func tokenSHA256(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// invalidSessionToken is the single 403 message for any sender that fails
+// verification, so the response does not tell an unknown session apart from
+// a wrong secret.
+func invalidSessionToken(senderID string) string {
+	return "session token is not valid for session " + senderID
+}
+
 // verifySender asks the agent hosting session senderID whether token is that
-// session's messaging token. It writes the error response and returns false
-// when the sender cannot be verified. The token must never be logged.
+// session's messaging token. Only the token's SHA-256 is sent, so an agent
+// that answers (even one that falsely claims to host senderID) never learns a
+// token it could replay. It writes the error response and returns false when
+// the sender cannot be verified. The token must never be logged.
 func verifySender(ctx context.Context, w http.ResponseWriter, h *hub.Hub, agentName, senderID, token string) bool {
 	agent, ok := h.Get(agentName)
 	if !ok || agent.Status() != hub.StatusOnline {
@@ -551,7 +563,7 @@ func verifySender(ctx context.Context, w http.ResponseWriter, h *hub.Hub, agentN
 	}
 	callCtx, cancel := context.WithTimeout(ctx, messageSendTimeout)
 	defer cancel()
-	raw, err := h.Call(callCtx, agent, "verifySessionToken", map[string]any{"session_id": senderID, "token": token})
+	raw, err := h.Call(callCtx, agent, "verifySessionToken", map[string]any{"session_id": senderID, "token_sha256": tokenSHA256(token)})
 	if err != nil {
 		slog.Warn("agent message: sender verification failed", "agent", agentName, "sender", senderID, "error", err)
 		writeJSONError(w, http.StatusBadGateway, "cannot verify sender: agent "+agentName+" did not verify the session token (it may predate verified messaging)")
@@ -566,7 +578,7 @@ func verifySender(ctx context.Context, w http.ResponseWriter, h *hub.Hub, agentN
 	}
 	if !res.Valid {
 		slog.Warn("agent message rejected: invalid session token", "agent", agentName, "sender", senderID)
-		writeJSONError(w, http.StatusForbidden, "session token is not valid for session "+senderID)
+		writeJSONError(w, http.StatusForbidden, invalidSessionToken(senderID))
 		return false
 	}
 	return true
@@ -691,10 +703,12 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 			return
 		}
 
-		// The IP flood cap is checked before the fan-out so a flood costs no
-		// RPCs. The per-sender limit waits until the sender is verified, so a
-		// caller cannot drain another session's bucket by naming it.
-		if !limits.allowIP(clientIP(r)) {
+		// The IP flood cap and the per-(IP, claimed sender) cap are checked
+		// before the fan-out so a flood costs no RPCs. The per-sender limit
+		// waits until the sender is verified, so a caller cannot drain
+		// another session's bucket by naming it.
+		ip := clientIP(r)
+		if !limits.allowIP(ip) || !limits.allowClaim(ip+"|"+from) {
 			writeJSONError(w, http.StatusTooManyRequests, "sender rate limit exceeded")
 			return
 		}
@@ -704,13 +718,18 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 		defer cancel()
 
 		// Locate the target and the sender: via the index when it knows
-		// both, else across all online agents.
+		// both, else across all online agents (see sessionDirectory.locate).
 		results, errs := dir.locate(ctx, messageFanOutDeadline, sessionID, from)
 
-		if countSession(results, sessionID) > 1 {
-			// Two agents claim the same session ID: refuse rather than guess.
-			writeJSONError(w, http.StatusConflict, "session id is reported by more than one agent")
-			return
+		// Fail closed when two agents claim the target or the sender: the
+		// hub cannot tell which one should receive the message or may vouch
+		// for the sender.
+		for _, id := range []string{sessionID, from} {
+			if countSession(results, id) > 1 {
+				slog.Warn("agent message refused: session id reported by multiple agents", "session_id", id)
+				writeJSONError(w, http.StatusConflict, "session "+id+" is reported by more than one agent; refusing to deliver")
+				return
+			}
 		}
 		res, target := findSession(results, sessionID)
 		if target == nil {
@@ -730,9 +749,10 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 				writeJSONError(w, http.StatusBadGateway, "cannot verify sender; could not reach agent(s): "+unreachableAgents(errs))
 				return
 			}
-			writeJSONError(w, http.StatusForbidden, "session token names a session the hub does not know")
+			writeJSONError(w, http.StatusForbidden, invalidSessionToken(from))
 			return
 		}
+
 		if !verifySender(ctx, w, h, senderRes.agentName, from, token) {
 			return
 		}

@@ -4,12 +4,15 @@ package session
 //
 // Each session gets a secret token when it is created. agentd injects it into
 // the session's environment as AGENTD_SESSION_TOKEN and keeps only its SHA-256
-// hash. agent-hub asks agentd to verify a token (verifySessionToken RPC)
-// before delivering an agent-to-agent message, so a caller cannot claim to be
-// a session whose token it does not hold.
+// hash. Before delivering an agent-to-agent message, agent-hub hashes the
+// token the caller presented and asks agentd whether it matches
+// (verifySessionToken RPC), so a caller cannot claim to be a session whose
+// token it does not hold. Only the hash crosses the hub connection, so an
+// agent answering the RPC never learns a token it could replay.
 //
 // Token format: "<session-id>.<base64url(32 random bytes)>". The session id
-// prefix lets the hub derive the sender from the token alone.
+// prefix lets the hub derive the sender from the token alone; agent-hub and
+// agent-hub-mcp both split it at the last ".".
 
 import (
 	"crypto/rand"
@@ -17,7 +20,6 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
-	"strings"
 )
 
 const (
@@ -46,27 +48,18 @@ func hashMessageToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// SessionIDFromToken returns the session id a token claims, or "" when the
-// token is not of the form "<id>.<secret>".
-func SessionIDFromToken(token string) string {
-	i := strings.LastIndexByte(token, '.')
-	if i <= 0 || i == len(token)-1 {
-		return ""
-	}
-	return token[:i]
-}
-
-// VerifyMessageToken reports whether token is the messaging token of session
-// id. It is false for unknown sessions, sessions without a token (created
-// before tokens existed) and tokens that claim a different session.
-func (m *Manager) VerifyMessageToken(id, token string) bool {
-	if id == "" || token == "" || SessionIDFromToken(token) != id {
+// VerifyMessageTokenHash reports whether tokenHash (hex SHA-256, as sent by
+// agent-hub) is the hash of session id's messaging token. It is false for
+// unknown sessions, sessions without a token (created before tokens existed)
+// and malformed hashes. A token minted for another session hashes
+// differently, so it never matches.
+func (m *Manager) VerifyMessageTokenHash(id, tokenHash string) bool {
+	if id == "" || len(tokenHash) != sha256.Size*2 {
 		return false
 	}
 	sess, ok := m.store.Get(id)
 	if !ok || sess.MessageTokenHash == "" {
 		return false
 	}
-	got := hashMessageToken(token)
-	return subtle.ConstantTimeCompare([]byte(got), []byte(sess.MessageTokenHash)) == 1
+	return subtle.ConstantTimeCompare([]byte(tokenHash), []byte(sess.MessageTokenHash)) == 1
 }

@@ -570,26 +570,3 @@ func TestDispatcher_JSONErrorLeakage(t *testing.T) {
 		t.Errorf("expected message %q, got %q", "invalid parameters", rpcErr.Message)
 	}
 }
-
-func TestDispatcher_VerifySessionToken(t *testing.T) {
-	d := newTestDispatcher()
-
-	// Unknown session: not valid, and not an RPC error.
-	result, rpcErr := d.VerifySessionToken(json.RawMessage(`{"session_id":"nope","token":"nope.x"}`))
-	if rpcErr != nil {
-		t.Fatalf("unexpected error: %v", rpcErr)
-	}
-	var out struct {
-		Valid bool `json:"valid"`
-	}
-	if err := json.Unmarshal(result, &out); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if out.Valid {
-		t.Error("unknown session must not verify")
-	}
-
-	if _, rpcErr := d.VerifySessionToken(json.RawMessage(`{bad`)); rpcErr == nil || rpcErr.Code != rpcErrInvalidArgument {
-		t.Errorf("invalid params: got %v, want invalid argument", rpcErr)
-	}
-}

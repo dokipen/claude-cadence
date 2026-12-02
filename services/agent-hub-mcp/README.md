@@ -92,7 +92,7 @@ Failed hub calls return a tool result with `isError: true` and a message that in
 | 401 | Unauthenticated: set `HUB_API_TOKEN`, or the session token header is missing/malformed |
 | 403 | Target is not an agent session (e.g. a shell), or the hub could not verify `AGENTD_SESSION_TOKEN` for your session |
 | 404 | Session not found |
-| 409 | Session not running |
+| 409 | Session not running, or the target's or sender's session id is reported by more than one agent |
 | 413 | Text over the hub's 4 KiB limit |
 | 429 | Rate limited, per client IP, per sender or per target |
 | 502 | An agent was unreachable, the sender's agentd could not verify the token, the RPC failed, or the message was only partially delivered (typed but not submitted; do not resend) |

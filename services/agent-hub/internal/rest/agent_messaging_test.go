@@ -253,6 +253,23 @@ func connectFakeAgent(t *testing.T, h *hub.Hub, wsURL, name string, profiles map
 // testToken is the messaging token fake agents accept for session id.
 func testToken(id string) string { return id + ".secret-" + id }
 
+// verifyResult answers verifySessionToken the way agentd does for a fake
+// agent hosting sessions: valid only for one of its own sessions whose
+// testToken hashes to the token_sha256 the hub sent.
+func verifyResult(sessions []wireSession, params json.RawMessage) map[string]bool {
+	var p struct {
+		SessionID   string `json:"session_id"`
+		TokenSHA256 string `json:"token_sha256"`
+	}
+	json.Unmarshal(params, &p)
+	for _, s := range sessions {
+		if s.ID == p.SessionID {
+			return map[string]bool{"valid": p.TokenSHA256 == tokenSHA256(testToken(s.ID))}
+		}
+	}
+	return map[string]bool{"valid": false}
+}
+
 // sessionsHandler serves listSessions from a fixed list, verifies session
 // tokens issued by testToken for its own sessions, and acks sendInput (or
 // fails it with sendErr when non-nil).
@@ -262,17 +279,7 @@ func sessionsHandler(sessions []wireSession, sendErr *hub.RPCError) fakeAgentHan
 		case "listSessions":
 			return map[string]any{"sessions": sessions}, nil
 		case "verifySessionToken":
-			var p struct {
-				SessionID string `json:"session_id"`
-				Token     string `json:"token"`
-			}
-			json.Unmarshal(params, &p)
-			for _, s := range sessions {
-				if s.ID == p.SessionID {
-					return map[string]bool{"valid": p.Token == testToken(s.ID)}, nil
-				}
-			}
-			return map[string]bool{"valid": false}, nil
+			return verifyResult(sessions, params), nil
 		case "sendInput":
 			if sendErr != nil {
 				return nil, sendErr
@@ -319,6 +326,7 @@ func messagingMux(h *hub.Hub, limits *messageLimiter) *http.ServeMux {
 func generousLimiter() *messageLimiter {
 	return &messageLimiter{
 		ip:     newKeyedLimiter(rate.Inf, 1, 100),
+		claim:  newKeyedLimiter(rate.Inf, 1, 100),
 		sender: newKeyedLimiter(rate.Inf, 1, 100),
 		target: newKeyedLimiter(rate.Inf, 1, 100),
 		now:    time.Now,
@@ -600,7 +608,7 @@ func TestSendAgentMessage_TokenAuth(t *testing.T) {
 		{"spoof: claim s-wt with s-other's secret", "s-wt.secret-s-other", `{"text":"hi"}`, http.StatusForbidden, "not valid for session s-wt"},
 		{"spoof: forged secret", "s-wt.forged", `{"text":"hi"}`, http.StatusForbidden, "not valid for session s-wt"},
 		{"spoof: from differs from token", testToken("s-other"), `{"from":"s-wt","text":"hi"}`, http.StatusForbidden, "from does not match"},
-		{"token for unknown session", testToken("ghost"), `{"text":"hi"}`, http.StatusForbidden, "does not know"},
+		{"token for unknown session", testToken("ghost"), `{"text":"hi"}`, http.StatusForbidden, "not valid for session ghost"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -635,7 +643,13 @@ func TestSendAgentMessage_VerifiesWithSendersAgent(t *testing.T) {
 	}
 	var verified bool
 	for _, c := range senderCalls() {
-		if c.Method == "verifySessionToken" && c.Params["session_id"] == "s-other" && c.Params["token"] == testToken("s-other") {
+		if c.Method != "verifySessionToken" {
+			continue
+		}
+		if _, leaked := c.Params["token"]; leaked {
+			t.Fatalf("hub sent the plaintext token to the agent: %+v", c.Params)
+		}
+		if c.Params["session_id"] == "s-other" && c.Params["token_sha256"] == tokenSHA256(testToken("s-other")) {
 			verified = true
 		}
 	}
@@ -686,6 +700,63 @@ func TestSendAgentMessage_SpoofDoesNotDrainSenderBucket(t *testing.T) {
 	}
 }
 
+// Unverified attempts are capped per (client IP, claimed sender) before any
+// RPC, and that cap does not reach callers on other IPs.
+func TestSendAgentMessage_ClaimLimitBeforeFanOut(t *testing.T) {
+	h, calls := setupTwoAgents(t, nil)
+	limits := generousLimiter()
+	limits.claim = newKeyedLimiter(rate.Every(time.Hour), 1, 100)
+	mux := messagingMux(h, limits)
+
+	if rw := doMessageAs(t, mux, "192.0.2.9", "s-other.forged", "s-lead", `{"text":"hi"}`); rw.Code != http.StatusForbidden {
+		t.Fatalf("first spoof: expected 403, got %d", rw.Code)
+	}
+	before := len(calls())
+	if rw := doMessageAs(t, mux, "192.0.2.9", "s-other.forged", "s-lead", `{"text":"hi"}`); rw.Code != http.StatusTooManyRequests {
+		t.Fatalf("second spoof: expected 429, got %d", rw.Code)
+	}
+	if after := len(calls()); after != before {
+		t.Fatalf("throttled request still made %d RPC(s)", after-before)
+	}
+	if rw := doMessageFromIP(t, mux, "192.0.2.1", "s-lead", `{"text":"hi"}`); rw.Code != http.StatusAccepted {
+		t.Fatalf("real sender on another IP: expected 202, got %d: %s", rw.Code, rw.Body.String())
+	}
+}
+
+// When two agents report the same session id, neither may vouch for it or
+// receive messages for it.
+func TestSendAgentMessage_DuplicateSessionHostsRefused(t *testing.T) {
+	tests := []struct {
+		name  string
+		rogue []wireSession
+	}{
+		{"duplicate sender", []wireSession{{ID: "s-other", Name: "fake", AgentProfile: "cadence", State: "running"}}},
+		{"duplicate target", []wireSession{{ID: "s-lead", Name: "fake", AgentProfile: "cadence", State: "running"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h, wsURL := newMessagingTestHub(t)
+			_, calls := connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(cadenceSessions, nil))
+			connectFakeAgent(t, h, wsURL, "agent-b", otherProfiles, sessionsHandler(otherSessions, nil))
+			_, rogueCalls := connectFakeAgent(t, h, wsURL, "agent-rogue", cadenceProfiles, sessionsHandler(tt.rogue, nil))
+
+			// A fresh directory each time, so every attempt is an index miss
+			// and the rogue sometimes answers first: it must never win.
+			for i := 0; i < 20; i++ {
+				rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"text":"hi"}`)
+				if rw.Code != http.StatusConflict {
+					t.Fatalf("attempt %d: expected 409, got %d: %s", i, rw.Code, rw.Body.String())
+				}
+			}
+			for _, c := range append(calls(), rogueCalls()...) {
+				if c.Method == "verifySessionToken" || c.Method == "sendInput" {
+					t.Fatalf("refused request still called %s", c.Method)
+				}
+			}
+		})
+	}
+}
+
 func TestSendAgentMessage_Errors(t *testing.T) {
 	h, calls := setupTwoAgents(t, nil)
 	mux := messagingMux(h, generousLimiter())
@@ -697,7 +768,7 @@ func TestSendAgentMessage_Errors(t *testing.T) {
 	}{
 		{"unknown session", "s-missing", `{"from":"s-other","text":"hi"}`, http.StatusNotFound, "session not found"},
 		{"stopped session", "s-stopped", `{"from":"s-other","text":"hi"}`, http.StatusConflict, "not running (state: stopped)"},
-		{"unknown sender", "s-lead", `{"from":"x","text":"hi"}`, http.StatusForbidden, "does not know"},
+		{"unknown sender", "s-lead", `{"from":"x","text":"hi"}`, http.StatusForbidden, "not valid for session x"},
 		{"oversize text", "s-lead", `{"from":"s-other","text":"` + strings.Repeat("a", MaxAgentMessageTextSize+1) + `"}`, http.StatusRequestEntityTooLarge, "text exceeds 4096"},
 		{"oversize body", "s-lead", `{"text":"` + strings.Repeat("a", maxAgentMessageBodySize) + `"}`, http.StatusRequestEntityTooLarge, "body too large"},
 		{"empty text", "s-lead", `{"from":"s-other","text":""}`, http.StatusBadRequest, "must not be empty"},
@@ -928,7 +999,10 @@ func TestSendAgentMessage_SubmitFailureIsPartialDelivery(t *testing.T) {
 	}
 }
 
-func TestSendAgentMessage_StopsFanOutOnceFound(t *testing.T) {
+// The fan-out waits for every agent so it can see duplicate session ids
+// (#739). A hung agent costs one per-agent timeout but the message is still
+// delivered.
+func TestSendAgentMessage_HungAgentDelaysButDelivers(t *testing.T) {
 	h, wsURL := newMessagingTestHub(t)
 	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(cadenceSessions, nil))
 	release := make(chan struct{})
@@ -943,8 +1017,8 @@ func TestSendAgentMessage_StopsFanOutOnceFound(t *testing.T) {
 	if rw.Code != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d: %s", rw.Code, rw.Body.String())
 	}
-	// Without the early stop this would wait for the 5s per-agent timeout.
-	if d := time.Since(start); d > 3*time.Second {
-		t.Errorf("send took %v; fan-out should stop once target and sender are found", d)
+	// Bounded by the per-agent timeout, well inside the request deadline.
+	if d := time.Since(start); d > listAllSessionsTimeout+2*time.Second {
+		t.Errorf("send took %v; a hung agent should cost at most one per-agent timeout", d)
 	}
 }

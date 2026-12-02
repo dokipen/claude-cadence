@@ -13,23 +13,13 @@ import (
 	"github.com/dokipen/claude-cadence/services/agents/internal/pty"
 )
 
-func TestSessionIDFromToken(t *testing.T) {
-	tests := []struct {
-		token string
-		want  string
-	}{
-		{"abc.secret", "abc"},
-		{"a.b.secret", "a.b"},
-		{"", ""},
-		{"nodot", ""},
-		{".secret", ""},
-		{"abc.", ""},
+// tokenSessionID splits a token at its last "." the way agent-hub does.
+func tokenSessionID(tok string) string {
+	i := strings.LastIndexByte(tok, '.')
+	if i <= 0 {
+		return ""
 	}
-	for _, tt := range tests {
-		if got := SessionIDFromToken(tt.token); got != tt.want {
-			t.Errorf("SessionIDFromToken(%q) = %q, want %q", tt.token, got, tt.want)
-		}
-	}
+	return tok[:i]
 }
 
 func TestNewMessageToken(t *testing.T) {
@@ -37,8 +27,11 @@ func TestNewMessageToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newMessageToken: %v", err)
 	}
-	if SessionIDFromToken(tok) != "sess-1" {
+	if tokenSessionID(tok) != "sess-1" {
 		t.Errorf("token %q does not carry the session id", tok)
+	}
+	if secret := tok[len("sess-1."):]; len(secret) != 43 || strings.ContainsAny(secret, ".+/=") {
+		t.Errorf("secret %q is not 32 bytes of unpadded base64url", secret)
 	}
 	if hash == "" || strings.Contains(hash, tok) || hash != hashMessageToken(tok) {
 		t.Errorf("hash %q is not the token's SHA-256", hash)
@@ -49,7 +42,7 @@ func TestNewMessageToken(t *testing.T) {
 	}
 }
 
-func TestVerifyMessageToken(t *testing.T) {
+func TestVerifyMessageTokenHash(t *testing.T) {
 	m := newCreateTestManager(nil)
 	tokA, hashA, _ := newMessageToken("sess-a")
 	tokB, hashB, _ := newMessageToken("sess-b")
@@ -58,26 +51,62 @@ func TestVerifyMessageToken(t *testing.T) {
 	m.store.Add(&Session{ID: "legacy", Name: "legacy", State: StateRunning})
 
 	tests := []struct {
-		name  string
-		id    string
-		token string
-		want  bool
+		name string
+		id   string
+		hash string
+		want bool
 	}{
-		{"valid", "sess-a", tokA, true},
-		{"valid other session", "sess-b", tokB, true},
-		{"spoof: B's token claiming A", "sess-a", tokB, false},
-		{"wrong secret", "sess-a", "sess-a.not-the-secret", false},
-		{"missing token", "sess-a", "", false},
-		{"unknown session", "nope", "nope.x", false},
-		{"legacy session without token", "legacy", "legacy.anything", false},
-		{"empty id", "", tokA, false},
+		{"valid", "sess-a", hashMessageToken(tokA), true},
+		{"valid other session", "sess-b", hashMessageToken(tokB), true},
+		{"spoof: B's token claiming A", "sess-a", hashMessageToken(tokB), false},
+		{"wrong secret", "sess-a", hashMessageToken("sess-a.not-the-secret"), false},
+		{"plaintext token instead of hash", "sess-a", tokA, false},
+		{"missing hash", "sess-a", "", false},
+		{"truncated hash", "sess-a", hashMessageToken(tokA)[:63], false},
+		{"unknown session", "nope", hashMessageToken("nope.x"), false},
+		{"legacy session without token", "legacy", hashMessageToken("legacy.anything"), false},
+		{"empty id", "", hashMessageToken(tokA), false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := m.VerifyMessageToken(tt.id, tt.token); got != tt.want {
-				t.Errorf("VerifyMessageToken(%q, ...) = %v, want %v", tt.id, got, tt.want)
+			if got := m.VerifyMessageTokenHash(tt.id, tt.hash); got != tt.want {
+				t.Errorf("VerifyMessageTokenHash(%q, ...) = %v, want %v", tt.id, got, tt.want)
 			}
 		})
+	}
+}
+
+// A session restored from disk after an agentd restart keeps its messaging
+// identity: its persisted hash still verifies the original token.
+func TestRestore_MessageTokenStillVerifies(t *testing.T) {
+	dir := t.TempDir()
+
+	sess := makeSession(StateStopped)
+	tok, hash, _ := newMessageToken(sess.ID)
+	sess.MessageTokenHash = hash
+	writeSessionFile(t, dir, sess)
+	legacy := makeSession(StateStopped) // created before tokens existed
+	writeSessionFile(t, dir, legacy)
+
+	p, err := NewPersister(dir)
+	if err != nil {
+		t.Fatalf("NewPersister: %v", err)
+	}
+	defer p.Stop()
+
+	m := newManagerWithStore(NewStore(), map[string]bool{}, map[int]bool{})
+	if err := m.RestoreFromPersister(p); err != nil {
+		t.Fatalf("RestoreFromPersister: %v", err)
+	}
+
+	if !m.VerifyMessageTokenHash(sess.ID, hashMessageToken(tok)) {
+		t.Error("restored session's token no longer verifies")
+	}
+	if m.VerifyMessageTokenHash(sess.ID, hashMessageToken(tok+"x")) {
+		t.Error("restored session accepted a wrong token")
+	}
+	if m.VerifyMessageTokenHash(legacy.ID, hashMessageToken(legacy.ID+".any")) {
+		t.Error("legacy record without a hash must not verify")
 	}
 }
 
@@ -156,10 +185,10 @@ func TestCreate_InjectsSessionToken(t *testing.T) {
 	if tok == "inherited-from-agentd" {
 		t.Fatal("session inherited agentd's AGENTD_SESSION_TOKEN instead of its own")
 	}
-	if SessionIDFromToken(tok) != sess.ID {
+	if tokenSessionID(tok) != sess.ID {
 		t.Errorf("token %q does not carry session id %q", tok, sess.ID)
 	}
-	if !m.VerifyMessageToken(sess.ID, tok) {
+	if !m.VerifyMessageTokenHash(sess.ID, hashMessageToken(tok)) {
 		t.Error("the injected token does not verify for its session")
 	}
 	stored, _ := m.store.Get(sess.ID)

@@ -30,8 +30,12 @@ func (m *mutableAgent) set(sessions []wireSession) {
 }
 
 func (m *mutableAgent) handler() fakeAgentHandler {
-	return func(method string, _ json.RawMessage) (any, *hub.RPCError) {
+	return func(method string, params json.RawMessage) (any, *hub.RPCError) {
 		switch method {
+		case "verifySessionToken":
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return verifyResult(m.sessions, params), nil
 		case "listSessions":
 			m.lists.Add(1)
 			if m.delay > 0 {
@@ -210,8 +214,9 @@ func TestSessionDirectory_MessageIndexHitAsksOnlyTargetAgent(t *testing.T) {
 	}
 	aBefore, bBefore := a.lists.Load(), b.lists.Load()
 
+	// Sender s-wt is on the target's agent too.
 	for i := 0; i < 3; i++ {
-		if rw := doMessage(t, mux, "s-lead", `{"text":"hi"}`); rw.Code != http.StatusAccepted {
+		if rw := doMessage(t, mux, "s-lead", `{"from":"s-wt","text":"hi"}`); rw.Code != http.StatusAccepted {
 			t.Fatalf("expected 202, got %d: %s", rw.Code, rw.Body.String())
 		}
 	}
@@ -242,7 +247,7 @@ func TestSessionDirectory_MessageIndexMissPopulatesIndex(t *testing.T) {
 	if _, ok, _ := dir.lookup([]string{"s-lead"}); ok {
 		t.Fatal("index should start empty")
 	}
-	if rw := doMessage(t, mux, "s-lead", `{"text":"hi"}`); rw.Code != http.StatusAccepted {
+	if rw := doMessage(t, mux, "s-lead", `{"from":"s-wt","text":"hi"}`); rw.Code != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d: %s", rw.Code, rw.Body.String())
 	}
 	agents, ok, _ := dir.lookup([]string{"s-lead"})
@@ -342,7 +347,7 @@ func TestSessionDirectory_IndexIgnoresReplacedConnection(t *testing.T) {
 	if _, ok, _ := dir.lookup([]string{"s-lead"}); ok {
 		t.Fatal("index must not resolve through a replaced connection")
 	}
-	if rw := doMessage(t, mux, "s-lead", `{"text":"hi"}`); rw.Code != http.StatusAccepted {
+	if rw := doMessage(t, mux, "s-lead", `{"from":"s-wt","text":"hi"}`); rw.Code != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d: %s", rw.Code, rw.Body.String())
 	}
 	if n := len(sendInputs(freshCalls)); n != 2 {
@@ -408,8 +413,10 @@ func TestListAllSessions_DeadlineIs504(t *testing.T) {
 
 // flakyAgent fails the first failFirst listSessions calls, then serves sessions.
 func flakyAgent(sessions []wireSession, failFirst int32, lists *atomic.Int32) fakeAgentHandler {
-	return func(method string, _ json.RawMessage) (any, *hub.RPCError) {
+	return func(method string, params json.RawMessage) (any, *hub.RPCError) {
 		switch method {
+		case "verifySessionToken":
+			return verifyResult(sessions, params), nil
 		case "listSessions":
 			if lists.Add(1) <= failFirst {
 				return nil, &hub.RPCError{Code: hub.RPCErrInternal, Message: "transient"}
@@ -488,7 +495,8 @@ func TestSessionDirectory_LocateTargetedFailureIsNotRetriedThenRecovers(t *testi
 func TestSessionDirectory_DuplicateSessionIDIsAmbiguous(t *testing.T) {
 	h, wsURL := newMessagingTestHub(t)
 	dup := wireSession{ID: "s-dup", Name: "dup", AgentProfile: "cadence", State: "running"}
-	a := &mutableAgent{sessions: []wireSession{dup}}
+	sender := cadenceSessions[1] // s-wt, the verified sender, only on agent-a
+	a := &mutableAgent{sessions: []wireSession{dup, sender}}
 	b := &mutableAgent{sessions: []wireSession{dup}}
 	_, aCalls := connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, a.handler())
 	bConn, bCalls := connectFakeAgent(t, h, wsURL, "agent-b", cadenceProfiles, b.handler())
@@ -499,8 +507,8 @@ func TestSessionDirectory_DuplicateSessionIDIsAmbiguous(t *testing.T) {
 	if _, ok, _ := dir.lookup([]string{"s-dup"}); ok {
 		t.Fatal("an ID reported by two agents must not resolve from the index")
 	}
-	if dir.indexLen() != 1 {
-		t.Errorf("expected 1 indexed ID, got %d", dir.indexLen())
+	if dir.indexLen() != 2 {
+		t.Errorf("expected 2 indexed IDs, got %d", dir.indexLen())
 	}
 
 	results := []agentSessionsResult{
@@ -519,7 +527,7 @@ func TestSessionDirectory_DuplicateSessionIDIsAmbiguous(t *testing.T) {
 	if !ok || len(agents) != 1 || agents[0] != "agent-a" {
 		t.Fatalf("expected s-dup to resolve to agent-a alone, got %v %v", agents, ok)
 	}
-	if rw := doMessage(t, mux, "s-dup", `{"text":"hi"}`); rw.Code != http.StatusAccepted {
+	if rw := doMessage(t, mux, "s-dup", `{"from":"s-wt","text":"hi"}`); rw.Code != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d: %s", rw.Code, rw.Body.String())
 	}
 	if len(sendInputs(aCalls)) != 2 || len(sendInputs(bCalls)) != 0 {
@@ -542,7 +550,7 @@ func TestSendAgentMessage_DuplicateTargetIs409(t *testing.T) {
 		t.Fatal("expected s-dup to be ambiguous")
 	}
 
-	// Anonymous sender, no delays: the fallback must not stop at the first
+	// No delays: the fallback must not stop at the first
 	// agent that reports s-dup.
 	for i := 0; i < 20; i++ {
 		rw := doMessage(t, mux, "s-dup", `{"text":"hi"}`)

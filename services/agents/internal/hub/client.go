@@ -66,8 +66,8 @@ type SessionDispatcher interface {
 	GetTerminalEndpoint(params json.RawMessage) (json.RawMessage, *rpcError)
 	GetDiagnostics(ctx context.Context, params json.RawMessage) (json.RawMessage, *rpcError)
 	SendInput(params json.RawMessage) (json.RawMessage, *rpcError)
-	// VerifySessionToken checks a session's messaging token (#739). Tokens
-	// in its params must never be logged.
+	// VerifySessionToken checks the hash of a session's messaging token
+	// (#739). Its params must never be logged.
 	VerifySessionToken(params json.RawMessage) (json.RawMessage, *rpcError)
 	// WriteConfig and RevertConfig replace the agentd config file (see
 	// Dispatcher.WriteConfig). Their params must never be logged.
