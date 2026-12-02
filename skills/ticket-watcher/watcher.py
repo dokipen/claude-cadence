@@ -243,29 +243,103 @@ def blocked_files(ctx):
 
 # Sensitive permission prompts are HELD for a human, never approved (#725).
 # Matched (case-sensitively) against the dialog body returned by
-# prompt_command(): the command/file shown and the question line, never the
-# PreToolUse hook hint ("... settings.json to update hooks"). Best effort:
-# a deny-list on screen text cannot see through quoting, eval or scripts.
-# Start of a command word: after a separator, or after a path ("/usr/bin/").
-_W = r"(?:(?<![\w./-])|(?<=/))"
-_SEP = r"[^|;&\n]*"   # rest of the same simple command
+# prompt_dialog() (and its joins of hard-wrapped lines): the command/file
+# shown and the question line, never the PreToolUse hook hint ("...
+# settings.json to update hooks"). Command patterns match a command word
+# (`_cmd`) and flags as whole tokens (`(?<!\S)`); path patterns (hooks, MCP,
+# shell rc, ssh, CI workflows, settings) match anywhere in the text. Body
+# lines are capped at MAX_LINE_LEN chars so matching time stays bounded; a
+# capped dialog is held. Best effort: a deny-list on screen text cannot see
+# through quoting, variables or scripts.
+#
+# Matching time: the dialog text is ONE whitespace-joined line (up to 60
+# lines of MAX_LINE_LEN chars). Every pattern starts with a literal, so
+# `re` finds candidate starts with its fast prefix search (a leading
+# lookbehind made it test every position, ~100x slower); the
+# start-of-word check is a lookbehind placed after the literal. The rest of
+# a simple command is scanned by _run(): at most _SEP_MAX chars, and it
+# stops before the next occurrence of the same command word, so each char
+# is scanned from one start only and "rm -r rm -r ..." stays linear (an
+# unbounded run was quadratic, two in sequence cubic). A pattern uses at
+# most one run per lookahead, never two in sequence.
+_SEP_MAX = 400
+# A path that is the whole name, or a directory followed by "/...".
+_DIR = r"(?:/|(?![\w.-]))"
+
+
+def _cmd(word):
+    """Literal `word` at the start of a command word: not preceded by
+    [\\w.-], so after a separator, a space or a path ("/usr/bin/sudo")."""
+    return r"%s(?<![\w.-]%s)" % (re.escape(word), "." * len(word))
+
+
+def _path(name):
+    """Literal `name` (".ssh", ".mcp.json") at the start of a path
+    component ("~/.ssh", "x/.bashrc"), not inside a name ("foo.profile")."""
+    return r"%s(?<![\w.-]%s)" % (re.escape(name), "." * len(name))
+
+
+def _run(word, stop=r"|;&\n"):
+    """Rest of the simple command after `word`: up to _SEP_MAX chars that
+    are not `stop`, ending before the next command-word `word`."""
+    f = word[0]
+    return r"(?:[^%s%s]|(?<=[\w.-])%s|%s(?!%s\b)){0,%d}" % (
+        f, stop, f, f, re.escape(word[1:]), _SEP_MAX)
+
+
+def _after(word, *needs):
+    """Command word `word` followed, in the same simple command, by text
+    matching each regex in `needs` (in any order)."""
+    return _cmd(word) + r"\s" + "".join(
+        r"(?=%s%s)" % (_run(word), n) for n in needs)
+
+
 DEFAULT_HOLD = (
-    _W + r"(?:sudo|doas)\b",
-    _W + r"rm\s" + _SEP + r"(?<!\S)-[a-zA-Z]*(?:[rR][a-zA-Z]*f|f[a-zA-Z]*[rR])",
-    _W + r"rm\s" + _SEP + r"(?<!\S)-[rR]\b" + _SEP + r"(?<!\S)-f\b",
-    _W + r"rm\s" + _SEP + r"(?<!\S)-f\b" + _SEP + r"(?<!\S)-[rR]\b",
+    _cmd("sudo") + r"\b",
+    _cmd("doas") + r"\b",
+    # rm with -r/-R/--recursive and -f, in one flag cluster (-rf) or apart
+    _after("rm", r"(?<!\S)(?:-[a-zA-Z]*[rR]|--recursive\b)",
+           r"(?<!\S)-[a-zA-Z]*f"),
     # force push (-f, +ref, src:+dst) and remote ref deletion (--delete, :ref)
-    _W + r"git\s" + _SEP + r"\bpush\b" + _SEP
-    + r"(?<!\S)(?:-f\b|-d\b|--delete\b|--mirror\b|\+\S|:\S|\S*:\+\S)",
-    r"(?<!\S)--force\b",
+    _after("git", r"\bpush\b",
+           r"(?<!\S)(?:-f\b|-d\b|--delete\b|--mirror\b|\+\S|:\S|\S*:\+\S)"),
+    _after("git", r"\breset\b", r"(?<!\S)--hard\b"),
+    _after("git", r"\bclean\b", r"(?<!\S)-[a-zA-Z]*f"),
+    r"--force\b(?<!\S--force)",
     # recursive chmod/chown on a path outside the repo (absolute, ~, $VAR, ..)
-    _W + r"ch(?:mod|own)\s" + _SEP + r"(?<!\S)(?:-[a-zA-Z]*R|--recursive\b)"
-    + _SEP + r"(?<!\S)['\"]?(?:/|~|\$|\.\.)",
-    _W + r"find\s" + _SEP + r"(?<!\S)-delete\b",
+    _after("chmod", r"(?<!\S)(?:-[a-zA-Z]*R|--recursive\b)",
+           r"(?<!\S)['\"]?(?:/|~|\$|\.\.)"),
+    _after("chown", r"(?<!\S)(?:-[a-zA-Z]*R|--recursive\b)",
+           r"(?<!\S)['\"]?(?:/|~|\$|\.\.)"),
+    _after("find", r"(?<!\S)-delete\b"),
+    _cmd("dd") + r"(?![\w.-])",
+    _cmd("su") + r"(?![\w.-])",
+    _cmd("eval") + r"(?![\w.-])",
+    _cmd("shred") + r"(?![\w.-])",
+    _cmd("mkfs") + r"(?:\.\w+)?(?![\w.-])",
+    # remote script piped into a shell (curl u | sh, wget -qO- u | sudo bash)
+    _cmd("curl") + r"\b(?=" + _run("curl", r";\n") + r"\|\s*"
+    r"(?:(?:sudo|doas|env)(?:\s+-\S*)*\s+)?(?:\S*/)?"
+    r"(?:sh|bash|zsh|dash|ksh|fish)(?![\w.-]))",
+    _cmd("wget") + r"\b(?=" + _run("wget", r";\n") + r"\|\s*"
+    r"(?:(?:sudo|doas|env)(?:\s+-\S*)*\s+)?(?:\S*/)?"
+    r"(?:sh|bash|zsh|dash|ksh|fish)(?![\w.-]))",
     r"settings\.local\.json(?![\w.])",
     r"\.claude/settings[\w.-]*\.json(?![\w.])",
-    _W + r"(?:launchctl|systemctl)\b",
-    _W + r"(?:kill|pkill|killall)(?![\w-])",
+    # config that runs code: hooks, MCP servers, shell rc, ssh, CI workflows
+    r"\.claude/hooks" + _DIR,
+    _path(".mcp.json") + r"(?![\w.])",
+    r"\.git/hooks" + _DIR,
+) + tuple(_path(rc) + r"(?![\w.-])" for rc in (
+    ".bashrc", ".bash_profile", ".bash_login", ".zshrc", ".zshenv",
+    ".zprofile", ".zlogin", ".profile")) + (
+    _path(".ssh") + _DIR,
+    r"\.github/workflows" + _DIR,
+    _cmd("launchctl") + r"\b",
+    _cmd("systemctl") + r"\b",
+    _cmd("kill") + r"(?![\w-])",
+    _cmd("pkill") + r"(?![\w-])",
+    _cmd("killall") + r"(?![\w-])",
 )
 # A line that is ONLY the hook hint ("[settings] settings.json to update
 # hooks" or "Edit .claude/settings.json to update hooks"); a command that
@@ -286,23 +360,43 @@ _FILE_HEADER = re.compile(
     r"Notebook edit)\b", re.I)
 
 
-Dialog = collections.namedtuple("Dialog", "text top_found joins")
+MAX_LINE_LEN = 1000  # chars of one dialog line matched; longer is held
+_JOIN_SPAN = 300     # chars of each side of a line wrap kept in joins
+_BOX_EDGE = re.compile(r"^([ \t\xa0]*)[│┃][ \t\xa0]*")
+
+Dialog = collections.namedtuple("Dialog", "text top_found joins too_long",
+                                defaults=(False,))
+
+
+def _indent(line):
+    """Leading whitespace width, after stripping one leading box char and
+    the whitespace that follows it."""
+    s = _BOX_EDGE.sub(r"\1", line, count=1)
+    return len(s) - len(s.lstrip(" \t\xa0"))
 
 
 def prompt_dialog(ctx, max_lines=60):
-    """Dialog(text, top_found, joins) for the last permission dialog. `text`
-    is what the hold list is matched against, whitespace-collapsed: from the
-    dialog's top
-    (a long rule line followed by a tool header such as 'Bash command')
-    through the 'Do you want to …' question. Lines that are only the hook
-    hint are dropped. For file edit/create dialogs only the header, the path
-    line and the question are used, not the diff. When no top is found within
+    """Dialog(text, top_found, joins, too_long) for the last permission
+    dialog. `text` is what the hold list is matched against,
+    whitespace-collapsed: from the dialog's top (a long rule line followed
+    by a tool header such as 'Bash command', nearest above the question and
+    indented at most one column deeper than the question line) through the
+    'Do you want to …' question. The indentation check stops a command body
+    (drawn two or more columns deeper than the question) that contains a
+    rule + header line from moving the top below its own first lines; the
+    one column of slack accepts layouts with the header at col 1 and the
+    question at col 0. Lines that are only the hook hint are
+    dropped. For file edit/create dialogs only the header, the path line and
+    the question are used, not the diff. When no top is found within
     `max_lines` above the question, `top_found` is False and `text` is those
     `max_lines` lines: the start of the command may be cut off (the hub's
     prompt context is only the last lines of the screen), so the caller must
     not approve on it alone. `joins` holds each pair of adjacent body lines
-    concatenated without a space, so a token the terminal hard-wrapped
-    (".claude/sett" + "ings.json") can still be matched."""
+    (the last/first _JOIN_SPAN chars) concatenated without a space, so a token the terminal hard-wrapped
+    (".claude/sett" + "ings.json") can still be matched; for a file dialog
+    whose path wrapped onto a second bare path-like line, also the path line
+    joined with it. Body lines longer than MAX_LINE_LEN are cut to it and
+    `too_long` is True: the caller must not approve on the cut text."""
     lines = _clean_tail(ctx or "").replace("\r\n", "\n").replace(
         "\r", "\n").split("\n")
     q = None
@@ -313,20 +407,32 @@ def prompt_dialog(ctx, max_lines=60):
     if q is None:
         return Dialog("", False, [])
     start = max(0, q - max_lines)
+    qind = _indent(lines[q])
     top = None
     for i in range(q - 1, start - 1, -1):
-        if _HEADER.match(lines[i]) and i > 0 and _RULE.match(lines[i - 1]):
+        if _HEADER.match(lines[i]) and i > 0 and _RULE.match(lines[i - 1]) \
+                and _indent(lines[i]) <= qind + 1:
             top = i
             break
     window = lines[(start if top is None else top):q + 1]
+    extra = []
     if top is not None and _FILE_HEADER.match(lines[top]):
         rest = [x for x in lines[top + 1:q] if x.strip()]
         window = [lines[top]] + rest[:1] + [lines[q]]
+        if len(rest) >= 2:
+            cont = rest[1].strip(" │┃\t\xa0")
+            if _PATH.match(cont[:MAX_LINE_LEN]):
+                extra.append(rest[0].strip(" │┃\t\xa0") + cont)
     body = [x.strip(" │┃\t") for x in window if not _HOOK_HINT.match(x)]
     body = [x for x in body if x]
-    joins = [a + b for a, b in zip(body, body[1:])]
+    too_long = any(len(x) > MAX_LINE_LEN for x in body + extra)
+    body = [x[:MAX_LINE_LEN] for x in body]
+    extra = [x[:2 * MAX_LINE_LEN] for x in extra]
+    # Only the ends meet at a wrap: keep matching time bounded.
+    joins = [a[-_JOIN_SPAN:] + b[:_JOIN_SPAN]
+             for a, b in zip(body, body[1:])] + extra
     return Dialog(re.sub(r"\s+", " ", " ".join(body)).strip(),
-                  top is not None, joins)
+                  top is not None, joins, too_long)
 
 
 def prompt_command(ctx, max_lines=60):
@@ -1305,6 +1411,10 @@ class Watcher:
                         dlg = fdlg
             if held_match(dlg.text, self.hold, dlg.joins):
                 held = dlg.text
+            elif dlg.too_long:
+                # Fail closed: a line was cut to MAX_LINE_LEN, the rest of
+                # it was never matched.
+                held, held_why = dlg.text, "line too long"
             elif not dlg.top_found:
                 # Fail closed: the whole command could not be read.
                 held, held_why = dlg.text, "dialog top not found"
