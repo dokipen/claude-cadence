@@ -29,6 +29,9 @@ func parseProcStat(stat string) (ProcIdentity, error) {
 	if len(fields) < 20 {
 		return ProcIdentity{}, fmt.Errorf("malformed /proc stat: %d fields after comm", len(fields))
 	}
+	if !isNumericToken(fields[19]) {
+		return ProcIdentity{}, fmt.Errorf("malformed /proc stat: non-numeric starttime %q", fields[19])
+	}
 	return ProcIdentity{
 		StartToken: fields[19],
 		Zombie:     fields[0] == "Z" || fields[0] == "X",

@@ -46,6 +46,8 @@ func (s SessionState) String() string {
 //	Creating  → Destroying  (force destroy during create)
 //	Running   → Stopped     (process exited; detected by reconcile or cleaner)
 //	Running   → Destroying  (force destroy of a live session)
+//	Running   → Error       (agent alive but held without a PTY handle beyond
+//	                         cleanup.no_pty_hold; see Manager.reconcile)
 //	Stopped   → Destroying  (normal destroy of a completed session)
 //	Stopped   → Running     (recovery only: agent process found alive after a
 //	                         spurious Stopped transition; see Manager.recoverIfAlive)
@@ -53,7 +55,7 @@ func (s SessionState) String() string {
 //	Destroying → (terminal) (session is deleted from the store immediately after)
 var validTransitions = map[SessionState]map[SessionState]bool{
 	StateCreating:   {StateRunning: true, StateStopped: true, StateError: true, StateDestroying: true},
-	StateRunning:    {StateStopped: true, StateDestroying: true},
+	StateRunning:    {StateStopped: true, StateError: true, StateDestroying: true},
 	StateStopped:    {StateDestroying: true, StateRunning: true},
 	StateError:      {StateDestroying: true},
 	StateDestroying: {},
@@ -83,9 +85,9 @@ type Session struct {
 	// AgentStartToken identifies the agent process instance (see ProcIdentity);
 	// empty for legacy records or when unavailable.
 	AgentStartToken string
-	WebsocketURL string
-	WorktreePath string
-	RepoURL      string
+	WebsocketURL    string
+	WorktreePath    string
+	RepoURL         string
 	BaseRef         string
 	WaitingForInput bool
 	IdleSince       *time.Time

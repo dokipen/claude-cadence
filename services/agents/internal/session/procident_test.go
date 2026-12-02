@@ -97,8 +97,8 @@ func TestReconcile_NoPTYHoldExpiry(t *testing.T) {
 	}
 	m.noPTYSince["s"] = time.Now().Add(-2 * time.Hour)
 	m.reconcile(sess)
-	if sess.State != StateStopped {
-		t.Errorf("state = %s, want stopped after hold expiry", sess.State)
+	if sess.State != StateError {
+		t.Errorf("state = %s, want error after hold expiry", sess.State)
 	}
 }
 

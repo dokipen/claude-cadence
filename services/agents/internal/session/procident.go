@@ -3,15 +3,18 @@ package session
 import (
 	"errors"
 	"log/slog"
+	"strconv"
 	"sync"
+	"time"
 )
 
 // ProcIdentity describes a running process well enough to tell it apart from a
 // later process that reuses the same PID, and to detect zombies.
 type ProcIdentity struct {
-	// StartToken is an opaque, platform-specific string that is stable for the
+	// StartToken is a platform-specific decimal string that is stable for the
 	// lifetime of the process and differs between processes that share a PID
-	// (Linux: /proc/PID/stat starttime in clock ticks; macOS: ps lstart).
+	// (Linux: /proc/PID/stat starttime in clock ticks since boot; macOS: ps
+	// lstart normalised to Unix-epoch seconds).
 	StartToken string
 	// Zombie is true when the process has exited but has not been reaped
 	// (state Z). A zombie still answers kill(pid, 0).
@@ -24,12 +27,104 @@ var errProcIdentUnsupported = errors.New("process identity not supported on this
 
 var warnUnsupportedOnce sync.Once
 
+// defaultIdentCacheTTL is how long NewManager caches a procIdentity result per
+// PID, so the cleaner/monitor/API paths do not fork ps(1) repeatedly within a
+// single reconcile burst.
+const defaultIdentCacheTTL = 2 * time.Second
+
+// identCacheMaxEntries bounds the cache before expired entries are pruned.
+const identCacheMaxEntries = 256
+
+type identCacheEntry struct {
+	id  ProcIdentity
+	err error
+	at  time.Time
+}
+
+// isNumericToken reports whether tok is a non-empty string of ASCII digits.
+// Current tokens are always numeric; anything else is a legacy (pre-epoch
+// macOS lstart text) token that cannot be compared with a fresh reading.
+func isNumericToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		if tok[i] < '0' || tok[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// lookupIdentity returns procIdentity(pid), reusing a cached result younger
+// than identCacheTTL. identCacheTTL <= 0 disables caching.
+func (m *Manager) lookupIdentity(pid int) (ProcIdentity, error) {
+	if m.identCacheTTL <= 0 {
+		return m.procIdentity(pid)
+	}
+	now := time.Now()
+	m.identMu.Lock()
+	if e, ok := m.identCache[pid]; ok && now.Sub(e.at) < m.identCacheTTL {
+		m.identMu.Unlock()
+		return e.id, e.err
+	}
+	m.identMu.Unlock()
+
+	id, err := m.procIdentity(pid)
+
+	m.identMu.Lock()
+	if m.identCache == nil {
+		m.identCache = make(map[int]identCacheEntry)
+	}
+	if len(m.identCache) >= identCacheMaxEntries {
+		for k, e := range m.identCache {
+			if now.Sub(e.at) >= m.identCacheTTL {
+				delete(m.identCache, k)
+			}
+		}
+	}
+	m.identCache[pid] = identCacheEntry{id: id, err: err, at: now}
+	m.identMu.Unlock()
+	return id, err
+}
+
+// warnLookupFailure logs an identity lookup failure at Warn once per
+// session/PID pair; repeats are logged at Debug.
+func (m *Manager) warnLookupFailure(sess *Session, err error) {
+	key := sess.ID + ":" + strconv.Itoa(sess.AgentPID)
+	m.identMu.Lock()
+	if m.identWarned == nil {
+		m.identWarned = make(map[string]struct{})
+	}
+	_, seen := m.identWarned[key]
+	m.identWarned[key] = struct{}{}
+	m.identMu.Unlock()
+	if seen {
+		slog.Debug("process identity lookup failed; treating process as alive",
+			"id", sess.ID, "pid", sess.AgentPID, "error", err)
+		return
+	}
+	slog.Warn("process identity lookup failed; treating process as alive",
+		"id", sess.ID, "pid", sess.AgentPID, "error", err)
+}
+
+// forgetSession drops per-session in-memory liveness state (no-PTY hold
+// timer and lookup-failure warning marker) once a session is removed.
+func (m *Manager) forgetSession(sess *Session) {
+	m.clearNoPTY(sess.ID)
+	key := sess.ID + ":" + strconv.Itoa(sess.AgentPID)
+	m.identMu.Lock()
+	delete(m.identWarned, key)
+	m.identMu.Unlock()
+}
+
 // agentAlive reports whether the agent process recorded on sess is genuinely
-// alive: the PID answers kill(pid, 0), is not a zombie, and (when a start token
-// was recorded at spawn) is the same process that was spawned rather than a
-// recycled PID. Sessions without a recorded token, and platforms without
-// identity support, fall back to kill(pid, 0) plus the zombie check where
-// available.
+// alive: the PID answers kill(pid, 0), is not a zombie, and (when a numeric
+// start token was recorded at spawn) is the same process that was spawned
+// rather than a recycled PID. Sessions without a token or with a legacy
+// (non-numeric) token, and platforms without identity support, fall back to
+// kill(pid, 0) plus the zombie check where available. A failed identity lookup
+// fails open (alive); use agentIdentityConfirmed for destructive decisions.
 func (m *Manager) agentAlive(sess *Session) bool {
 	if sess.AgentPID <= 0 || !m.processAlive(sess.AgentPID) {
 		return false
@@ -37,15 +132,14 @@ func (m *Manager) agentAlive(sess *Session) bool {
 	if m.procIdentity == nil {
 		return true
 	}
-	id, err := m.procIdentity(sess.AgentPID)
+	id, err := m.lookupIdentity(sess.AgentPID)
 	if err != nil {
 		if errors.Is(err, errProcIdentUnsupported) {
 			warnUnsupportedOnce.Do(func() {
 				slog.Warn("process identity verification unsupported on this platform; falling back to kill(pid, 0)")
 			})
 		} else {
-			slog.Debug("process identity lookup failed; treating process as alive",
-				"id", sess.ID, "pid", sess.AgentPID, "error", err)
+			m.warnLookupFailure(sess, err)
 		}
 		return true
 	}
@@ -53,7 +147,7 @@ func (m *Manager) agentAlive(sess *Session) bool {
 		slog.Warn("agent process is a zombie; treating as dead", "id", sess.ID, "pid", sess.AgentPID)
 		return false
 	}
-	if sess.AgentStartToken != "" && id.StartToken != sess.AgentStartToken {
+	if isNumericToken(sess.AgentStartToken) && id.StartToken != sess.AgentStartToken {
 		slog.Warn("agent PID reused by a different process; treating as dead",
 			"id", sess.ID, "pid", sess.AgentPID,
 			"recorded_start", sess.AgentStartToken, "current_start", id.StartToken)
@@ -62,13 +156,42 @@ func (m *Manager) agentAlive(sess *Session) bool {
 	return true
 }
 
+// agentIdentityConfirmed is the strict check used before killing a process.
+// It returns true only when sess has a recorded numeric start token, a fresh
+// (uncached) identity lookup succeeds, the process is not a zombie, and the
+// current start token matches the recorded one. Any uncertainty returns false.
+func (m *Manager) agentIdentityConfirmed(sess *Session) bool {
+	if sess.AgentPID <= 0 || !isNumericToken(sess.AgentStartToken) || m.procIdentity == nil {
+		return false
+	}
+	if m.processAlive != nil && !m.processAlive(sess.AgentPID) {
+		return false
+	}
+	id, err := m.procIdentity(sess.AgentPID)
+	if err != nil {
+		return false
+	}
+	return !id.Zombie && id.StartToken == sess.AgentStartToken
+}
+
 // captureStartToken returns the identity token for pid, or "" if unavailable.
-func (m *Manager) captureStartToken(pid int) string {
+// A lookup failure on a supported platform is logged at Warn, since the
+// session then falls back to the weaker kill(pid, 0) liveness check.
+func (m *Manager) captureStartToken(sessionID string, pid int) string {
 	if m.procIdentity == nil || pid <= 0 {
 		return ""
 	}
 	id, err := m.procIdentity(pid)
 	if err != nil {
+		if !errors.Is(err, errProcIdentUnsupported) {
+			slog.Warn("failed to capture agent process start token; PID reuse will not be detected",
+				"id", sessionID, "pid", pid, "error", err)
+		}
+		return ""
+	}
+	if !isNumericToken(id.StartToken) {
+		slog.Warn("agent process start token is not numeric; ignoring",
+			"id", sessionID, "pid", pid, "token", id.StartToken)
 		return ""
 	}
 	return id.StartToken

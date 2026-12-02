@@ -6,7 +6,7 @@ import "testing"
 
 func TestParsePSOutput(t *testing.T) {
 	id, err := parsePSOutput("Ss   Mon Jan  2 15:04:05 2006\n")
-	if err != nil || id.StartToken != "Mon Jan 2 15:04:05 2006" || id.Zombie {
+	if err != nil || id.StartToken != "1136214245" || id.Zombie {
 		t.Fatalf("got %+v, %v", id, err)
 	}
 	id, _ = parsePSOutput("Z+ Mon Jan  2 15:04:05 2006")
