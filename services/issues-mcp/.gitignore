@@ -1,2 +1,4 @@
 node_modules/
-dist/
+# dist/index.js is the self-contained bundle the installed plugin runs (see README).
+dist/*
+!dist/index.js

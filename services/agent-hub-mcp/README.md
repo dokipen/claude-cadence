@@ -11,7 +11,7 @@ An MCP (Model Context Protocol) server that lets an agent running in an agentd s
 | `agent_session_find` | `GET /agent-sessions?project=&ticket=&state=` | List sessions across all online agents, optionally filtered |
 | `agent_session_send` | `POST /sessions/{id}/messages` | Type a one-line message into another running session's terminal |
 
-The server communicates over stdio. It is registered in the Cadence plugin manifests (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`), so plugin users get it automatically once it is built.
+The server communicates over stdio. It is registered in the Cadence plugin manifests (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`), so plugin users get it automatically.
 
 ## Prerequisites
 
@@ -26,7 +26,13 @@ npm ci
 npm run build
 ```
 
-The compiled output lands in `dist/index.js`. Run the tests with `npm test` and the type check with `npm run typecheck`.
+`npm run build` bundles the server and its dependencies with esbuild into a single ESM file, `dist/index.js`, for Node.js 20 or later. That file is committed because it is what the installed plugin runs, so an installed plugin needs no `npm install` or build step. **After changing `src/` or dependencies, run `npm run build` and commit `dist/index.js`.**
+
+- CI fails if the committed bundle does not match a fresh build, or if `npm audit --omit=dev` finds a moderate or higher advisory in the bundled dependencies. The audit reads the live advisory database, so a newly published advisory fails the job even on an unrelated change; fix it with `npm audit fix`, `npm run build`, and commit both.
+- `.github/scripts/check-plugin-mcp-servers.sh` checks that the plugin manifest starts the server from an installed copy.
+- When reviewing, read the `src/` and `package-lock.json` diffs, not the bundle: CI proves the bundle is built from them.
+
+Run the tests with `npm test` and the type check with `npm run typecheck`.
 
 ## Configuration
 

@@ -1,0 +1,4 @@
+# Committed esbuild bundles that the installed plugin runs (#802). Rebuilt with
+# `npm run build` in the service; CI fails if they drift from the source.
+services/issues-mcp/dist/index.js linguist-generated=true
+services/agent-hub-mcp/dist/index.js linguist-generated=true
