@@ -61,6 +61,10 @@ func killOnCleanup(t *testing.T, pid int) {
 	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 }
 
+// TestDestroy_ForceKillsShellProcessGroup exercises the session-level group
+// kill end to end through Manager.Destroy. The PTY-layer kill
+// (PTYManager.Destroy -> killGroup) is covered in isolation by
+// pty/destroy_group_test.go.
 func TestDestroy_ForceKillsShellProcessGroup(t *testing.T) {
 	pidfile := filepath.Join(t.TempDir(), "sleep.pid")
 	ptyMgr := pty.NewPTYManager(pty.PTYConfig{BufferSize: 65536})

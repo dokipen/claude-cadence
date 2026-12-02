@@ -4,6 +4,7 @@ package pty
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -12,10 +13,21 @@ import (
 	"time"
 )
 
-// alive reports whether pid exists and is not a zombie. Background children
-// are reparented to init (or a subreaper) once the shell dies, so a killed
-// child is reaped promptly; kill(pid, 0) failing is the signal we wait for.
-func alive(pid int) bool { return syscall.Kill(pid, 0) == nil }
+// alive reports whether pid exists and is not a zombie. A killed background
+// child is reparented to init (or a subreaper) once the shell dies, but if
+// nothing reaps it promptly it lingers as a zombie; kill(pid, 0) still
+// succeeds on a zombie, so check the process state too to avoid flakes.
+func alive(pid int) bool {
+	if syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		// ps exits non-zero when the pid is gone.
+		return false
+	}
+	return !strings.HasPrefix(strings.TrimSpace(string(out)), "Z")
+}
 
 func TestPTYManager_DestroyKillsWholeProcessGroup(t *testing.T) {
 	pidfile := filepath.Join(t.TempDir(), "sleep.pid")

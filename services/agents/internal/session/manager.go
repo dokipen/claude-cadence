@@ -495,19 +495,24 @@ func (m *Manager) Destroy(id string, force bool) error {
 		return err
 	}
 
-	// Kill the agent's whole process group before tearing down the PTY. The
-	// PTY manager only holds a handle for sessions it spawned in this agentd
-	// run; after a restart (failed reattach, restoredFromDisk) there is no
-	// handle and nothing else would signal the process. This also applies to
-	// forced destroys of Error/Stopped records whose process lingers: once
-	// the record is gone the process must not outlive it.
-	m.reapAgentGroup(sess, "destroy")
-
+	// Tear down the PTY first. For sessions this agentd run spawned, the PTY
+	// manager's group kill is race-safe (guarded by reapMu/reaping, so it never
+	// signals a PID that has already been reaped); it also reaps the leader,
+	// after which reapAgentGroup's identity check finds no matching process
+	// and sends nothing.
 	if m.ptyDestroy != nil {
 		if err := m.ptyDestroy(sess.ID); err != nil {
 			slog.Warn("failed to destroy PTY session", "session", sess.ID, "error", err)
 		}
 	}
+
+	// Then kill the agent's whole process group for sessions the PTY manager
+	// had no spawned handle for: after a restart (failed reattach,
+	// restoredFromDisk, or a reattached handle, which has no child process)
+	// nothing else would signal the process. This also applies to forced
+	// destroys of Error/Stopped records whose process lingers: once the
+	// record is gone the process must not outlive it.
+	m.reapAgentGroup(sess, "destroy")
 
 	if sess.WorktreePath != "" && m.git != nil {
 		if err := m.git.RemoveWorktree(sess.WorktreePath); err != nil {
@@ -771,16 +776,67 @@ func (m *Manager) reapAgentGroup(sess *Session, reason string) {
 	}
 }
 
+// skippedRestore is a record RestoreFromPersister skipped (invalid, too-long
+// or duplicate name). reattached is true only when ptyReconnect succeeded for
+// this exact record, i.e. the PTY handle under sess.ID was created for it.
+type skippedRestore struct {
+	sess       *Session
+	reattached bool
+}
+
 // reapSkippedOnRestore kills the process of a record RestoreFromPersister
-// skips (invalid, too-long or duplicate name). The record never reaches the
-// store, so nothing could stop or destroy its process later. A PTY handle
-// reattached for it earlier in the same restore is released too.
-func (m *Manager) reapSkippedOnRestore(sess *Session) {
-	m.reapAgentGroup(sess, "restore: skipped record")
-	if m.ptyDestroy != nil {
-		_ = m.ptyDestroy(sess.ID) // usually "not found": no handle was attached
+// skipped. The record never reaches the store, so nothing could stop or
+// destroy its process later. A PTY handle reattached for it earlier in the
+// same restore is released too.
+//
+// It runs after every record has been restored, so the store holds every
+// live session regardless of directory order. A skipped record that aliases a
+// restored session (a copied or backup .json) must not touch it:
+//   - Same ID: the PTY handle under that ID belongs to (or is shared with)
+//     the restored session, so neither kill nor release it. Reattach refuses
+//     an ID that already has a handle, so a skipped duplicate whose ID was
+//     restored before it never reattached at all. If the skipped copy sorted
+//     first and did reattach, the live record's own reattach failed, it fell
+//     back to restoredFromDisk, and that handle now serves it.
+//   - Same AgentPID and AgentStartToken: same process, so do not kill it.
+//     A handle reattached for this record under its own distinct ID is still
+//     released; reattached handles have no child process, so releasing one
+//     only closes the fd agentd opened.
+func (m *Manager) reapSkippedOnRestore(sk skippedRestore) {
+	sess := sk.sess
+	if _, ok := m.store.Get(sess.ID); ok {
+		slog.Warn("not reaping skipped restore record: ID belongs to a restored session",
+			"id", sess.ID, "name", sess.Name, "pid", sess.AgentPID)
+		return
+	}
+	if owner := m.liveSessionWithProcess(sess); owner != nil {
+		slog.Warn("not reaping skipped restore record: process belongs to a restored session",
+			"id", sess.ID, "name", sess.Name, "pid", sess.AgentPID, "owner", owner.ID)
+	} else {
+		m.reapAgentGroup(sess, "restore: skipped record")
+	}
+	if sk.reattached && m.ptyDestroy != nil {
+		// The handle was created for this record and nothing else can have
+		// claimed its ID, so only a not-found error (handle already gone) is
+		// expected; there is nothing further to do about it.
+		_ = m.ptyDestroy(sess.ID)
 	}
 	m.clearNoPTY(sess.ID)
+}
+
+// liveSessionWithProcess returns a session in the store that records the same
+// agent process (AgentPID and non-empty AgentStartToken) as sess, or nil.
+func (m *Manager) liveSessionWithProcess(sess *Session) *Session {
+	if sess.AgentPID <= 0 || sess.AgentStartToken == "" {
+		return nil
+	}
+	for _, other := range m.store.List() {
+		if other.ID != sess.ID && other.AgentPID == sess.AgentPID &&
+			other.AgentStartToken == sess.AgentStartToken {
+			return other
+		}
+	}
+	return nil
 }
 
 // RestoreFromPersister loads persisted sessions from disk into the store and
@@ -796,9 +852,11 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 		return err
 	}
 
+	var skipped []skippedRestore
 	for _, sess := range sessions {
 		m.clearNoPTY(sess.ID)
 		needsPersist := false
+		reattached := false
 		switch sess.State {
 		case StateDestroying:
 			// Daemon died mid-destroy. Clean up the file directly (not via the
@@ -845,6 +903,7 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 				if err := m.ptyReconnect(sess.ID, sess.PTYSlavePath); err == nil {
 					// PTY reconnected — session is fully live, no fallback guard needed.
 					needsPersist = false
+					reattached = true
 				} else {
 					// Reconnect failed — fall back to restoredFromDisk guard so
 					// reconcile() does not incorrectly stop the session.
@@ -866,14 +925,14 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 		if sess.Name != "" && !sessionNameRe.MatchString(sess.Name) {
 			slog.Warn("skipping session with invalid name on restore",
 				"id", sess.ID, "name", sess.Name)
-			m.reapSkippedOnRestore(sess)
+			skipped = append(skipped, skippedRestore{sess, reattached})
 			continue
 		}
 		if len(sess.Name) > maxSessionNameLen {
 			truncated := sess.Name[:64] + "..."
 			slog.Warn("skipping session with name exceeding length limit on restore",
 				"id", sess.ID, "name", truncated)
-			m.reapSkippedOnRestore(sess)
+			skipped = append(skipped, skippedRestore{sess, reattached})
 			continue
 		}
 
@@ -882,7 +941,7 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 			if errors.As(err, &sessErr) && sessErr.Code == ErrAlreadyExists {
 				slog.Warn("skipping duplicate session name on restore",
 					"id", sess.ID, "name", sess.Name)
-				m.reapSkippedOnRestore(sess)
+				skipped = append(skipped, skippedRestore{sess, reattached})
 				continue
 			}
 			return fmt.Errorf("restore session %s: %w", sess.ID, err)
@@ -904,6 +963,13 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 				s.ErrorMessage = finalErrMsg
 			})
 		}
+	}
+
+	// Reap skipped records only once every record is in the store, so a
+	// skipped copy is checked against all restored sessions, not just the
+	// ones that happened to sort before it.
+	for _, sk := range skipped {
+		m.reapSkippedOnRestore(sk)
 	}
 
 	slog.Info("restored persisted sessions", "count", len(sessions))

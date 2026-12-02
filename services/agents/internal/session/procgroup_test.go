@@ -3,12 +3,17 @@
 package session
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 )
+
+// Tests in this file swap package globals (getpgid, getpgrp, sysKill), so
+// they must not call t.Parallel.
 
 // groupKillMgr returns a Manager whose identity checks report pid 4242 as
 // alive with start token "100", and which records killProcessGroup calls
@@ -186,5 +191,106 @@ func TestKillProcessGroupDefault_RefusesOwnGroup(t *testing.T) {
 		if signalled[i] != want[i] {
 			t.Fatalf("signalled = %v, want %v", signalled, want)
 		}
+	}
+}
+
+// TestRestore_SkippedAliasOfLiveSessionIsNotReaped checks that a skipped
+// record which aliases a restored live session (a copied or backup .json with
+// the same ID, or with the same AgentPID and start token) neither kills the
+// live process group nor releases the live session's PTY handle, regardless
+// of which file sorts first.
+func TestRestore_SkippedAliasOfLiveSessionIsNotReaped(t *testing.T) {
+	const liveID = "11111111-1111-4111-8111-111111111111"
+	const copyID = "22222222-2222-4222-8222-222222222222"
+	tests := []struct {
+		name     string
+		copyFile string // file name of the alias record
+		copyID   string
+		copyName string
+		// wantDestroyed are the PTY handle IDs expected to be released.
+		wantDestroyed []string
+	}{
+		// Same ID, duplicate name, copy sorts after the live record.
+		{"same id copy after", "zz-backup.json", liveID, "keeper", nil},
+		// Same ID, copy sorts first: the copy is restored and the original
+		// is the skipped duplicate; same ID, so still nothing is touched.
+		{"same id copy first", "00-backup.json", liveID, "keeper", nil},
+		// Different ID, same pid+token, duplicate name: the copy reattached
+		// its own handle under copyID, which is released; liveID survives.
+		{"same pid and token", "zz-backup.json", copyID, "keeper", []string{copyID}},
+		// Invalid name sorting before the live record: reaping is deferred
+		// until the live record is in the store.
+		{"invalid name copy first", "00-backup.json", copyID, "-bad name", []string{copyID}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			live := makeSession(StateRunning)
+			live.ID = liveID
+			live.Name = "keeper"
+			live.AgentPID = 4242
+			live.AgentStartToken = "100"
+			live.PTYSlavePath = "/dev/pts/7"
+			writeSessionFile(t, dir, live)
+
+			alias := *live
+			alias.ID = tt.copyID
+			alias.Name = tt.copyName
+			data, err := json.Marshal(sessionToRecord(alias))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, tt.copyFile), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			p, err := NewPersister(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Stop()
+
+			m := newManagerWithStore(NewStore(), map[string]bool{}, map[int]bool{4242: true})
+			m.procIdentity = func(int) (ProcIdentity, error) { return ProcIdentity{StartToken: "100"}, nil }
+			var killed []int
+			m.killProcessGroup = func(pid int) error { killed = append(killed, pid); return nil }
+			handles := map[string]bool{}
+			m.ptyReconnect = func(id, _ string) error {
+				if handles[id] {
+					return errors.New("already exists")
+				}
+				handles[id] = true
+				return nil
+			}
+			var destroyed []string
+			m.ptyDestroy = func(id string) error {
+				destroyed = append(destroyed, id)
+				if !handles[id] {
+					return errors.New("not found")
+				}
+				delete(handles, id)
+				return nil
+			}
+
+			if err := m.RestoreFromPersister(p); err != nil {
+				t.Fatalf("RestoreFromPersister: %v", err)
+			}
+			if _, ok := m.store.Get(liveID); !ok {
+				t.Fatal("live session should be restored")
+			}
+			if len(killed) != 0 {
+				t.Errorf("killed = %v, want none: live session's group must not be reaped", killed)
+			}
+			if !handles[liveID] {
+				t.Error("live session's PTY handle must survive")
+			}
+			if len(destroyed) != len(tt.wantDestroyed) {
+				t.Fatalf("ptyDestroy calls = %v, want %v", destroyed, tt.wantDestroyed)
+			}
+			for i := range destroyed {
+				if destroyed[i] != tt.wantDestroyed[i] {
+					t.Fatalf("ptyDestroy calls = %v, want %v", destroyed, tt.wantDestroyed)
+				}
+			}
+		})
 	}
 }

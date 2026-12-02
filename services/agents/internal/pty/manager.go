@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"sync"
@@ -106,6 +107,8 @@ func (s *session) killGroup() {
 	s.reapMu.Lock()
 	defer s.reapMu.Unlock()
 	if s.reaping {
+		slog.Debug("pty: skipping process group kill: leader reaping already started", "session", s.id,
+			"pid", s.cmd.Process.Pid)
 		return
 	}
 	pid := s.cmd.Process.Pid

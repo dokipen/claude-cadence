@@ -49,9 +49,13 @@ func killProcessGroupDefault(pid int) error {
 			return errOwnProcessGroup
 		}
 		// pid shares agentd's group without leading it: kill only pid.
+		// Residual PID-reuse window: as with the caller's identity check,
+		// pid could exit and be recycled between that check and this kill.
 		return sysKill(pid, syscall.SIGKILL)
 	}
 	if pgid != pid {
+		// Not a group leader: kill only pid. The same residual PID-reuse
+		// window as the caller's identity check applies here.
 		return sysKill(pid, syscall.SIGKILL)
 	}
 	return sysKill(-pid, syscall.SIGKILL)
