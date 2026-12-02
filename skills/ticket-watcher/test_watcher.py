@@ -1015,3 +1015,68 @@ def test_cmd_peek_bad_url_exits(monkeypatch):
     a.hub = "nope"
     with pytest.raises(SystemExit):
         w.cmd_peek(a)
+
+
+# ------------------------------------- completion line + prefilled suggestion
+
+# Real tails from #713 / #714 (hub-flattened, spaces partly stripped).
+DONE_TAILS = [
+    "… ✻ Brewed for 21s · done 1:51 AM ❯ /refine 712",
+    "… ✻ Churned for 12s· done 1:53 AM ❯ /lead 714",
+]
+
+
+@pytest.mark.parametrize("ctx", DONE_TAILS)
+def test_done_line_with_prefilled_suggestion_is_idle(ctx):
+    assert w.is_idle_box(ctx)
+    assert not w.is_permission_dialog(ctx)
+    assert not w.is_permission_dialog(PERM + "\n" + ctx)
+
+
+@pytest.mark.parametrize("ctx", DONE_TAILS)
+def test_done_line_followed_by_menu_or_dialog_not_idle(ctx):
+    assert not w.is_idle_box(ctx + "\nEnter to select · ↑/↓ to navigate")
+    assert not w.is_idle_box(ctx + "\nEsc to cancel")
+    assert not w.is_idle_box(ctx + "\n" + PERM)
+    assert w.is_permission_dialog(ctx + "\n" + PERM)
+
+
+def test_done_line_without_suggestion_not_idle():
+    assert not w.is_idle_box("… ✻ Brewed for 21s · done 1:51 AM")
+    assert not w.is_idle_box("✻ Brewed for 21s · done 1:51 AM\nmore output")
+
+
+def test_done_line_multi_unit_duration():
+    assert w.is_idle_box("x\n✻ Cooked for 1m 5s · done 13:02 ❯ /lead 9")
+
+
+@pytest.mark.parametrize("ctx", [
+    "✻ Sautéed for 5s · done 1:51 AM ❯ /x",            # accented verb
+    "✻ Baked for 1h 2m 3s · done 1:51 pm ❯ /lead 3",   # hours, lowercase pm
+    "✻ Baked for 1d 2h · done 9:05 ❯ /lead 3",         # days, no AM/PM
+    "✻ Baked for 3s · done 9:05 AM\n────────\n❯ /lead 3",  # box border
+])
+def test_done_line_variants_idle(ctx):
+    assert w.is_idle_box(ctx)
+
+
+def test_done_line_followed_by_numbered_menu_not_idle():
+    ctx = "✻ Baked for 3s · done 1:51 AM ❯ 1. Yes 2. No"
+    assert not w.is_idle_box(ctx)
+
+
+def test_done_line_menu_marker_before_prompt_not_idle():
+    ctx = "✻ Baked for 3s · done 1:51 AM\n☐ Pick one\n❯ 1. A\n  2. B"
+    assert not w.is_idle_box(ctx)
+
+
+def test_stale_done_line_then_more_output_not_idle():
+    ctx = ("✻ Baked for 3s · done 1:51 AM ❯ /lead 3\n"
+           "⏺ Running more work…\n✶ Thinking… (esc to interrupt)")
+    assert not w.is_idle_box(ctx)
+
+
+def test_footer_path_takes_precedence_over_done_line():
+    ctx = "✻ Baked for 3s · done 1:51 AM\n❯ \n⏵⏵ auto mode on"
+    assert w.is_idle_box(ctx)
+    assert not w.is_idle_box(ctx + "\nEsc to cancel")
