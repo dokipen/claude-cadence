@@ -104,6 +104,16 @@ type pinFile struct {
 }
 
 // fileStamp identifies one version of the pin file.
+//
+// In theory a stamp can match a different file version, giving a stale cache
+// hit: on a filesystem with coarse mtime granularity, a newer file that
+// reuses the cached version's inode, has the same size and lands in the same
+// mtime tick. That is acceptable because every writer (the hub and the pins
+// CLI) writes a new file and renames it over the old one: the new file's
+// inode is allocated while the cached version still exists, so a single
+// rewrite can never reuse it. It would take two rewrites by another process
+// within one mtime tick, with no refresh in between, the second reusing the
+// freed inode and matching the size exactly.
 type fileStamp struct {
 	exists bool
 	dev    uint64

@@ -73,9 +73,10 @@ log:
 # does not prove which agent is connecting. An agentd that sends an ed25519
 # identity proves possession of its key at register; the first verified key for
 # an agent name is pinned to it (trust on first use), and from then on only that
-# key can register the name, whether the current holder is online, offline,
-# reaped, or the hub restarted. A pinned name also refuses agentds that send no
-# identity.
+# key can register the name, whether the current holder is online, offline, or
+# reaped. Pins survive a hub restart only when pin_file is set; without it they
+# are kept in memory only and every name is unpinned again after a restart. A
+# pinned name also refuses agentds that send no identity.
 #
 #   mode: transitional (default) accepts agentds without an identity for
 #         unpinned names, with a warning; required refuses them.

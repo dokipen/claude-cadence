@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -386,8 +387,18 @@ func isNameBoundElsewhere(msg string) bool {
 		strings.Contains(msg, "is bound to an identity key and this agentd sent no identity")
 }
 
+// registerRejectedError wraps a hub register error message. The hub already
+// prefixes its rejections with "registration rejected", so those are used
+// as-is; any other message becomes "register rejected: <hub message>".
+func registerRejectedError(msg string) error {
+	if strings.HasPrefix(msg, "registration rejected") {
+		return errors.New(msg)
+	}
+	return fmt.Errorf("register rejected: %s", msg)
+}
+
 // registerCall sends one registration request and reads its response. An
-// error response becomes "register rejected: <hub message>"; when the message
+// error response becomes registerRejectedError(<hub message>); when the message
 // says the name is bound to another key, the log says how an operator
 // resolves it.
 func (c *Client) registerCall(ctx context.Context, conn *websocket.Conn, id, method string, params any) (registerResult, error) {
@@ -417,7 +428,7 @@ func (c *Client) registerCall(ctx context.Context, conn *websocket.Conn, id, met
 			slog.Error("hub rejected this agent's identity. If this agentd's key changed on purpose (new host, lost key file), release the name's pin on the hub with `agent-hub pins release NAME`; `agentd identity --config <path>` prints this agent's public key",
 				"name", c.cfg.Name, "hub_message", resp.Error.Message)
 		}
-		return result, fmt.Errorf("register rejected: %s", resp.Error.Message)
+		return result, registerRejectedError(resp.Error.Message)
 	}
 	if len(resp.Result) > 0 {
 		if err := json.Unmarshal(resp.Result, &result); err != nil {

@@ -218,7 +218,7 @@ func TestRegister_OldHubAcceptsWithoutChallenge(t *testing.T) {
 
 func TestRegister_ProofRejected(t *testing.T) {
 	logs := captureLogs(t)
-	const hubMsg = "agent name id-agent is bound to a different identity key; an operator must release or re-pin it (agent-hub pins release id-agent)"
+	const hubMsg = "registration rejected: agent name id-agent is bound to a different identity key; an operator must release or re-pin it (agent-hub pins release id-agent)"
 	url, seen := startIdentityHub(t, map[string]any{"accepted": false, "challenge": ""}, nil, hubMsg)
 	c, _ := newIdentityClient(t, url, true)
 	c.cfg.ReconnectInterval = 50 * time.Millisecond
@@ -227,8 +227,11 @@ func TestRegister_ProofRejected(t *testing.T) {
 	go func() { errCh <- c.connect(context.Background()) }()
 	select {
 	case err := <-errCh:
-		if err == nil || !strings.Contains(err.Error(), "register rejected: "+hubMsg) {
-			t.Fatalf("connect() = %v, want register rejected with the hub message", err)
+		if err == nil || !strings.Contains(err.Error(), hubMsg) {
+			t.Fatalf("connect() = %v, want the hub message", err)
+		}
+		if strings.Contains(err.Error(), "register rejected: registration rejected") {
+			t.Errorf("connect() = %v, want the hub's rejection prefix not doubled", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("connect() did not return")
@@ -265,11 +268,13 @@ func TestRegister_RePinHintOnlyForBoundName(t *testing.T) {
 	tests := []struct {
 		name     string
 		hubMsg   string
+		wantErr  string
 		wantHint bool
 	}{
-		{"pin store unavailable", "identity pin store unavailable", false},
-		{"bound to a different key", "agent name id-agent is bound to a different identity key; an operator must release or re-pin it (agent-hub pins release id-agent)", true},
-		{"bound, no identity sent", "agent name id-agent is bound to an identity key and this agentd sent no identity; upgrade agentd or release the pin (agent-hub pins release id-agent)", true},
+		{"pin store unavailable", "registration rejected: identity pin store unavailable", "registration rejected: identity pin store unavailable", false},
+		{"bound to a different key", "registration rejected: agent name id-agent is bound to a different identity key; an operator must release or re-pin it (agent-hub pins release id-agent)", "registration rejected: agent name id-agent is bound to a different identity key; an operator must release or re-pin it (agent-hub pins release id-agent)", true},
+		{"bound, no identity sent", "registration rejected: agent name id-agent is bound to an identity key and this agentd sent no identity; upgrade agentd or release the pin (agent-hub pins release id-agent)", "registration rejected: agent name id-agent is bound to an identity key and this agentd sent no identity; upgrade agentd or release the pin (agent-hub pins release id-agent)", true},
+		{"unprefixed hub message", "invalid token", "register rejected: invalid token", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -277,8 +282,8 @@ func TestRegister_RePinHintOnlyForBoundName(t *testing.T) {
 			url, seen := startIdentityHub(t, map[string]any{"accepted": false, "challenge": ""}, nil, tt.hubMsg)
 			c, _ := newIdentityClient(t, url, true)
 			err := registerOnce(t, c, url)
-			if err == nil || !strings.Contains(err.Error(), "register rejected: "+tt.hubMsg) {
-				t.Fatalf("register = %v, want register rejected with the hub message", err)
+			if err == nil || err.Error() != tt.wantErr {
+				t.Fatalf("register = %v, want %q", err, tt.wantErr)
 			}
 			waitSeen(t, seen)
 			if got := strings.Contains(logs.String(), "agent-hub pins release NAME"); got != tt.wantHint {

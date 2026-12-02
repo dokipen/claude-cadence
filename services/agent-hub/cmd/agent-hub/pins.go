@@ -133,6 +133,11 @@ func runPins(args []string, stdout, stderr io.Writer) int {
 // the pin file or, if it does not exist yet, of its nearest existing
 // ancestor directory. Writing as another user (typically root) would leave a
 // file or lock file the hub's service user cannot use.
+//
+// It compares the euid against the file's current owner, so it guards against
+// creating or rewriting files as the wrong user, but it cannot detect a file
+// that is already owned by the wrong user: running as that same wrong user
+// passes the check.
 func checkPinFileOwner(path string) error {
 	p := path
 	for {

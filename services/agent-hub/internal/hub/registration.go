@@ -279,6 +279,15 @@ func (h *Hub) verifyIdentity(ctx context.Context, conn *websocket.Conn, regID st
 //     writer (the pins CLI) pinned another key meanwhile, the registration
 //     is undone: the previous entry is restored untouched.
 //
+// Between steps 2 and 3 there is a brief window where the new agent is
+// already in h.agents but its pin is not yet written (or is about to be
+// rolled back). regMu only serialises registrations, not lookups, so a call
+// routed to the name in that window can reach the new conn before it has
+// been acked. That is acceptable: the window is one pin-file write long,
+// and if the registration is rolled back the restored previous entry may
+// hold a conn that has since died; that entry self-heals on the next missed
+// heartbeat like any other dead connection.
+//
 // It returns the agent, the entry it replaced (for the caller to close once
 // regMu is released), or the client-facing rejection message and error.
 func (h *Hub) decideAndRegister(conn *websocket.Conn, params *RegisterParams, verified bool) (agent, replaced *ConnectedAgent, msg string, err error) {
