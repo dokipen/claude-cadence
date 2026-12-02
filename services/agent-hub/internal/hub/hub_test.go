@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -88,7 +89,10 @@ func serveAgents(t *testing.T, h *Hub) string {
 			InsecureSkipVerify: true,
 		})
 		if err != nil {
-			t.Errorf("accept ws: %v", err)
+			// Not t.Errorf/t.Logf: this handler can run after the test has
+			// finished, when any use of t panics. A failed accept makes
+			// the client's dial fail, which the test reports.
+			slog.Warn("test server: accept ws failed", "error", err)
 			return
 		}
 		agent, err := h.AcceptRegistration(r.Context(), conn)

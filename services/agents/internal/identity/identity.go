@@ -106,11 +106,21 @@ func LoadOrCreate(path string) (*Key, error) {
 	if werr != nil {
 		return nil, fmt.Errorf("hub identity: write %s: %w", tmpName, werr)
 	}
-	if err := os.Link(tmpName, path); err != nil {
+	if err := linkFile(tmpName, path); err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return Load(path)
 		}
-		return nil, fmt.Errorf("hub identity: save %s: %w", path, err)
+		if !linkUnsupported(err) {
+			return nil, fmt.Errorf("hub identity: save %s: %w", path, err)
+		}
+		// No hard links here (some network, FUSE and FAT filesystems):
+		// create the file exclusively and write it in place instead.
+		if err := createExclusive(path, seed); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				return Load(path)
+			}
+			return nil, fmt.Errorf("hub identity: save %s: %w", path, err)
+		}
 	}
 	if d, err := os.Open(dir); err == nil {
 		_ = d.Sync()
@@ -119,13 +129,52 @@ func LoadOrCreate(path string) (*Key, error) {
 	return newKey(seed, path), nil
 }
 
+// linkFile hard-links the finished temp key into place; a variable so tests
+// can simulate a filesystem without hard links.
+var linkFile = os.Link
+
+// linkUnsupported reports whether a link error means the filesystem cannot
+// hard-link, as opposed to a real failure.
+func linkUnsupported(err error) bool {
+	return errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.EXDEV) ||
+		errors.Is(err, syscall.EMLINK) ||
+		errors.Is(err, errors.ErrUnsupported)
+}
+
+// createExclusive writes seed to a new file at path (mode 0600), failing with
+// fs.ErrExist if the file already exists. Unlike the link path, a crash
+// mid-write can leave a short file, which Load then refuses as corrupt.
+func createExclusive(path string, seed []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.WriteString(base64.StdEncoding.EncodeToString(seed) + "\n")
+	if werr == nil {
+		werr = f.Sync()
+	}
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		_ = os.Remove(path)
+		return werr
+	}
+	return nil
+}
+
 func newKey(seed []byte, path string) *Key {
 	priv := ed25519.NewKeyFromSeed(seed)
 	pub := priv.Public().(ed25519.PublicKey)
 	return &Key{priv: priv, pubB64: base64.StdEncoding.EncodeToString(pub), path: path}
 }
 
-// PublicKeyB64 returns the public key as standard base64, as sent to the hub.
+// PublicKeyB64 returns the public key as canonical standard base64 (padded,
+// produced by the encoder, so it is the one encoding Strict decoding accepts),
+// as sent to the hub.
 func (k *Key) PublicKeyB64() string { return k.pubB64 }
 
 // Path returns the key file path.
@@ -151,7 +200,9 @@ func RegisterMessage(name, publicKeyB64, challengeB64 string) []byte {
 // SignRegister checks that challengeB64 is a well-formed challenge and returns
 // the base64 signature of RegisterMessage(name, k.PublicKeyB64(), challengeB64).
 func (k *Key) SignRegister(name, challengeB64 string) (string, error) {
-	c, err := base64.StdEncoding.DecodeString(challengeB64)
+	// Strict: the challenge string is signed verbatim, so only its one
+	// canonical encoding is accepted (no stray padding bits).
+	c, err := base64.StdEncoding.Strict().DecodeString(challengeB64)
 	if err != nil {
 		return "", fmt.Errorf("hub identity: challenge is not valid base64")
 	}

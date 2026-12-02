@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -145,6 +146,10 @@ func setupAgentIdentity(logger *slog.Logger, h *hub.Hub, cfg config.AgentIdentit
 	}
 	var pins *identity.Store
 	if cfg.PinFile != "" {
+		if _, err := os.Stat(cfg.PinFile); errors.Is(err, os.ErrNotExist) {
+			logger.Warn("agent identity pin file does not exist; starting with no pins (expected only on first start)",
+				"pin_file", cfg.PinFile)
+		}
 		var err error
 		pins, err = identity.NewFileStore(cfg.PinFile)
 		if err != nil {

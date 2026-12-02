@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -211,6 +212,10 @@ func TestSignRegister_RejectsBadChallenges(t *testing.T) {
 		"not base64": "***",
 		"too short":  base64.StdEncoding.EncodeToString(make([]byte, MinChallengeBytes-1)),
 		"too long":   base64.StdEncoding.EncodeToString(make([]byte, MaxChallengeBytes+1)),
+		// 16 zero bytes with a padding bit set: lenient decoding accepts it,
+		// but it is not the canonical encoding.
+		"non-canonical": "AAAAAAAAAAAAAAAAAAAAAB==",
+		"unpadded":      strings.TrimRight(base64.StdEncoding.EncodeToString(make([]byte, MinChallengeBytes)), "="),
 	} {
 		if _, err := k.SignRegister("a", c); err == nil {
 			t.Errorf("%s: challenge accepted", name)
@@ -220,6 +225,103 @@ func TestSignRegister_RejectsBadChallenges(t *testing.T) {
 		if _, err := k.SignRegister("a", base64.StdEncoding.EncodeToString(make([]byte, n))); err != nil {
 			t.Errorf("%d-byte challenge refused: %v", n, err)
 		}
+	}
+}
+
+// TestGoldenVector pins the key derivation and register signature to fixed
+// bytes (Ed25519 is deterministic). agent-hub asserts the same vector, so the
+// two sides cannot drift apart on the wire format.
+func TestGoldenVector(t *testing.T) {
+	seed := make([]byte, ed25519.SeedSize)
+	challenge := make([]byte, 32)
+	for i := range seed {
+		seed[i] = byte(i + 1)  // 0x01..0x20
+		challenge[i] = byte(i) // 0x00..0x1f
+	}
+	const (
+		wantPub       = "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ="
+		wantChallenge = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+		wantSig       = "6XCV6Zg941zRTeaaixxHZkXI4oOysHUaNXaNPUFja1r+s7QR1jJQNOo7jnC8Jh01sN4tD9O3ea5LzwnRlmxOBQ=="
+	)
+	k := newKey(seed, "")
+	if got := k.PublicKeyB64(); got != wantPub {
+		t.Errorf("PublicKeyB64 = %q, want %q", got, wantPub)
+	}
+	challengeB64 := base64.StdEncoding.EncodeToString(challenge)
+	if challengeB64 != wantChallenge {
+		t.Fatalf("challenge = %q, want %q", challengeB64, wantChallenge)
+	}
+	sig, err := k.SignRegister("golden-agent", challengeB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig != wantSig {
+		t.Errorf("SignRegister = %q, want %q", sig, wantSig)
+	}
+}
+
+func TestLoadOrCreate_FallsBackWithoutHardLinks(t *testing.T) {
+	for _, linkErr := range []error{syscall.EPERM, syscall.ENOTSUP, syscall.EXDEV, syscall.EMLINK} {
+		t.Run(linkErr.Error(), func(t *testing.T) {
+			prev := linkFile
+			t.Cleanup(func() { linkFile = prev })
+			linkFile = func(oldname, newname string) error {
+				return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: linkErr}
+			}
+			dir := t.TempDir()
+			path := filepath.Join(dir, "hub-identity.key")
+			k1, err := LoadOrCreate(path)
+			if err != nil {
+				t.Fatalf("LoadOrCreate: %v", err)
+			}
+			fi, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if perm := fi.Mode().Perm(); perm != 0o600 {
+				t.Errorf("mode = %04o, want 0600", perm)
+			}
+			k2, err := Load(path)
+			if err != nil || k2.PublicKeyB64() != k1.PublicKeyB64() {
+				t.Fatalf("reload = (%v, %v), want the created key", k2, err)
+			}
+			// The temp file is cleaned up.
+			entries, _ := os.ReadDir(dir)
+			if len(entries) != 1 {
+				t.Errorf("dir holds %d entries, want only the key", len(entries))
+			}
+		})
+	}
+}
+
+func TestLoadOrCreate_FallbackLosesRaceToExistingKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub-identity.key")
+	winner, err := LoadOrCreate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another caller created the key before our exclusive create (the
+	// no-hard-links path): the create must fail with fs.ErrExist, which
+	// LoadOrCreate answers by loading the winner's key.
+	if err := createExclusive(path, make([]byte, ed25519.SeedSize)); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("createExclusive over an existing key = %v, want fs.ErrExist", err)
+	}
+	k, err := LoadOrCreate(path)
+	if err != nil || k.PublicKeyB64() != winner.PublicKeyB64() {
+		t.Fatalf("LoadOrCreate = (%v, %v), want the existing key", k, err)
+	}
+}
+
+func TestLoadOrCreate_RealLinkErrorNotMasked(t *testing.T) {
+	prev := linkFile
+	t.Cleanup(func() { linkFile = prev })
+	linkFile = func(string, string) error { return syscall.EIO }
+	path := filepath.Join(t.TempDir(), "hub-identity.key")
+	if _, err := LoadOrCreate(path); err == nil || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("LoadOrCreate = %v, want the EIO link error", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("key file created despite a real link error: %v", err)
 	}
 }
 

@@ -218,7 +218,7 @@ func TestRegister_OldHubAcceptsWithoutChallenge(t *testing.T) {
 
 func TestRegister_ProofRejected(t *testing.T) {
 	logs := captureLogs(t)
-	const hubMsg = "identity does not match the key pinned for agent id-agent"
+	const hubMsg = "agent name id-agent is bound to a different identity key; an operator must release or re-pin it (agent-hub pins release id-agent)"
 	url, seen := startIdentityHub(t, map[string]any{"accepted": false, "challenge": ""}, nil, hubMsg)
 	c, _ := newIdentityClient(t, url, true)
 	c.cfg.ReconnectInterval = 50 * time.Millisecond
@@ -240,6 +240,86 @@ func TestRegister_ProofRejected(t *testing.T) {
 		if !strings.Contains(logs.String(), hint) {
 			t.Errorf("log lacks operator hint %q:\n%s", hint, logs.String())
 		}
+	}
+}
+
+func TestIsNameBoundElsewhere(t *testing.T) {
+	tests := []struct {
+		msg  string
+		want bool
+	}{
+		{"agent name a is bound to a different identity key; an operator must release or re-pin it (agent-hub pins release a)", true},
+		{"agent name a is bound to an identity key and this agentd sent no identity; upgrade agentd or release the pin (agent-hub pins release a)", true},
+		{"identity pin store unavailable", false},
+		{"identity proof failed", false},
+		{"invalid token", false},
+	}
+	for _, tt := range tests {
+		if got := isNameBoundElsewhere(tt.msg); got != tt.want {
+			t.Errorf("isNameBoundElsewhere(%q) = %v, want %v", tt.msg, got, tt.want)
+		}
+	}
+}
+
+func TestRegister_RePinHintOnlyForBoundName(t *testing.T) {
+	tests := []struct {
+		name     string
+		hubMsg   string
+		wantHint bool
+	}{
+		{"pin store unavailable", "identity pin store unavailable", false},
+		{"bound to a different key", "agent name id-agent is bound to a different identity key; an operator must release or re-pin it (agent-hub pins release id-agent)", true},
+		{"bound, no identity sent", "agent name id-agent is bound to an identity key and this agentd sent no identity; upgrade agentd or release the pin (agent-hub pins release id-agent)", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			url, seen := startIdentityHub(t, map[string]any{"accepted": false, "challenge": ""}, nil, tt.hubMsg)
+			c, _ := newIdentityClient(t, url, true)
+			err := registerOnce(t, c, url)
+			if err == nil || !strings.Contains(err.Error(), "register rejected: "+tt.hubMsg) {
+				t.Fatalf("register = %v, want register rejected with the hub message", err)
+			}
+			waitSeen(t, seen)
+			if got := strings.Contains(logs.String(), "agent-hub pins release NAME"); got != tt.wantHint {
+				t.Errorf("re-pin hint logged = %v, want %v; logs:\n%s", got, tt.wantHint, logs.String())
+			}
+		})
+	}
+}
+
+// TestRegister_RestartKeepsIdentity runs an agentd restart on the client side:
+// the key file survives, so the second registration presents the same public
+// key and a valid proof.
+func TestRegister_RestartKeepsIdentity(t *testing.T) {
+	url, seen := startIdentityHub(t,
+		map[string]any{"accepted": false, "challenge": ""},
+		map[string]any{"accepted": true, "identity_verified": true}, "")
+	keyPath := filepath.Join(t.TempDir(), "state", "hub-identity.key")
+
+	var pubs []string
+	for run := 1; run <= 2; run++ {
+		k, err := identity.LoadOrCreate(keyPath)
+		if err != nil {
+			t.Fatalf("run %d: LoadOrCreate: %v", run, err)
+		}
+		c := NewClient(config.HubConfig{URL: url, Name: "id-agent", Token: "tok"}, nil, config.TtydConfig{}, &stubDispatcher{})
+		c.SetIdentity(k)
+		if err := registerOnce(t, c, url); err != nil {
+			t.Fatalf("run %d: register: %v", run, err)
+		}
+		s := waitSeen(t, seen)
+		if !s.verified {
+			t.Fatalf("run %d: hub did not verify the proof", run)
+		}
+		var ident registerIdentity
+		if err := json.Unmarshal(s.reg1Params["identity"], &ident); err != nil {
+			t.Fatalf("run %d: identity params: %v", run, err)
+		}
+		pubs = append(pubs, ident.PublicKey)
+	}
+	if pubs[0] == "" || pubs[0] != pubs[1] {
+		t.Errorf("hub saw public keys %q then %q, want the same key across the restart", pubs[0], pubs[1])
 	}
 }
 

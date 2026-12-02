@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 
@@ -28,7 +29,7 @@ func runIdentity(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to config file (default: $AGENTD_CONFIG)")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "usage: agentd %s [--config PATH]\n\nPrints this agentd's hub identity public key, creating the key if it does not exist yet.\n", identityCmd)
+		fmt.Fprintf(stderr, "usage: agentd %s [--config PATH]\n\nPrints this agentd's hub identity public key, creating the key if it does not exist yet.\nRun it as the agentd service user: as root it only prints an existing key.\n", identityCmd)
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -54,7 +55,12 @@ func runIdentity(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "failed to load config: %v\n", err)
 		return 1
 	}
-	key, err := loadHubIdentity(cfg)
+	var key *identity.Key
+	if geteuid() == 0 {
+		key, err = loadHubIdentityAsRoot(cfg)
+	} else {
+		key, err = loadHubIdentity(cfg)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -62,6 +68,24 @@ func runIdentity(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, key.PublicKeyB64())
 	fmt.Fprintf(stderr, "identity file: %s\n", key.Path())
 	return 0
+}
+
+// geteuid is os.Geteuid, a variable so tests can run `agentd identity` as root.
+var geteuid = os.Geteuid
+
+// loadHubIdentityAsRoot is `agentd identity` under euid 0: it prints an
+// existing key but never creates one, since a key created by root is
+// root-owned (mode 0600) and the agentd service could not read it.
+func loadHubIdentityAsRoot(cfg *config.Config) (*identity.Key, error) {
+	path := cfg.HubIdentityFile()
+	if path == "" {
+		return nil, errNoIdentityFile
+	}
+	key, err := identity.Load(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("refusing to create the hub identity key %s as root: the key would be root-owned and agentd could not read it. Run `agentd identity` as the agentd service user", path)
+	}
+	return key, err
 }
 
 // loadHubIdentity loads or creates the hub identity key the config points at.

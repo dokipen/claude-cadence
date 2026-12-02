@@ -311,7 +311,11 @@ Every agentd shares the `hub_auth` token, so the token alone does not say which 
 3. agentd sends `register_proof` with `signature`: an Ed25519 signature over `"agent-hub-register-v1\n" + name + "\n" + public_key + "\n" + challenge`.
 4. The hub verifies the signature, then checks the pin for the name: no pin → pins this key (trust on first use); same key → accepted; different key → refused. The final acknowledgment carries `identity_verified: true`.
 
-A mismatched key is refused whether the name's current holder is online, offline, reaped, or the hub restarted since. A refused registration never disturbs the live holder's connection. An agentd that sends no identity skips steps 2-4 and is handled by the mode below.
+A mismatched key is refused whether the name's current holder is online, offline, reaped, or the hub restarted since. A refused registration never disturbs the live holder's connection and never changes a pin: the hub takes a first-use pin only after the registration itself has succeeded (advertise-address and `max_agent_connections` checks included), and undoes the registration if the pin cannot be written. If the pin store cannot be read or written, the registration is refused ("identity pin store unavailable"). An agentd that sends no identity skips steps 2-4 and is handled by the mode below.
+
+Each handshake read (the `register` request, the `register_proof`) and write is bounded by a 10s timeout; a client that connects and sends nothing is disconnected. Public keys must be canonical standard base64 (padded, no embedded whitespace).
+
+Agent names (`params.name`, agentd's `hub.name`) must be at most 128 bytes of valid UTF-8 with no control, format (bidi, zero-width) or line/paragraph separator characters; the name is a line of the signed message. agentd validates `hub.name` with the same rules. Other names are refused ("invalid agent name").
 
 ### Modes
 
@@ -324,29 +328,41 @@ A pinned name always needs its key, in either mode. `required` mode refuses to s
 
 ### Pin file
 
-`agent_identity.pin_file` is a JSON file of name → public key pins (file 0600, directory 0700), written atomically under a file lock. The systemd unit provides `/var/lib/agent-hub` via `StateDirectory=agent-hub`, so `/var/lib/agent-hub/agent-pins.json` works out of the box. The hub and the `agent-hub pins` CLI share the file, so CLI changes take effect on the running hub without a restart. An empty `pin_file` keeps pins in memory only: they are lost on restart, and the hub logs a startup warning.
+`agent_identity.pin_file` is a JSON file of name → public key pins (file 0600, directory 0700). The systemd unit provides `/var/lib/agent-hub` via `StateDirectory=agent-hub`, so `/var/lib/agent-hub/agent-pins.json` works out of the box. The hub and the `agent-hub pins` CLI share the file, so CLI changes take effect on the running hub without a restart. An empty `pin_file` keeps pins in memory only: they are lost on restart, and the hub logs a startup warning. A configured `pin_file` that does not exist yet is created on the first pin; the hub logs a warning at startup ("pin file does not exist; starting with no pins"), which is expected only on the first start.
+
+- **Reads** (every registration's pin check, `pins list`) use a copy of the parsed file that is reloaded only when the file's device, inode, size or mtime changes, and take no lock.
+- **Writes** (a first-use pin, `pins release`, `pins pin`) take an exclusive `flock` on `<pin_file>.lock` (opened with `O_NOFOLLOW`; a symlinked lock file is refused), re-read the file, and replace it atomically (temp file, fsync, rename, directory fsync). A write waits at most 5s for the lock, then fails; a registration that needed the pin is then refused ("identity pin store unavailable").
+- **Limits**: a pin file larger than 4 MiB is refused (fail closed, as for a corrupt file), and new pins beyond 10000 are refused.
 
 ### Operator CLI
 
-Run as the hub's service user so the file keeps its owner and mode:
+Run `release` and `pin` as the hub's service user, so the pin file and lock file keep an owner and mode the hub can use:
 
 ```bash
-agent-hub pins --config /etc/agent-hub/config.yaml list                    # NAME, PUBLIC_KEY, PINNED_AT
-agent-hub pins --config /etc/agent-hub/config.yaml release NAME            # next registration with an identity pins anew
-agent-hub pins --config /etc/agent-hub/config.yaml pin NAME PUBKEY_B64     # pin (or replace) NAME's key
-agent-hub pins --pin-file /var/lib/agent-hub/agent-pins.json list         # without a config file
+sudo -u agent-hub agent-hub pins --config /etc/agent-hub/config.yaml list                 # NAME, PUBLIC_KEY, PINNED_AT
+sudo -u agent-hub agent-hub pins --config /etc/agent-hub/config.yaml release NAME         # next registration with an identity pins anew
+sudo -u agent-hub agent-hub pins --config /etc/agent-hub/config.yaml pin NAME PUBKEY_B64  # pin (or replace) NAME's key
+sudo -u agent-hub agent-hub pins --pin-file /var/lib/agent-hub/agent-pins.json list      # without a config file
 ```
+
+- `list` is read-only: it creates no file, directory or lock file. A missing pin file lists as empty, with a note on stderr.
+- `release` and `pin` refuse to run when the effective uid is not the owner of the pin file (or, before it exists, of its nearest existing parent directory), and say to run as the hub service user. `--force` (before the command: `agent-hub pins --force ... pin NAME KEY`) overrides the check.
+- `pin` that replaces a different key prints the old and new key fingerprints on stderr.
+- A write waits up to 5s for the pin file lock, then fails with "pin file is locked by another process".
 
 `--config` falls back to `AGENT_HUB_CONFIG`. On an agentd host, `agentd identity [--config PATH]` prints that agent's public key on stdout (and the key file's path on stderr), creating the key if it does not exist yet. Releasing or re-pinning a name does not disconnect an agent that is already connected; the change applies at its next registration.
 
 ### Upgrade path
 
-1. Deploy the hub with `mode: transitional` and `pin_file` set. Existing agentds keep working (warning in the hub log for each one without identity).
-2. Upgrade the agentds. Each pins its key on its first connect. (A new agentd against an old hub still works; it logs that the hub does not verify identity.)
-3. Check that `agent-hub pins list` shows every agent.
-4. Set `mode: required` and restart the hub.
+In `transitional` mode any holder of the shared agent token can claim a name that is not yet pinned, by registering it first with its own key. Pre-pin each agent before (or alongside) upgrading so that window never opens:
 
-Trust on first use means the first registration of a name wins. To leave no window in a mixed fleet, pre-pin each name before upgrading its agentd: run `agentd identity` on the host and `agent-hub pins pin NAME KEY` on the hub. Until `required` mode, a holder of the agent token can still register any name that is not yet pinned.
+1. Deploy the hub with `mode: transitional` and `pin_file` set. Existing agentds keep working (warning in the hub log for each one without identity).
+2. For each agent, before upgrading its agentd: run `agentd identity --config <path>` on the host (prints the public key, creating the key file if needed; the installed agentd version needs the `identity` subcommand, so install the new binary first but restart agentd only after pinning) and `sudo -u agent-hub agent-hub pins --config <path> pin NAME KEY` on the hub.
+3. Restart each upgraded agentd. It registers with the pre-pinned key. (A new agentd against an old hub still works; it logs that the hub does not verify identity.)
+4. Check that `agent-hub pins list` shows every agent.
+5. Set `mode: required` and restart the hub.
+
+Skipping step 2 falls back to trust on first use: each agentd pins its key on its first connect, and whoever registers a name first wins it. Until `required` mode, a holder of the agent token can still register any name that is not yet pinned (without an identity in `transitional` mode).
 
 ### Re-keying a rebuilt host
 

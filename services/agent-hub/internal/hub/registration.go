@@ -38,9 +38,14 @@ const (
 	IdentityProofDomain = "agent-hub-register-v1"
 	// IdentityChallengeSize is the number of random challenge bytes.
 	IdentityChallengeSize = 32
+	// RegisterHandshakeTimeout bounds each read (the register request, the
+	// register_proof) and each write (challenge, rejection, acknowledgment)
+	// of the register handshake, so a stalled or silent client cannot hold
+	// the connection.
+	RegisterHandshakeTimeout = 10 * time.Second
 	// RegisterProofTimeout bounds how long the hub waits for register_proof
-	// after sending a challenge, so a stalled client cannot hold the conn.
-	RegisterProofTimeout = 10 * time.Second
+	// after sending a challenge. It equals RegisterHandshakeTimeout.
+	RegisterProofTimeout = RegisterHandshakeTimeout
 )
 
 // Registration rejection reasons. AcceptRegistration's error wraps one of
@@ -54,6 +59,8 @@ var (
 	ErrIdentityStore         = errors.New("identity pin store unavailable")
 	ErrRegistrationProtocol  = errors.New("register protocol error")
 	ErrInvalidRegisterParams = errors.New("invalid register params")
+	// ErrInvalidAgentName matches identity.ErrInvalidAgentName.
+	ErrInvalidAgentName = identity.ErrInvalidAgentName
 	// ErrIdentityMismatch matches identity.ErrIdentityMismatch.
 	ErrIdentityMismatch = identity.ErrIdentityMismatch
 )
@@ -81,20 +88,23 @@ func (h *Hub) SetIdentityPolicy(mode IdentityMode, pins *identity.Store) {
 // AcceptRegistration runs the agent register handshake on a freshly accepted
 // WebSocket connection: it reads the register request, validates it, runs the
 // identity challenge/proof when the agent presents an identity, applies the
-// identity policy, registers the agent, and sends the acknowledgment.
+// identity policy, registers the agent, and sends the acknowledgment. Every
+// handshake read and write is bounded by RegisterHandshakeTimeout.
 //
 // On success the caller should hand the agent to HandleAgentConnection. On
 // failure the connection has already been answered (where the protocol
 // allows) and closed; the returned error describes why.
 //
-// The identity decision happens before Register touches any existing entry,
-// so a refused registration never replaces or closes a live connection.
+// A refused registration never replaces or closes a live connection and
+// never changes a pin.
 func (h *Hub) AcceptRegistration(ctx context.Context, conn *websocket.Conn) (*ConnectedAgent, error) {
 	// Apply the agent-link read backstop before the first read. This is the
 	// same limit HandleAgentConnection uses for the connection's lifetime.
 	conn.SetReadLimit(AgentMaxMessageSize)
 
-	_, data, err := conn.Read(ctx)
+	readCtx, cancel := context.WithTimeout(ctx, h.handshakeTimeout)
+	_, data, err := conn.Read(readCtx)
+	cancel()
 	if err != nil {
 		slog.Error("failed to read register message", "error", err)
 		conn.Close(websocket.StatusProtocolError, "expected register message")
@@ -117,7 +127,11 @@ func (h *Hub) AcceptRegistration(ctx context.Context, conn *websocket.Conn) (*Co
 
 	if params.Name == "" {
 		slog.Warn("rejecting agent registration: empty agent name")
-		return nil, rejectRegistration(ctx, conn, req.ID, "registration rejected: agent name is required", ErrAgentNameRequired)
+		return nil, h.rejectRegistration(ctx, conn, req.ID, "registration rejected: agent name is required", ErrAgentNameRequired)
+	}
+	if err := identity.ValidateAgentName(params.Name); err != nil {
+		slog.Warn("rejecting agent registration: invalid agent name", "agent_quoted", fmt.Sprintf("%.200q", params.Name), "error", err)
+		return nil, h.rejectRegistration(ctx, conn, req.ID, "registration rejected: "+err.Error(), err)
 	}
 
 	if err := ValidateAdvertiseAddress(params.Ttyd.AdvertiseAddress); err != nil {
@@ -155,9 +169,14 @@ func (h *Hub) AcceptRegistration(ctx context.Context, conn *websocket.Conn) (*Co
 		verified = true
 	}
 
-	agent, msg, regErr := h.decideAndRegister(conn, &params, verified)
+	agent, replaced, msg, regErr := h.decideAndRegister(conn, &params, verified)
 	if regErr != nil {
-		return nil, rejectRegistration(ctx, conn, pendingID, msg, regErr)
+		return nil, h.rejectRegistration(ctx, conn, pendingID, msg, regErr)
+	}
+	// Close the replaced connection with no lock held and without delaying
+	// this agent's acknowledgment: Close can wait seconds for a stalled peer.
+	if replaced != nil {
+		go closeReplaced(replaced)
 	}
 
 	resp, err := NewResponse(pendingID, &RegisterResult{
@@ -167,10 +186,11 @@ func (h *Hub) AcceptRegistration(ctx context.Context, conn *websocket.Conn) (*Co
 	})
 	if err != nil {
 		slog.Error("failed to create register response", "error", err)
+		h.markOfflineIfCurrent(params.Name, agent)
 		conn.Close(websocket.StatusInternalError, "internal error")
 		return nil, fmt.Errorf("create register response: %w", err)
 	}
-	if err := writeResponse(ctx, conn, resp); err != nil {
+	if err := h.writeResponse(ctx, conn, resp); err != nil {
 		slog.Error("failed to send register response", "agent", params.Name, "error", err)
 		// The agent is registered but will never be served: take it offline
 		// (and close the conn) so the entry does not look live.
@@ -189,7 +209,7 @@ func (h *Hub) verifyIdentity(ctx context.Context, conn *websocket.Conn, regID st
 	pub, err := identity.ValidatePublicKey(pubB64)
 	if err != nil {
 		slog.Warn("rejecting agent registration: invalid identity public key", "agent", params.Name, "error", err)
-		return "", rejectRegistration(ctx, conn, regID,
+		return "", h.rejectRegistration(ctx, conn, regID,
 			"registration rejected: invalid identity public key: "+err.Error(),
 			fmt.Errorf("%w: %v", ErrInvalidIdentityKey, err))
 	}
@@ -207,12 +227,13 @@ func (h *Hub) verifyIdentity(ctx context.Context, conn *websocket.Conn, regID st
 		conn.Close(websocket.StatusInternalError, "internal error")
 		return "", fmt.Errorf("create challenge response: %w", err)
 	}
-	if err := writeResponse(ctx, conn, resp); err != nil {
+	if err := h.writeResponse(ctx, conn, resp); err != nil {
 		slog.Error("failed to send identity challenge", "agent", params.Name, "error", err)
+		conn.Close(websocket.StatusPolicyViolation, "registration failed")
 		return "", fmt.Errorf("send challenge: %w", err)
 	}
 
-	readCtx, cancel := context.WithTimeout(ctx, RegisterProofTimeout)
+	readCtx, cancel := context.WithTimeout(ctx, h.handshakeTimeout)
 	_, data, err := conn.Read(readCtx)
 	cancel()
 	if err != nil {
@@ -230,7 +251,7 @@ func (h *Hub) verifyIdentity(ctx context.Context, conn *websocket.Conn, regID st
 
 	var proof RegisterProofParams
 	if err := json.Unmarshal(proofReq.Params, &proof); err != nil {
-		return "", rejectRegistration(ctx, conn, proofReq.ID, "registration rejected: invalid register_proof params",
+		return "", h.rejectRegistration(ctx, conn, proofReq.ID, "registration rejected: invalid register_proof params",
 			fmt.Errorf("%w: %v", ErrIdentityProofInvalid, err))
 	}
 	sig, err := base64.StdEncoding.DecodeString(proof.Signature)
@@ -238,57 +259,64 @@ func (h *Hub) verifyIdentity(ctx context.Context, conn *websocket.Conn, regID st
 		!ed25519.Verify(pub, IdentityProofMessage(params.Name, pubB64, challengeB64), sig) {
 		slog.Warn("rejecting agent registration: identity proof verification failed",
 			"agent", params.Name, "key_fingerprint", identity.Fingerprint(pubB64))
-		return "", rejectRegistration(ctx, conn, proofReq.ID, "registration rejected: identity proof verification failed", ErrIdentityProofInvalid)
+		return "", h.rejectRegistration(ctx, conn, proofReq.ID, "registration rejected: identity proof verification failed", ErrIdentityProofInvalid)
 	}
 	return proofReq.ID, nil
 }
 
 // decideAndRegister applies the identity policy and, if it allows the
-// registration, calls Register. regMu serialises the decision with Register
-// so a pin taken by one registration cannot race an unverified registration
-// for the same name. On rejection it returns the client-facing message.
-func (h *Hub) decideAndRegister(conn *websocket.Conn, params *RegisterParams, verified bool) (*ConnectedAgent, string, error) {
+// registration, registers the agent. regMu serialises every decision with
+// its Register, so two registrations for a name cannot interleave.
+//
+// The order guarantees a refused registration never changes a pin:
+//
+//  1. read-only pin lookup; refuse a mismatched key (verified) or a pinned
+//     name (unverified);
+//  2. register (which can still refuse: advertise address changed, hub at
+//     maximum agent connections);
+//  3. only then, for a verified agent whose name was unpinned, take the pin
+//     (re-checked under the pin file lock). If that fails, or a concurrent
+//     writer (the pins CLI) pinned another key meanwhile, the registration
+//     is undone: the previous entry is restored untouched.
+//
+// It returns the agent, the entry it replaced (for the caller to close once
+// regMu is released), or the client-facing rejection message and error.
+func (h *Hub) decideAndRegister(conn *websocket.Conn, params *RegisterParams, verified bool) (agent, replaced *ConnectedAgent, msg string, err error) {
 	h.regMu.Lock()
 	defer h.regMu.Unlock()
 
 	name := params.Name
 	releaseHint := fmt.Sprintf("an operator must release or re-pin it (agent-hub pins release %s)", name)
+	mismatchMsg := fmt.Sprintf("registration rejected: agent name %s is bound to a different identity key; %s", name, releaseHint)
+	const storeMsg = "registration rejected: identity pin store unavailable"
 
-	if verified {
-		pubB64 := params.Identity.PublicKey
-		pinnedNow, err := h.pins.CheckOrPin(name, pubB64)
-		var mismatch *identity.MismatchError
-		switch {
-		case errors.As(err, &mismatch):
-			slog.Warn("rejecting agent registration: identity key does not match pinned key",
-				"agent", name,
-				"pinned_key_fingerprint", identity.Fingerprint(mismatch.PinnedKey),
-				"presented_key_fingerprint", identity.Fingerprint(pubB64))
-			return nil, fmt.Sprintf("registration rejected: agent name %s is bound to a different identity key; %s", name, releaseHint), err
-		case err != nil:
-			slog.Error("rejecting agent registration: identity pin store error", "agent", name, "error", err)
-			return nil, "registration rejected: identity pin store unavailable", fmt.Errorf("%w: %v", ErrIdentityStore, err)
-		case pinnedNow:
-			slog.Info("pinned agent identity key", "agent", name, "key_fingerprint", identity.Fingerprint(pubB64))
-		}
-	} else {
-		if h.identityMode == IdentityModeRequired {
-			slog.Warn("rejecting agent registration: no identity (required mode)", "agent", name)
-			return nil, "registration rejected: this hub requires agent identity; upgrade agentd", ErrIdentityRequired
-		}
-		_, pinned, err := h.pins.Lookup(name)
-		if err != nil {
-			slog.Error("rejecting agent registration: identity pin store error", "agent", name, "error", err)
-			return nil, "registration rejected: identity pin store unavailable", fmt.Errorf("%w: %v", ErrIdentityStore, err)
-		}
-		if pinned {
-			slog.Warn("rejecting agent registration: name is pinned but no identity was presented", "agent", name)
-			return nil, fmt.Sprintf("registration rejected: agent name %s is bound to an identity key and this agentd sent no identity; upgrade agentd or %s", name, releaseHint), ErrIdentityPinned
-		}
-		slog.Warn("agent registered without identity (transitional mode)", "agent", name)
+	if !verified && h.identityMode == IdentityModeRequired {
+		slog.Warn("rejecting agent registration: no identity (required mode)", "agent", name)
+		return nil, nil, "registration rejected: this hub requires agent identity; upgrade agentd", ErrIdentityRequired
 	}
 
-	agent, err := h.Register(name, conn, params)
+	pinnedKey, pinned, err := h.pins.Lookup(name)
+	if err != nil {
+		slog.Error("rejecting agent registration: identity pin store error", "agent", name, "error", err)
+		return nil, nil, storeMsg, fmt.Errorf("%w: %v", ErrIdentityStore, err)
+	}
+
+	var pubB64 string
+	if verified {
+		pubB64 = params.Identity.PublicKey
+		if pinned && pinnedKey != pubB64 {
+			slog.Warn("rejecting agent registration: identity key does not match pinned key",
+				"agent", name,
+				"pinned_key_fingerprint", identity.Fingerprint(pinnedKey),
+				"presented_key_fingerprint", identity.Fingerprint(pubB64))
+			return nil, nil, mismatchMsg, &identity.MismatchError{Name: name, PinnedKey: pinnedKey}
+		}
+	} else if pinned {
+		slog.Warn("rejecting agent registration: name is pinned but no identity was presented", "agent", name)
+		return nil, nil, fmt.Sprintf("registration rejected: agent name %s is bound to an identity key and this agentd sent no identity; upgrade agentd or %s", name, releaseHint), ErrIdentityPinned
+	}
+
+	agent, prev, err := h.register(name, conn, params)
 	if err != nil {
 		msg := "registration rejected"
 		if errors.Is(err, ErrMaxAgentConnections) {
@@ -297,25 +325,54 @@ func (h *Hub) decideAndRegister(conn *websocket.Conn, params *RegisterParams, ve
 			msg = "registration rejected: advertise address changed while agent name is held by an online connection"
 		}
 		slog.Warn("agent registration rejected", "agent", name, "error", err)
-		return nil, msg, err
+		return nil, nil, msg, err
 	}
-	return agent, "", nil
+
+	if verified && !pinned {
+		if h.beforePinHook != nil {
+			h.beforePinHook(name)
+		}
+		pinnedNow, err := h.pins.CheckOrPin(name, pubB64)
+		if err != nil {
+			h.unregister(name, agent, prev)
+			var mismatch *identity.MismatchError
+			if errors.As(err, &mismatch) {
+				slog.Warn("rejecting agent registration: name was pinned to a different key during registration",
+					"agent", name,
+					"pinned_key_fingerprint", identity.Fingerprint(mismatch.PinnedKey),
+					"presented_key_fingerprint", identity.Fingerprint(pubB64))
+				return nil, nil, mismatchMsg, err
+			}
+			slog.Error("rejecting agent registration: identity pin store error", "agent", name, "error", err)
+			return nil, nil, storeMsg, fmt.Errorf("%w: %v", ErrIdentityStore, err)
+		}
+		if pinnedNow {
+			slog.Info("pinned agent identity key", "agent", name, "key_fingerprint", identity.Fingerprint(pubB64))
+		}
+	}
+	if !verified {
+		slog.Warn("agent registered without identity (transitional mode)", "agent", name)
+	}
+	return agent, prev, "", nil
 }
 
 // rejectRegistration answers request id with a failed-precondition error,
 // closes the connection with StatusPolicyViolation and returns cause.
-func rejectRegistration(ctx context.Context, conn *websocket.Conn, id, msg string, cause error) error {
-	if err := writeResponse(ctx, conn, NewErrorResponse(id, RPCErrFailedPrecondition, msg)); err != nil {
+func (h *Hub) rejectRegistration(ctx context.Context, conn *websocket.Conn, id, msg string, cause error) error {
+	if err := h.writeResponse(ctx, conn, NewErrorResponse(id, RPCErrFailedPrecondition, msg)); err != nil {
 		slog.Error("failed to send register rejection", "error", err)
 	}
 	conn.Close(websocket.StatusPolicyViolation, "registration rejected")
 	return cause
 }
 
-func writeResponse(ctx context.Context, conn *websocket.Conn, resp *Response) error {
+// writeResponse writes resp, bounded by the handshake timeout.
+func (h *Hub) writeResponse(ctx context.Context, conn *websocket.Conn, resp *Response) error {
 	data, err := json.Marshal(resp)
 	if err != nil {
 		return err
 	}
-	return conn.Write(ctx, websocket.MessageText, data)
+	writeCtx, cancel := context.WithTimeout(ctx, h.handshakeTimeout)
+	defer cancel()
+	return conn.Write(writeCtx, websocket.MessageText, data)
 }

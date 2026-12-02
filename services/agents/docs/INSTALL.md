@@ -385,7 +385,9 @@ hub:
 ```
 
 - **Default:** `<session.dir>/hub-identity.key`. agentd creates the key (mode 0600, parent directory 0700 if missing) on first start. Must be an absolute path.
+- **Keep it out of a wipeable `session.dir`:** if `session.dir` may be wiped (cleanup scripts, reinstalls, a tmpfs), set an explicit `hub.identity_file` outside it, e.g. `/var/lib/agentd/hub-identity.key`. Wiping the key makes agentd generate a new one, and once the hub has pinned the name the agent is locked out until an operator re-pins it (below).
 - **Permissions:** the file holds a private key. agentd refuses to start if it is readable by group or others (`chmod 600` it) or is corrupt. Back it up with the host, or plan to re-key (below) if the host is rebuilt.
+- **Upgrade note:** this is a behavior change. Earlier agentd versions had no key file; from this version a corrupt or loose-permission key file is a **startup failure** (agentd exits and the log names the file), not a warning. A key file agentd creates itself is always correct; check any file you copied in or restored from backup.
 - **No identity:** with neither `hub.identity_file` nor `session.dir` set, agentd sends no identity and logs a warning. A hub in `transitional` mode accepts it for a name that is not pinned; a hub in `required` mode refuses it.
 - **Remote config writes** cannot change the effective key path; edit it on the agentd host.
 - **Older hub:** a hub that predates identity ignores it; agentd still connects and logs a warning that the hub does not verify agent identity.
@@ -396,9 +398,16 @@ Print this agent's public key (creating the key if missing) with:
 agentd identity --config /path/to/config.yaml
 ```
 
-The base64 public key goes to stdout and the key file's path to stderr, so `KEY=$(agentd identity --config ...)` captures just the key. Run it as the agentd service user so a newly created key gets the right owner.
+The base64 public key goes to stdout and the key file's path to stderr, so `KEY=$(agentd identity --config ...)` captures just the key. **Run it as the agentd service user** (e.g. `sudo -u agentd agentd identity --config ...`): a key created by root would be root-owned and mode 0600, so the agentd service could not read it. Run as root, `agentd identity` prints an existing key but refuses to create a missing one.
 
-**"agent name NAME is bound to a different identity key"** (agentd logs `register rejected: ...` and "hub rejected this agent's identity"; the hub logs the pinned and presented key fingerprints): the hub has NAME pinned to another key. This happens after a host rebuild or a lost/replaced key file, or when two agentds use the same `hub.name`. If two hosts share a name, give one a unique `hub.name`. If the host legitimately has a new key, re-key it on the hub (as the hub's service user):
+**Recommended rollout.** To turn on identity enforcement without locking anyone out:
+
+1. Upgrade agentd on every host (the hub can stay in `transitional` mode meanwhile).
+2. On each host, run `agentd identity --config ...` as the agentd service user and record the printed key with the host's `hub.name`.
+3. On the hub host, as the hub service user, pre-pin each name: `agent-hub pins --config /etc/agent-hub/config.yaml pin NAME KEY`. Pre-pinning means a name is never pinned by whichever agentd happens to register first.
+4. Check every agent registers with its key verified, then switch the hub to `required`.
+
+**"agent name NAME is bound to a different identity key; an operator must release or re-pin it (agent-hub pins release NAME)"** (agentd logs `register rejected: ...` and "hub rejected this agent's identity"; the hub logs the pinned and presented key fingerprints): the hub has NAME pinned to another key. This happens after a host rebuild or a lost/replaced key file, or when two agentds use the same `hub.name`. If two hosts share a name, give one a unique `hub.name`. If the host legitimately has a new key, re-key it on the hub (as the hub's service user):
 
 ```bash
 # on the agentd host
@@ -408,7 +417,7 @@ agent-hub pins --config /etc/agent-hub/config.yaml pin NAME <key printed above>
 # or: agent-hub pins --config /etc/agent-hub/config.yaml release NAME   (next registration pins the new key)
 ```
 
-agentd keeps retrying, so it registers on its next reconnect attempt. A similar error, "bound to an identity key and this agentd sent no identity", means NAME is pinned but this agentd sent no key: upgrade agentd or set `hub.identity_file`/`session.dir`.
+agentd keeps retrying, so it registers on its next reconnect attempt. A similar error, "agent name NAME is bound to an identity key and this agentd sent no identity; upgrade agentd or ...", means NAME is pinned but this agentd sent no key: upgrade agentd or set `hub.identity_file`/`session.dir`. agentd logs the re-pin guidance only for these two messages; other identity errors (e.g. "identity pin store unavailable") are hub-side faults to fix on the hub, not by re-pinning.
 
 ### Session environment: `AGENT_HUB_URL`
 

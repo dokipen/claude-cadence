@@ -6,26 +6,39 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"syscall"
 	"text/tabwriter"
 
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/config"
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/identity"
 )
 
-const pinsUsage = `usage: agent-hub pins [--config PATH | --pin-file PATH] <command>
+const pinsUsage = `usage: agent-hub pins [--config PATH | --pin-file PATH] [--force] <command>
 
 Manage agent identity pins (agent name -> ed25519 public key).
 
 Commands:
   list                    list pinned agent names, keys and pin times
+                          (read-only: creates nothing)
   release NAME            remove NAME's pin; its next registration pins anew
   pin NAME PUBKEY_B64     pin NAME to PUBKEY_B64 (base64 32-byte ed25519 key),
                           replacing any existing pin
 
 The pin file is agent_identity.pin_file from --config (or AGENT_HUB_CONFIG),
 or the path given with --pin-file. A running hub sees changes immediately.
-Run as the hub's service user so the file keeps its owner and mode.
+
+Run release and pin as the hub's service user (for example
+"sudo -u agent-hub agent-hub pins ..."), so the file keeps the owner and mode
+the hub can read and write. They refuse to run as any other user unless
+--force is given. A write waits up to 5s for the pin file lock.
 `
+
+// Seams for the ownership check, replaced in tests.
+var (
+	currentEUID = os.Geteuid
+	pathOwner   = statOwner
+)
 
 // runPins implements "agent-hub pins ..." and returns the process exit code.
 func runPins(args []string, stdout, stderr io.Writer) int {
@@ -34,6 +47,7 @@ func runPins(args []string, stdout, stderr io.Writer) int {
 	fs.Usage = func() { fmt.Fprint(stderr, pinsUsage) }
 	configPath := fs.String("config", "", "path to agent-hub config file")
 	pinFile := fs.String("pin-file", "", "path to the agent identity pin file")
+	force := fs.Bool("force", false, "modify the pin file even when not running as its owner")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -66,6 +80,15 @@ func runPins(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	if cmd != "list" && !*force {
+		if err := checkPinFileOwner(path); err != nil {
+			fmt.Fprintf(stderr, "agent-hub pins %s: %v\n", cmd, err)
+			return 1
+		}
+	}
+
+	// NewFileStore only reads: it creates neither the file, its directory
+	// nor the lock file. Only release and pin write.
 	store, err := identity.NewFileStore(path)
 	if err != nil {
 		fmt.Fprintf(stderr, "agent-hub pins: %v\n", err)
@@ -74,6 +97,9 @@ func runPins(args []string, stdout, stderr io.Writer) int {
 
 	switch cmd {
 	case "list":
+		if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+			fmt.Fprintf(stderr, "agent-hub pins: note: pin file does not exist: %s\n", path)
+		}
 		err = pinsList(store, stdout)
 	case "release":
 		err = store.Release(cmdArgs[0])
@@ -85,8 +111,14 @@ func runPins(args []string, stdout, stderr io.Writer) int {
 		}
 	case "pin":
 		name, key := cmdArgs[0], cmdArgs[1]
-		err = store.Set(name, key)
+		var oldKey string
+		var replaced bool
+		oldKey, replaced, err = store.Replace(name, key)
 		if err == nil {
+			if replaced && oldKey != key {
+				fmt.Fprintf(stderr, "agent-hub pins: replacing %s's key: old %s, new %s\n",
+					name, identity.Fingerprint(oldKey), identity.Fingerprint(key))
+			}
 			fmt.Fprintf(stdout, "pinned %s to %s\n", name, identity.Fingerprint(key))
 		}
 	}
@@ -95,6 +127,46 @@ func runPins(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// checkPinFileOwner refuses when the effective uid differs from the owner of
+// the pin file or, if it does not exist yet, of its nearest existing
+// ancestor directory. Writing as another user (typically root) would leave a
+// file or lock file the hub's service user cannot use.
+func checkPinFileOwner(path string) error {
+	p := path
+	for {
+		owner, err := pathOwner(p)
+		if err == nil {
+			euid := currentEUID()
+			if uint32(euid) != owner {
+				return fmt.Errorf("%s is owned by uid %d but this runs as uid %d; run as the hub service user "+
+					"(for example: sudo -u agent-hub agent-hub pins ...), or pass --force", p, owner, euid)
+			}
+			return nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("check owner of %s: %w", p, err)
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return nil
+		}
+		p = parent
+	}
+}
+
+// statOwner returns the uid that owns path.
+func statOwner(path string) (uint32, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, fmt.Errorf("cannot read owner of %s", path)
+	}
+	return st.Uid, nil
 }
 
 // resolvePinFile returns the pin file path from --pin-file, or from the

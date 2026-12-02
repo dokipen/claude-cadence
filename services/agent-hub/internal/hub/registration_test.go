@@ -6,8 +6,12 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -91,40 +95,50 @@ func (r *regResult) rejected(t *testing.T, wantSubstr string) {
 	}
 }
 
-func readResponse(t *testing.T, conn *websocket.Conn) *Response {
-	t.Helper()
+func readResponse(conn *websocket.Conn) (*Response, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, data, err := conn.Read(ctx)
 	if err != nil {
-		t.Fatalf("read response: %v", err)
+		return nil, fmt.Errorf("read response: %w", err)
 	}
 	var resp Response
 	if err := json.Unmarshal(data, &resp); err != nil {
-		t.Fatalf("decode response %s: %v", data, err)
+		return nil, fmt.Errorf("decode response %s: %w", data, err)
 	}
-	return &resp
+	return &resp, nil
 }
 
-func writeRequest(t *testing.T, conn *websocket.Conn, id, method string, params any) {
-	t.Helper()
+func writeRequest(conn *websocket.Conn, id, method string, params any) error {
 	req, err := NewRequest(id, method, params)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	data, _ := json.Marshal(req)
 	if err := conn.Write(context.Background(), websocket.MessageText, data); err != nil {
-		t.Fatalf("write %s: %v", method, err)
+		return fmt.Errorf("write %s: %w", method, err)
 	}
+	return nil
 }
 
-// register runs the agentd side of the register handshake against url.
+// register runs the agentd side of the register handshake against url and
+// fails the test on a protocol error.
 func register(t *testing.T, url string, a regAttempt) *regResult {
 	t.Helper()
+	res, err := tryRegister(t, url, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+// tryRegister is register returning protocol errors instead of failing the
+// test, so it can run on goroutines other than the test's.
+func tryRegister(t *testing.T, url string, a regAttempt) (*regResult, error) {
 	wsURL := "ws" + strings.TrimPrefix(url, "http")
 	conn, _, err := websocket.Dial(context.Background(), wsURL, nil)
 	if err != nil {
-		t.Fatalf("dial: %v", err)
+		return nil, fmt.Errorf("dial: %w", err)
 	}
 	t.Cleanup(func() { conn.Close(websocket.StatusNormalClosure, "test done") })
 
@@ -145,35 +159,44 @@ func register(t *testing.T, url string, a regAttempt) *regResult {
 		}
 		params.Identity = &RegisterIdentity{PublicKey: pub}
 	}
-	writeRequest(t, conn, "reg-1", RegisterMethod, params)
+	if err := writeRequest(conn, "reg-1", RegisterMethod, params); err != nil {
+		return nil, err
+	}
 
 	res := &regResult{}
-	first := readResponse(t, conn)
+	first, err := readResponse(conn)
+	if err != nil {
+		return nil, err
+	}
 	if first.ID != "reg-1" {
-		t.Fatalf("first response id = %q, want reg-1", first.ID)
+		return nil, fmt.Errorf("first response id = %q, want reg-1", first.ID)
 	}
 	if a.id == nil || first.Error != nil {
 		res.final = first
 	} else {
 		var ch RegisterResult
 		if err := json.Unmarshal(first.Result, &ch); err != nil {
-			t.Fatalf("decode challenge: %v", err)
+			return nil, fmt.Errorf("decode challenge: %w", err)
 		}
 		if ch.Accepted || ch.Challenge == "" {
-			t.Fatalf("expected challenge with accepted=false, got %s", first.Result)
+			return nil, fmt.Errorf("expected challenge with accepted=false, got %s", first.Result)
 		}
 		if raw, err := base64.StdEncoding.DecodeString(ch.Challenge); err != nil || len(raw) != IdentityChallengeSize {
-			t.Fatalf("challenge %q is not %d base64 bytes", ch.Challenge, IdentityChallengeSize)
+			return nil, fmt.Errorf("challenge %q is not %d base64 bytes", ch.Challenge, IdentityChallengeSize)
 		}
 		res.challenge = ch.Challenge
 		sign := a.sign
 		if sign == nil {
 			sign = a.id.sign
 		}
-		writeRequest(t, conn, "reg-2", RegisterProofMethod, &RegisterProofParams{Signature: sign(a.name, pub, ch.Challenge)})
-		res.final = readResponse(t, conn)
+		if err := writeRequest(conn, "reg-2", RegisterProofMethod, &RegisterProofParams{Signature: sign(a.name, pub, ch.Challenge)}); err != nil {
+			return nil, err
+		}
+		if res.final, err = readResponse(conn); err != nil {
+			return nil, err
+		}
 		if res.final.ID != "reg-2" {
-			t.Fatalf("final response id = %q, want reg-2", res.final.ID)
+			return nil, fmt.Errorf("final response id = %q, want reg-2", res.final.ID)
 		}
 	}
 
@@ -195,13 +218,24 @@ func register(t *testing.T, url string, a regAttempt) *regResult {
 		}()
 		res.agent = fa
 	}
-	return res
+	return res, nil
 }
 
 func newIdentityHub(t *testing.T, ttl time.Duration, mode IdentityMode, pins *identity.Store) (*Hub, string) {
 	t.Helper()
+	return newIdentityHubWith(t, ttl, mode, pins, nil)
+}
+
+// newIdentityHubWith is newIdentityHub with a configure hook that runs
+// before the hub serves any connection (so test-only fields can be set
+// without racing the handler goroutines).
+func newIdentityHubWith(t *testing.T, ttl time.Duration, mode IdentityMode, pins *identity.Store, configure func(*Hub)) (*Hub, string) {
+	t.Helper()
 	h := New(30*time.Second, 5*time.Second, 0, ttl, 0)
 	h.SetIdentityPolicy(mode, pins)
+	if configure != nil {
+		configure(h)
+	}
 	h.Start()
 	t.Cleanup(h.Stop)
 	return h, serveAgents(t, h)
@@ -320,6 +354,8 @@ func TestRegistration_OtherKeyRefusedAfterHubRestart(t *testing.T) {
 	h1, url1 := newIdentityHub(t, 5*time.Minute, IdentityModeTransitional, store1)
 	register(t, url1, regAttempt{name: "a", id: k1}).accepted(t)
 	waitForAgent(t, h1, "a")
+	// Stop h1 now to simulate the restart. newIdentityHub's cleanup calls
+	// Stop again at the end of the test; Stop is idempotent (sync.Once).
 	h1.Stop()
 
 	store2, err := identity.NewFileStore(path)
@@ -475,5 +511,344 @@ func TestRegistration_EmptyNameRefused(t *testing.T) {
 	register(t, url, regAttempt{name: "", id: newTestIdentity(t)}).rejected(t, "agent name is required")
 	if h.AgentCount() != 0 {
 		t.Fatal("agent with empty name registered")
+	}
+}
+
+// Golden vector for the register proof (issue #798). The agentd side
+// (services/agents/internal/identity) asserts the same vector; keep the two
+// in lockstep.
+//
+//	seed (private key) = bytes 0x01..0x20
+//	name               = "golden-agent"
+//	challenge          = base64(bytes 0x00..0x1f)
+//	                   = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+//	public key         = "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ="
+//	signature          = "6XCV6Zg941zRTeaaixxHZkXI4oOysHUaNXaNPUFja1r+s7QR1jJQNOo7jnC8Jh01sN4tD9O3ea5LzwnRlmxOBQ=="
+const (
+	goldenName      = "golden-agent"
+	goldenChallenge = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+	goldenPublicKey = "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ="
+	goldenSignature = "6XCV6Zg941zRTeaaixxHZkXI4oOysHUaNXaNPUFja1r+s7QR1jJQNOo7jnC8Jh01sN4tD9O3ea5LzwnRlmxOBQ=="
+)
+
+func TestIdentityProofMessage_GoldenVector(t *testing.T) {
+	seed := make([]byte, ed25519.SeedSize)
+	challenge := make([]byte, IdentityChallengeSize)
+	for i := range seed {
+		seed[i] = byte(i + 1)
+		challenge[i] = byte(i)
+	}
+	if got := base64.StdEncoding.EncodeToString(challenge); got != goldenChallenge {
+		t.Fatalf("challenge = %q, want %q", got, goldenChallenge)
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	pub := priv.Public().(ed25519.PublicKey)
+	if got := base64.StdEncoding.EncodeToString(pub); got != goldenPublicKey {
+		t.Fatalf("public key = %q, want %q", got, goldenPublicKey)
+	}
+	if _, err := identity.ValidatePublicKey(goldenPublicKey); err != nil {
+		t.Fatalf("golden public key invalid: %v", err)
+	}
+
+	msg := IdentityProofMessage(goldenName, goldenPublicKey, goldenChallenge)
+	if got := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, msg)); got != goldenSignature {
+		t.Fatalf("signature = %q, want %q", got, goldenSignature)
+	}
+	sig, err := base64.StdEncoding.DecodeString(goldenSignature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ed25519.Verify(pub, msg, sig) {
+		t.Fatal("golden signature does not verify against IdentityProofMessage")
+	}
+}
+
+func TestRegistration_RefusedRegisterLeavesNoPin(t *testing.T) {
+	t.Run("advertise address changed", func(t *testing.T) {
+		pins := identity.NewMemoryStore()
+		h, url := newIdentityHub(t, 5*time.Minute, IdentityModeTransitional, pins)
+		legacy := register(t, url, regAttempt{name: "a", addr: "10.0.0.1:7681"})
+		legacy.accepted(t)
+		holder := waitForAgent(t, h, "a")
+
+		register(t, url, regAttempt{name: "a", id: newTestIdentity(t), addr: "10.0.0.2:7681"}).
+			rejected(t, "advertise address changed")
+		if _, ok, _ := pins.Lookup("a"); ok {
+			t.Fatal("a refused registration pinned the name")
+		}
+		assertOpen(t, h, "a", holder, legacy.agent)
+	})
+
+	t.Run("max agent connections", func(t *testing.T) {
+		pins := identity.NewMemoryStore()
+		h, url := newIdentityHubWith(t, 5*time.Minute, IdentityModeTransitional, pins, func(h *Hub) {
+			h.SetMaxAgentConnections(1)
+		})
+		register(t, url, regAttempt{name: "x"}).accepted(t)
+		waitForAgent(t, h, "x")
+
+		register(t, url, regAttempt{name: "b", id: newTestIdentity(t)}).rejected(t, "maximum agent connections")
+		if _, ok, _ := pins.Lookup("b"); ok {
+			t.Fatal("a registration refused at the connection cap pinned the name")
+		}
+		if list, _ := pins.List(); len(list) != 0 {
+			t.Fatalf("pins after refused registrations = %v, want none", list)
+		}
+	})
+}
+
+func TestRegistration_PinStoreFailureAfterRegisterUndoes(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pins, err := identity.NewFileStore(filepath.Join(dir, "agent-pins.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, url := newIdentityHub(t, 5*time.Minute, IdentityModeTransitional, pins)
+
+	legacy := register(t, url, regAttempt{name: "a"})
+	legacy.accepted(t)
+	holder := waitForAgent(t, h, "a")
+
+	// Lookups still work (the directory is searchable) but taking a pin
+	// cannot create the lock file.
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+
+	// Replacing the legacy holder: refused, holder restored untouched.
+	res := register(t, url, regAttempt{name: "a", id: newTestIdentity(t)})
+	res.rejected(t, "identity pin store unavailable")
+	assertOpen(t, h, "a", holder, legacy.agent)
+
+	// A new name: refused and no entry left behind, online or not.
+	register(t, url, regAttempt{name: "b", id: newTestIdentity(t)}).rejected(t, "identity pin store unavailable")
+	if a, ok := h.Get("b"); ok {
+		t.Fatalf("refused registration left an entry (status %s)", a.Status())
+	}
+	if h.OnlineAgentCount() != 1 {
+		t.Fatalf("online agents = %d, want only the legacy holder", h.OnlineAgentCount())
+	}
+
+	os.Chmod(dir, 0o700)
+	if list, err := pins.List(); err != nil || len(list) != 0 {
+		t.Fatalf("pins = (%v, %v), want none", list, err)
+	}
+}
+
+func TestRegistration_PinRaceAfterRegisterUndoes(t *testing.T) {
+	pins := identity.NewMemoryStore()
+	other := newTestIdentity(t)
+	h, url := newIdentityHubWith(t, 5*time.Minute, IdentityModeTransitional, pins, func(h *Hub) {
+		// An operator pins another key between Register and the pin.
+		h.beforePinHook = func(name string) {
+			if err := pins.Set(name, other.pub); err != nil {
+				panic(err)
+			}
+		}
+	})
+
+	register(t, url, regAttempt{name: "a", id: newTestIdentity(t)}).rejected(t, "bound to a different identity key")
+	if _, ok := h.Get("a"); ok {
+		t.Fatal("registration that lost the pin race left an entry")
+	}
+	if key, _, _ := pins.Lookup("a"); key != other.pub {
+		t.Fatal("operator's pin was overwritten")
+	}
+}
+
+func TestRegistration_ConcurrentSameNameDifferentKeys(t *testing.T) {
+	pins := identity.NewMemoryStore()
+	h, url := newIdentityHub(t, 5*time.Minute, IdentityModeTransitional, pins)
+
+	for round := 0; round < 5; round++ {
+		name := fmt.Sprintf("race-%d", round)
+		ids := []*testIdentity{newTestIdentity(t), newTestIdentity(t)}
+		results := make([]*regResult, len(ids))
+		var wg sync.WaitGroup
+		for i, id := range ids {
+			wg.Add(1)
+			go func(i int, id *testIdentity) {
+				defer wg.Done()
+				res, err := tryRegister(t, url, regAttempt{name: name, id: id})
+				if err != nil {
+					t.Errorf("%s attempt %d: %v", name, i, err)
+					return
+				}
+				results[i] = res
+			}(i, id)
+		}
+		wg.Wait()
+		if t.Failed() {
+			t.FailNow()
+		}
+
+		winner := -1
+		for i, res := range results {
+			if res.final.Error == nil {
+				if winner != -1 {
+					t.Fatalf("%s: both registrations accepted", name)
+				}
+				winner = i
+			} else {
+				res.rejected(t, "bound to a different identity key")
+			}
+		}
+		if winner == -1 {
+			t.Fatalf("%s: both registrations refused", name)
+		}
+		if key, ok, _ := pins.Lookup(name); !ok || key != ids[winner].pub {
+			t.Fatalf("%s: pin = (%q, %v), want the winner's key", name, key, ok)
+		}
+		waitForAgent(t, h, name)
+	}
+}
+
+func TestRegistration_PinStoreErrorFailsClosed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent-pins.json")
+	pins, err := identity.NewFileStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, url := newIdentityHub(t, 5*time.Minute, IdentityModeTransitional, pins)
+	if err := os.WriteFile(path, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	register(t, url, regAttempt{name: "a", id: newTestIdentity(t)}).rejected(t, "identity pin store unavailable")
+	register(t, url, regAttempt{name: "b"}).rejected(t, "identity pin store unavailable")
+	if h.AgentCount() != 0 {
+		t.Fatal("agent registered while the pin store was unreadable")
+	}
+
+	// The returned error wraps ErrIdentityStore on both paths.
+	params := &RegisterParams{Name: "c", Ttyd: TtydInfo{AdvertiseAddress: "10.0.0.1:7681"},
+		Identity: &RegisterIdentity{PublicKey: newTestIdentity(t).pub}}
+	for _, verified := range []bool{true, false} {
+		if _, _, _, err := h.decideAndRegister(nil, params, verified); !errors.Is(err, ErrIdentityStore) {
+			t.Errorf("decideAndRegister(verified=%v) err = %v, want ErrIdentityStore", verified, err)
+		}
+	}
+}
+
+func TestRegistration_RequiredModePinnedCorrectKey(t *testing.T) {
+	pins := identity.NewMemoryStore()
+	k := newTestIdentity(t)
+	if err := pins.Set("a", k.pub); err != nil {
+		t.Fatal(err)
+	}
+	h, url := newIdentityHub(t, 5*time.Minute, IdentityModeRequired, pins)
+
+	register(t, url, regAttempt{name: "a", id: newTestIdentity(t)}).rejected(t, "bound to a different identity key")
+	register(t, url, regAttempt{name: "a"}).rejected(t, "requires agent identity")
+	if res := register(t, url, regAttempt{name: "a", id: k}).accepted(t); !res.IdentityVerified {
+		t.Fatal("identity_verified not set")
+	}
+	waitForAgent(t, h, "a")
+}
+
+func TestRegistration_InvalidAgentNameRefused(t *testing.T) {
+	h, url := newIdentityHub(t, 5*time.Minute, IdentityModeTransitional, nil)
+
+	for _, name := range []string{"a\nb", "a\x00", strings.Repeat("n", identity.MaxAgentNameLen+1), "evil‮name"} {
+		register(t, url, regAttempt{name: name}).rejected(t, "invalid agent name")
+		register(t, url, regAttempt{name: name, id: newTestIdentity(t)}).rejected(t, "invalid agent name")
+	}
+	if h.AgentCount() != 0 {
+		t.Fatal("agent with an invalid name registered")
+	}
+	long := strings.Repeat("n", identity.MaxAgentNameLen)
+	register(t, url, regAttempt{name: long, id: newTestIdentity(t)}).accepted(t)
+}
+
+func TestRegistration_HandshakeTimeout(t *testing.T) {
+	h, url := newIdentityHubWith(t, 5*time.Minute, IdentityModeTransitional, nil, func(h *Hub) {
+		h.handshakeTimeout = 200 * time.Millisecond
+	})
+	wsURL := "ws" + strings.TrimPrefix(url, "http")
+
+	expectClosed := func(t *testing.T, conn *websocket.Conn) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		start := time.Now()
+		_, _, err := conn.Read(ctx)
+		if err == nil {
+			t.Fatal("hub sent a message instead of closing")
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("hub did not close the silent connection (waited %s)", time.Since(start))
+		}
+	}
+
+	t.Run("no register message", func(t *testing.T) {
+		conn, _, err := websocket.Dial(context.Background(), wsURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.CloseNow()
+		expectClosed(t, conn)
+	})
+
+	t.Run("no register_proof", func(t *testing.T) {
+		conn, _, err := websocket.Dial(context.Background(), wsURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.CloseNow()
+		params := &RegisterParams{Name: "silent", Ttyd: TtydInfo{AdvertiseAddress: "10.0.0.1:7681"},
+			Identity: &RegisterIdentity{PublicKey: newTestIdentity(t).pub}}
+		if err := writeRequest(conn, "reg-1", RegisterMethod, params); err != nil {
+			t.Fatal(err)
+		}
+		if resp, err := readResponse(conn); err != nil || resp.Error != nil {
+			t.Fatalf("challenge = (%+v, %v)", resp, err)
+		}
+		expectClosed(t, conn)
+	})
+
+	if h.AgentCount() != 0 {
+		t.Fatal("silent client registered")
+	}
+}
+
+func TestRegistration_ReplaceDoesNotWaitForStalledPeer(t *testing.T) {
+	h, url := newIdentityHub(t, 5*time.Minute, IdentityModeTransitional, nil)
+
+	// A legacy agent that registers and then never reads again, so it
+	// never answers the hub's close handshake.
+	conn, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(url, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	params := &RegisterParams{Name: "a", Ttyd: TtydInfo{AdvertiseAddress: "10.0.0.1:7681"}}
+	if err := writeRequest(conn, "reg-1", RegisterMethod, params); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := readResponse(conn); err != nil || resp.Error != nil {
+		t.Fatalf("register = (%+v, %v)", resp, err)
+	}
+	stalled := waitForAgent(t, h, "a")
+
+	start := time.Now()
+	register(t, url, regAttempt{name: "a"}).accepted(t)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("replacing registration took %s; it waited for the stalled peer's close", d)
+	}
+	if got, _ := h.Get("a"); got == stalled {
+		t.Fatal("entry was not replaced")
+	}
+	// Other registrations are not blocked either.
+	start = time.Now()
+	register(t, url, regAttempt{name: "b"}).accepted(t)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("unrelated registration took %s", d)
 	}
 }

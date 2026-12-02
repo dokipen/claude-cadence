@@ -377,9 +377,19 @@ func (c *Client) register(ctx context.Context, conn *websocket.Conn) error {
 	return nil
 }
 
+// isNameBoundElsewhere reports whether a hub register error means the agent
+// name is pinned to a key this agentd did not prove: a different key, or no
+// key at all. Only those are resolved by releasing or re-pinning the name;
+// other identity errors (e.g. "identity pin store unavailable") are not.
+func isNameBoundElsewhere(msg string) bool {
+	return strings.Contains(msg, "is bound to a different identity key") ||
+		strings.Contains(msg, "is bound to an identity key and this agentd sent no identity")
+}
+
 // registerCall sends one registration request and reads its response. An
 // error response becomes "register rejected: <hub message>"; when the message
-// is about identity, the log says how an operator resolves it.
+// says the name is bound to another key, the log says how an operator
+// resolves it.
 func (c *Client) registerCall(ctx context.Context, conn *websocket.Conn, id, method string, params any) (registerResult, error) {
 	var result registerResult
 	req, err := newRequest(id, method, params)
@@ -403,7 +413,7 @@ func (c *Client) registerCall(ctx context.Context, conn *websocket.Conn, id, met
 		return result, fmt.Errorf("parse %s response: %w", method, err)
 	}
 	if resp.Error != nil {
-		if strings.Contains(strings.ToLower(resp.Error.Message), "identity") {
+		if isNameBoundElsewhere(resp.Error.Message) {
 			slog.Error("hub rejected this agent's identity. If this agentd's key changed on purpose (new host, lost key file), release the name's pin on the hub with `agent-hub pins release NAME`; `agentd identity --config <path>` prints this agent's public key",
 				"name", c.cfg.Name, "hub_message", resp.Error.Message)
 		}

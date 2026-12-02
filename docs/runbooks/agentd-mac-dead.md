@@ -206,10 +206,14 @@ Otherwise clear it locally:
 ## Mode D — Registration refused: identity key (#798)
 
 **Signature:**
-- Process up, hub omits mac, and the log repeats `register rejected: agent name mac is
-  bound to a different identity key` (plus "hub rejected this agent's identity"), or
-  `... bound to an identity key and this agentd sent no identity`, between
-  `reconnecting to hub` lines.
+- Process up, hub omits mac, and the log repeats a `register rejected: ...` line between
+  `reconnecting to hub` lines whose hub message contains one of:
+  - `agent name mac is bound to a different identity key; an operator must release or
+    re-pin it (agent-hub pins release mac)` (plus "hub rejected this agent's identity")
+  - `agent name mac is bound to an identity key and this agentd sent no identity;
+    upgrade agentd or an operator must release or re-pin it (agent-hub pins release mac)`
+- Other identity errors (e.g. `identity pin store unavailable`) are a hub-side fault,
+  not Mode D: check the hub's logs and data dir instead of re-pinning.
 
 **Cause:** the hub pins each agent name to the Ed25519 key it first verified for it.
 mac's key file (`hub.identity_file`, default `<session.dir>/hub-identity.key`) was
@@ -218,7 +222,10 @@ replaced or lost (host rebuilt, session dir wiped), or another agentd uses the n
 
 **Fix (operator):** if the key change is legitimate, re-pin the name to the new key; see
 "Agent Identity → Re-keying a rebuilt host" in `services/agent-hub/docs/PLAN.md`
-(`agentd identity` on mac, then `agent-hub pins pin mac KEY` on bootsy). agentd keeps
+(`agentd identity` on mac **as the agentd service user**, then `agent-hub pins pin mac
+KEY` on bootsy **as the hub service user**, so the pin store stays owned by the hub).
+If the no-identity message appears, upgrade mac's agentd or set
+`hub.identity_file`/`session.dir` rather than releasing the pin. agentd keeps
 retrying and registers on its next attempt. If the key change is **not** expected,
 treat it as a possible impersonation attempt and escalate instead of re-pinning.
 

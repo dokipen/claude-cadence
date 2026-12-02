@@ -25,6 +25,11 @@ func writeIdentityConfig(t *testing.T, sessionDir string) string {
 }
 
 func TestRunIdentity_CreatesAndPrintsStableKey(t *testing.T) {
+	// Run as a non-root user even if the tests themselves run as root.
+	prev := geteuid
+	t.Cleanup(func() { geteuid = prev })
+	geteuid = func() int { return 1000 }
+
 	sessionDir := filepath.Join(t.TempDir(), "sessions")
 	cfgPath := writeIdentityConfig(t, sessionDir)
 
@@ -70,6 +75,44 @@ func TestRunIdentity_Errors(t *testing.T) {
 
 	if code := runIdentity([]string{"--config", cfgPath, "extra"}, &bytes.Buffer{}, &bytes.Buffer{}); code != 2 {
 		t.Errorf("extra arg: exit %d, want 2", code)
+	}
+}
+
+func TestRunIdentity_AsRoot(t *testing.T) {
+	prev := geteuid
+	t.Cleanup(func() { geteuid = prev })
+
+	sessionDir := filepath.Join(t.TempDir(), "sessions")
+	cfgPath := writeIdentityConfig(t, sessionDir)
+	keyPath := filepath.Join(sessionDir, "hub-identity.key")
+
+	// No key yet: root must not create one.
+	geteuid = func() int { return 0 }
+	var errOut bytes.Buffer
+	if code := runIdentity([]string{"--config", cfgPath}, &bytes.Buffer{}, &errOut); code == 0 {
+		t.Fatal("root created a key")
+	}
+	if !strings.Contains(errOut.String(), "agentd service user") {
+		t.Errorf("stderr should say to run as the service user: %q", errOut.String())
+	}
+	if _, err := os.Stat(keyPath); err == nil {
+		t.Fatal("key file exists after a refused root run")
+	}
+
+	// The service user creates it; root may then print it.
+	geteuid = func() int { return 1000 }
+	var userOut bytes.Buffer
+	if code := runIdentity([]string{"--config", cfgPath}, &userOut, &bytes.Buffer{}); code != 0 {
+		t.Fatal("service user run failed")
+	}
+	geteuid = func() int { return 0 }
+	var rootOut bytes.Buffer
+	errOut.Reset()
+	if code := runIdentity([]string{"--config", cfgPath}, &rootOut, &errOut); code != 0 {
+		t.Fatalf("root run on an existing key: exit %d: %s", code, errOut.String())
+	}
+	if rootOut.String() != userOut.String() {
+		t.Errorf("root printed %q, want %q", rootOut.String(), userOut.String())
 	}
 }
 
