@@ -517,13 +517,11 @@ func (m *Manager) reconcile(sess *Session) {
 	// Check if PTY session still exists.
 	ptyExists := m.ptyHasSession(sess.ID)
 	if !ptyExists {
-		// If the session was restored from disk after a restart and the process
-		// is still alive, we have no PTY handle to reconnect but the agent is
-		// still running. Keep the session as StateRunning.
-		// Only transition to StateStopped if the process is also dead (or has no PID).
-		// AgentPID == 0 means the process never started (create was in-flight at shutdown).
-		// Fall through to the StateStopped transition below.
-		if sess.restoredFromDisk && sess.AgentPID > 0 && m.processAlive(sess.AgentPID) {
+		// A missing PTY handle does not mean the agent exited: after a daemon
+		// restart (restoredFromDisk) or a lost handle the agent process may
+		// still be alive. Only mark Stopped when the process is dead or has no
+		// PID (AgentPID == 0 means the process never started).
+		if sess.AgentPID > 0 && m.processAlive(sess.AgentPID) {
 			return
 		}
 		if err := m.store.Transition(sess.ID, StateStopped, func(s *Session) {
@@ -548,6 +546,40 @@ func (m *Manager) reconcile(sess *Session) {
 		}
 		return
 	}
+}
+
+// recoverIfAlive re-checks a Stopped session whose agent process may still be
+// alive (e.g. a spurious Stopped transition). If so it transitions the session
+// back to Running, clears StoppedAt and updates sess in place. Returns true if
+// the session was recovered.
+func (m *Manager) recoverIfAlive(sess *Session) bool {
+	if sess.State != StateStopped || sess.AgentPID <= 0 || !m.processAlive(sess.AgentPID) {
+		return false
+	}
+	if err := m.store.Transition(sess.ID, StateRunning, func(s *Session) {
+		s.StoppedAt = time.Time{}
+	}); err != nil {
+		var sessErr *Error
+		var transErr *InvalidTransitionError
+		if errors.As(err, &transErr) || (errors.As(err, &sessErr) && sessErr.Code == ErrNotFound) {
+			// Raced with another transition/removal; expected, not noteworthy.
+			slog.Debug("recoverIfAlive: session no longer stopped", "id", sess.ID, "error", err)
+		} else {
+			slog.Warn("recoverIfAlive: transition rejected", "id", sess.ID, "error", err)
+		}
+		return false
+	}
+	sess.State = StateRunning
+	sess.StoppedAt = time.Time{}
+	if sess.PTYSlavePath != "" && m.ptyReconnect != nil && !m.ptyHasSession(sess.ID) {
+		if err := m.ptyReconnect(sess.ID, sess.PTYSlavePath); err != nil {
+			slog.Warn("recoverIfAlive: PTY reconnect failed; keeping session running",
+				"id", sess.ID, "slavePath", sess.PTYSlavePath, "error", err)
+		}
+	}
+	slog.Warn("recovered stopped session: agent process still alive",
+		"id", sess.ID, "name", sess.Name, "pid", sess.AgentPID)
+	return true
 }
 
 func (m *Manager) mustGet(id string) (*Session, error) {

@@ -47,12 +47,14 @@ func (s SessionState) String() string {
 //	Running   → Stopped     (process exited; detected by reconcile or cleaner)
 //	Running   → Destroying  (force destroy of a live session)
 //	Stopped   → Destroying  (normal destroy of a completed session)
+//	Stopped   → Running     (recovery only: agent process found alive after a
+//	                         spurious Stopped transition; see Manager.recoverIfAlive)
 //	Error     → Destroying  (cleaner TTL expiry or explicit destroy call)
 //	Destroying → (terminal) (session is deleted from the store immediately after)
 var validTransitions = map[SessionState]map[SessionState]bool{
 	StateCreating:   {StateRunning: true, StateStopped: true, StateError: true, StateDestroying: true},
 	StateRunning:    {StateStopped: true, StateDestroying: true},
-	StateStopped:    {StateDestroying: true},
+	StateStopped:    {StateDestroying: true, StateRunning: true},
 	StateError:      {StateDestroying: true},
 	StateDestroying: {},
 }

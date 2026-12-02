@@ -137,6 +137,9 @@ func (c *Cleaner) cleanup() {
 			}
 
 		case sess.State == StateStopped:
+			if c.manager.recoverIfAlive(sess) {
+				continue
+			}
 			age := ageOf(sess, now)
 			if age < c.ttl {
 				continue
