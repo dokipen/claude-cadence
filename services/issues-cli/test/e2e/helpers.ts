@@ -7,6 +7,8 @@ import jwt from "jsonwebtoken";
 import { randomBytes } from "node:crypto";
 import { inject } from "vitest";
 
+import { buildChildEnv } from "./childEnv.js";
+
 // Resolve paths relative to repo root (two levels up from issues-cli/)
 const REPO_ROOT = resolve(__dirname, "../../../..");
 const ISSUES_SERVICE_DIR = join(REPO_ROOT, "services", "issues");
@@ -28,19 +30,15 @@ export function createIsolatedHome(): string {
 }
 
 /**
- * process.env with HOME (and USERPROFILE on Windows) pointed at `home`, and
- * without ISSUES_AUTH_TOKEN / ISSUES_REFRESH_TOKEN. src/config.ts reads those
- * env vars ahead of the auth file, so ambient tokens from the developer's shell
- * would make `unauthenticatedCli` authenticated and send the real token to the
- * test server. Callers that want auth set ISSUES_AUTH_TOKEN explicitly.
+ * Child env from the allowlist in childEnv.ts, with HOME (and USERPROFILE on
+ * Windows) pointed at `home`, plus `extra`. ISSUES_AUTH_TOKEN /
+ * ISSUES_REFRESH_TOKEN are not on the allowlist: src/config.ts reads them ahead
+ * of the auth file, so ambient tokens from the developer's shell would make
+ * `unauthenticatedCli` authenticated and send the real token to the test
+ * server. Callers that want auth set ISSUES_AUTH_TOKEN explicitly.
  */
-function isolatedEnv(home: string): Record<string, string> {
-  const {
-    ISSUES_AUTH_TOKEN: _authToken,
-    ISSUES_REFRESH_TOKEN: _refreshToken,
-    ...rest
-  } = process.env as Record<string, string>;
-  return { ...rest, HOME: home, USERPROFILE: home };
+export function isolatedEnv(home: string, extra: Record<string, string>): Record<string, string> {
+  return buildChildEnv({ ...extra, HOME: home, USERPROFILE: home });
 }
 
 export interface TestServer {
@@ -74,12 +72,11 @@ export async function createTestServer(): Promise<TestServer> {
     }
   }
 
-  const env = {
-    ...isolatedEnv(home),
+  const env = isolatedEnv(home, {
     DATABASE_URL: databaseUrl,
     PORT: "0",
     JWT_SECRET: TEST_JWT_SECRET,
-  };
+  });
 
   // Create a test user directly via SQL
   const sqlFile = join(tmpDir, "create-test-user.sql");
@@ -204,16 +201,12 @@ export interface ExecCliOptions {
 function execCliProcess(serverUrl: string, args: string[], opts: ExecCliOptions): ChildProcess {
 
   // Disable chalk colors and ora spinners for predictable output
-  const env: Record<string, string> = {
-    ...isolatedEnv(opts.home),
+  const env = isolatedEnv(opts.home, {
     ISSUES_API_URL: serverUrl,
     FORCE_COLOR: "0",
     NO_COLOR: "1",
-  };
-
-  if (opts.authToken) {
-    env.ISSUES_AUTH_TOKEN = opts.authToken;
-  }
+    ...(opts.authToken ? { ISSUES_AUTH_TOKEN: opts.authToken } : {}),
+  });
 
   return spawn(
     "npx",
