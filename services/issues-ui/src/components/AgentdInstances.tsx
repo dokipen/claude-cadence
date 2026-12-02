@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useAgents } from "../hooks/useAgents";
 import { useAgentConfig } from "../hooks/useAgentConfig";
+import type { AgentConfigReport } from "../api/agentHubClient";
 import type { AgentSession } from "../hooks/useAllSessions";
 import type { Agent } from "../types";
 import { ComponentVersions } from "./ComponentVersions";
@@ -32,13 +33,11 @@ function hostLabel(a: Agent): string {
   return [a.hostname, platform].filter(Boolean).join(" · ") || "—";
 }
 
-/** Render pretty-printed JSON, highlighting redacted string values. */
-function ConfigView({ value }: { value: unknown }) {
-  const json = JSON.stringify(value, null, 2);
-  const marker = JSON.stringify(REDACTED);
-  const parts = json.split(marker);
+/** Render text in a <pre>, highlighting every occurrence of `marker` as redacted. */
+function RedactedText({ text, marker, testId }: { text: string; marker: string; testId: string }) {
+  const parts = text.split(marker);
   return (
-    <pre className={styles.configJson} data-testid="agentd-config-json">
+    <pre className={styles.configText} data-testid={testId}>
       {parts.map((part, i) => (
         <span key={i}>
           {part}
@@ -46,6 +45,33 @@ function ConfigView({ value }: { value: unknown }) {
         </span>
       ))}
     </pre>
+  );
+}
+
+/**
+ * Render the config: the YAML as reported by the hub when available, otherwise
+ * (older hubs) pretty-printed JSON of the parsed config.
+ */
+function ConfigView({ report }: { report: AgentConfigReport }) {
+  if (report.configYaml != null) {
+    return (
+      <>
+        {report.configSource === "parsed" && (
+          <p className={styles.notice} data-testid="agentd-config-parsed-notice">
+            agentd did not report its config file (an older agentd, or the file is unreadable, too large or invalid) —
+            showing the parsed config, which includes defaults and has no comments.
+          </p>
+        )}
+        <RedactedText text={report.configYaml} marker={REDACTED} testId="agentd-config-yaml" />
+      </>
+    );
+  }
+  return (
+    <RedactedText
+      text={JSON.stringify(report.config, null, 2)}
+      marker={JSON.stringify(REDACTED)}
+      testId="agentd-config-json"
+    />
   );
 }
 
@@ -82,12 +108,12 @@ function ConfigPane({ name }: { name: string }) {
       <p className={styles.path}>
         Config path: <code data-testid="agentd-config-path">{report.path || "—"}</code>
       </p>
-      {report.config === null ? (
+      {report.config === null && report.configYaml == null ? (
         <p className={styles.notice} data-testid="agentd-config-missing">
           agentd{report.version ? ` ${shortVersion(report.version)}` : ""} is too old to report its config — redeploy agentd.
         </p>
       ) : (
-        <ConfigView value={report.config} />
+        <ConfigView report={report} />
       )}
     </div>
   );

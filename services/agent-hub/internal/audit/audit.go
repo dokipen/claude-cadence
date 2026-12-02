@@ -4,7 +4,7 @@
 package audit
 
 import (
-	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +33,27 @@ const (
 	// OutcomeUnknown means agentd may or may not have applied the change
 	// (RPC timeout, transport failure, or an unreadable response).
 	OutcomeUnknown = "unknown"
+	// OutcomeDenied records a change the hub refused before contacting
+	// agentd (403 not authorized / not enabled, 409 refused precondition).
+	// A denied record stands alone: no attempted record precedes it.
+	OutcomeDenied = "denied"
+)
+
+// Denial reasons (Record.Reason for OutcomeDenied).
+const (
+	ReasonNotAllowed       = "not_on_write_allow_list"
+	ReasonWritesNotEnabled = "hub_writes_not_enabled"
+	ReasonConfigUnreported = "agent_config_unreported"
+	ReasonAgentWritesOff   = "agent_writes_disabled"
+	ReasonLiveSessions     = "live_sessions"
+)
+
+// PrincipalReadToken is the principal recorded when a caller authenticated
+// with the shared read token (not a write principal), and
+// PrincipalUnauthenticated when the hub runs with auth mode "none".
+const (
+	PrincipalReadToken       = "read-token"
+	PrincipalUnauthenticated = "unauthenticated"
 )
 
 // Change ops.
@@ -68,14 +89,18 @@ type Record struct {
 	LiveSessionsUnverified bool `json:"live_sessions_unverified,omitempty"`
 	// BaselineStale is set when an earlier change to this agent had an
 	// unknown outcome, so the "old" side of Diff may not match the file.
-	BaselineStale bool     `json:"baseline_stale,omitempty"`
-	BackupCreated bool     `json:"backup_created,omitempty"`
-	Error         string   `json:"error,omitempty"`
-	Diff          []Change `json:"redacted_diff,omitempty"`
+	BaselineStale bool `json:"baseline_stale,omitempty"`
+	BackupCreated bool `json:"backup_created,omitempty"`
+	// Reason and RemoteAddr are set on denied records.
+	Reason     string   `json:"reason,omitempty"`
+	RemoteAddr string   `json:"remote_addr,omitempty"`
+	Error      string   `json:"error,omitempty"`
+	Diff       []Change `json:"redacted_diff,omitempty"`
 }
 
-// maxLineBytes bounds a single record when reading the log back.
-const maxLineBytes = 4 << 20
+// maxLineBytes bounds a single record when reading the log back. A variable
+// so tests can shrink it.
+var maxLineBytes = 4 << 20
 
 // Store is an append-only JSONL audit file.
 type Store struct {
@@ -138,57 +163,112 @@ func (s *Store) Append(rec Record) error {
 	return nil
 }
 
+// listChunkBytes is the read size when scanning the log backwards, and
+// maxListScanBytes bounds how much of the log tail one List call reads:
+// records older than that are not returned. Variables so tests can shrink
+// them.
+var (
+	listChunkBytes         = 64 << 10
+	maxListScanBytes int64 = 64 << 20
+)
+
 // List returns up to limit most recent records, oldest first, optionally
-// filtered by agent name (empty = all). limit <= 0 means no limit. Lines that
-// fail to parse or exceed maxLineBytes are skipped.
+// filtered by agent name (empty = all). limit <= 0 means no limit (still
+// bounded by maxListScanBytes). Lines that fail to parse or exceed
+// maxLineBytes are skipped.
+//
+// List does not take the append mutex: it reads through its own handle,
+// backwards from the file size observed at the start, so concurrent Appends
+// are never blocked. A trailing line without its newline (an append in
+// progress) is ignored.
 func (s *Store) List(agent string, limit int) ([]Record, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	f, err := os.Open(s.path)
 	if err != nil {
 		return nil, fmt.Errorf("open audit file: %w", err)
 	}
 	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat audit file: %w", err)
+	}
 
-	var out []Record
-	r := bufio.NewReaderSize(f, 64<<10)
-	for {
-		line, tooLong, err := readLine(r)
-		if len(line) > 0 && !tooLong {
-			var rec Record
-			if json.Unmarshal(line, &rec) == nil && (agent == "" || rec.Agent == agent) {
-				out = append(out, rec)
-				if limit > 0 && len(out) > limit {
-					out = out[1:]
-				}
+	var newest []Record // newest first
+	done := func() bool { return limit > 0 && len(newest) >= limit }
+	handle := func(line []byte) {
+		if len(line) == 0 || len(line) > maxLineBytes {
+			return
+		}
+		if agent != "" {
+			// Cheap first pass: decode only the agent name.
+			var a struct {
+				Agent string `json:"agent"`
+			}
+			if json.Unmarshal(line, &a) != nil || a.Agent != agent {
+				return
 			}
 		}
-		if err != nil {
-			break
+		var rec Record
+		if json.Unmarshal(line, &rec) == nil {
+			newest = append(newest, rec)
 		}
+	}
+
+	// tail holds bytes after pos that end at a line boundary (terminator
+	// stripped) but whose line start has not been read yet. aligned is false
+	// while skipping the bytes of a line that cannot be used: the partial
+	// line at EOF, or one longer than maxLineBytes.
+	var tail []byte
+	aligned := false
+	pos := fi.Size()
+	floor := pos - maxListScanBytes
+	if floor < 0 {
+		floor = 0
+	}
+	buf := make([]byte, listChunkBytes)
+	for pos > floor && !done() {
+		n := int64(listChunkBytes)
+		if n > pos-floor {
+			n = pos - floor
+		}
+		pos -= n
+		if _, err := f.ReadAt(buf[:n], pos); err != nil {
+			return nil, fmt.Errorf("read audit file: %w", err)
+		}
+		data := make([]byte, 0, int(n)+len(tail))
+		data = append(append(data, buf[:n]...), tail...)
+		tail = nil
+		if !aligned {
+			i := bytes.LastIndexByte(data, '\n')
+			if i < 0 {
+				continue // still inside an unusable line
+			}
+			data, aligned = data[:i], true
+		}
+		for !done() {
+			i := bytes.LastIndexByte(data, '\n')
+			if i < 0 {
+				break
+			}
+			handle(data[i+1:])
+			data = data[:i]
+		}
+		if len(data) > maxLineBytes {
+			aligned = false // skip the rest of this oversized line
+			continue
+		}
+		tail = data
+	}
+	// At the start of the file, the remaining bytes are the first line. At
+	// the scan floor they may be a line fragment, so they are dropped.
+	if pos == 0 && aligned && !done() {
+		handle(tail)
+	}
+
+	out := make([]Record, len(newest))
+	for i, rec := range newest {
+		out[len(newest)-1-i] = rec
 	}
 	return out, nil
-}
-
-// readLine reads one '\n'-terminated line, discarding lines longer than
-// maxLineBytes (reported via tooLong). err is non-nil at EOF.
-func readLine(r *bufio.Reader) (line []byte, tooLong bool, err error) {
-	for {
-		chunk, isPrefix, e := r.ReadLine()
-		if !tooLong {
-			if len(line)+len(chunk) > maxLineBytes {
-				tooLong, line = true, nil
-			} else {
-				line = append(line, chunk...)
-			}
-		}
-		if e != nil {
-			return line, tooLong, e
-		}
-		if !isPrefix {
-			return line, tooLong, nil
-		}
-	}
 }
 
 // Diff compares two redacted config trees. Maps are compared key by key;

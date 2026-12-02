@@ -196,6 +196,10 @@ A GraphQL-based ticket tracking service with CLI client. See the [Issue Microser
 
 An MCP server that exposes the issues API as structured tools for Claude Code and other MCP-compatible agents — no CLI binary required. See [`services/issues-mcp/README.md`](services/issues-mcp/README.md) for setup and `.mcp.json` configuration.
 
+### Agent Hub MCP Server
+
+An MCP server that lets an agent find other agentd sessions (`agent_session_find`) and send them short messages (`agent_session_send`) through the agent-hub. See [`services/agent-hub-mcp/README.md`](services/agent-hub-mcp/README.md) for setup and environment variables.
+
 ## License
 
 MIT
