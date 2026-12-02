@@ -555,14 +555,29 @@ func keepaliveEvery(d time.Duration) keepaliveConfig {
 	return keepaliveConfig{interval: d, pongTimeout: d}
 }
 
-// waitForCount polls count until it has grown by at least want over base,
-// failing the test with what after timeout.
-func waitForCount(t *testing.T, count *atomic.Int64, base, want int64, timeout time.Duration, what string) {
+// waitIdleWithPings stays idle until both conditions hold: at least minIdle
+// has elapsed since the call, and count has grown by at least wantPings over
+// its value at the call. It fails the test, reporting the observed count and
+// the elapsed time, if that has not happened within timeout.
+//
+// Counter assumptions: count tracks idleClosingConn Read or Write calls that
+// moved bytes. While the browser is idle only ping/pong control frames flow,
+// so every counted call after the baseline is keepalive traffic. The kernel
+// or the WebSocket library may coalesce several frames into one call; that
+// can only undercount pings, which errs toward failing the test, not passing.
+func waitIdleWithPings(t *testing.T, count *atomic.Int64, wantPings int64, minIdle, timeout time.Duration, what string) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for count.Load()-base < want {
-		if time.Now().After(deadline) {
-			t.Fatalf("saw %d of %d %s within %v", count.Load()-base, want, what, timeout)
+	base := count.Load()
+	start := time.Now()
+	for {
+		got := count.Load() - base
+		elapsed := time.Since(start)
+		if got >= wantPings && elapsed >= minIdle {
+			return
+		}
+		if elapsed > timeout {
+			t.Fatalf("saw %d of %d %s after %v idle (want >= %v idle within %v)",
+				got, wantPings, what, elapsed.Round(time.Millisecond), minIdle, timeout)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -580,19 +595,24 @@ func waitForCount(t *testing.T, count *atomic.Int64, base, want int64, timeout t
 // Without keepalive pings from the hub to the ttyd connection the relay
 // silently dies once that connection goes idle.
 //
-// Rather than sleeping a fixed time, the test is event-driven: once the ttyd
-// side has completed the WebSocket handshake it counts the reads on the
-// ttyd-side conn (hub→ttyd traffic, which while the browser is idle consists
-// only of keepalive pings) and waits for several of them. The pong timeout
-// and idle timeout are far wider than the ping interval so a loaded machine
-// (e.g. the full suite under -race) cannot turn a late pong or a slipped
-// ticker into a dropped connection.
+// What is asserted: after the handshake the browser stays idle for at least
+// 2× idleTimeout, during which at least wantPings hub→ttyd pings are read on
+// the ttyd-side conn, and then a write/echo round trip still succeeds. So the
+// test fails both when the ttyd pings are missing (the ping count never
+// arrives) and when pings are sent but do not keep the conn alive (the idle
+// wrapper closes it and the round trip fails).
+//
+// The ping interval is 20ms against a 300ms idle timeout (a 15× margin), and
+// the pong timeout is generous, so a loaded machine (e.g. the full suite under
+// -race) cannot turn a late pong or a slipped ticker into a dropped
+// connection. The wait is bounded by an overall 5s deadline.
 func TestHandleTerminalProxy_KeepalivePreventsDrop(t *testing.T) {
 	const (
-		idleTimeout = time.Second
-		wantPings   = 3
+		pingInterval = 20 * time.Millisecond
+		idleTimeout  = 15 * pingInterval
+		wantPings    = 5
 	)
-	keepalive := keepaliveConfig{interval: 20 * time.Millisecond, pongTimeout: 5 * time.Second}
+	keepalive := keepaliveConfig{interval: pingInterval, pongTimeout: 5 * time.Second}
 
 	// Create the underlying TCP listener manually so we can wrap it.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -676,9 +696,12 @@ func TestHandleTerminalProxy_KeepalivePreventsDrop(t *testing.T) {
 		readCh <- readResult{msgType, data, err}
 	}()
 
-	// Stay idle until several hub→ttyd pings have been observed.
+	// Stay idle for 2× idleTimeout and until several hub→ttyd pings have been
+	// observed.
 	// WITHOUT keepalive on ttydConn: nothing is read on the ttyd-side conn
 	// after the handshake, so the wait fails.
+	// WITH pings that do not reset the idle timer: the wrapper closes the
+	// ttyd-side conn after idleTimeout, so the round trip below fails.
 	// WITH keepalive: each ping is a read on the ttyd-side conn and resets
 	// its idle timer.
 	select {
@@ -687,19 +710,19 @@ func TestHandleTerminalProxy_KeepalivePreventsDrop(t *testing.T) {
 		t.Fatal("mock ttyd never completed the WebSocket handshake")
 	}
 	ttydSide := idleLn.onlyConn(t)
-	waitForCount(t, &ttydSide.reads, ttydSide.reads.Load(), wantPings, 5*time.Second,
+	waitIdleWithPings(t, &ttydSide.reads, wantPings, 2*idleTimeout, 5*time.Second,
 		"hub→ttyd keepalive pings (ttyd pingKeepalive missing?)")
 
 	// Try to send a message — should succeed only if the connection survived.
 	msg := []byte("hello after idle")
 	if err := browserConn.Write(ctx, websocket.MessageBinary, msg); err != nil {
-		t.Fatalf("browser write after idle period: %v (connection was dropped — keepalive missing)", err)
+		t.Fatalf("browser write after idle period: %v (ttyd conn was dropped — pings did not keep it alive)", err)
 	}
 
 	// Read the echo response via the background goroutine.
 	result := <-readCh
 	if result.err != nil {
-		t.Fatalf("browser read after idle period: %v (connection was dropped — keepalive missing)", result.err)
+		t.Fatalf("browser read after idle period: %v (ttyd conn was dropped — pings did not keep it alive)", result.err)
 	}
 
 	expected := "echo:hello after idle"
@@ -715,22 +738,25 @@ func TestHandleTerminalProxy_KeepalivePreventsDrop(t *testing.T) {
 // The proxy server's listener is wrapped in an idleClosingListener that closes
 // any connection idle for longer than idleTimeout.
 //
-// Rather than sleeping a fixed time, the test is event-driven: after the
-// browser dials, it counts writes on the proxy-side accepted conn
-// (proxy→browser traffic, which while idle consists only of keepalive pings)
-// and waits for several of them before doing an echo round trip. The pong
-// timeout and idle timeout are far wider than the ping interval so a loaded
-// machine (e.g. the full suite under -race) cannot turn a late pong or a
-// slipped ticker into a dropped connection.
+// What is asserted: after the browser dials it stays idle for at least
+// 2× idleTimeout, during which at least wantPings proxy→browser pings are
+// written on the proxy-side accepted conn, and then a write/echo round trip
+// still succeeds. So the test fails both when the relay path sends no pings to
+// browserConn (the ping count never arrives) and when pings are sent but do
+// not keep the conn alive (the idle wrapper closes it and the round trip
+// fails).
 //
-// Without pingKeepalive for browserConn on the relay path, no writes happen
-// while idle and the wait fails.
+// The ping interval is 20ms against a 300ms idle timeout (a 15× margin), and
+// the pong timeout is generous, so a loaded machine (e.g. the full suite under
+// -race) cannot turn a late pong or a slipped ticker into a dropped
+// connection. The wait is bounded by an overall 5s deadline.
 func TestHandleTerminalProxy_RelayKeepalivePreventsBrowserDrop(t *testing.T) {
 	const (
-		idleTimeout = time.Second
-		wantPings   = 3
+		pingInterval = 20 * time.Millisecond
+		idleTimeout  = 15 * pingInterval
+		wantPings    = 5
 	)
-	keepalive := keepaliveConfig{interval: 20 * time.Millisecond, pongTimeout: 5 * time.Second}
+	keepalive := keepaliveConfig{interval: pingInterval, pongTimeout: 5 * time.Second}
 
 	// Start hub and connect a relay-mode agent.
 	h, hubURL := startTestHub(t, "")
@@ -784,25 +810,27 @@ func TestHandleTerminalProxy_RelayKeepalivePreventsBrowserDrop(t *testing.T) {
 		readCh <- readResult{msgType, data, err}
 	}()
 
-	// Stay idle until several proxy→browser pings have been observed. The
-	// upgrade response was written before Dial returned, so every write after
-	// the baseline is a ping.
+	// Stay idle for 2× idleTimeout and until several proxy→browser pings have
+	// been observed. The upgrade response was written before Dial returned, so
+	// every write after the baseline is a ping.
 	// WITHOUT keepalive on browserConn: no writes happen and the wait fails.
+	// WITH pings that do not reset the idle timer: the wrapper closes the
+	// browser conn after idleTimeout, so the round trip below fails.
 	// WITH keepalive: each ping is a write that resets the idle timer.
 	proxySide := idleLn.onlyConn(t)
-	waitForCount(t, &proxySide.writes, proxySide.writes.Load(), wantPings, 5*time.Second,
+	waitIdleWithPings(t, &proxySide.writes, wantPings, 2*idleTimeout, 5*time.Second,
 		"proxy→browser keepalive pings (relay path missing pingKeepalive?)")
 
 	// Try to send a message through the (hopefully still-alive) browser conn.
 	msg := []byte("relay after idle")
 	if err := browserConn.Write(ctx, websocket.MessageBinary, msg); err != nil {
-		t.Fatalf("browser write after idle period: %v (browserConn was dropped — relay path missing pingKeepalive)", err)
+		t.Fatalf("browser write after idle period: %v (browserConn was dropped — pings did not keep it alive)", err)
 	}
 
 	// Collect the echo via the background reader.
 	result := <-readCh
 	if result.err != nil {
-		t.Fatalf("browser read after idle period: %v (browserConn was dropped — relay path missing pingKeepalive)", result.err)
+		t.Fatalf("browser read after idle period: %v (browserConn was dropped — pings did not keep it alive)", result.err)
 	}
 
 	expected := "echo:relay after idle"
@@ -1002,11 +1030,14 @@ func TestHandleTerminalProxy_BackwardCompat_DirectDial(t *testing.T) {
 //
 // Neither part depends on tight wall-clock timing: the idle case blocks on a
 // Read until the proxy closes the connection (with a deadline far beyond the
-// idle timeout), and the active case uses a longer idle timeout with messages
-// sent at a tenth of it, so a slow scheduler cannot fire the timer early.
+// idle timeout), after an initial round trip that has a 500ms idle window to
+// finish in; the active case sends messages at a tenth of its idle timeout, so
+// a slow scheduler cannot fire the timer early.
 func TestHandleTerminalProxy_IdleTimeout(t *testing.T) {
 	const (
-		idleTimeout       = 150 * time.Millisecond
+		// Part 1: long enough that the initial write+echo round trip cannot race
+		// the idle close on a starved machine.
+		idleTimeout       = 500 * time.Millisecond
 		activeIdleTimeout = 500 * time.Millisecond
 	)
 
@@ -1282,7 +1313,9 @@ func TestHandleTerminalProxy_SessionLimit(t *testing.T) {
 // but uses connectRelayAgent instead of a direct-dial agent.
 func TestHandleTerminalProxy_RelayIdleTimeout(t *testing.T) {
 	const (
-		idleTimeout       = 150 * time.Millisecond
+		// Part 1: long enough that the initial write+echo round trip cannot race
+		// the idle close on a starved machine.
+		idleTimeout       = 500 * time.Millisecond
 		activeIdleTimeout = 500 * time.Millisecond
 	)
 

@@ -30,10 +30,17 @@ type keepaliveConfig struct {
 	pongTimeout time.Duration
 }
 
-// defaultKeepalive sends keepalive pings to both WebSocket connections every
-// 10s to prevent idle connection drops by OS/NAT firewalls. Each pong must
-// arrive before the next ping is due.
-var defaultKeepalive = keepaliveConfig{interval: 10 * time.Second, pongTimeout: 10 * time.Second}
+// defaultKeepaliveInterval is how often keepalive pings are sent to both
+// WebSocket connections, to prevent idle connection drops by OS/NAT firewalls.
+const defaultKeepaliveInterval = 10 * time.Second
+
+// defaultKeepalive returns the production keepalive config: a ping every
+// defaultKeepaliveInterval, and each pong must arrive before the next ping is
+// due. It is a function rather than a package var so nothing can weaken the
+// production timeouts at runtime.
+func defaultKeepalive() keepaliveConfig {
+	return keepaliveConfig{interval: defaultKeepaliveInterval, pongTimeout: defaultKeepaliveInterval}
+}
 
 // HandleTerminalProxy returns an HTTP handler that proxies WebSocket connections
 // from the browser to an agentd's ttyd instance via the hub.
@@ -43,7 +50,7 @@ var defaultKeepalive = keepaliveConfig{interval: 10 * time.Second, pongTimeout: 
 // control. When non-empty, only the listed origin patterns are allowed.
 // A zero idleTimeout disables idle timeout enforcement.
 func HandleTerminalProxy(h *hub.Hub, allowedOrigins []string, idleTimeout time.Duration, agentdToken string) http.HandlerFunc {
-	return handleTerminalProxy(h, allowedOrigins, defaultKeepalive, idleTimeout, agentdToken)
+	return handleTerminalProxy(h, allowedOrigins, defaultKeepalive(), idleTimeout, agentdToken)
 }
 
 // handleTerminalProxy is the testable implementation that accepts an explicit

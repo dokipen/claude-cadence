@@ -520,6 +520,54 @@ func TestWSKeepaliveLoop_KeepsAgentOnline(t *testing.T) {
 	}
 }
 
+// TestWSKeepaliveLoop_PongTimeoutMarksOffline verifies that an agent whose
+// connection never answers keepalive pings is marked offline once a ping's
+// pong deadline (keepalivePingTimeout) expires.
+//
+// The client completes registration and then never reads from its
+// connection, so the coder/websocket library never processes the hub's ping
+// frames and never sends a pong. The heartbeat interval is far longer than the
+// test, so the application-level heartbeat loop cannot be what marks the
+// agent offline; and since the connection stays open, neither can the hub's
+// read loop. Only the keepalive ping path remains.
+func TestWSKeepaliveLoop_PongTimeoutMarksOffline(t *testing.T) {
+	const name = "deaf-agent"
+	h, url := startTestHubWithKeepalive(t, time.Hour, 5*time.Second, 20*time.Millisecond, func(h *Hub) {
+		h.keepalivePingTimeout = 20 * time.Millisecond
+	})
+
+	wsURL := "ws" + strings.TrimPrefix(url, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { conn.CloseNow() })
+
+	regReq, _ := NewRequest("reg-1", "register", &RegisterParams{
+		Name:     name,
+		Profiles: map[string]ProfileInfo{"default": {Description: "test", Repo: "https://github.com/test/repo"}},
+	})
+	data, _ := json.Marshal(regReq)
+	if err := conn.Write(ctx, websocket.MessageText, data); err != nil {
+		t.Fatalf("write register: %v", err)
+	}
+	// Read the register ack, then never read again: pings go unanswered.
+	if _, _, err := conn.Read(ctx); err != nil {
+		t.Fatalf("read register ack: %v", err)
+	}
+
+	agent := waitForAgent(t, h, name)
+	deadline := time.Now().Add(5 * time.Second)
+	for agent.Status() != StatusOffline {
+		if time.Now().After(deadline) {
+			t.Fatalf("agent not marked offline within 5s of unanswered keepalive pings (status %s, pong timeout 20ms)", agent.Status())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestHub_Call_Success(t *testing.T) {
 	h, url := startTestHub(t)
 	connectAgent(t, url, "test-agent")

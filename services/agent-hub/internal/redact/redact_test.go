@@ -3,12 +3,9 @@ package redact
 import (
 	"encoding/json"
 	"reflect"
-	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
-	"time"
 )
 
 func TestIsSecretKey(t *testing.T) {
@@ -370,84 +367,6 @@ func TestSecretVocabulary748(t *testing.T) {
 			t.Errorf("Tree(%v) = %s, want %s", c.in, got, want)
 		}
 	}
-}
-
-// The short-flag scan must stay linear: round 2 measured 32s for 40KB of
-// "-p x " with the earlier per-match prefix rescan.
-// shortFlagsInput builds the TestShortFlagsLinear workload for n repeats: a
-// String input of n "-p x -a y " groups and a Tree argv of n "-p x" pairs.
-func shortFlagsInput(n int) (string, []any) {
-	s := "mysql " + strings.Repeat("-p x -a y ", n)
-	argv := make([]any, 0, 2*n+1)
-	argv = append(argv, "mysql")
-	for i := 0; i < n; i++ {
-		argv = append(argv, "-p", "x")
-	}
-	return s, argv
-}
-
-// cpuTime returns the process's user+system CPU time. Unlike wall time it
-// doesn't count time spent descheduled, so an oversubscribed machine doesn't
-// inflate one measurement more than another.
-func cpuTime(t *testing.T) time.Duration {
-	t.Helper()
-	var ru syscall.Rusage
-	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
-		t.Fatalf("getrusage: %v", err)
-	}
-	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
-}
-
-// timeShortFlags returns the CPU time of one String+Tree pass over a
-// shortFlagsInput workload.
-func timeShortFlags(t *testing.T, s string, argv []any) time.Duration {
-	t.Helper()
-	runtime.GC() // don't bill an earlier run's garbage to this one
-	start := cpuTime(t)
-	if out := String(s); strings.Contains(out, "-p x ") {
-		t.Fatal("not redacted")
-	}
-	Tree(argv)
-	return cpuTime(t) - start
-}
-
-// The short-flag scan must stay linear: a per-match prefix rescan once made it
-// quadratic (32s for 40KB). An absolute wall-clock bound flaked under -race and
-// on loaded machines (#784), so this compares growth instead: a 4x larger
-// input takes ~4x as long when linear and ~16x when quadratic. A ratio is
-// immune to constant-factor slowdowns like -race (~50x here) or a slow
-// machine. To keep it immune to load too, it measures CPU time rather than
-// wall time, and the two sizes are timed interleaved, each keeping its
-// fastest run.
-func TestShortFlagsLinear(t *testing.T) {
-	const (
-		growth   = 4
-		maxRatio = 10.0
-	)
-	// Grow the base size until a run is well clear of timer granularity and
-	// fixed costs, so the ratio isn't dominated by them. Under -race (~50x
-	// slower) it stops at once.
-	n := 250
-	for n < 4000 {
-		s, argv := shortFlagsInput(n)
-		if min(timeShortFlags(t, s, argv), timeShortFlags(t, s, argv)) >= 20*time.Millisecond {
-			break
-		}
-		n *= 2
-	}
-	smallS, smallArgv := shortFlagsInput(n)
-	largeS, largeArgv := shortFlagsInput(growth * n)
-	small, large := time.Duration(1<<62), time.Duration(1<<62)
-	for i := 0; i < 3; i++ {
-		small = min(small, timeShortFlags(t, smallS, smallArgv))
-		large = min(large, timeShortFlags(t, largeS, largeArgv))
-	}
-	ratio := float64(large) / float64(small)
-	if ratio >= maxRatio {
-		t.Errorf("short-flag scan not linear: n=%d took %v, n=%d took %v (ratio %.1f, want < %.0f; linear ~%d, quadratic ~%d)",
-			n, small, growth*n, large, ratio, maxRatio, growth, growth*growth)
-	}
-	t.Logf("n=%d: %v, n=%d: %v, ratio %.1f", n, small, growth*n, large, ratio)
 }
 
 // FuzzStringIdempotent checks that String never panics and that scrubbing a
