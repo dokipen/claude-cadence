@@ -12,11 +12,15 @@ set -euo pipefail
 #   --hub-env    Path to agent-hub env file to read HUB_AGENT_TOKEN from.
 #                For remote: reads from --hub-host:/etc/agent-hub/env
 #   --hub-host   SSH host where agent-hub runs, for reading tokens (default: bootsy)
-#   --force      Proceed even if live agent sessions exist. Restarting agentd
-#                terminates all live sessions; without --force the deploy refuses.
+#   --force      Proceed even if live sessions without a PTY holder exist.
+#                Sessions with a live holder (#700) survive the restart and are
+#                only listed. Sessions without one (started before the holder
+#                upgrade) lose their terminal when agentd stops (Claude Code
+#                exits; other processes are orphaned); without --force the
+#                deploy refuses while any are live.
 #   --detach     Run the deploy once, detached from the caller's process tree, and
 #                print the log path. Required when run from inside an agentd
-#                session ($AGENTD_SESSION_ID set): restarting agentd kills the
+#                session ($AGENTD_SESSION_ID set): restarting agentd can kill the
 #                caller's own session, and with it a non-detached deploy, which can
 #                leave agentd stopped. macOS: one-shot launchd job (no KeepAlive).
 #                Linux: systemd-run --user --collect.
@@ -114,8 +118,9 @@ mark_caller() {
 # warn_caller <marked-live-sessions-output> — only reached when the guard let
 # the deploy continue, i.e. no live sessions or --force.
 warn_caller() {
-    if [[ -n "$CALLER_SESSION" && "$1" == *"<-- caller"* ]]; then
-        warn "This includes the calling session $CALLER_SESSION: it will die when agentd stops."
+    if [[ -n "$CALLER_SESSION" && "$1" == *"<-- caller"* ]] &&
+        ! printf '%s\n' "$1" | grep -qE ', holder [0-9]+, pid [0-9]+\)  <-- caller: [^()]*$'; then
+        warn "This includes the calling session $CALLER_SESSION: it has no PTY holder and will die when agentd stops."
     fi
 }
 
@@ -135,7 +140,7 @@ check_live_remote() {
     live="$(mark_caller "$live")"
     # ssh exit 255 means the connection itself failed: guard treats it as a probe failure.
     if [[ "$DETACH" != "true" && -n "${AGENTD_SESSION_ID:-}" && "$live" == *"<-- caller"* ]]; then
-        error "This session ($AGENTD_SESSION_ID) runs on $HOST: restarting its agentd would kill this deploy midway. Re-run with --detach."
+        error "This session ($AGENTD_SESSION_ID) runs on $HOST: restarting its agentd can kill this deploy midway. Re-run with --detach."
     fi
     guard_live_sessions "$FORCE" "$HOST" "$live" "$status"
     warn_caller "$live"
@@ -199,12 +204,13 @@ fi
 validate_yaml_string "$HUB_URL" "hub-url"
 
 # --- Refuse to kill our own caller ---
-# Restarting the local agentd terminates every session, including the one
-# running this script; a foreground deploy dies with it and can leave agentd
-# stopped. (Remote deploys are refused only if the caller lives on $HOST; see
-# check_live_remote.)
+# Restarting the local agentd ends every session that has no PTY holder (#700),
+# and the one running this script may be one of them; a foreground deploy then
+# dies with it and can leave agentd stopped. Kept even for holder sessions: the
+# deploy must not depend on its caller surviving. (Remote deploys are refused
+# only if the caller lives on $HOST; see check_live_remote.)
 if [[ "$MODE" == "local" && -n "${AGENTD_SESSION_ID:-}" && "$DETACH" != "true" ]]; then
-    error "Running inside agentd session $AGENTD_SESSION_ID. Restarting agentd kills every live session, including this one, and this deploy would die with it (possibly leaving agentd stopped). Re-run with --detach (plus --force to accept ending live sessions) and read the printed log path. Never use 'launchctl submit': its jobs are KeepAlive and re-run the deploy until removed."
+    error "Running inside agentd session $AGENTD_SESSION_ID. Restarting agentd ends this session if it has no PTY holder (started before the holder upgrade), and this deploy would die with it (possibly leaving agentd stopped). Re-run with --detach (plus --force to accept ending sessions without a holder) and read the printed log path. Never use 'launchctl submit': its jobs are KeepAlive and re-run the deploy until removed."
 fi
 
 # --- Sandbox overrides: all or nothing; labels must be plain names ---
@@ -564,9 +570,19 @@ deploy_local() {
     fi
 
     # Install binary
+    # Never overwrite the file in place: PTY holders (`agentd __pty-holder`)
+    # keep running from it across the restart, and on macOS rewriting a
+    # running binary invalidates its code signature, so the next exec of
+    # that inode is SIGKILLed (OS_REASON_CODESIGNING) and agentd crash-loops.
+    # A rename gives the new binary its own inode; running holders keep the
+    # old one.
     info "Installing binary to $bin_dir/agentd..."
-    cp "$binary" "$bin_dir/agentd"
-    chmod 755 "$bin_dir/agentd"
+    local tmp_bin
+    tmp_bin="$(mktemp "$bin_dir/.agentd.new.XXXXXX")"
+    if ! { cp "$binary" "$tmp_bin" && chmod 755 "$tmp_bin" && mv -f "$tmp_bin" "$bin_dir/agentd"; }; then
+        rm -f "$tmp_bin"
+        error "Failed to install $bin_dir/agentd."
+    fi
 
     # Write env file - preserve existing values, only update HUB_AGENT_TOKEN
     info "Writing env file..."
@@ -671,10 +687,15 @@ PLIST
     launchctl bootstrap "gui/$(id -u)" "$plist_file"
 
     sleep 2
-    if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+    # A loaded label is not enough: a job that dies at exec stays loaded
+    # ("spawn scheduled"). Require a pid.
+    # Capture first: `grep -q` can SIGPIPE launchctl, which fails under pipefail.
+    local job
+    job="$(launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null || true)"
+    if grep -qE '^[[:space:]]*pid = [0-9]+' <<< "$job"; then
         info "agentd is running locally."
     else
-        warn "agentd may not have started. Check: cat $root_dir/agentd.log"
+        warn "agentd is not running (launchd job has no pid). Check: launchctl print gui/$(id -u)/$LABEL and $root_dir/agentd.log"
     fi
     info "Installed agentd version: $("$bin_dir/agentd" --version 2>/dev/null || echo unknown)"
 }
