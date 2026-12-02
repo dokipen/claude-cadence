@@ -8,6 +8,7 @@ Also auto-approves Claude *permission* prompts in sessions it launched.
 Python 3 stdlib only (optional `websockets` for `peek`).
 """
 import argparse
+import collections
 import json
 import os
 import re
@@ -200,7 +201,7 @@ DEFAULT_HOLD = (
     _W + r"rm\s" + _SEP + r"(?<!\S)-f\b" + _SEP + r"(?<!\S)-[rR]\b",
     # force push (-f, +ref, src:+dst) and remote ref deletion (--delete, :ref)
     _W + r"git\s" + _SEP + r"\bpush\b" + _SEP
-    + r"(?<!\S)(?:-f\b|-d\b|--delete\b|\+\S|:\S|\S*:\+\S)",
+    + r"(?<!\S)(?:-f\b|-d\b|--delete\b|--mirror\b|\+\S|:\S|\S*:\+\S)",
     r"(?<!\S)--force\b",
     # recursive chmod/chown on a path outside the repo (absolute, ~, $VAR, ..)
     _W + r"ch(?:mod|own)\s" + _SEP + r"(?<!\S)(?:-[a-zA-Z]*R|--recursive\b)"
@@ -212,29 +213,41 @@ DEFAULT_HOLD = (
     _W + r"(?:kill|pkill|killall)(?![\w-])",
 )
 # A line that is ONLY the hook hint ("[settings] settings.json to update
-# hooks"); a command that merely contains the phrase is still matched.
+# hooks" or "Edit .claude/settings.json to update hooks"); a command that
+# merely contains the phrase is still matched. The only prefixes allowed are
+# a bracketed tag and the word "Edit", so the hint cannot hide a command.
 _HOOK_HINT = re.compile(
-    r"^\s*(?:\[\w+\]\s*)?(?:\w+\s+)?[\w./~-]*settings\.json\s+to\s+update"
+    r"^\s*(?:\[\w+\]\s*)?(?:Edit\s+)?[\w./~-]*settings\.json\s+to\s+update"
     r"\s+hooks\.?\s*$", re.I)
-# The dialog's top border: a long horizontal rule, then a tool header.
-_RULE = re.compile(r"^\s*[─━═]{10,}\s*$")
+# The dialog's top border: a long horizontal rule (or a rounded/boxed top
+# edge, as older Claude Code versions draw it), then a tool header.
+_RULE = re.compile(r"^\s*[╭┌]?[─━═]{10,}[╮┐]?\s*$")
 _HEADER = re.compile(
-    r"^\s*(?:Bash command|Edit file|Create file|Write file|Overwrite file|"
-    r"Read file|Fetch|Web ?search|Tool use|Notebook edit|Hook)\b", re.I)
+    r"^\s*[│┃]?\s*(?:Bash command|Edit file|Create file|Write file|"
+    r"Overwrite file|Read file|Fetch|Web ?search|Tool use|Notebook edit|"
+    r"Hook)\b", re.I)
 _FILE_HEADER = re.compile(
-    r"^\s*(?:Edit file|Create file|Write file|Overwrite file|Notebook edit)\b",
-    re.I)
+    r"^\s*[│┃]?\s*(?:Edit file|Create file|Write file|Overwrite file|"
+    r"Notebook edit)\b", re.I)
 
 
-def prompt_command(ctx, max_lines=60):
-    """The text of the last permission dialog that the hold list is matched
-    against, whitespace-collapsed: from the dialog's top (a long rule line
-    followed by a tool header such as 'Bash command') through the 'Do you
-    want to …' question. Lines that are only the hook hint are dropped. With
-    no recognised top within `max_lines`, the whole screen up to the question
-    is used (fail closed: a stale match holds, it never approves). For file
-    edit/create dialogs only the header, the path line and the question are
-    used, not the diff."""
+Dialog = collections.namedtuple("Dialog", "text top_found joins")
+
+
+def prompt_dialog(ctx, max_lines=60):
+    """Dialog(text, top_found, joins) for the last permission dialog. `text`
+    is what the hold list is matched against, whitespace-collapsed: from the
+    dialog's top
+    (a long rule line followed by a tool header such as 'Bash command')
+    through the 'Do you want to …' question. Lines that are only the hook
+    hint are dropped. For file edit/create dialogs only the header, the path
+    line and the question are used, not the diff. When no top is found within
+    `max_lines` above the question, `top_found` is False and `text` is those
+    `max_lines` lines: the start of the command may be cut off (the hub's
+    prompt context is only the last lines of the screen), so the caller must
+    not approve on it alone. `joins` holds each pair of adjacent body lines
+    concatenated without a space, so a token the terminal hard-wrapped
+    (".claude/sett" + "ings.json") can still be matched."""
     lines = _clean_tail(ctx or "").replace("\r\n", "\n").replace(
         "\r", "\n").split("\n")
     q = None
@@ -243,24 +256,34 @@ def prompt_command(ctx, max_lines=60):
             q = i
             break
     if q is None:
-        return ""
-    top = 0
-    for i in range(q - 1, max(-1, q - max_lines - 1), -1):
+        return Dialog("", False, [])
+    start = max(0, q - max_lines)
+    top = None
+    for i in range(q - 1, start - 1, -1):
         if _HEADER.match(lines[i]) and i > 0 and _RULE.match(lines[i - 1]):
             top = i
             break
-    window = lines[top:q + 1]
-    if top and _FILE_HEADER.match(lines[top]):
+    window = lines[(start if top is None else top):q + 1]
+    if top is not None and _FILE_HEADER.match(lines[top]):
         rest = [x for x in lines[top + 1:q] if x.strip()]
         window = [lines[top]] + rest[:1] + [lines[q]]
     body = [x.strip(" │┃\t") for x in window if not _HOOK_HINT.match(x)]
-    return re.sub(r"\s+", " ", " ".join(body)).strip()
+    body = [x for x in body if x]
+    joins = [a + b for a, b in zip(body, body[1:])]
+    return Dialog(re.sub(r"\s+", " ", " ".join(body)).strip(),
+                  top is not None, joins)
 
 
-def held_match(command, patterns):
-    """The first hold pattern that matches `command`, or None."""
+def prompt_command(ctx, max_lines=60):
+    """The text of prompt_dialog(): what the hold list is matched against."""
+    return prompt_dialog(ctx, max_lines).text
+
+
+def held_match(command, patterns, extra=()):
+    """The first hold pattern that matches `command` or any of the `extra`
+    strings (e.g. Dialog.joins), or None."""
     for p in patterns:
-        if p.search(command):
+        if p.search(command) or any(p.search(x) for x in extra):
             return p.pattern
     return None
 
@@ -1168,10 +1191,23 @@ class Watcher:
         else:
             tr["idle_since"] = None
         held = None
+        held_why = "sensitive"
         if kind == PERMISSION:
-            cmd = prompt_command(ctx)
-            if held_match(cmd, self.hold):
-                held = cmd
+            dlg = prompt_dialog(ctx)
+            if not dlg.top_found and not from_peek:
+                # The hub context is only the screen's last lines; a long
+                # command pushes the dialog top (and its first lines, e.g.
+                # "sudo ...") off it. Read the full screen before deciding.
+                full = screen if screen is not None else self._peek(tr)
+                if full is not None:
+                    fdlg = prompt_dialog(full)
+                    if fdlg.top_found:
+                        dlg = fdlg
+            if held_match(dlg.text, self.hold, dlg.joins):
+                held = dlg.text
+            elif not dlg.top_found:
+                # Fail closed: the whole command could not be read.
+                held, held_why = dlg.text, "dialog top not found"
         if held is None and tr.get("held") is not None:
             # Forget the held prompt only after two polls without it, so a
             # one-poll misread (stale peek) does not log it again.
@@ -1186,7 +1222,7 @@ class Watcher:
                 tr["human_since"] = now
             if tr.get("held") != held:
                 tr["held"] = held
-                self.log("#%d HELD (sensitive): %s" % (n, held[:500]))
+                self.log("#%d HELD (%s): %s" % (n, held_why, held[:500]))
         elif kind == PERMISSION:
             tr["human_since"] = None
             tr["human_logged"] = False
