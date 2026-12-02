@@ -32,6 +32,15 @@
       "env": {
         "PATH": "$PATH"
       }
+    },
+    "agent-hub-mcp": {
+      "command": "node",
+      "args": [
+        "./services/agent-hub-mcp/dist/index.js"
+      ],
+      "env": {
+        "PATH": "$PATH"
+      }
     }
   }
 }
