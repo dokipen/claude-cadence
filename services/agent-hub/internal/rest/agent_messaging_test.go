@@ -765,7 +765,8 @@ func TestFanOutListSessions_TimeoutReported(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 
 	start := time.Now()
-	results, errs := fanOutListSessions(context.Background(), h, time.Second)
+	out := fanOutListSessions(context.Background(), h, fanOutOptions{deadline: time.Second})
+	results, errs := out.results, out.errs
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Errorf("fan-out took %v, expected it to stop at the deadline", elapsed)
 	}
