@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dokipen/claude-cadence/services/agents/internal/config"
 )
@@ -341,8 +342,18 @@ func TestDescribeScrubsCredentials(t *testing.T) {
 	if !strings.Contains(got, "https://***@github.com/o/r.git") {
 		t.Fatalf("got %s", got)
 	}
+	scp := describe("fatal: could not read from 'git:ghp_TOKEN@github.com:o/r.git'", errors.New("exit status 128"))
+	if strings.Contains(scp, "ghp_TOKEN") || !strings.Contains(scp, "'***@github.com:o/r.git'") {
+		t.Fatalf("scp-style credentials not scrubbed: %s", scp)
+	}
+	if keep := describe("error: pathspec 'a:b' did not match; git@github.com:o/r.git", errors.New("e")); !strings.Contains(keep, "git@github.com:o/r.git") {
+		t.Fatalf("plain scp address changed: %s", keep)
+	}
 	if long := describe(strings.Repeat("x", 5000), errors.New("e")); len(long) > maxDetail+3 {
 		t.Fatalf("detail not capped: %d chars", len(long))
+	}
+	if long := describe(strings.Repeat("é", 1000), errors.New("e")); !utf8.ValidString(long) {
+		t.Fatal("cap split a UTF-8 rune")
 	}
 }
 

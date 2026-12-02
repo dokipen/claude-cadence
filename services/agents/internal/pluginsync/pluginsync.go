@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dokipen/claude-cadence/services/agents/internal/config"
 )
@@ -63,6 +64,8 @@ const (
 	// waitDelay bounds how long a killed git's children may hold its output
 	// pipes open before Wait gives up on them.
 	waitDelay = 5 * time.Second
+	// mergeTimeout bounds the fast-forward, which Stop does not cancel.
+	mergeTimeout = 30 * time.Second
 	// maxDetail caps git output quoted in logs.
 	maxDetail = 500
 )
@@ -329,7 +332,8 @@ func (s *Syncer) Sync(dir string) Result {
 		}
 		return Result{Status: StatusError, Detail: "rev-parse: " + describe(out, err)}
 	}
-	if r, ok := s.checkDedicated(dir, out); !ok {
+	gitDir, r, ok := s.checkDedicated(dir, out)
+	if !ok {
 		return r
 	}
 
@@ -351,6 +355,12 @@ func (s *Syncer) Sync(dir string) Result {
 	}
 	upstream := strings.TrimSpace(out)
 
+	// Re-check right before the commands that can run helpers or filters, so
+	// a config written after the first check is caught (it narrows, but
+	// cannot close, the window for a writer racing agentd).
+	if r, ok := s.checkConfig(dir, gitDir); !ok {
+		return r
+	}
 	if out, err = s.git(s.ctx, dir, "fetch", "--quiet", "--no-recurse-submodules"); err != nil {
 		return Result{Status: StatusError, Detail: "fetch: " + describe(out, err)}
 	}
@@ -382,9 +392,15 @@ func (s *Syncer) Sync(dir string) Result {
 		return Result{Status: StatusDiverged, Detail: fmt.Sprintf("HEAD %s and %s %s have diverged", short(head), upstream, short(up))}
 	}
 
+	if r, ok := s.checkConfig(dir, gitDir); !ok {
+		return r
+	}
 	// Not cancelled by Stop: killing a merge midway could leave index.lock
-	// or a half-updated work tree. It is still bounded by the timeout.
-	if out, err = s.git(context.Background(), dir, "merge", "--ff-only", "--quiet", "@{u}"); err != nil {
+	// or a half-updated work tree. A fast-forward takes milliseconds, so it
+	// gets a short timeout of its own and cannot stall shutdown for long.
+	mctx, mcancel := context.WithTimeout(context.Background(), mergeTimeout)
+	defer mcancel()
+	if out, err = s.git(mctx, dir, "merge", "--ff-only", "--quiet", "@{u}"); err != nil {
 		return Result{Status: StatusError, Detail: "fast-forward: " + describe(out, err)}
 	}
 	return Result{Status: StatusUpdated, From: short(head), To: short(up)}
@@ -396,21 +412,40 @@ func (s *Syncer) Sync(dir string) Result {
 // attributes could make git run a program. revParse is the output of
 // rev-parse --path-format=absolute --show-toplevel --git-dir --git-common-dir
 // (git 2.31+).
-func (s *Syncer) checkDedicated(dir, revParse string) (Result, bool) {
+// On success it returns the checkout's git dir.
+func (s *Syncer) checkDedicated(dir, revParse string) (string, Result, bool) {
 	lines := strings.Split(strings.TrimSpace(revParse), "\n")
 	if len(lines) != 3 {
-		return Result{Status: StatusError, Detail: "rev-parse: unexpected output: " + firstLines(revParse, 3)}, false
+		return "", Result{Status: StatusError, Detail: "rev-parse: unexpected output (agentd needs git 2.31 or newer): " + firstLines(revParse, 4)}, false
 	}
 	top, gitDir, common := lines[0], lines[1], lines[2]
-	if resolve(top) != resolve(dir) {
-		return Result{Status: StatusUnsafe, Detail: fmt.Sprintf("plugin_dir is a subdirectory of the git checkout %s; agentd only updates a checkout whose root is plugin_dir", top)}, false
+	if !sameDir(top, dir) {
+		return "", Result{Status: StatusUnsafe, Detail: fmt.Sprintf("plugin_dir is a subdirectory of the git checkout %s; agentd only updates a checkout whose root is plugin_dir", top)}, false
 	}
-	if resolve(common) != resolve(gitDir) {
-		return Result{Status: StatusUnsafe, Detail: fmt.Sprintf("plugin_dir is a linked worktree of %s; use a dedicated clone", filepath.Dir(resolve(common)))}, false
+	if !sameDir(common, gitDir) {
+		return "", Result{Status: StatusUnsafe, Detail: fmt.Sprintf("plugin_dir is a linked worktree of %s; use a dedicated clone", filepath.Dir(resolve(common)))}, false
 	}
 	if s.reposDir != "" && IsWithin(gitDir, s.reposDir) {
-		return Result{Status: StatusUnsafe, Detail: "plugin_dir's git dir is inside root_dir/repos, where agents work"}, false
+		return "", Result{Status: StatusUnsafe, Detail: "plugin_dir's git dir is inside root_dir/repos, where agents work"}, false
 	}
+	r, ok := s.checkConfig(dir, gitDir)
+	return gitDir, r, ok
+}
+
+// sameDir reports whether a and b name the same directory (same file, or the
+// same resolved path).
+func sameDir(a, b string) bool {
+	ai, aerr := os.Stat(a)
+	bi, berr := os.Stat(b)
+	if aerr == nil && berr == nil {
+		return os.SameFile(ai, bi)
+	}
+	return resolve(a) == resolve(b)
+}
+
+// checkConfig refuses a checkout whose attributes or local git config could
+// make git run a program.
+func (s *Syncer) checkConfig(dir, gitDir string) (Result, bool) {
 	if _, err := os.Lstat(filepath.Join(gitDir, "info", "attributes")); err == nil {
 		return Result{Status: StatusUnsafe, Detail: ".git/info/attributes exists (it can enable filter programs)"}, false
 	}
@@ -468,7 +503,11 @@ func (s *Syncer) git(parent context.Context, dir string, args ...string) (string
 		if cmd.Process == nil {
 			return nil
 		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone // the group already exited
+		}
+		return err
 	}
 	cmd.WaitDelay = waitDelay
 	out, err := cmd.CombinedOutput()
@@ -495,8 +534,13 @@ func gitEnv() []string {
 	)
 }
 
-// urlUserinfo matches credentials embedded in a URL (scheme://user:pw@).
-var urlUserinfo = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@`)
+var (
+	// urlUserinfo matches credentials embedded in a URL (scheme://user:pw@).
+	urlUserinfo = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@`)
+	// scpUserinfo matches a password or token in an scp-style address
+	// (user:token@host:path).
+	scpUserinfo = regexp.MustCompile(`(^|[\s'"])[^\s'"/@:]+:[^\s'"/@]+@([^\s'"/@:]+:)`)
+)
 
 func describe(out string, err error) string {
 	out = strings.TrimSpace(out)
@@ -505,8 +549,13 @@ func describe(out string, err error) string {
 		msg = fmt.Sprintf("%v: %s", err, firstLines(out, 3))
 	}
 	msg = urlUserinfo.ReplaceAllString(msg, "${1}***@")
+	msg = scpUserinfo.ReplaceAllString(msg, "${1}***@${2}")
 	if len(msg) > maxDetail {
-		msg = msg[:maxDetail] + "..."
+		cut := maxDetail
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "..."
 	}
 	return msg
 }

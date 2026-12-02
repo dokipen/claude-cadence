@@ -191,7 +191,7 @@ Use `{{if .PluginDir}}` conditionals to omit flags when the variable is unset.
 
 When `plugin_dir` is a git checkout, agentd fast-forwards it to its upstream at startup and then every `plugin_sync.interval` (default `5m`, `"0"` disables, otherwise at least `5s`). It never discards local changes. A checkout that is dirty, ahead, diverged or has no upstream is left alone and logged as `plugin checkout NOT updated`, with a hint for fixing it by hand.
 
-Only a plain, dedicated clone is updated. agentd refuses, and logs the reason, when `plugin_dir` is a subdirectory of a larger checkout, a linked worktree, or under `<root_dir>/repos`. It also refuses when the clone has `.git/info/attributes` or any local git config key that can run a program (`credential.helper`, `core.sshCommand`, `filter.*`, `include.path`, ...). Git runs with hooks disabled and a minimal environment. See the agent-service skill for details.
+Only a plain, dedicated clone is updated. agentd refuses, and logs the reason, when `plugin_dir` is a subdirectory of a larger checkout, a linked worktree, or under `<root_dir>/repos`. It also refuses when the clone has `.git/info/attributes` or any local git config key that can run a program (`credential.helper`, `core.sshCommand`, `filter.*`, `include.path`, ...). Git runs with hooks disabled and a minimal environment. Plugin updates need git 2.31 or newer. See the agent-service skill for the full key allowlist and other details.
 
 ```yaml
 plugin_sync:
