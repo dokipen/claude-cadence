@@ -178,7 +178,7 @@ func TestParseLineHubDisconnectVariants(t *testing.T) {
 		msg          string
 		stablePeriod bool
 	}{
-		{"flap or dial failure", "hub connection failed", false},
+		{"before stable threshold", "hub connection failed", false},
 		{"after stable period", "hub connection failed after stable period, resetting backoff", true},
 	}
 	for _, tt := range tests {
@@ -212,7 +212,7 @@ func TestParseLineIgnoresUnrelatedHubMessages(t *testing.T) {
 	}
 }
 
-func TestParseLogsCountsBothHubDisconnectVariants(t *testing.T) {
+func TestParseLogsEmitsBothHubDisconnectVariants(t *testing.T) {
 	f, err := os.CreateTemp(t.TempDir(), "agentd-*.log")
 	if err != nil {
 		t.Fatal(err)
@@ -222,10 +222,13 @@ func TestParseLogsCountsBothHubDisconnectVariants(t *testing.T) {
 		makeLine("reconnecting to hub", "delay", "1s"),
 		makeLine("hub connection failed after stable period, resetting backoff", "error", "broken pipe", "attempt", float64(0)),
 	} {
-		f.Write(l)
-		f.Write([]byte("\n"))
+		if _, err := f.Write(append(l, '\n')); err != nil {
+			t.Fatal(err)
+		}
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	events, err := ParseLogs(context.Background(), f.Name(), since)
 	if err != nil {
