@@ -25,6 +25,8 @@
 #   CHECKS_REGISTER_TIMEOUT  seconds to wait for checks to register (default 60)
 #   CHECKS_WAIT_TIMEOUT      seconds to wait for checks to complete (default 600)
 #   CHECKS_POLL_INTERVAL     seconds between polls (default 5)
+#   CHECKS_STALE_INTERVAL    seconds between Actions API lookups of pending
+#                            checks that are still running (default 30)
 #
 # Exit codes:
 #   0 - checks passed and merge succeeded
@@ -82,37 +84,74 @@ done
 # `--watch` then waits forever. A check still reported pending is looked up
 # in the Actions API; if its job has a conclusion, or its workflow run is
 # completed, the check is judged by that conclusion.
+#
+# The check's link is only trusted when it is bound to this PR: it must be
+# an Actions job link in this repo (same host), the check must come from an
+# Actions workflow, and the job (or run) must be for the PR's head commit,
+# with the job's run id and name matching the link and the check. A pending
+# third-party status pointing at some other successful job stays pending.
 
-# Print "pass" or "fail" for a pending check whose Actions job or workflow
-# run has already concluded, after logging the stale status to stderr. Print
-# nothing if it is really still running or is not an Actions check.
+# Fields from gh are joined with the unit separator (non-whitespace IFS, so
+# empty fields are kept) after control characters are stripped, so names
+# from checks cannot reach the terminal with escape sequences.
+US=$(printf '\037')
+CLEAN='(. // "") | tostring | explode | map(select(. >= 32 and . != 127)) | implode | .[0:300]'
+
+REPO_INFO=$("$TIMEOUT_CMD" 30 gh repo view --json url,nameWithOwner \
+  --jq "[(.url | $CLEAN), (.nameWithOwner | $CLEAN)] | join(\"\\u001f\")" 2>/dev/null || true)
+IFS="$US" read -r REPO_URL REPO_NAME <<EOF || true
+$REPO_INFO
+EOF
+REPO_HOST=${REPO_URL#*://}
+REPO_HOST=${REPO_HOST%%/*}
+PR_HEAD=$("$TIMEOUT_CMD" 30 gh pr view --json headRefOid --jq '.headRefOid // ""' 2>/dev/null || true)
+case "$REPO_URL" in https://*/*/*) ;; *) REPO_URL="" ;; esac
+case "$REPO_NAME" in */* ) ;; *) REPO_URL="" ;; esac
+case "$REPO_NAME$REPO_HOST" in *[!A-Za-z0-9._/:-]* | *..*) REPO_URL="" ;; esac
+case "$PR_HEAD" in '' | *[!0-9a-f]*) REPO_URL="" ;; esac
+if [ -z "$REPO_URL" ]; then
+  echo "Note: could not read this repo or the PR head commit; pending checks will not be checked for stale status." >&2
+fi
+
+# Print "pass" or "fail <why>" for a pending check whose Actions job or
+# workflow run has already concluded, after logging the stale status to
+# stderr. Print nothing if it is still running, is not an Actions check of
+# this PR, or cannot be looked up.
 resolve_stale_check() {
-  local name="$1" link="$2" rest repo run_id job_id conclusion source
+  local name="$1" link="$2" rest run_id job_id info conclusion sha job_run job_name status source
+  [ -n "$REPO_URL" ] || return 0
   case "$link" in
-    */actions/runs/*/job/*) ;;
+    "$REPO_URL"/actions/runs/*/job/*) ;;
     *) return 0 ;;
   esac
-  rest=${link#*://*/}
-  repo=${rest%%/actions/runs/*}
-  run_id=${link#*/actions/runs/}
-  run_id=${run_id%%/*}
-  job_id=${link##*/job/}
-  job_id=${job_id%%[!0-9]*}
-  case "$repo" in
-    */*/* | /* | */ | *[!A-Za-z0-9._/-]*) return 0 ;;
-    */*) ;;
-    *) return 0 ;;
-  esac
+  rest=${link#"$REPO_URL"/actions/runs/}
+  run_id=${rest%%/*}
+  job_id=${rest#*/job/}
+  job_id=${job_id%%[?#/]*}
   case "$run_id" in '' | *[!0-9]*) return 0 ;; esac
   case "$job_id" in '' | *[!0-9]*) return 0 ;; esac
 
   source="job"
-  conclusion=$("$TIMEOUT_CMD" 60 gh api "repos/$repo/actions/jobs/$job_id" \
-    --jq '.conclusion // ""' 2>/dev/null || true)
+  info=$("$TIMEOUT_CMD" 30 gh api "repos/$REPO_NAME/actions/jobs/$job_id" --hostname "$REPO_HOST" \
+    --jq "[(.conclusion | $CLEAN), (.head_sha | $CLEAN), (.run_id | $CLEAN), (.name | $CLEAN)] | join(\"\\u001f\")" \
+    2>/dev/null || true)
+  IFS="$US" read -r conclusion sha job_run job_name <<EOF || true
+$info
+EOF
+  if [ "$sha" != "$PR_HEAD" ] || [ "$job_run" != "$run_id" ] || [ "$job_name" != "$name" ]; then
+    return 0
+  fi
   if [ -z "$conclusion" ]; then
     source="workflow run"
-    conclusion=$("$TIMEOUT_CMD" 60 gh api "repos/$repo/actions/runs/$run_id" \
-      --jq 'if .status == "completed" then (.conclusion // "") else "" end' 2>/dev/null || true)
+    info=$("$TIMEOUT_CMD" 30 gh api "repos/$REPO_NAME/actions/runs/$run_id" --hostname "$REPO_HOST" \
+      --jq "[(.status | $CLEAN), (.conclusion | $CLEAN), (.head_sha | $CLEAN)] | join(\"\\u001f\")" \
+      2>/dev/null || true)
+    IFS="$US" read -r status conclusion sha <<EOF || true
+$info
+EOF
+    if [ "$status" != "completed" ] || [ "$sha" != "$PR_HEAD" ]; then
+      return 0
+    fi
   fi
   case "$conclusion" in
     '' | *[!a-z_]*) return 0 ;;
@@ -120,7 +159,7 @@ resolve_stale_check() {
   echo "Note: check '$name' is reported pending, but its $source concluded '$conclusion' (stale pending status). Judging it by that conclusion." >&2
   case "$conclusion" in
     success | neutral | skipped) echo pass ;;
-    *) echo fail ;;
+    *) echo "fail stale pending, $source concluded '$conclusion'" ;;
   esac
 }
 
@@ -132,16 +171,34 @@ case "$WAIT_TIMEOUT" in
     ;;
 esac
 
-TAB=$(printf '\t')
-RESOLVED=""   # "<link><TAB><pass|fail>" lines for stale checks already judged
+# Seconds between Actions API lookups of checks that are still running, so
+# several long-running checks do not exhaust the API rate limit.
+STALE_INTERVAL="${CHECKS_STALE_INTERVAL:-30}"
+case "$STALE_INTERVAL" in
+  '' | *[!0-9]*)
+    echo "Error: CHECKS_STALE_INTERVAL must be a non-negative integer." >&2
+    exit 1
+    ;;
+esac
+
+RESOLVED=""   # "<link><US><verdict>" lines for stale checks already judged
+NEXT_LOOKUP=-1   # -1: first poll
 DEADLINE=$((SECONDS + WAIT_TIMEOUT))
 while :; do
   # gh exits non-zero while checks are pending; the JSON is still printed.
-  CHECKS=$("$TIMEOUT_CMD" 60 gh pr checks --json name,bucket,link \
-    --jq '.[] | [.bucket, .name, .link] | @tsv' 2>/dev/null || true)
+  CHECKS=$("$TIMEOUT_CMD" 30 gh pr checks --json name,bucket,link,workflow \
+    --jq ".[] | [.bucket, .name, .link, .workflow] | map($CLEAN) | join(\"\\u001f\")" \
+    2>/dev/null || true)
   FAILED=""
   PENDING=""
-  while IFS="$TAB" read -r bucket name link; do
+  # Look up running checks on the first poll, then every STALE_INTERVAL
+  # seconds, and not once the deadline has passed.
+  LOOKUP=false
+  if [ "$NEXT_LOOKUP" -lt 0 ] || { [ "$SECONDS" -ge "$NEXT_LOOKUP" ] && [ "$SECONDS" -lt "$DEADLINE" ]; }; then
+    LOOKUP=true
+    NEXT_LOOKUP=$((SECONDS + STALE_INTERVAL))
+  fi
+  while IFS="$US" read -r bucket name link workflow; do
     [ -n "$bucket" ] || continue
     case "$bucket" in
       pass | skipping) continue ;;
@@ -151,16 +208,16 @@ while :; do
         ;;
     esac
     verdict=""
-    if [ -n "$link" ]; then
-      verdict=$(printf '%s\n' "$RESOLVED" | awk -F'\t' -v l="$link" '$1 == l { print $2; exit }')
-      if [ -z "$verdict" ]; then
+    if [ -n "$link" ] && [ -n "$workflow" ]; then
+      verdict=$(printf '%s\n' "$RESOLVED" | LINK="$link" awk -F"$US" '$1 == ENVIRON["LINK"] { print $2; exit }')
+      if [ -z "$verdict" ] && [ "$LOOKUP" = true ]; then
         verdict=$(resolve_stale_check "$name" "$link" </dev/null)
-        [ -z "$verdict" ] || RESOLVED="$RESOLVED$link$TAB$verdict"$'\n'
+        [ -z "$verdict" ] || RESOLVED="$RESOLVED$link$US$verdict"$'\n'
       fi
     fi
     case "$verdict" in
       pass) ;;
-      fail) FAILED="$FAILED  - $name (stale pending, job failed)"$'\n' ;;
+      fail*) FAILED="$FAILED  - $name (${verdict#fail })"$'\n' ;;
       *) PENDING="$PENDING  - $name"$'\n' ;;
     esac
   done <<EOF
