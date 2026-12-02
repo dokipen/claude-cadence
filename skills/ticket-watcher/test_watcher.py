@@ -4424,3 +4424,146 @@ def test_refine_backlog_with_suggestion_reaped_after_idle(tmp_path):
     wt.tick()
     assert hub.deleted == [sid]
     assert not any("needs human" in m for m in logs)
+
+
+def _raw_box(text, dim):
+    """A redrawn input box like RAW_GHOST holding `text`, dim or typed."""
+    return RAW_GHOST.replace(
+        "\x1b[2mkeep monitoring and let me know when they're refined",
+        ("\x1b[2m" if dim else "") + text)
+
+
+def _lead_tracked(mk, iss, n):
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.tick()
+    iss.set(n, "REFINED")
+    wt.tick()
+    return wt, wt.s["tracked"][str(n)]["sid"]
+
+
+def test_lead_suggestion_no_redraw_does_not_block_nudge(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt, sid = _lead_tracked(mk, iss, 775)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=TAIL_775)
+    mk.peek.screens[sid] = NO_REDRAW
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+    assert not any("needs human" in m for m in logs)
+
+
+def test_lead_footerless_suggestion_no_redraw_not_nudged(tmp_path):
+    # TAIL_776 has no footer: the box is unreadable without a redraw.
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt, sid = _lead_tracked(mk, iss, 776)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=TAIL_776)
+    mk.peek.screens[sid] = NO_REDRAW
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == []
+    assert not any("needs human" in m for m in logs)
+
+
+def test_redrawn_dim_suggestion_reaped(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss, n=775)
+    iss.set(775, "REFINED")
+    raw = _raw_box("/lead 775", dim=True)
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(raw))
+    mk.peek.screens[sid] = raw
+    wt.tick()
+    assert hub.deleted == [sid]
+
+
+def test_redrawn_typed_workflow_command_needs_human(tmp_path):
+    # A readable peek showing `/lead N` NOT dim: a human typed it.
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss, n=775)
+    iss.set(775, "REFINED")
+    raw = _raw_box("/lead 775", dim=False)
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(raw))
+    mk.peek.screens[sid] = raw
+    for _ in range(3):
+        wt.tick()
+    assert hub.deleted == []
+    assert sum("needs human: unsent text in input box: /lead 775" in m
+               for m in logs) == 1
+
+
+def test_other_ticket_command_needs_human(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss, n=775)
+    iss.set(775, "REFINED")
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=TAIL_775.replace("/lead 775",
+                                                         "/lead 776"))
+    mk.peek.screens[sid] = NO_REDRAW
+    wt.tick()
+    assert hub.deleted == []
+    assert any("needs human: unsent text in input box: /lead 776" in m
+               for m in logs)
+
+
+def test_refine_suggestion_in_refine_session_reaped(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(
+        waiting_for_input=True,
+        prompt_context=TAIL_775.replace("/lead 775", "/cadence:refine 1"))
+    mk.peek.screens[sid] = NO_REDRAW
+    wt.tick()
+    clk.t += 6 * 60
+    wt.tick()
+    assert hub.deleted == [sid]
+
+
+@pytest.mark.parametrize("ctx", [
+    "✻ Baked for 3s · done 9:05 AM ⏺ Agent \"x\" completed ❯ /lead 3",
+    "✻ Baked for 3s · done 9:05 AM ⏺ Agent \"x\" finished ❯ /lead 3",
+    "✻ Baked for 3s · done 9:05 AM ⏺ Agent \"a\" finished · 2s\n"
+    "⏺ Agent \"b\" completed · 1m 4s\n❯ /lead 3",
+])
+def test_agent_notice_variants_idle(ctx):
+    assert w.is_idle_box(ctx)
+
+
+@pytest.mark.parametrize("ctx", [
+    "✻ Baked for 3s · done 9:05 AM ⏺ Agent \"x\" failed ❯ /lead 3",
+    "✻ Baked for 3s · done 9:05 AM ⏺ Agent \"x\" finished · 2s "
+    "⎿ Enter to select ❯ 1. Yes",
+])
+def test_agent_notice_non_idle(ctx):
+    assert not w.is_idle_box(ctx)
+
+
+def test_footerless_text_after_notice_same_as_716_done_line():
+    # The notice skip only extends the #716 done-line path: what follows
+    # the `❯` is classified exactly as it would be without the notice.
+    typed = TAIL_776.replace("/lead 776", "please check X")
+    plain = typed.replace(" ⏺ Agent \"Refine ticket #776\" finished · 32s",
+                          "")
+    assert w.is_idle_box(typed) == w.is_idle_box(plain)
+    assert w.idle_input_text(typed) == w.idle_input_text(plain) == ""
+
+
+def test_agent_notice_with_extra_tail_idle_but_not_spinner():
+    base = "✻ Baked for 3s · done 9:05 AM ⏺ Agent \"x\" finished · 32s"
+    assert w.is_idle_box(base + " · 1.2k tokens ❯ /lead 3")
+    assert not w.is_idle_box(
+        base + " ✶ Thinking… (esc to interrupt) ❯ /lead 3")
+
+
+def test_typed_workflow_command_without_peek_is_suggestion(tmp_path):
+    # Documented trade-off (#781): with no readable peek, an exact
+    # same-ticket `/lead N` cannot be told from the suggestion.
+    mk, iss, hub, clk, logs = make(tmp_path)
+    mk.peek.unavailable = True
+    wt, sid = _tracked(mk, iss, n=775)
+    iss.set(775, "REFINED")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=TAIL_775)
+    wt.tick()
+    assert hub.deleted == [sid]

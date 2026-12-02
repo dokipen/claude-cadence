@@ -36,7 +36,7 @@ _DONE_LINE = re.compile(
 # A background-agent notice printed after the turn finished, flattened like
 # _DONE_LINE: '⏺ Agent "Refine ticket #776" finished · 32s' (#781).
 _AGENT_NOTICE = re.compile(
-    r'⏺agent"[^"]*"(?:finished|completed)(?:·(?:\d+[dhms])+)?')
+    r'⏺agent"[^"]*"(?:finished|completed)(?:·[^❯⏺"]*)?')
 
 
 def is_idle_box(ctx):
@@ -63,6 +63,9 @@ def is_idle_box(ctx):
             return False
         # Stale done line: more output/activity followed the suggestion.
         if any(k in rest[1:] for k in ("❯", "⏺", "esctointerrupt")):
+            return False
+        # A live spinner must not hide in a skipped notice's tail.
+        if "esctointerrupt" in flat[done[-1].end():]:
             return False
         i = done[-1].start()
     return not any(k in flat[i:] for k in ("entertoselect", "esctocancel"))
@@ -1683,8 +1686,9 @@ class Watcher:
         # nothing new is known, so keep its idle clock for the nudge.
         peek_missed = work_peek and not screen_check and tr.get("work_idle")
         unsent = idle_input_text(ctx) if kind == IDLE else ""
-        if is_workflow_suggestion(unsent, n):
-            unsent = ""  # prompt suggestion, not typed text (#781)
+        # Hub text equal to `/lead N` / `/refine N` is likely Claude's prompt
+        # suggestion (#781); a readable raw peek below still decides.
+        suggested = not from_peek and is_workflow_suggestion(unsent, n)
         # Idle via the done-line path (#716) has no footer, so the input box
         # cannot be read: never nudge unless a peek shows a readable box.
         nudge_ok = kind == IDLE and bool(
@@ -1701,10 +1705,14 @@ class Watcher:
             # if the peek is unavailable, keep the hub reading.
             raw = self._peek(tr)
             if raw is not None and is_idle_box(raw) and _has_input_box(raw):
+                # Dim-aware reading: ghost text was dropped, so what is left
+                # was typed, even if it reads `/lead N`.
                 unsent = idle_input_text(raw)
-                if is_workflow_suggestion(unsent, n):
-                    unsent = ""
                 nudge_ok = True
+            elif suggested:
+                # No readable peek (unavailable, capped, or no redraw):
+                # styling cannot be checked, so trust the heuristic.
+                unsent = ""
         if kind == IDLE:
             if tr.get("idle_since") is None:
                 tr["idle_since"] = now
