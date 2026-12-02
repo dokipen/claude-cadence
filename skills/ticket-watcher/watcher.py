@@ -85,6 +85,7 @@ _FOOTER = re.compile(
     r"auto\s*mode\s*on|\?\s*for\s*shortcuts|accept\s*edits\s*on|"
     r"plan\s*mode\s*on|bypass\s*permissions\s*on|\(shift\+tab\s*to\s*cycle\)",
     re.I)
+_AUTO_ON = re.compile(r"auto\s*mode\s*on", re.I)
 _INPUT_LINE = re.compile(r"^[ \t]*[❯>][ \t\xa0]?(.*)$", re.M)
 
 
@@ -184,6 +185,60 @@ def dialog_at_tail(ctx):
         return flat[j + len("esctocancel"):] == ""
     lines = [x for x in t.splitlines() if x.strip()]
     return bool(lines) and bool(re.match(r"^[\s❯>]*\d+\.", lines[-1]))
+
+
+# `/lead` ends its turn with this marker when Claude Code's auto-mode safety
+# check denied (or gave no verdict on) a Write/Edit (#736).
+# The line must start the message: `⏺ ` (or `● `) or at most 2 spaces, so an
+# indented example (e.g. a `cat` of the docs) does not match.
+_BLOCKED = re.compile(
+    r"^(?:[⏺●][ \t\xa0]+|[ \xa0]{0,2})BLOCKED-BY-PERMISSION:[ \t\xa0]*(.*)$")
+_BLOCKED_TAIL = 40  # lines; an earlier mention scrolled up does not count
+_BLOCKED_MAX = 300  # chars of the file list kept/logged
+# Lines that start Claude's input box / footer / done-line area.
+_BOX_START = ("❯", ">", "─", "│", "╭", "╰", "✻", "⏵")
+_WRAP_STOP = _BOX_START + ("⏺", "●", "⎿")
+_PATH = re.compile(r"^[\w./@+~-]+$")
+
+
+def blocked_files(ctx):
+    """The file list of a `BLOCKED-BY-PERMISSION: <files>` line that is the
+    session's final output: within the last 40 screen lines and followed
+    only by wrapped continuation lines, blank lines, and then the input box,
+    footer or done-line. A marker followed by any other output is stale (the
+    lead moved on) and does not count. Only path-like comma-separated entries
+    are kept (whitespace collapsed, max 300 chars); none left (empty,
+    `<files>`, prose) means None."""
+    t = _clean_tail(ctx or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = t.split("\n")[-_BLOCKED_TAIL:]
+    for i in range(len(lines) - 1, -1, -1):
+        m = _BLOCKED.match(lines[i])
+        if not m:
+            continue
+        parts = [m.group(1)]
+        j = i + 1
+        while j < len(lines):  # a long list wraps onto indented lines
+            s = lines[j].strip(" \t\xa0")
+            if not s or s.startswith(_WRAP_STOP) or _FOOTER.search(s):
+                break
+            parts.append(s)
+            j += 1
+        # Only blank lines may sit between the list and the input box area.
+        rest = [x.strip(" \t\xa0") for x in lines[j:]]
+        nxt = next((x for x in rest if x), None)
+        if nxt is not None and not (nxt.startswith(_BOX_START)
+                                    or _FOOTER.search(nxt)):
+            return None
+        # Any later assistant output (e.g. after a human `> continue`)
+        # means the lead moved on.
+        if any(x.startswith(("⏺", "●")) for x in rest):
+            return None
+        joined = " ".join(" ".join(parts).split())
+        entries = [e.strip() for e in joined.split(",")]
+        good = [e for e in entries if _PATH.match(e)]
+        if not good:
+            return None
+        return ", ".join(good)[:_BLOCKED_MAX]
 
 
 # Sensitive permission prompts are HELD for a human, never approved (#725).
@@ -518,6 +573,7 @@ IDLE, WORKING, PERMISSION, HUMAN, UNKNOWN = (
     "idle", "working", "permission", "human", "unknown")
 MAX_PEEKS_PER_TICK = 10
 NUDGE_INTERVAL = 10 * 60  # seconds between nudges to one session
+HOLD_REMIND = 30 * 60  # seconds between "launches still on hold" reminders
 NUDGE_TEXT = (
     "Follow the /lead skill prompt through every remaining phase without "
     "stopping for confirmation. You own CI and QA: check CI yourself "
@@ -579,6 +635,8 @@ class Watcher:
         self.net_logged = False
         self._once = set()
         self._peeks = 0
+        self._hold = False  # launches held: a session is BLOCKED (#736)
+        self._hold_logged = 0.0
         self.s = {"seen": [], "queue": [], "tracked": {}, "launches": {},
                   "baselined": False, "orphans": [],
                   "orphan_candidates": {}, "adopted": [],
@@ -941,7 +999,31 @@ class Watcher:
             c += 1
         return c
 
+    def _launch_hold(self):
+        """Lead mode: while any tracked session is BLOCKED by the permission
+        check (a broad auto-mode outage stalls every new lead at its first
+        edit), launch nothing. Logged once when the hold starts and ends."""
+        blocked = [k for k, t in self.s["tracked"].items() if t.get("blocked")]
+        if self.mode == "lead" and blocked:
+            now = self.clock()
+            if not self._hold:
+                self._hold = True
+                self._hold_logged = now
+                self.log("launches on hold: %d session(s) BLOCKED (permission)"
+                         % len(blocked))
+            elif now - self._hold_logged >= HOLD_REMIND:
+                self._hold_logged = now
+                self.log("launches still on hold: BLOCKED (permission) %s"
+                         % ", ".join("#%s" % k for k in sorted(blocked, key=int)))
+            return True
+        if self._hold:
+            self._hold = False
+            self.log("launches resumed")
+        return False
+
     def _launch_queue(self, src, extra=None):
+        if self._launch_hold():
+            return  # everything stays queued
         by_num = dict(extra or {})
         by_num.update({t["number"]: t for t in src})
         existing = None
@@ -1190,6 +1272,24 @@ class Watcher:
                 tr["idle_since"] = now
         else:
             tr["idle_since"] = None
+        files = (blocked_files(ctx)
+                 if kind == IDLE and self.mode == "lead" else None)
+        if files:
+            # Sticky: a human now drives this session's approvals (#736).
+            tr["was_blocked"] = True
+            # A done ticket (done_since set) never re-blocks: see done check.
+            if tr.get("blocked") != files and tr.get("done_since") is None:
+                tr["blocked"] = files
+                self.log("#%d BLOCKED (permission): %s" % (n, files))
+        elif tr.get("blocked") and ctx.strip() and kind != UNKNOWN:
+            tr["blocked"] = None
+            self.log("#%d unblocked" % n)
+        if tr.get("was_blocked") and not tr.get("blocked") and kind == IDLE \
+                and _AUTO_ON.search(_clean_tail(ctx)[-600:]):
+            # The human put the session back in auto mode: its prompts are
+            # ordinary again.
+            tr["was_blocked"] = False
+            self.log("#%d back in auto mode, auto-approve re-enabled" % n)
         held = None
         held_why = "sensitive"
         if kind == PERMISSION:
@@ -1214,7 +1314,17 @@ class Watcher:
             tr["held_miss"] = tr.get("held_miss", 0) + 1
             if tr["held_miss"] >= 2:
                 tr["held"] = None
-        if held is not None:
+        if kind == PERMISSION and tr.get("was_blocked"):
+            # The human took this session out of auto mode to approve what
+            # the safety check refused: never auto-approve for them.
+            if tr["human_since"] is None:
+                tr["human_since"] = now
+            if not tr["human_logged"]:
+                tr["human_logged"] = True
+                self.log("#%d needs human: permission prompt in a session "
+                         "that was BLOCKED, approve by hand: %s"
+                         % (n, snippet(ctx)))
+        elif held is not None:
             # Sensitive: never approved; left for the human / monitoring
             # agent. Counts as a human wait; logged once per distinct prompt.
             tr["held_miss"] = 0
@@ -1230,6 +1340,10 @@ class Watcher:
                 self.hub.send(self.host, tr["sid"], "\r")
                 tr["last_approve"] = now
                 self.log("#%d approved: %s" % (n, snippet(ctx)))
+        elif files:
+            # BLOCKED replaces "needs human"; send nothing to the session.
+            tr["human_since"] = None
+            tr["human_logged"] = False
         elif kind == HUMAN:
             if tr["human_since"] is None:
                 tr["human_since"] = now
@@ -1267,6 +1381,12 @@ class Watcher:
             self._log_auth()
             return
         if self._is_done(tstate):
+            if tr.get("blocked"):
+                # The ticket is closed: nothing left to approve, and a
+                # forgotten session must not hold launches forever.
+                tr["blocked"] = None
+                self.log("#%d done (%s) while BLOCKED, block released"
+                         % (n, tstate))
             if tr["done_since"] is None:
                 tr["done_since"] = now
             timed_out = now - tr["done_since"] >= 10 * 60
@@ -1287,6 +1407,8 @@ class Watcher:
         else:
             tr["done_since"] = None
             tr["stuck_since"] = None
+            if files:
+                return  # BLOCKED: never reaped for idleness, never nudged
             # nudge_ok: the input box is readable (empty or not is `unsent`)
             if nudge_ok and not down and self._maybe_reap_idle_refine(
                     n, key, tr, now, kind, unsent, tstate, ctx):
