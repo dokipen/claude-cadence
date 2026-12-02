@@ -32,6 +32,10 @@ import (
 //	403 valid read token that is not on the write allow-list, or writes not enabled
 //	404 unknown agent, or (revert) no backup to restore
 //	409 live sessions without force, or writes disabled on the agentd
+//
+// 403 and 409 refusals append a "denied" audit record (when an audit store
+// exists) naming the principal, or "read-token"/"unauthenticated", with the
+// reason and remote address. 401s are not audited.
 //	400 invalid config or an unresolvable [REDACTED] placeholder
 //	503 agent offline, live-session probe failed without force, or audit unavailable
 //	502/504 agent communication error / timeout
@@ -140,16 +144,57 @@ func (cw *configWriter) auth(next http.Handler) http.Handler {
 		case match != "" && cw.enabled():
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalCtxKey{}, match)))
 		case match != "" || isRead || cw.readToken == "":
+			who := match
+			switch {
+			case who != "":
+			case isRead:
+				who = audit.PrincipalReadToken
+			default:
+				who = audit.PrincipalUnauthenticated
+			}
 			if !cw.enabled() {
+				cw.denied(r, who, audit.ReasonWritesNotEnabled, 0)
 				writeJSONError(w, http.StatusForbidden, "remote agentd config writes are not enabled on this hub")
 				return
 			}
 			slog.Warn("config write denied: caller not on write allow-list", "path", r.URL.Path, "remote_addr", r.RemoteAddr)
+			cw.denied(r, who, audit.ReasonNotAllowed, 0)
 			writeJSONError(w, http.StatusForbidden, "not authorized to modify agent config")
 		default:
 			writeJSONError(w, http.StatusUnauthorized, "invalid token")
 		}
 	})
+}
+
+// actionFor maps a config write route to its audit action.
+func actionFor(r *http.Request) string {
+	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/config/revert") {
+		return audit.ActionRevert
+	}
+	return audit.ActionWrite
+}
+
+// denied appends a denied audit record for a refused config change. It never
+// records the request body. Append failures are logged, not surfaced: the
+// request is refused either way. No-op when there is no audit store.
+func (cw *configWriter) denied(r *http.Request, who, reason string, liveSessions int) {
+	if cw.store == nil {
+		return
+	}
+	rec := audit.Record{
+		ID:           uuid.NewString(),
+		Time:         time.Now().UTC(),
+		Principal:    who,
+		Agent:        r.PathValue("name"),
+		Action:       actionFor(r),
+		Outcome:      audit.OutcomeDenied,
+		LiveSessions: liveSessions,
+		Reason:       reason,
+		RemoteAddr:   r.RemoteAddr,
+	}
+	if err := cw.store.Append(rec); err != nil {
+		slog.Error("failed to write denied audit record", "agent", rec.Agent, "action", rec.Action, "reason", reason, "error", err)
+	}
 }
 
 func principalFrom(r *http.Request) string {
@@ -304,10 +349,12 @@ func (cw *configWriter) change(w http.ResponseWriter, r *http.Request, action, m
 	}
 	rep := agent.Config()
 	if rep.Config == nil {
+		cw.denied(r, who, audit.ReasonConfigUnreported, 0)
 		writeJSONError(w, http.StatusConflict, fmt.Sprintf("agent %q did not report its config; upgrade agentd to enable remote config writes", name))
 		return
 	}
 	if !allowsConfigWrite(rep.Config) {
+		cw.denied(r, who, audit.ReasonAgentWritesOff, 0)
 		writeJSONError(w, http.StatusConflict, fmt.Sprintf("remote config writes are disabled on agent %q (set hub.allow_config_write: true in its config and restart agentd)", name))
 		return
 	}
@@ -325,6 +372,7 @@ func (cw *configWriter) change(w http.ResponseWriter, r *http.Request, action, m
 		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("could not verify live sessions on agent %q; retry, or set force to proceed", name))
 		return
 	case len(live) > 0 && !force:
+		cw.denied(r, who, audit.ReasonLiveSessions, len(live))
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
 		_ = json.NewEncoder(w).Encode(map[string]any{

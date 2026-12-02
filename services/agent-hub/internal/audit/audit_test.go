@@ -1,9 +1,11 @@
 package audit
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -121,5 +123,157 @@ func TestSecretPathsAndMerge(t *testing.T) {
 	// profiles was added as a whole: covered by the parent change, marked by path only if equal.
 	if strings.Join(d[1].Path, ".") != "profiles" || d[1].Op != OpAdded {
 		t.Errorf("parent entry %+v", d[1])
+	}
+}
+
+func TestListTailEdgeCases(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got, err := s.List("", 0); err != nil || len(got) != 0 {
+		t.Fatalf("empty file: %v %v", got, err)
+	}
+	// Records large enough to span several read chunks, interleaved with
+	// oversized lines (also spanning chunks) that must be skipped.
+	pad := strings.Repeat("p", listChunkBytes+123)
+	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	f.WriteString(strings.Repeat("y", maxLineBytes+listChunkBytes) + "\n")
+	f.Close()
+	for i := 0; i < 5; i++ {
+		if err := s.Append(Record{ID: fmt.Sprint(i), Agent: "a", Error: pad}); err != nil {
+			t.Fatal(err)
+		}
+		if i == 2 {
+			f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+			f.WriteString(strings.Repeat("z", maxLineBytes+1) + "\n\n")
+			f.Close()
+		}
+	}
+	// A trailing partial line (append in progress) is ignored.
+	f, _ = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	f.WriteString(`{"id":"partial","agent":"a"`)
+	f.Close()
+
+	all, err := s.List("", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, r := range all {
+		ids = append(ids, r.ID)
+	}
+	if strings.Join(ids, ",") != "0,1,2,3,4" {
+		t.Fatalf("ids = %v", ids)
+	}
+	if got, _ := s.List("a", 2); len(got) != 2 || got[0].ID != "3" || got[1].ID != "4" {
+		t.Fatalf("List(a,2) = %d records", len(got))
+	}
+	if got, _ := s.List("other", 0); len(got) != 0 {
+		t.Fatalf("filter: %d", len(got))
+	}
+}
+
+func TestListFirstLineWithoutLeadingNewline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Append(Record{ID: "only", Agent: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.List("", 1); len(got) != 1 || got[0].ID != "only" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// List must not wait on the append mutex.
+func TestListDoesNotTakeAppendLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Append(Record{ID: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	done := make(chan []Record, 1)
+	go func() {
+		got, _ := s.List("", 0)
+		done <- got
+	}()
+	select {
+	case got := <-done:
+		if len(got) != 1 {
+			t.Fatalf("got %d", len(got))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("List blocked on the append mutex")
+	}
+}
+
+func TestConcurrentListAndAppend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const writers, perWriter = 4, 50
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	listErr := make(chan error, 1)
+	go func() {
+		defer close(listErr)
+		prev := 0
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			got, err := s.List("", 0)
+			if err != nil {
+				listErr <- err
+				return
+			}
+			if len(got) < prev {
+				listErr <- fmt.Errorf("record count went backwards: %d < %d", len(got), prev)
+				return
+			}
+			for _, r := range got {
+				if r.ID == "" || r.Agent == "" {
+					listErr <- fmt.Errorf("torn record: %+v", r)
+					return
+				}
+			}
+			prev = len(got)
+		}
+	}()
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				if err := s.Append(Record{ID: fmt.Sprintf("%d-%d", w, i), Agent: fmt.Sprint("agent", w), Error: strings.Repeat("e", 3000)}); err != nil {
+					t.Error(err)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(stop)
+	if err := <-listErr; err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.List("", 0); len(got) != writers*perWriter {
+		t.Fatalf("final count %d", len(got))
 	}
 }

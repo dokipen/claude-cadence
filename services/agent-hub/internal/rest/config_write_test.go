@@ -305,6 +305,21 @@ func TestConfigWrite_Authz(t *testing.T) {
 	if fa.writeCount() != 0 {
 		t.Fatalf("unauthorized calls reached agentd: %d writes", fa.writes)
 	}
+	// The two 403s are audited as denied; the 401s are not. No body is written.
+	recs := readAudit(t, env.audit)
+	if len(recs) != 2 {
+		t.Fatalf("want 2 denied records, got %+v", recs)
+	}
+	for i, action := range []string{audit.ActionWrite, audit.ActionRevert} {
+		r := recs[i]
+		if r.Outcome != audit.OutcomeDenied || r.Reason != audit.ReasonNotAllowed || r.Action != action ||
+			r.Principal != audit.PrincipalReadToken || r.Agent != "a1" || r.RemoteAddr == "" || len(r.Diff) != 0 {
+			t.Fatalf("denied record %d: %+v", i, r)
+		}
+	}
+	if data, _ := os.ReadFile(env.audit); bytes.Contains(data, []byte("debug")) || bytes.Contains(data, []byte(`"`+cwAPIToken+`"`)) {
+		t.Fatalf("denied record leaked request body or token: %s", data)
+	}
 	// Write principal tokens do not grant read access (separate tier).
 	if code, _, _ := doJSON(t, "GET", url, cwAdminToken, nil); code != 401 {
 		t.Errorf("write token on read endpoint: got %d want 401", code)
@@ -455,8 +470,16 @@ func TestConfigWrite_LiveSessionGuard(t *testing.T) {
 	if fa.writeCount() != 0 {
 		t.Fatal("write reached agentd despite live sessions")
 	}
-	if recs := readAudit(t, env.audit); len(recs) != 0 {
-		t.Fatalf("refused requests should not be audited as attempts: %+v", recs)
+	recs := readAudit(t, env.audit)
+	if len(recs) != 2 {
+		t.Fatalf("refusals should be audited as denied (and only that): %+v", recs)
+	}
+	for i, action := range []string{audit.ActionWrite, audit.ActionRevert} {
+		r := recs[i]
+		if r.Outcome != audit.OutcomeDenied || r.Reason != audit.ReasonLiveSessions || r.Action != action ||
+			r.Principal != "alice" || r.Agent != "a1" || r.LiveSessions != 2 || r.RemoteAddr == "" || r.Forced {
+			t.Fatalf("denied record %d: %+v", i, r)
+		}
 	}
 
 	// Forced via body and via query.
@@ -467,7 +490,7 @@ func TestConfigWrite_LiveSessionGuard(t *testing.T) {
 	if code, _, raw := doJSON(t, "POST", url+"/revert?force=true", cwAdminToken, nil); code != 200 {
 		t.Fatalf("forced revert: %d %s", code, raw)
 	}
-	recs := readAudit(t, env.audit)
+	recs = readAudit(t, env.audit)[2:]
 	if len(recs) != 4 || !recs[1].Forced || recs[1].LiveSessions != 2 {
 		t.Fatalf("forced audit: %+v", recs)
 	}
@@ -569,6 +592,10 @@ func TestConfigWrite_AgentStates(t *testing.T) {
 	code, _, raw := doJSON(t, "PUT", env.baseURL+"/api/v1/agents/locked/config", cwAdminToken, body)
 	if code != 409 || !strings.Contains(raw, "allow_config_write") {
 		t.Errorf("disabled: %d %s", code, raw)
+	}
+	if recs := readAudit(t, env.audit); len(recs) != 1 || recs[0].Outcome != audit.OutcomeDenied ||
+		recs[0].Reason != audit.ReasonAgentWritesOff || recs[0].Agent != "locked" || recs[0].Principal != "alice" {
+		t.Errorf("disabled should be audited as denied: %+v", recs)
 	}
 
 	// Revert with no backup -> 404.
