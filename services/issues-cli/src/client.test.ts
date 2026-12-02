@@ -326,6 +326,7 @@ describe("getClient refresh races between processes (#766)", () => {
     mockRequest.mockReset();
     mockGetAuthToken.mockReset();
     mockGetRefreshToken.mockReset();
+    mockSetAuthTokens.mockReset();
     mockGetStoredAuthToken.mockReset();
     mockGetStoredAuthToken.mockImplementation(() => mockGetAuthToken());
     mockGetApiUrl.mockReturnValue("http://localhost:4000");
@@ -414,8 +415,14 @@ describe("getClient refresh races between processes (#766)", () => {
   });
 
   it("gives up after bounded recovery attempts when the server keeps rejecting", async () => {
-    mockGetAuthToken.mockReturnValue("expired-token");
-    mockGetRefreshToken.mockReturnValue("valid-refresh");
+    // A stateful fake auth.json: setAuthTokens updates what later reads return.
+    const file = { token: "expired-token", refreshToken: "valid-refresh" };
+    mockGetAuthToken.mockImplementation(() => file.token);
+    mockGetRefreshToken.mockImplementation(() => file.refreshToken);
+    mockSetAuthTokens.mockImplementation((t: string, r: string) => {
+      file.token = t;
+      file.refreshToken = r;
+    });
     const authError = makeAuthError();
     let n = 0;
     mockRequest.mockImplementation(async (doc: string) => {
@@ -428,6 +435,7 @@ describe("getClient refresh races between processes (#766)", () => {
 
     const client = getClient();
     await expect(client.request("query { me { id } }")).rejects.toEqual(authError);
-    expect(n).toBeLessThanOrEqual(2);
+    // Exactly MAX_AUTH_RECOVERIES (2) refreshes, then the original error.
+    expect(n).toBe(2);
   });
 });

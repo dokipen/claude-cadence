@@ -14,6 +14,9 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 // config.ts resolves ~/.issues-cli at import time, so point HOME at a temp dir first.
+// Safe only because vitest.config.ts runs each test file in its own forked
+// process (pool "forks", isolate on); with threads or isolate: false this
+// HOME change would leak into other files.
 const home = mkdtempSync(join(tmpdir(), "issues-cli-config-test-"));
 const configDir = join(home, ".issues-cli");
 const savedHome = process.env.HOME;
@@ -21,11 +24,11 @@ process.env.HOME = home;
 delete process.env.ISSUES_AUTH_TOKEN;
 delete process.env.ISSUES_REFRESH_TOKEN;
 
-vi.resetModules();
 const config = await import("./config.js");
 
 afterAll(() => {
-  process.env.HOME = savedHome;
+  if (savedHome === undefined) delete process.env.HOME;
+  else process.env.HOME = savedHome;
   rmSync(home, { recursive: true, force: true });
 });
 
@@ -114,6 +117,22 @@ describe("withAuthLock (#766)", () => {
       await expect(p).resolves.toBe("ran");
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("runs unlocked after AUTH_LOCK_WAIT_MS rather than hanging, and leaves the other owner's lock", async () => {
+    const lock = join(configDir, "auth.lock");
+    writeFileSync(lock, "slow-owner\n");
+    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    try {
+      const p = config.withAuthLock(async () => "ran-unlocked");
+      // Past the wait deadline but short of the 30 s stale threshold.
+      await vi.advanceTimersByTimeAsync(config.AUTH_LOCK_WAIT_MS + 200);
+      await expect(p).resolves.toBe("ran-unlocked");
+      expect(readFileSync(lock, "utf-8")).toBe("slow-owner\n");
+    } finally {
+      vi.useRealTimers();
+      rmSync(lock, { force: true });
     }
   });
 
