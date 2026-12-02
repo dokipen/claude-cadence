@@ -62,13 +62,21 @@ func (m *Manager) reapOrphanedGroup(sess *Session, reason string) {
 	if pgid <= 1 || sess.ID == "" || m.listGroupMembers == nil || m.sessionMarker == nil || m.killPID == nil {
 		return
 	}
-	if pgid == os.Getpid() || pgid == getpgrp() {
+	if pgid == os.Getpid() || pgid == os.Getppid() || pgid == getpgrp() {
 		return
 	}
 	if m.leaderPIDHeld(sess) {
 		return
 	}
+	// killed holds PIDs already signalled: a SIGKILLed job can still be
+	// listed until it exits, and must not be counted (or logged) twice.
+	killed := make(map[int]bool)
 	for pass := 0; pass < orphanReapPasses; pass++ {
+		// Common case: the group is already empty (e.g. a normal Destroy
+		// whose leader agentd just reaped), so skip the /proc walk.
+		if m.groupExists != nil && !m.groupExists(pgid) {
+			return
+		}
 		members, err := m.listGroupMembers(pgid)
 		if err != nil {
 			if !errors.Is(err, errGroupScanUnsupported) {
@@ -77,9 +85,9 @@ func (m *Manager) reapOrphanedGroup(sess *Session, reason string) {
 			}
 			return
 		}
-		killed := 0
+		newKills := 0
 		for _, mem := range members {
-			if !m.isSessionOrphan(sess, mem) {
+			if killed[mem.PID] || !m.isSessionOrphan(sess, mem) {
 				continue
 			}
 			if err := m.killPID(mem.PID); err != nil {
@@ -87,22 +95,37 @@ func (m *Manager) reapOrphanedGroup(sess *Session, reason string) {
 					"id", sess.ID, "pid", mem.PID, "pgid", pgid, "reason", reason, "error", err)
 				continue
 			}
-			killed++
+			killed[mem.PID] = true
+			newKills++
 			slog.Info("killed orphaned session job left by exited leader",
 				"id", sess.ID, "pid", mem.PID, "pgid", pgid, "reason", reason)
 		}
-		if killed == 0 {
+		if newKills == 0 {
 			return
 		}
 	}
+	slog.Warn("orphaned session jobs still appearing after final scan pass; some may survive",
+		"id", sess.ID, "pgid", pgid, "reason", reason, "passes", orphanReapPasses)
+}
+
+// groupExistsDefault reports whether any process has process group ID pgid.
+// Signal 0 performs only the existence and permission checks; EPERM means
+// the group exists but belongs to another user.
+func groupExistsDefault(pgid int) bool {
+	return !errors.Is(sysKill(-pgid, 0), syscall.ESRCH)
 }
 
 // leaderPIDHeld reports whether sess.AgentPID is still held by a process
 // that rules out the orphan scan. That is a live, non-zombie process, which
 // is either our unconfirmed leader or a process that reused the PID. It is
 // also a zombie whose start token differs from the recorded one, which is
-// not our leader. An identity lookup failure counts as held.
+// not our leader. An identity lookup failure counts as held, and so does a
+// PID that exists but belongs to another user (kill(pid, 0) returns EPERM,
+// which processAlive reports as dead).
 func (m *Manager) leaderPIDHeld(sess *Session) bool {
+	if errors.Is(sysKill(sess.AgentPID, 0), syscall.EPERM) {
+		return true
+	}
 	if m.processAlive == nil || !m.processAlive(sess.AgentPID) {
 		return false
 	}

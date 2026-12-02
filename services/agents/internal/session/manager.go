@@ -52,7 +52,9 @@ type Manager struct {
 	killProcessGroup func(pid int) error
 	// listGroupMembers, sessionMarker and killPID back reapOrphanedGroup
 	// (injectable for tests; NewManager sets the platform defaults). Any of
-	// them nil disables the orphan scan.
+	// them nil disables the orphan scan. groupExists is a cheap pre-check
+	// that skips the scan for an empty group; nil means always scan.
+	groupExists      func(pgid int) bool
 	listGroupMembers func(pgid int) ([]groupMember, error)
 	sessionMarker    func(pid int, sessionID string) (bool, error)
 	killPID          func(pid int) error
@@ -111,6 +113,7 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 	m.noPTYSince = make(map[string]time.Time)
 	m.identCacheTTL = defaultIdentCacheTTL
 	m.killProcessGroup = killProcessGroupDefault
+	m.groupExists = groupExistsDefault
 	m.listGroupMembers = listGroupMembersDefault
 	m.sessionMarker = hasSessionMarkerDefault
 	m.killPID = killPIDDefault

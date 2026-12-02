@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"sort"
+	"syscall"
 	"testing"
 )
 
@@ -68,14 +69,21 @@ func orphanMgr(t *testing.T, sess *Session, leaderAlive bool, leaderIdent ProcId
 		delete(procs, pid)
 		return nil
 	}
-	orig := getpgid
+	origPgid, origKill := getpgid, sysKill
 	getpgid = func(pid int) (int, error) {
 		if p, ok := procs[pid]; ok {
 			return p.pgid, nil
 		}
 		return 0, errors.New("no such process")
 	}
-	t.Cleanup(func() { getpgid = orig })
+	// Never signal real processes; the fake leader pid has no other owner.
+	sysKill = func(pid int, sig syscall.Signal) error {
+		if sig != 0 {
+			t.Errorf("unexpected real signal %v to %d", sig, pid)
+		}
+		return syscall.ESRCH
+	}
+	t.Cleanup(func() { getpgid, sysKill = origPgid, origKill })
 	return m, &killed
 }
 
@@ -186,6 +194,125 @@ func TestReapOrphanedGroup_RepeatsPassesForNewMembers(t *testing.T) {
 	m, killed := orphanMgr(t, sess, false, ProcIdentity{}, procs, []int{5001}, []int{5002}, []int{})
 	m.reapAgentGroup(sess, "test")
 	if want := []int{5001, 5002}; !reflect.DeepEqual(*killed, want) {
+		t.Errorf("killed %v, want %v", *killed, want)
+	}
+}
+
+func TestReapOrphanedGroup_KilledButNotYetExitedIsNotReKilled(t *testing.T) {
+	sess := orphanSession()
+	procs := map[int]*fakeProc{
+		5001: {pgid: orphanLeader, ident: ProcIdentity{StartToken: "200"}, marker: "sess-a"},
+	}
+	m, killed := orphanMgr(t, sess, false, ProcIdentity{}, procs, []int{5001})
+	// The kill is sent but the process lingers (still listed and readable).
+	m.killPID = func(pid int) error { *killed = append(*killed, pid); return nil }
+	scans := 0
+	inner := m.listGroupMembers
+	m.listGroupMembers = func(pgid int) ([]groupMember, error) { scans++; return inner(pgid) }
+
+	m.reapAgentGroup(sess, "test")
+	if want := []int{5001}; !reflect.DeepEqual(*killed, want) {
+		t.Errorf("killed %v, want %v", *killed, want)
+	}
+	if scans != 2 {
+		t.Errorf("scans = %d, want 2 (stop once a pass kills nothing new)", scans)
+	}
+}
+
+func TestReapOrphanedGroup_StopsAfterPassCap(t *testing.T) {
+	sess := orphanSession()
+	procs := map[int]*fakeProc{}
+	var passes [][]int
+	for i := 0; i < orphanReapPasses+2; i++ {
+		pid := 6000 + i
+		procs[pid] = &fakeProc{pgid: orphanLeader, ident: ProcIdentity{StartToken: "200"}, marker: "sess-a"}
+		passes = append(passes, []int{pid}) // a new job forks every pass
+	}
+	m, killed := orphanMgr(t, sess, false, ProcIdentity{}, procs, passes...)
+	m.reapAgentGroup(sess, "test")
+	if len(*killed) != orphanReapPasses {
+		t.Errorf("killed %v, want %d kills (one per pass)", *killed, orphanReapPasses)
+	}
+}
+
+func TestReapOrphanedGroup_KillErrorContinues(t *testing.T) {
+	sess := orphanSession()
+	procs := map[int]*fakeProc{
+		5001: {pgid: orphanLeader, ident: ProcIdentity{StartToken: "200"}, marker: "sess-a"},
+		5002: {pgid: orphanLeader, ident: ProcIdentity{StartToken: "200"}, marker: "sess-a"},
+	}
+	m, killed := orphanMgr(t, sess, false, ProcIdentity{}, procs, []int{5001, 5002})
+	inner := m.killPID
+	m.killPID = func(pid int) error {
+		if pid == 5001 {
+			return errors.New("EPERM")
+		}
+		return inner(pid)
+	}
+	m.reapAgentGroup(sess, "test")
+	if want := []int{5002}; !reflect.DeepEqual(*killed, want) {
+		t.Errorf("killed %v, want %v", *killed, want)
+	}
+}
+
+func TestReapOrphanedGroup_EmptyGroupSkipsScan(t *testing.T) {
+	sess := orphanSession()
+	m, killed := orphanMgr(t, sess, false, ProcIdentity{}, map[int]*fakeProc{}, []int{})
+	m.groupExists = func(int) bool { return false }
+	m.listGroupMembers = func(int) ([]groupMember, error) {
+		t.Error("scan must be skipped for an empty group")
+		return nil, nil
+	}
+	m.reapAgentGroup(sess, "test")
+	if len(*killed) != 0 {
+		t.Errorf("killed %v, want nothing", *killed)
+	}
+}
+
+func TestReapOrphanedGroup_LeaderOwnedByOtherUserSignalsNothing(t *testing.T) {
+	sess := orphanSession()
+	procs := map[int]*fakeProc{
+		5001: {pgid: orphanLeader, ident: ProcIdentity{StartToken: "200"}, marker: "sess-a"},
+	}
+	// processAlive (kill(pid, 0) == nil) reports the leader dead, but the
+	// pid exists under another user (EPERM): a reused pid.
+	m, killed := orphanMgr(t, sess, false, ProcIdentity{}, procs, []int{5001})
+	sysKill = func(pid int, sig syscall.Signal) error {
+		if pid == orphanLeader && sig == 0 {
+			return syscall.EPERM
+		}
+		return syscall.ESRCH
+	}
+	m.reapAgentGroup(sess, "test")
+	if len(*killed) != 0 {
+		t.Errorf("killed %v, want nothing", *killed)
+	}
+}
+
+func TestReapAgentGroup_ConfirmedLeaderUsesGroupKillNotScan(t *testing.T) {
+	sess := orphanSession()
+	m, killed := orphanMgr(t, sess, true, ProcIdentity{StartToken: orphanToken}, map[int]*fakeProc{}, []int{})
+	var groupKills []int
+	m.killProcessGroup = func(pid int) error { groupKills = append(groupKills, pid); return nil }
+	m.listGroupMembers = func(int) ([]groupMember, error) {
+		t.Error("orphan scan must not run when the leader is confirmed")
+		return nil, nil
+	}
+	m.reapAgentGroup(sess, "test")
+	if want := []int{orphanLeader}; !reflect.DeepEqual(groupKills, want) || len(*killed) != 0 {
+		t.Errorf("group kills %v, pid kills %v; want group kill of %d only", groupKills, *killed, orphanLeader)
+	}
+}
+
+func TestReapOrphanedGroup_ZombieLeaderWithLegacyTokenScans(t *testing.T) {
+	sess := orphanSession()
+	sess.AgentStartToken = "Mon Jan  2 15:04:05 2006" // legacy, non-numeric
+	procs := map[int]*fakeProc{
+		5001: {pgid: orphanLeader, ident: ProcIdentity{StartToken: "200"}, marker: "sess-a"},
+	}
+	m, killed := orphanMgr(t, sess, true, ProcIdentity{StartToken: "999", Zombie: true}, procs, []int{5001})
+	m.reapAgentGroup(sess, "test")
+	if want := []int{5001}; !reflect.DeepEqual(*killed, want) {
 		t.Errorf("killed %v, want %v", *killed, want)
 	}
 }

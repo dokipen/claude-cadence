@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -29,9 +30,15 @@ func orphanScript(pidfile string) string {
 func spawnOrphanedGroup(t *testing.T, env ...string) (leader int, token string, sleepPID int) {
 	t.Helper()
 	pidfile := filepath.Join(t.TempDir(), "sleep.pid")
-	cmd := exec.Command("sh", "-c", "sleep 0.3; "+orphanScript(pidfile))
+	// The leader blocks on stdin until its identity has been read, so the
+	// token is captured while it is alive without relying on timing.
+	cmd := exec.Command("sh", "-c", "read _; "+orphanScript(pidfile))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Env = append(os.Environ(), env...)
+	cmd.Env = append(envWithoutMarker(), env...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -41,6 +48,8 @@ func spawnOrphanedGroup(t *testing.T, env ...string) (leader int, token string, 
 	if err != nil {
 		t.Fatalf("readProcIdentity: %v", err)
 	}
+	_, _ = stdin.Write([]byte("go\n"))
+	_ = stdin.Close()
 	_ = cmd.Wait() // leader exits and is reaped; the sleep survives
 	sleepPID = waitForPidfile(t, pidfile)
 	killOnCleanup(t, sleepPID)
@@ -51,6 +60,33 @@ func spawnOrphanedGroup(t *testing.T, env ...string) (leader int, token string, 
 		t.Fatalf("leader %d still alive after Wait", leader)
 	}
 	return leader, id.StartToken, sleepPID
+}
+
+// envWithoutMarker is os.Environ() minus any AGENTD_SESSION_ID inherited from
+// an agentd session the tests themselves may be running in.
+func envWithoutMarker() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, sessionMarkerEnv+"=") {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
+// spawnMarkedSleep starts a sleep carrying env in its own process group and
+// returns its pid.
+func spawnMarkedSleep(t *testing.T, env ...string) int {
+	t.Helper()
+	cmd := exec.Command("sleep", "1000")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = append(envWithoutMarker(), env...)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	go func() { _ = cmd.Wait() }()
+	killOnCleanup(t, cmd.Process.Pid)
+	return cmd.Process.Pid
 }
 
 // restoreRecord persists sess and restores it into a fresh Manager with no
@@ -74,6 +110,9 @@ func restoreRecord(t *testing.T, sess *Session) *Manager {
 func TestDestroy_ForceReapsOrphanedGroupWhenLeaderDead(t *testing.T) {
 	sess := makeSession(StateStopped)
 	leader, token, sleepPID := spawnOrphanedGroup(t, "AGENTD_SESSION_ID="+sess.ID)
+	// Same marker, different process group (e.g. a job that ran setsid):
+	// outside the session's group, so it must survive.
+	outsider := spawnMarkedSleep(t, "AGENTD_SESSION_ID="+sess.ID)
 	sess.AgentPID, sess.AgentStartToken = leader, token
 	m := restoreRecord(t, sess)
 
@@ -83,16 +122,68 @@ func TestDestroy_ForceReapsOrphanedGroupWhenLeaderDead(t *testing.T) {
 	if !waitDead(sleepPID, 2*time.Second) {
 		t.Errorf("background job %d survived forced Destroy after its leader %d died", sleepPID, leader)
 	}
+	if pidDead(outsider) {
+		t.Errorf("marked process %d outside the session's group was signalled", outsider)
+	}
 }
 
-func TestRestore_DestroyingRecordReapsOrphanedGroupWhenLeaderDead(t *testing.T) {
-	sess := makeSession(StateDestroying)
-	leader, token, sleepPID := spawnOrphanedGroup(t, "AGENTD_SESSION_ID="+sess.ID)
-	sess.AgentPID, sess.AgentStartToken = leader, token
-	restoreRecord(t, sess)
+// TestRestore_ReapsOrphanedGroupWhenLeaderDead covers each restore path that
+// reaps: a mid-destroy record, a mid-create record, and a record skipped for
+// an invalid name.
+func TestRestore_ReapsOrphanedGroupWhenLeaderDead(t *testing.T) {
+	for name, mk := range map[string]func() *Session{
+		"destroying": func() *Session { return makeSession(StateDestroying) },
+		"creating":   func() *Session { return makeSession(StateCreating) },
+		"skipped invalid name": func() *Session {
+			s := makeSession(StateStopped)
+			s.Name = "bad name!"
+			return s
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sess := mk()
+			leader, token, sleepPID := spawnOrphanedGroup(t, "AGENTD_SESSION_ID="+sess.ID)
+			sess.AgentPID, sess.AgentStartToken = leader, token
+			restoreRecord(t, sess)
 
-	if !waitDead(sleepPID, 2*time.Second) {
-		t.Errorf("background job %d survived restore of a Destroying record after its leader %d died", sleepPID, leader)
+			if !waitDead(sleepPID, 2*time.Second) {
+				t.Errorf("background job %d survived restore after its leader %d died", sleepPID, leader)
+			}
+		})
+	}
+}
+
+// TestDestroy_LeaderPIDHeldByOtherProcessSignalsNothing models the realistic
+// PID-reuse case with real processes: the recorded leader pid is held by a
+// live process whose start token differs from the record (so it is not our
+// leader). Even though its group members carry this session's marker,
+// nothing in the group is signalled.
+func TestDestroy_LeaderPIDHeldByOtherProcessSignalsNothing(t *testing.T) {
+	sess := makeSession(StateStopped)
+	pidfile := filepath.Join(t.TempDir(), "sleep.pid")
+	cmd := exec.Command("sh", "-c", reapGroupScript(pidfile))
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = append(envWithoutMarker(), "AGENTD_SESSION_ID="+sess.ID)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	go func() { _ = cmd.Wait() }()
+	leader := cmd.Process.Pid
+	t.Cleanup(func() { _ = syscall.Kill(-leader, syscall.SIGKILL) })
+	sleepPID := waitForPidfile(t, pidfile)
+	killOnCleanup(t, sleepPID)
+	id, err := readProcIdentity(leader)
+	if err != nil {
+		t.Fatalf("readProcIdentity: %v", err)
+	}
+	sess.AgentPID, sess.AgentStartToken = leader, id.StartToken+"1"
+	m := restoreRecord(t, sess)
+
+	if err := m.Destroy(sess.ID, true); err != nil {
+		t.Fatalf("Destroy(force=true): %v", err)
+	}
+	if waitDead(leader, 500*time.Millisecond) || pidDead(sleepPID) {
+		t.Error("group of a live process that reused the leader pid must not be signalled")
 	}
 }
 
