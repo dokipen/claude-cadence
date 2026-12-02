@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, waitFor, cleanup } from "@testing-library/react";
+import { render, screen, waitFor, cleanup, act } from "@testing-library/react";
 
 const { mockFetchHubVersion } = vi.hoisted(() => ({ mockFetchHubVersion: vi.fn() }));
 
@@ -34,9 +34,39 @@ describe("ComponentVersions", () => {
   it("renders nothing in warnings mode when everything matches", async () => {
     mockFetchHubVersion.mockResolvedValue("adcac39");
     const { container } = render(<ComponentVersions agents={[agent("a1", "adcac39")]} mode="warnings" />);
-    await waitFor(() => expect(mockFetchHubVersion).toHaveBeenCalled());
-    await Promise.resolve();
+    // Flush the resolved fetch and its state update before asserting.
+    await act(async () => {
+      await mockFetchHubVersion.mock.results[0].value;
+    });
     expect(container.textContent).toBe("");
+  });
+
+  it("shows the hub-differs warning in warnings mode after the fetch resolves", async () => {
+    mockFetchHubVersion.mockResolvedValue("f476151");
+    render(<ComponentVersions agents={[agent("a1", "adcac39")]} mode="warnings" />);
+    const warnings = await screen.findByTestId("version-warnings");
+    expect(warnings.textContent).toContain("agent-hub f476151 differs from the UI build adcac39");
+    expect(warnings.textContent).not.toContain("agentd");
+  });
+
+  it("lists only differing agents and ignores unknown versions", async () => {
+    mockFetchHubVersion.mockResolvedValue("adcac39");
+    render(
+      <ComponentVersions
+        agents={[agent("ok", "adcac39"), agent("old", "1111111"), agent("devbox", "dev"), agent("blank", ""), agent("old2", "v1-2-g2222222")]}
+        mode="warnings"
+      />,
+    );
+    const text = (await screen.findByTestId("version-warnings")).textContent ?? "";
+    expect(text).toContain("old (1111111), old2 (2222222)");
+    expect(text).not.toMatch(/\bok\b|devbox|blank/);
+  });
+
+  it("labels a too-old hub as stale in full mode", async () => {
+    mockFetchHubVersion.mockRejectedValue(new HubError(404, "Not Found", true));
+    render(<ComponentVersions agents={[]} />);
+    await waitFor(() => expect(screen.getByTestId("version-hub").textContent).toBe("too old"));
+    expect(screen.getByTestId("version-hub").className).toBe("stale");
   });
 
   it("shows only warnings in warnings mode when an agentd differs", async () => {

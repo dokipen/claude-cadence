@@ -65,8 +65,8 @@ export function ComponentVersions({ agents, mode = "full" }: ComponentVersionsPr
       )}
       {warnings.length > 0 && (
         <ul className={styles.warnings} role="status" data-testid="version-warnings">
-          {warnings.map((w) => (
-            <li key={w}>{w}</li>
+          {warnings.map((w, i) => (
+            <li key={i}>{w}</li>
           ))}
         </ul>
       )}

@@ -2,6 +2,7 @@ package rest_test
 
 import (
 	"encoding/json"
+	"net/http"
 	"testing"
 
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/hub"
@@ -31,9 +32,25 @@ func TestIntegration_VersionEndpoint_NoAuth(t *testing.T) {
 	if code, _ := doReq(t, "GET", baseURL+"/api/v1/agents", ""); code != 401 {
 		t.Errorf("/api/v1/agents without token: status %d, want 401", code)
 	}
-	// Only GET is routed.
-	if code, _ := doReq(t, "POST", baseURL+"/api/v1/version", ""); code == 200 {
-		t.Errorf("POST /api/v1/version: status 200, want non-200")
+	// Only GET is public: other methods fall through to the token-protected subtree.
+	if code, _ := doReq(t, "POST", baseURL+"/api/v1/version", ""); code != 401 {
+		t.Errorf("POST /api/v1/version without token: status %d, want 401", code)
+	}
+	// Sub-paths are not covered by the public pattern either.
+	if code, _ := doReq(t, "GET", baseURL+"/api/v1/version/x", ""); code != 401 {
+		t.Errorf("GET /api/v1/version/x without token: status %d, want 401", code)
+	}
+
+	resp, err := http.Get(baseURL + "/api/v1/version")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", ct)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", cc)
 	}
 }
 

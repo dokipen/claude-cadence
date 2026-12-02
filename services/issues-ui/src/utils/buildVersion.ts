@@ -10,7 +10,8 @@ const DESCRIBE_SHA = /-g([0-9a-f]{7,40})$/i;
  * Extract a commit SHA from a build version string. Accepts a bare SHA
  * (full or abbreviated) or `git describe --tags --always --dirty` output
  * such as `v1.2-3-gabc1234-dirty`. Returns null when the version carries no
- * SHA (e.g. "dev", "", or a plain semver).
+ * SHA (e.g. "dev", "", a plain semver, or an exact-tag describe like "v1.2"),
+ * so such versions are reported as unknown rather than flagged.
  */
 export function extractSha(version: string | null | undefined): string | null {
   if (!version) return null;
@@ -34,11 +35,16 @@ export function compareToUi(componentVersion: string | null | undefined, uiSha: 
   return a.startsWith(b) || b.startsWith(a) ? "match" : "differs";
 }
 
-/** Shorten a SHA-bearing version for display; non-SHA versions pass through. */
+const MAX_DISPLAY_LEN = 32;
+
+/**
+ * Shorten a SHA-bearing version for display; other versions pass through,
+ * truncated (they come from agentd registration and are not length-capped).
+ */
 export function shortVersion(version: string | null | undefined): string {
   if (!version) return "—";
   const sha = extractSha(version);
-  if (!sha) return version;
+  if (!sha) return version.length > MAX_DISPLAY_LEN ? `${version.slice(0, MAX_DISPLAY_LEN)}…` : version;
   const short = sha.slice(0, 7);
   return /-dirty$/.test(version.trim()) ? `${short}-dirty` : short;
 }

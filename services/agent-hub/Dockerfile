@@ -11,6 +11,9 @@ RUN go mod download
 
 COPY agent-hub/ .
 # VERSION is reported by GET /api/v1/version; pass --build-arg VERSION=<sha>.
+# Production deploys (install/deploy.sh) build via `make build-linux`, which
+# sets it from `git describe`; without the build-arg the hub reports "dev",
+# which the UI treats as unknown rather than stale.
 ARG VERSION=dev
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags "-X main.Version=${VERSION}" -o agent-hub ./cmd/agent-hub
 

@@ -43,6 +43,9 @@ describe("shortVersion", () => {
     expect(shortVersion(FULL)).toBe("adcac39");
     expect(shortVersion("v1-2-gadcac394a2-dirty")).toBe("adcac39-dirty");
   });
+  it("truncates long non-sha versions", () => {
+    expect(shortVersion("x".repeat(100))).toBe(`${"x".repeat(32)}…`);
+  });
   it("passes through non-sha versions and dashes empty", () => {
     expect(shortVersion("dev")).toBe("dev");
     expect(shortVersion("")).toBe("—");

@@ -557,6 +557,22 @@ describe("fetchHubVersion", () => {
     await expect(fetchHubVersion()).rejects.toMatchObject({ status: 404, routeMissing: true });
   });
 
+  it("flags an HTML 404 (e.g. a proxy page) as routeMissing", async () => {
+    mockFetch({ ok: false, status: 404, statusText: "Not Found", json: () => Promise.reject(new SyntaxError("Unexpected token <")) });
+    await expect(fetchHubVersion()).rejects.toMatchObject({ status: 404, routeMissing: true });
+  });
+
+  it("does not flag a handler 404 with a JSON error as routeMissing", async () => {
+    mockFetch({ ok: false, status: 404, statusText: "Not Found", json: () => Promise.resolve({ error: "nope" }) });
+    await expect(fetchHubVersion()).rejects.toMatchObject({ status: 404, message: "nope", routeMissing: false });
+  });
+
+  it("requests the version uncached", async () => {
+    const fn = mockFetch({ json: () => Promise.resolve({ version: "x" }) });
+    await fetchHubVersion();
+    expect(fn.mock.calls[0][1]).toMatchObject({ cache: "no-store" });
+  });
+
   it("does not flag other failures as routeMissing", async () => {
     mockFetch({ ok: false, status: 502, statusText: "Bad Gateway", json: () => Promise.reject(new SyntaxError("bad json")) });
     await expect(fetchHubVersion()).rejects.toMatchObject({ status: 502, routeMissing: false });
