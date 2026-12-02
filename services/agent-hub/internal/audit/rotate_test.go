@@ -136,14 +136,14 @@ func TestRotationKeepsInFlightAttempted(t *testing.T) {
 	}
 	// A flood of denied records rotates many times over: with one rotated
 	// file kept, the original attempted line is long gone.
-	for i := 0; i < 500; i++ {
+	for i := 0; i < 150; i++ {
 		if err := s.Append(deniedRec(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	got, _ := s.List("a", 0)
 	if len(got) == 0 || got[0].ID != "chg" || got[0].Outcome != OutcomeAttempted || len(got[0].Diff) != 1 {
-		t.Fatalf("in-flight attempted record lost: first = %+v", got[0])
+		t.Fatalf("in-flight attempted record lost: %s", ids(got))
 	}
 	n := 0
 	for _, r := range got {
@@ -172,7 +172,7 @@ func TestRotationKeepsInFlightAttempted(t *testing.T) {
 	if strings.Join(pair, ",") != "attempted,succeeded" {
 		t.Fatalf("chg records = %v", pair)
 	}
-	for i := 500; i < 1000; i++ {
+	for i := 150; i < 300; i++ {
 		s.Append(deniedRec(i))
 	}
 	got, _ = s.List("a", 0)
@@ -230,7 +230,8 @@ func TestConcurrentAppendListDuringRotation(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		defer close(stop)
-		for i := 0; i < 2000; i++ {
+		// ~12 records per 2 KiB file: 400 records rotate ~30 times.
+		for i := 0; i < 400; i++ {
 			if err := s.Append(deniedRec(i)); err != nil {
 				t.Error(err)
 				return
@@ -268,4 +269,207 @@ func TestConcurrentAppendListDuringRotation(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestRotationFailureKeepsAuditingAndBacksOff(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	// A non-empty directory at path.1 makes rotation fail (remove/rename).
+	if err := os.MkdirAll(filepath.Join(path+".1", "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path, WithMaxBytes(600), WithMaxFiles(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for i := 0; i < 10; i++ {
+		if err := s.Append(deniedRec(i)); err != nil {
+			t.Fatalf("append %d after failed rotation: %v", i, err)
+		}
+	}
+	if !s.rotateRetryAt.After(time.Now()) {
+		t.Fatal("failed rotation did not back off")
+	}
+	got, err := s.List("", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 10 {
+		t.Fatalf("List after failed rotation = %s", ids(got))
+	}
+	// Obstruction removed and backoff over: rotation works again.
+	if err := os.RemoveAll(path + ".1"); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.rotateRetryAt = time.Time{}
+	s.mu.Unlock()
+	if err := s.Append(deniedRec(10)); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(path + ".1"); err != nil || !st.Mode().IsRegular() {
+		t.Fatalf("no rotation after recovery: %v", err)
+	}
+	if got, _ := s.List("", 0); len(got) != 11 {
+		t.Fatalf("List after recovery = %s", ids(got))
+	}
+}
+
+func TestOutcomeWriteFailureKeepsAttemptedPinned(t *testing.T) {
+	s, _ := Open(filepath.Join(t.TempDir(), "audit.jsonl"))
+	defer s.Close()
+	s.Append(Record{ID: "chg", Agent: "a", Outcome: OutcomeAttempted})
+	s.mu.Lock()
+	s.f.Close() // the next write fails
+	s.mu.Unlock()
+	if err := s.Append(Record{ID: "chg", Agent: "a", Outcome: OutcomeSucceeded}); err == nil {
+		t.Fatal("write to closed handle should fail")
+	}
+	if _, ok := s.pending["chg"]; !ok {
+		t.Fatal("attempted record unpinned although its outcome was not written")
+	}
+}
+
+func TestLargePendingDoesNotChurnHistory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	const maxBytes = 4096
+	s, _ := Open(path, WithMaxBytes(maxBytes), WithMaxFiles(2))
+	defer s.Close()
+	big := []Change{{Path: []string{"k"}, Op: OpChanged, Old: strings.Repeat("o", 700), New: strings.Repeat("n", 700)}}
+	for i := 0; i < 4; i++ {
+		s.Append(Record{ID: fmt.Sprintf("chg%d", i), Time: time.Unix(int64(i), 0), Agent: "a", Outcome: OutcomeAttempted, Diff: big})
+	}
+	if s.pendingBytes > maxBytes/4 && len(s.pending) > 1 {
+		t.Fatalf("pending not byte-capped: %d bytes in %d entries", s.pendingBytes, len(s.pending))
+	}
+	for i := 0; i < 100; i++ {
+		if err := s.Append(deniedRec(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, _ := s.List("", 0)
+	denied := 0
+	for _, r := range got {
+		if r.Outcome == OutcomeDenied {
+			denied++
+		}
+	}
+	// ~3 files of 4 KiB minus one ~1.5 KiB carried record each, ~200 bytes
+	// per denied record. Rotate-per-append churn would keep only a few.
+	if denied < 25 {
+		t.Fatalf("only %d denied records retained: rotation is churning", denied)
+	}
+}
+
+func TestOversizedRecordIsWrittenAndBounded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	s, _ := Open(path, WithMaxBytes(300), WithMaxFiles(2))
+	defer s.Close()
+	for i := 0; i < 5; i++ {
+		rec := deniedRec(i)
+		rec.Error = strings.Repeat("e", 1000)
+		if err := s.Append(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, _ := s.List("", 0)
+	if ids(got) != "d2:denied,d3:denied,d4:denied" {
+		t.Fatalf("List = %s", ids(got))
+	}
+	if _, err := os.Stat(path + ".3"); err == nil {
+		t.Fatal("more files than max_files kept")
+	}
+}
+
+func TestListBudgetEndsInsideRotatedFile(t *testing.T) {
+	oldScan, oldChunk := maxListScanBytes, listChunkBytes
+	t.Cleanup(func() { maxListScanBytes, listChunkBytes = oldScan, oldChunk })
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	s, _ := Open(path, WithMaxBytes(1000), WithMaxFiles(3))
+	defer s.Close()
+	for i := 0; i < 40; i++ {
+		s.Append(deniedRec(i))
+	}
+	cur, _ := os.Stat(path)
+	r1, _ := os.Stat(path + ".1")
+	listChunkBytes = 37
+	maxListScanBytes = cur.Size() + r1.Size()/2
+	got, err := s.List("", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curLines, _ := os.ReadFile(path)
+	n := strings.Count(string(curLines), "\n")
+	if len(got) <= n || len(got) >= n+strings.Count(mustRead(t, path+".1"), "\n") {
+		t.Fatalf("budget into .1 returned %d records (current has %d)", len(got), n)
+	}
+	for i, r := range got {
+		if want := fmt.Sprintf("d%d", 40-len(got)+i); r.ID != want {
+			t.Fatalf("record %d = %s, want %s (not a contiguous suffix)", i, r.ID, want)
+		}
+	}
+	// Budget exactly the current file: nothing from .1.
+	maxListScanBytes = cur.Size()
+	if got, _ := s.List("", 0); len(got) != n {
+		t.Fatalf("budget = current file returned %d records, want %d", len(got), n)
+	}
+}
+
+func mustRead(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestListSameFileAndMissingCurrent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+	s, _ := Open(path)
+	for i := 0; i < 5; i++ {
+		s.Append(deniedRec(i))
+	}
+	s.Close()
+	// The same file visible under two names (as during a racing rotation)
+	// is read once.
+	if err := os.Link(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.List("", 0); len(got) != 5 {
+		t.Fatalf("linked file: %s", ids(got))
+	}
+	// Current file missing (mid-rotation): rotated files are still listed.
+	os.Remove(path)
+	got, err := s.List("", 0)
+	if err != nil || len(got) != 5 {
+		t.Fatalf("missing current: %s %v", ids(got), err)
+	}
+	os.Remove(path + ".1")
+	if got, err := s.List("", 0); err != nil || len(got) != 0 {
+		t.Fatalf("no files: %v %v", got, err)
+	}
+}
+
+func TestListLimitIgnoresCarriedCopies(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	// Enough files that the original attempted record is still retained.
+	s, _ := Open(path, WithMaxBytes(1024), WithMaxFiles(8))
+	defer s.Close()
+	s.Append(Record{ID: "chg", Time: time.Unix(1, 0), Agent: "a", Outcome: OutcomeAttempted})
+	for i := 0; i < 20; i++ {
+		s.Append(deniedRec(i))
+	}
+	if !strings.Contains(mustRead(t, path), `"carried":true`) {
+		t.Fatal("expected a carried copy in the current file")
+	}
+	got, _ := s.List("", 3)
+	if ids(got) != "d17:denied,d18:denied,d19:denied" {
+		t.Fatalf("List(limit 3) = %s", ids(got))
+	}
+	all, _ := s.List("", 0)
+	if all[0].ID != "chg" || all[0].Carried {
+		t.Fatalf("expected the original attempted record first: %+v", all[0])
+	}
 }
