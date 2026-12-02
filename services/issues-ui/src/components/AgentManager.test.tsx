@@ -1007,4 +1007,28 @@ describe("AgentManager — column controls (#703)", () => {
     renderManager();
     expect(capturedColumns).toBe(4);
   });
+
+  it("falls back to 2 for invalid stored values and clamps out-of-range ones", () => {
+    localStorage.setItem("cadence_columns", "abc");
+    const a = renderManager();
+    expect(capturedColumns).toBe(2);
+    a.unmount();
+    localStorage.setItem("cadence_columns", "99");
+    renderManager();
+    expect(capturedColumns).toBe(6);
+  });
+
+  it("keeps a separate column count per project", () => {
+    const project = (id: string) => ({ id, name: id, repository: "https://github.com/example/repo" }) as never;
+    const ui = (id: string) => (
+      <MemoryRouter><AgentManager sessions={[makeSession("s1", "a")]} sessionsLoaded={true} selectedProject={project(id)} /></MemoryRouter>
+    );
+    const { getByLabelText, rerender } = render(ui("p1"));
+    fireEvent.click(getByLabelText("Add column"));
+    expect(capturedColumns).toBe(3);
+    rerender(ui("p2"));
+    expect(capturedColumns).toBe(2);
+    rerender(ui("p1"));
+    expect(capturedColumns).toBe(3);
+  });
 });

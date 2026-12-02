@@ -559,4 +559,19 @@ describe("TilingLayout — column count (#703)", () => {
     rerender(<TilingLayout windows={makeWindows(ids)} columns={2} onMinimize={vi.fn()} onTerminated={vi.fn()} />);
     for (const id of ids) expect(screen.getAllByTestId(`terminal-window-${id}`)).toHaveLength(1);
   });
+
+  it("resets stored split ratios when the column count changes", () => {
+    const ids = ["a", "b", "c", "d"];
+    const { rerender } = renderWith(ids, 2);
+    const divider = screen.getAllByTestId("tile-divider")[0];
+    const container = divider.parentElement as HTMLElement;
+    container.getBoundingClientRect = () => ({ width: 1000, height: 1000, left: 0, top: 0, right: 1000, bottom: 1000, x: 0, y: 0, toJSON: () => ({}) });
+    fireEvent.mouseDown(divider, { clientX: 500, clientY: 0 });
+    fireEvent(document, new MouseEvent("mousemove", { clientX: 700 }));
+    fireEvent(document, new MouseEvent("mouseup"));
+    const rootFlex = () => (screen.getAllByTestId("tile-split")[0].children[0] as HTMLElement).style.flex;
+    expect(rootFlex()).toContain("0.7");
+    rerender(<TilingLayout windows={makeWindows(ids)} columns={4} onMinimize={vi.fn()} onTerminated={vi.fn()} />);
+    expect(rootFlex()).toContain("0.25");
+  });
 });

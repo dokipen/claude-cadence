@@ -140,6 +140,16 @@ export function TilingLayout({ windows, projectId, columns = MIN_COLUMNS, onMini
     return () => document.removeEventListener("keydown", handleKeyDown);
   }, [maximizedKey]);
 
+  // Ratio keys are positional paths, so a path can survive a column-count
+  // change while meaning something else (e.g. vertical -> horizontal split).
+  // Reset ratios when the column count changes.
+  const prevColumnsRef = useRef(columns);
+  useEffect(() => {
+    if (prevColumnsRef.current === columns) return;
+    prevColumnsRef.current = columns;
+    setRatios((prev) => (prev.size === 0 ? prev : new Map()));
+  }, [columns]);
+
   // Prune stale ratio entries when layout changes
   const keysJson = JSON.stringify([keys, columns]);
   useEffect(() => {
