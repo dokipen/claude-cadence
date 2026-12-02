@@ -169,6 +169,17 @@ run_script
 expect_rc "all checks pass" 0
 expect_merged "all checks pass" yes
 check "all checks pass: no Actions API calls" no_api_calls
+check "all checks pass: merge pinned to the PR head" \
+  grep -qx "gh pr merge --squash --match-head-commit $HEAD_SHA" "$STUB_DIR/calls"
+
+# 1b. Without a readable PR head, merge is not pinned (and nothing is
+# judged stale).
+new_case no-head
+checks pass:build:1
+echo '{}' > "$STUB_DIR/pr.json"
+run_script
+expect_rc "no PR head" 0
+check "no PR head: merge not pinned" grep -qx "gh pr merge --squash" "$STUB_DIR/calls"
 
 # 2. Stale pending check whose job concluded success (the #803 case): merge
 # without waiting, and log the stale check.

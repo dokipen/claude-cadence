@@ -11,7 +11,9 @@
 #    GitHub can leave a check reported as pending after its Actions job has
 #    concluded; such a check is judged by its job's conclusion (or its
 #    workflow run's, once the run is completed) and logged as stale.
-# 3. Merges with `gh pr merge --squash` on success. `--delete-branch` is not
+# 3. Merges with `gh pr merge --squash --match-head-commit <head read at the
+#    start>` on success, so a push during the wait fails the merge instead of
+#    merging unchecked code. `--delete-branch` is not
 #    used (it fails in linked worktrees); the remote branch is deleted with
 #    `git push origin --delete` instead (best-effort). If the merge command
 #    exits non-zero but the PR state is MERGED, that is treated as success.
@@ -182,7 +184,8 @@ case "$STALE_INTERVAL" in
 esac
 
 RESOLVED=""   # "<link><US><verdict>" lines for stale checks already judged
-NEXT_LOOKUP=-1   # -1: first poll
+NEXT_LOOKUP=0
+FIRST_POLL=true
 DEADLINE=$((SECONDS + WAIT_TIMEOUT))
 while :; do
   # gh exits non-zero while checks are pending; the JSON is still printed.
@@ -194,7 +197,7 @@ while :; do
   # Look up running checks on the first poll, then every STALE_INTERVAL
   # seconds, and not once the deadline has passed.
   LOOKUP=false
-  if [ "$NEXT_LOOKUP" -lt 0 ] || { [ "$SECONDS" -ge "$NEXT_LOOKUP" ] && [ "$SECONDS" -lt "$DEADLINE" ]; }; then
+  if [ "$FIRST_POLL" = true ] || { [ "$SECONDS" -ge "$NEXT_LOOKUP" ] && [ "$SECONDS" -lt "$DEADLINE" ]; }; then
     LOOKUP=true
     NEXT_LOOKUP=$((SECONDS + STALE_INTERVAL))
   fi
@@ -210,7 +213,10 @@ while :; do
     verdict=""
     if [ -n "$link" ] && [ -n "$workflow" ]; then
       verdict=$(printf '%s\n' "$RESOLVED" | LINK="$link" awk -F"$US" '$1 == ENVIRON["LINK"] { print $2; exit }')
-      if [ -z "$verdict" ] && [ "$LOOKUP" = true ]; then
+      # The first poll may look up past a zero timeout; later lookups stop
+      # at the deadline, even partway through a poll.
+      if [ -z "$verdict" ] && [ "$LOOKUP" = true ] \
+        && { [ "$FIRST_POLL" = true ] || [ "$SECONDS" -lt "$DEADLINE" ]; }; then
         verdict=$(resolve_stale_check "$name" "$link" </dev/null)
         [ -z "$verdict" ] || RESOLVED="$RESOLVED$link$US$verdict"$'\n'
       fi
@@ -238,6 +244,7 @@ EOF
     exit 2
   fi
   echo "Waiting for PR checks to complete ($((WAIT_TIMEOUT - DEADLINE + SECONDS))s/${WAIT_TIMEOUT}s)..."
+  FIRST_POLL=false
   sleep "$POLL_INTERVAL"
 done
 
@@ -264,7 +271,15 @@ delete_remote_branch() {
 # Step 3: merge. No --delete-branch: from a linked worktree gh tries to check
 # out the default branch locally, which fails when the main worktree has it
 # checked out, even though the server-side merge succeeded.
-if gh pr merge --squash; then
+# --match-head-commit: if the branch was pushed after PR_HEAD was read (the
+# checks judged above may then be for an older commit), GitHub refuses the
+# merge instead of merging unchecked code.
+MERGE_ARGS=(--squash)
+case "$PR_HEAD" in
+  '' | *[!0-9a-f]*) ;;
+  *) MERGE_ARGS+=(--match-head-commit "$PR_HEAD") ;;
+esac
+if gh pr merge "${MERGE_ARGS[@]}"; then
   delete_remote_branch
   exit 0
 fi
