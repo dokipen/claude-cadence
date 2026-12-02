@@ -1093,7 +1093,9 @@ class Watcher:
             os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
             os.chmod(self.state_dir, 0o700)
         tmp = self.state_path + ".tmp"
-        with open(tmp, "w") as f:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)  # an older tmp may have been created 0644
+        with os.fdopen(fd, "w") as f:
             json.dump(self.s, f)
             f.flush()
             os.fsync(f.fileno())
@@ -1547,9 +1549,10 @@ class Watcher:
                 r += 1
         return r
 
-    def _track(self, n, sid, name):
+    def _track(self, n, sid, name, launched=None):
         self.s["tracked"][str(n)] = {
-            "sid": sid, "name": name, "launched": self.clock(),
+            "sid": sid, "name": name,
+            "launched": self.clock() if launched is None else launched,
             "last_approve": 0, "human_since": None, "human_logged": False,
             "done_since": None, "misses": 0, "idle_since": None,
             "last_nudge": None}
@@ -1559,7 +1562,7 @@ class Watcher:
         that no tracked entry covers were most likely launched by an earlier
         watcher killed before it saved. Track them, so they are serviced
         (approvals, nudges, cleanup) and count toward --max. Only sessions
-        whose ticket is in a state this mode works (lead: REFINED or
+        of our --profile whose ticket is in a state this mode works (lead: REFINED or
         IN_PROGRESS; refine: BACKLOG) are adopted; others are left alone but
         still count toward the cap. Tickets a human took over (renamed
         sessions) are left alone."""
@@ -1571,6 +1574,10 @@ class Watcher:
             if n is None or not is_live(x) or not x.get("id") \
                     or x["id"] in sids or str(n) in self.s["tracked"] \
                     or n in self.s["adopted"]:
+                continue
+            if x.get("agent_profile") != self.profile:  # fail closed
+                self.log("live session %s: profile %r is not %s, not adopted"
+                         % (x["name"], x.get("agent_profile"), self.profile))
                 continue
             cands.append((n, x))
         if not cands:
@@ -1585,7 +1592,8 @@ class Watcher:
                 self.log("live session %s: #%d is not %s, not adopted"
                          % (x["name"], n, " or ".join(states)))
                 continue
-            self._track(n, x["id"], x["name"])
+            # launched=0: age unknown, never taken for an early stop (#704)
+            self._track(n, x["id"], x["name"], launched=0)
             if n in self.s["queue"]:
                 self.s["queue"].remove(n)
             self._drop_orphan(n)
@@ -1652,6 +1660,8 @@ class Watcher:
                               "#%d launch error: %r" % (n, e))
 
     def _count_live_untracked(self, lst):
+        # Any live session with our name pattern holds a slot, whoever made
+        # it: over-counting only delays launches; under-counting overruns.
         names = {t.get("name") for t in self.s["tracked"].values()}
         self._live_untracked = {
             x["name"] for x in lst
@@ -1676,13 +1686,14 @@ class Watcher:
             self.s["queue"].remove(n)
             self._drop_orphan(n)
             return
-        if self._counted() >= self.max:
+        counted = self._counted()
+        if counted >= self.max:
             self.log_once(("cap", n), "#%d queued: cap of %d sessions reached"
                           % (n, self.max))
             return
         if n not in self.s["orphans"]:
             held = self._reserved()
-            if held and self._counted() + held >= self.max:
+            if held and counted + held >= self.max:
                 self.log_once(("reserved", n), "#%d queued: %d slot(s) held "
                               "for orphan relaunch" % (n, held))
                 return
@@ -1843,9 +1854,11 @@ class Watcher:
         if sess.get("name") not in (None, tr["name"]):
             self.log("#%d: session %s now named %r, untracking without touching"
                      % (n, tr["name"], sess.get("name")))
-            self._untrack(key)
+            # Mark human-owned before _untrack saves: a kill in between must
+            # not leave the ticket neither tracked nor adopted (an orphan).
             if n not in self.s["adopted"]:  # human-owned: never relaunch
                 self.s["adopted"].append(n)
+            self._untrack(key)
             return
         state = sess.get("state")
         hub_ctx = strip_ansi(drop_ghost(sess.get("prompt_context") or ""))
@@ -2168,12 +2181,12 @@ class Watcher:
         if state == "stopped" and now - tr["launched"] <= 120:
             if dead:
                 self.hub.delete(self.host, tr["sid"])
-                self._untrack(key)
                 if self.s["launches"].get(key, 0) < 3:
                     self.log("#%d stopped early (agentd #704), relaunching" % n)
                     self._enqueue(n)
                 else:
                     self.log("#%d stopped early 3 times, giving up" % n)
+                self._untrack(key)  # saves the queue change with it
                 return True
             return False
         self.log_once(("stop", key), "#%d %s (unreliable), left alone"
@@ -2741,6 +2754,9 @@ def main(argv=None):
 
 
 def _stop(signum, frame):
+    # A second signal must not abort the final save in run_forever.
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
     raise SystemExit(128 + signum)
 
 

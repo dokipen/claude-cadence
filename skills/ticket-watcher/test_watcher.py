@@ -89,8 +89,9 @@ class FakeHub:
     def add(self, name, **kw):
         self.n += 1
         sid = "s%d" % self.n
-        self.sess[sid] = dict(id=sid, name=name, state="running",
-                              waiting_for_input=False, prompt_context="", **kw)
+        self.sess[sid] = dict(dict(id=sid, name=name, state="running",
+                                   waiting_for_input=False, prompt_context="",
+                                   agent_profile="p-claude"), **kw)
         return sid
 
     def sessions(self, host):
@@ -4812,3 +4813,59 @@ def test_sigterm_saves_state_and_exits(tmp_path):
     st = mk().s
     assert "1" in st["tracked"] and 99 in st["queue"]
     assert "watcher stopped, state saved" in logs
+
+
+def test_adoption_requires_our_profile(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    iss.set(7, "IN_PROGRESS")
+    iss.set(8, "IN_PROGRESS")
+    hub.sess[hub.add("PID-lead-7")]["agent_profile"] = "someone-else"
+    hub.sess[hub.add("PID-lead-8")].pop("agent_profile")
+    wt = mk()
+    wt.tick()
+    assert wt.s["tracked"] == {}
+    assert sum("not adopted" in m for m in logs) == 2
+
+
+def test_state_file_private(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    tmp = os.path.join(str(tmp_path), "state.json.tmp")
+    with open(tmp, "w") as f:
+        f.write("x")
+    os.chmod(tmp, 0o644)  # left over by an older watcher
+    mk().save()
+    assert os.stat(os.path.join(str(tmp_path), "state.json")).st_mode \
+        & 0o777 == 0o600
+
+
+def test_renamed_session_marked_human_owned_before_untrack_saves(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    iss.set(5, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["5"]["sid"]
+    iss.set(5, "IN_PROGRESS")
+    hub.sess[sid]["name"] = "bob-on-5"
+    real = wt.save
+
+    def save():
+        real()
+        if "5" not in wt.s["tracked"]:  # the save made by _untrack
+            raise SystemExit(143)
+    wt.save = save
+    with pytest.raises(SystemExit):
+        wt.tick()
+    assert 5 in mk().s["adopted"]
+
+
+def test_adopted_dead_session_not_taken_for_early_stop(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    iss.set(7, "IN_PROGRESS")
+    sid = hub.add("PID-lead-7")
+    wt = mk()
+    wt.tick()
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "user@host:~/repo $"
+    wt.tick()
+    wt.tick()
+    assert hub.created == []
+    assert not any("stopped early" in m for m in logs)
