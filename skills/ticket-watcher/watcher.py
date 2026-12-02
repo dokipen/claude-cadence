@@ -1595,7 +1595,7 @@ class Watcher:
         work_peek = False
         if not hub_working:
             tr["work_digest"] = None
-            tr["work_idle"] = False
+            tr["work_idle"] = tr["work_stuck"] = False
             tr["work_peek_at"] = None
         elif self.peek is not None:
             if tr.get("work_peek_at") is None:
@@ -1640,17 +1640,25 @@ class Watcher:
         if kind == PERMISSION and from_peek and not dialog_at_tail(ctx):
             kind = HUMAN if waiting else WORKING
         if screen_check:
-            # The footer shows under the input box while a turn runs too, so
-            # trust an idle box behind a "working" hub only once the screen
-            # stopped changing and shows no live spinner.
-            if kind == IDLE and (not stalled or "esctointerrupt" in re.sub(
-                    r"\s+", "", _clean_tail(ctx)[-600:]).lower()):
+            # The footer shows under the input box while a turn runs too, and
+            # a running turn can print dialog-like text, so act on an idle box
+            # or a dialog behind a "working" hub only once the same screen
+            # was seen on two peeks in a row (and, for idle, with no live
+            # spinner). Until then, peek it every tick.
+            looks = kind in (IDLE, PERMISSION) and not (
+                kind == IDLE and "esctointerrupt" in re.sub(
+                    r"\s+", "", _clean_tail(ctx)[-600:]).lower())
+            if not looks:
+                tr["work_digest"] = None  # two looking peeks in a row
+            if kind in (IDLE, PERMISSION) and not (looks and stalled):
                 kind = WORKING
-            if kind in (IDLE, PERMISSION) and not tr.get("work_idle"):
+            stuck = kind in (IDLE, PERMISSION)
+            if stuck and not tr.get("work_stuck"):
                 self.log("#%d hub reports working but screen is %s"
                          % (n, "idle" if kind == IDLE else
                             "a permission dialog"))
-            tr["work_idle"] = kind in (IDLE, PERMISSION)
+            tr["work_stuck"] = stuck
+            tr["work_idle"] = looks
         # A stalled session whose peek failed this tick (cap, error, blank):
         # nothing new is known, so keep its idle clock for the nudge.
         peek_missed = work_peek and not screen_check and tr.get("work_idle")
@@ -1777,7 +1785,7 @@ class Watcher:
                 tr["unsent"] = unsent
                 self.log("#%d needs human: unsent text in input box: %s"
                          % (n, unsent[:160]))
-        else:
+        elif not peek_missed:  # a missed peek tells nothing new
             tr["human_since"] = None
             tr["human_logged"] = False
         if kind != IDLE or not unsent:

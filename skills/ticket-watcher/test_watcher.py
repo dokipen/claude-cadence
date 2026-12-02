@@ -4117,11 +4117,24 @@ def test_hub_working_permission_dialog_approved(tmp_path):
     wt.tick()  # first check is one interval after tracking starts
     assert hub.sent == []
     clk.t += w.WORK_PEEK_INTERVAL
-    wt.tick()
+    wt.tick()  # first sighting: not acted on, but now peeked every tick
+    assert hub.sent == []
+    clk.t += 30
+    wt.tick()  # same dialog again: approved
     assert hub.sent == [(sid, "\r")]
     assert logs.count(
         "#1 hub reports working but screen is a permission dialog") == 1
     assert any(m.startswith("#1 approved:") for m in logs)
+
+
+def test_hub_working_dialog_text_in_running_turn_not_approved(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    for i in range(10):
+        # dialog-like text at the tail, but the screen keeps changing
+        mk.peek.screens[sid] = "⏺ log %d\n" % i + PERM
+        clk.t += 30
+        wt.tick()
+    assert hub.sent == []
 
 
 def test_hub_working_sensitive_dialog_held(tmp_path):
@@ -4129,8 +4142,12 @@ def test_hub_working_sensitive_dialog_held(tmp_path):
     mk.peek.screens[sid] = PERM.replace("rm x", "sudo rm x")
     clk.t += w.WORK_PEEK_INTERVAL
     wt.tick()
+    clk.t += 30
+    wt.tick()
     assert hub.sent == []
     assert any(m.startswith("#1 HELD (sensitive)") for m in logs)
+    assert logs.count(
+        "#1 hub reports working but screen is a permission dialog") == 1
 
 
 def test_hub_working_stale_dialog_above_output_not_approved(tmp_path):
@@ -4139,7 +4156,9 @@ def test_hub_working_stale_dialog_above_output_not_approved(tmp_path):
     for _ in range(3):
         clk.t += w.WORK_PEEK_INTERVAL
         wt.tick()
+    assert len(mk.peek.calls) >= 3  # it was looked at, and left alone
     assert hub.sent == []
+    assert not any("hub reports working" in m for m in logs)
 
 
 def test_hub_working_idle_box_nudged_after_nudge_after(tmp_path):
@@ -4210,7 +4229,122 @@ def test_hub_working_peeks_round_robin_under_cap(tmp_path):
     wt.tick()
     first = list(mk.peek.calls)
     assert len(first) == w.MAX_PEEKS_PER_TICK
+    # 30 s < WORK_PEEK_INTERVAL: only the 5 never-peeked sessions are due.
     clk.t += 30
     wt.tick()
-    assert len(mk.peek.calls) <= 2 * w.MAX_PEEKS_PER_TICK
-    assert set(mk.peek.calls) == set(sids)
+    second = mk.peek.calls[len(first):]
+    assert sorted(second) == sorted(set(sids) - set(first))
+    assert len(set(mk.peek.calls)) == len(mk.peek.calls) == 15
+
+
+def _stall_idle(mk, wt, clk, sid):
+    mk.peek.screens[sid] = "⏺ Done.\n\n❯ \n" + IDLE_BOX
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    tr = wt.s["tracked"]["1"]
+    assert tr["work_idle"] and tr["idle_since"] == clk.t
+    return tr
+
+
+def test_hub_working_missed_peek_keeps_idle_clock(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    tr = _stall_idle(mk, wt, clk, sid)
+    since = tr["idle_since"]
+    mk.peek.unavailable = True
+    clk.t += 30
+    wt.tick()
+    assert tr["idle_since"] == since
+    mk.peek.unavailable = False
+    clk.t += 10 * 60
+    wt.tick()
+    assert (sid, w.NUDGE_TEXT) in hub.sent
+
+
+def test_hub_working_missed_peek_resets_when_not_stalled(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    tr = wt.s["tracked"]["1"]
+    tr["idle_since"] = clk.t  # e.g. left over; not stalled, so not kept
+    mk.peek.unavailable = True
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    assert tr["idle_since"] is None
+
+
+def test_hub_working_resumes_after_nudge_and_restalls(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    tr = _stall_idle(mk, wt, clk, sid)
+    clk.t += 10 * 60
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+    mk.peek.screens[sid] = "✻ Working… (esc to interrupt)\n\n❯ \n" + IDLE_BOX
+    clk.t += 30
+    wt.tick()
+    assert not tr["work_idle"] and tr["idle_since"] is None
+    for i in range(20):
+        mk.peek.screens[sid] = "✻ Working… (%ds)" % i
+        clk.t += w.WORK_PEEK_INTERVAL
+        wt.tick()
+    assert len(hub.sent) == 2
+    _stall_idle(mk, wt, clk, sid)
+    assert logs.count("#1 hub reports working but screen is idle") == 2
+
+
+def test_hub_working_idle_deleted_when_ticket_done(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    _stall_idle(mk, wt, clk, sid)
+    iss.set(1, "CLOSED")
+    clk.t += 30
+    wt.tick()
+    assert hub.deleted == [sid] and "1" not in wt.s["tracked"]
+    assert hub.sent == []
+
+
+def test_hub_flips_to_waiting_clears_work_state(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    tr = _stall_idle(mk, wt, clk, sid)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context="Pick?\n❯ 1. A\nEnter to select")
+    clk.t += 30
+    wt.tick()
+    assert tr["work_digest"] is None and not tr["work_idle"]
+    assert tr["work_peek_at"] is None
+    hub.sess[sid].update(waiting_for_input=False, prompt_context="")
+    mk.peek.calls.clear()
+    clk.t += 30
+    wt.tick()
+    assert mk.peek.calls == []  # first check again one interval later
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    assert mk.peek.calls == [sid]
+
+
+def test_hub_working_not_peeked_without_peek(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    wt.peek = None
+    iss.set(1, "REFINED")
+    wt.tick()
+    for _ in range(3):
+        clk.t += w.WORK_PEEK_INTERVAL
+        wt.tick()
+    assert mk.peek.calls == [] and hub.sent == []
+
+
+def test_refine_hub_working_permission_approved_and_idle_reaped(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    mk.peek.screens[sid] = PERM
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    clk.t += 30
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+    mk.peek.screens[sid] = "⏺ Done.\n\n❯ \n" + IDLE_BOX
+    for _ in range(2):
+        clk.t += w.WORK_PEEK_INTERVAL
+        wt.tick()
+    assert wt.s["tracked"]["1"]["idle_since"] == clk.t
+    clk.t += 5 * 60
+    wt.tick()
+    assert hub.deleted == [sid]
+    assert any("refine finished but ticket still BACKLOG" in m for m in logs)
