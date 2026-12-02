@@ -27,15 +27,25 @@ def _clean_tail(ctx):
     return ctx.rstrip(_JUNK)
 
 
+# "✻ Brewed for 1m 21s · done 1:51 AM" with whitespace removed, lowercased.
+_DONE_LINE = re.compile(
+    r"✻[a-z]+for(?:\d+[hms])+·?done\d{1,2}:\d{2}(?:am|pm)?")
+
+
 def is_idle_box(ctx):
-    """True when the screen ends at Claude's input box (footer hint present,
-    possibly followed by a prompt-suggestion line)."""
+    """True when the screen ends at Claude's input box: a footer hint is
+    present (possibly followed by a prompt-suggestion line), or a finished
+    turn's completion line is followed only by a prefilled `❯ <suggestion>`
+    with no footer at all."""
     flat = re.sub(r"\s+", "", _clean_tail(ctx)[-300:]).lower()
     markers = ("automodeon", "?forshortcuts", "accepteditson", "planmodeon",
                "bypasspermissionson", "(shift+tabtocycle)")
     i = max(flat.rfind(m) for m in markers)
     if i < 0:
-        return False
+        done = list(_DONE_LINE.finditer(flat))
+        if not done or not flat[done[-1].end():].startswith("❯"):
+            return False
+        i = done[-1].start()
     return not any(k in flat[i:] for k in ("entertoselect", "esctocancel"))
 
 

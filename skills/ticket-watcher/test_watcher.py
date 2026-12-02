@@ -1015,3 +1015,36 @@ def test_cmd_peek_bad_url_exits(monkeypatch):
     a.hub = "nope"
     with pytest.raises(SystemExit):
         w.cmd_peek(a)
+
+
+# ------------------------------------- completion line + prefilled suggestion
+
+# Real tails from #713 / #714 (hub-flattened, spaces partly stripped).
+DONE_TAILS = [
+    "… ✻ Brewed for 21s · done 1:51 AM ❯ /refine 712",
+    "… ✻ Churned for 12s· done 1:53 AM ❯ /lead 714",
+]
+
+
+@pytest.mark.parametrize("ctx", DONE_TAILS)
+def test_done_line_with_prefilled_suggestion_is_idle(ctx):
+    assert w.is_idle_box(ctx)
+    assert not w.is_permission_dialog(ctx)
+    assert not w.is_permission_dialog(PERM + "\n" + ctx)
+
+
+@pytest.mark.parametrize("ctx", DONE_TAILS)
+def test_done_line_followed_by_menu_or_dialog_not_idle(ctx):
+    assert not w.is_idle_box(ctx + "\nEnter to select · ↑/↓ to navigate")
+    assert not w.is_idle_box(ctx + "\nEsc to cancel")
+    assert not w.is_idle_box(ctx + "\n" + PERM)
+    assert w.is_permission_dialog(ctx + "\n" + PERM)
+
+
+def test_done_line_without_suggestion_not_idle():
+    assert not w.is_idle_box("… ✻ Brewed for 21s · done 1:51 AM")
+    assert not w.is_idle_box("✻ Brewed for 21s · done 1:51 AM\nmore output")
+
+
+def test_done_line_multi_unit_duration():
+    assert w.is_idle_box("x\n✻ Cooked for 1m 5s · done 13:02 ❯ /lead 9")
