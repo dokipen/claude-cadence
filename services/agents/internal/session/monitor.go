@@ -101,7 +101,7 @@ func (m *Monitor) check() {
 
 	// Snapshot job anchors (macOS only; rate-limited internally) so a
 	// leader that later dies can still have its background jobs reaped.
-	m.manager.refreshJobAnchors(sessions)
+	m.manager.refreshJobAnchorsAsync(sessions)
 
 	// Track which session IDs are still active for snapshot cleanup.
 	activeIDs := make(map[string]bool, len(sessions))

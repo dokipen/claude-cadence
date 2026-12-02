@@ -4,6 +4,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -16,32 +17,79 @@ import (
 // jobs are identified by job anchors instead (see jobanchors_unix.go).
 const useJobAnchors = true
 
-// listSessionMembersDefault lists processes whose process group ID or
-// session ID is leader. ps(1) supplies pid, pgid, state and start time;
-// getsid supplies the session ID, which ps does not print. Processes that
-// exit mid-scan, or whose line cannot be parsed, are skipped.
-func listSessionMembersDefault(leader int) ([]sessionMember, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), psTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/ps", "-A", "-o", "pid=,pgid=,stat=,lstart=")
-	cmd.Env = []string{"LC_ALL=C", "TZ=UTC"}
-	out, err := cmd.Output()
-	if ctx.Err() != nil {
-		return nil, fmt.Errorf("ps timed out after %s: %w", psTimeout, ctx.Err())
+// listMembersOfDefault lists, for each of leaders, the processes whose
+// process group ID or session ID is that leader. It takes two ps(1) calls in
+// all, however many leaders are given:
+//   - `ps -A -o pid=,pgid=` finds the members, with getsid supplying the
+//     session ID, which ps does not print.
+//   - `ps -o pid=,stat=,lstart= -p <members>` reads state and start time
+//     for the members only. Formatting lstart for every process on the
+//     host is most of the cost of a full listing.
+//
+// Processes that exit mid-scan, or whose line cannot be parsed, are skipped.
+func listMembersOfDefault(leaders []int) (map[int][]sessionMember, error) {
+	want := make(map[int]bool, len(leaders))
+	for _, l := range leaders {
+		if l > 1 {
+			want[l] = true
+		}
 	}
+	if len(want) == 0 {
+		return map[int][]sessionMember{}, nil
+	}
+	out, err := runPS("-A", "-o", "pid=,pgid=")
 	if err != nil {
 		return nil, err
 	}
-	return parseSessionMembers(string(out), leader, getsid), nil
+	owner := matchMembers(out, want, getsid)
+	if len(owner) == 0 {
+		return map[int][]sessionMember{}, nil
+	}
+	pids := make([]string, 0, len(owner))
+	for pid := range owner {
+		pids = append(pids, strconv.Itoa(pid))
+	}
+	// ps exits 1 when some listed pids have exited; its output for the rest
+	// is still complete, so an exit error with output is not a failure.
+	out, err = runPS("-o", "pid=,stat=,lstart=", "-p", strings.Join(pids, ","))
+	if err != nil && out == "" {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			return nil, err
+		}
+	}
+	return groupMembers(out, owner), nil
 }
 
-// parseSessionMembers parses `ps -A -o pid=,pgid=,stat=,lstart=` output and
-// keeps the processes whose pgid, or whose session ID per sidOf, is leader.
-func parseSessionMembers(out string, leader int, sidOf func(int) (int, error)) []sessionMember {
-	var members []sessionMember
+func listSessionMembersDefault(leader int) ([]sessionMember, error) {
+	all, err := listMembersOfDefault([]int{leader})
+	if err != nil {
+		return nil, err
+	}
+	return all[leader], nil
+}
+
+// runPS runs /bin/ps with a clean C/UTC environment and psTimeout.
+func runPS(args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), psTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/ps", args...)
+	cmd.Env = []string{"LC_ALL=C", "TZ=UTC"}
+	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("ps timed out after %s: %w", psTimeout, ctx.Err())
+	}
+	return string(out), err
+}
+
+// matchMembers parses `ps -A -o pid=,pgid=` output and maps each process
+// whose pgid, or whose session ID per sidOf, is a wanted leader to that
+// leader. A pgid match is preferred; it implies the same session.
+func matchMembers(out string, want map[int]bool, sidOf func(int) (int, error)) map[int]int {
+	owner := make(map[int]int)
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 3 {
+		if len(fields) != 2 {
 			continue
 		}
 		pid, err1 := strconv.Atoi(fields[0])
@@ -49,18 +97,41 @@ func parseSessionMembers(out string, leader int, sidOf func(int) (int, error)) [
 		if err1 != nil || err2 != nil || pid <= 0 {
 			continue
 		}
-		if pg != leader {
-			if sid, err := sidOf(pid); err != nil || sid != leader {
-				continue
-			}
+		if want[pg] {
+			owner[pid] = pg
+			continue
 		}
-		id, err := parsePSOutput(strings.Join(fields[2:], " "))
+		if sid, err := sidOf(pid); err == nil && want[sid] {
+			owner[pid] = sid
+		}
+	}
+	return owner
+}
+
+// groupMembers parses `ps -o pid=,stat=,lstart=` output for the processes
+// in owner and groups them by leader.
+func groupMembers(out string, owner map[int]int) map[int][]sessionMember {
+	res := make(map[int][]sessionMember)
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[0])
 		if err != nil {
 			continue
 		}
-		members = append(members, sessionMember{PID: pid, Ident: id})
+		leader, ok := owner[pid]
+		if !ok {
+			continue
+		}
+		id, err := parsePSOutput(strings.Join(fields[1:], " "))
+		if err != nil {
+			continue
+		}
+		res[leader] = append(res[leader], sessionMember{PID: pid, Ident: id})
 	}
-	return members
+	return res
 }
 
 // hasSessionMarkerDefault is unused on macOS: NewManager installs

@@ -18,8 +18,16 @@ import (
 //  1. While the leader is alive, PID L cannot be reused, so every process
 //     with sid == L is in the original session.
 //  2. The kernel does not reuse PID L while any session or process group
-//     with ID L still exists (POSIX; XNU's forkproc checks both). So no
-//     second session L can exist while the original one has members.
+//     with ID L still exists. POSIX states this for process groups. For
+//     sessions it was verified on macOS for #787: with the leader reaped,
+//     process group L empty and only a job-controlled job (own group,
+//     sid L) left, 180,782 forks (two full PID wraps) never returned L. A
+//     control run with nothing in session L got L back after one wrap. So
+//     no second session L can exist while the original one has members.
+//
+// Start tokens have one-second resolution (ps lstart). A (pid, token) pair
+// still names one process, because macOS hands out PIDs sequentially up to
+// 99999 and cannot cycle back to the same PID within a second.
 //
 // recordJobAnchors uses fact 1: while the leader is confirmed alive, it
 // records every process in session L as an anchor, keyed by PID and start
@@ -44,53 +52,125 @@ const jobAnchorRefresh = 10 * time.Second
 
 // jobAnchorSet is the anchor snapshot for one session.
 type jobAnchorSet struct {
-	leader  int
-	members map[int]string // pid -> start token
+	leader      int
+	leaderToken string         // the leader's recorded start token
+	members     map[int]string // pid -> start token
+	// sealed is set when a reap of the session starts. A snapshot whose scan
+	// began earlier must not then replace the anchors the reap has chained.
+	sealed bool
 }
 
-// recordJobAnchors snapshots the members of sess's session as anchors. It
-// records nothing unless the leader is confirmed alive after the scan,
-// which proves every member seen during the scan was in the original
-// session. It is a no-op where anchors are not used.
+// recordJobAnchors snapshots the members of sess's session as anchors. See
+// recordJobAnchorsFor.
 func (m *Manager) recordJobAnchors(sess *Session) {
-	if m.jobAnchors == nil || m.listSessionMembers == nil || m.procIdentity == nil {
+	m.recordJobAnchorsFor([]*Session{sess})
+}
+
+// recordJobAnchorsFor snapshots the members of each session as anchors, from
+// one process listing where the platform supports it (listMembersOf). For
+// each session it records nothing unless the leader is confirmed alive after
+// the scan, which proves every member seen in session L during the scan was
+// in the original session. It is a no-op where anchors are not used.
+func (m *Manager) recordJobAnchorsFor(sessions []*Session) {
+	if m.jobAnchors == nil || m.procIdentity == nil {
 		return
 	}
-	leader := sess.AgentPID
-	if leader <= 1 || sess.ID == "" || !isNumericToken(sess.AgentStartToken) {
+	var eligible []*Session
+	var leaders []int
+	for _, sess := range sessions {
+		if sess.AgentPID > 1 && sess.ID != "" && isNumericToken(sess.AgentStartToken) {
+			eligible = append(eligible, sess)
+			leaders = append(leaders, sess.AgentPID)
+		}
+	}
+	if len(eligible) == 0 {
 		return
 	}
-	members, err := m.listSessionMembers(leader)
+	byLeader, err := m.membersOf(leaders)
 	if err != nil {
-		slog.Debug("job anchor scan failed", "id", sess.ID, "leader", leader, "error", err)
+		slog.Debug("job anchor scan failed", "leaders", leaders, "error", err)
 		return
 	}
-	found := make(map[int]string, len(members))
-	for _, mem := range members {
-		if mem.PID == leader || mem.PID <= 1 || mem.Ident.Zombie || !isNumericToken(mem.Ident.StartToken) {
+	for _, sess := range eligible {
+		leader := sess.AgentPID
+		found := make(map[int]string)
+		for _, mem := range byLeader[leader] {
+			if mem.PID == leader || mem.PID <= 1 || mem.Ident.Zombie || !isNumericToken(mem.Ident.StartToken) {
+				continue
+			}
+			// A pgid match alone is not enough: anchors must be in session
+			// L. This getsid runs before the leader check below, so a
+			// member seen in session L then was in the original session.
+			if sid, err := getsid(mem.PID); err != nil || sid != leader {
+				continue
+			}
+			found[mem.PID] = mem.Ident.StartToken
+		}
+		if !m.leaderAliveNow(sess) {
 			continue
 		}
-		// The scan's getsid ran before the leader check below, so a member
-		// seen in session L then was in the original session.
-		if sid, err := getsid(mem.PID); err != nil || sid != leader {
-			continue
-		}
-		found[mem.PID] = mem.Ident.StartToken
+		m.commitJobAnchors(sess, found)
 	}
-	if !m.leaderAliveNow(sess) {
+}
+
+// membersOf lists session members for each leader: in one scan through
+// listMembersOf when set, otherwise one listSessionMembers call per leader.
+func (m *Manager) membersOf(leaders []int) (map[int][]sessionMember, error) {
+	if m.listMembersOf != nil {
+		return m.listMembersOf(leaders)
+	}
+	if m.listSessionMembers == nil {
+		return nil, errGroupScanUnsupported
+	}
+	out := make(map[int][]sessionMember, len(leaders))
+	for _, l := range leaders {
+		mems, err := m.listSessionMembers(l)
+		if err != nil {
+			return nil, err
+		}
+		out[l] = mems
+	}
+	return out, nil
+}
+
+// commitJobAnchors stores found as sess's anchors. Nothing is stored for a
+// session that has left the store (so a snapshot racing Destroy cannot
+// re-create anchors after forgetJobAnchors), and a sealed set is kept as is.
+func (m *Manager) commitJobAnchors(sess *Session, found map[int]string) {
+	m.anchorMu.Lock()
+	defer m.anchorMu.Unlock()
+	// Destroy deletes the record before forgetSession takes anchorMu, so
+	// checking the store under the lock closes that race.
+	if m.store != nil {
+		if _, ok := m.store.Get(sess.ID); !ok {
+			return
+		}
+	}
+	set := m.jobAnchors[sess.ID]
+	if set != nil && set.sealed {
+		return
+	}
+	if set == nil || set.leader != sess.AgentPID {
+		set = &jobAnchorSet{leader: sess.AgentPID}
+		m.jobAnchors[sess.ID] = set
+	}
+	set.leaderToken = sess.AgentStartToken
+	// Replace rather than merge: an anchor missing from this scan has exited
+	// or left the session.
+	set.members = found
+}
+
+// sealJobAnchors freezes sess's anchor set when a reap starts; see
+// jobAnchorSet.sealed.
+func (m *Manager) sealJobAnchors(id string) {
+	if m.jobAnchors == nil {
 		return
 	}
 	m.anchorMu.Lock()
-	defer m.anchorMu.Unlock()
-	set := m.jobAnchors[sess.ID]
-	if set == nil || set.leader != leader {
-		set = &jobAnchorSet{leader: leader, members: make(map[int]string)}
-		m.jobAnchors[sess.ID] = set
+	if set := m.jobAnchors[id]; set != nil {
+		set.sealed = true
 	}
-	// Replace rather than merge: an anchor missing from this scan has exited
-	// or left the session. A member proven concurrently by
-	// anchoredSessionJob is in the scan too, if it is still alive.
-	set.members = found
+	m.anchorMu.Unlock()
 }
 
 // leaderAliveNow reports whether sess's leader is, at this moment, the
@@ -123,11 +203,26 @@ func (m *Manager) refreshJobAnchors(sessions []*Session) {
 	if !due {
 		return
 	}
+	var running []*Session
 	for _, sess := range sessions {
 		if sess.State == StateRunning {
-			m.recordJobAnchors(sess)
+			running = append(running, sess)
 		}
 	}
+	m.recordJobAnchorsFor(running)
+}
+
+// refreshJobAnchorsAsync runs refreshJobAnchors on its own goroutine, so a
+// slow ps(1) never holds up the Monitor's tick. A refresh still in flight
+// makes this call a no-op.
+func (m *Manager) refreshJobAnchorsAsync(sessions []*Session) {
+	if m.jobAnchors == nil || !m.anchorRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer m.anchorRefreshing.Store(false)
+		m.refreshJobAnchors(sessions)
+	}()
 }
 
 // forgetJobAnchors drops sess's anchors once the session is removed.
@@ -160,9 +255,10 @@ func (m *Manager) anchoredSessionJob(pid int, sessionID string) (bool, error) {
 	m.anchorMu.Lock()
 	set := m.jobAnchors[sessionID]
 	var leader int
+	var leaderToken string
 	anchors := make(map[int]string)
 	if set != nil {
-		leader = set.leader
+		leader, leaderToken = set.leader, set.leaderToken
 		for p, tok := range set.members {
 			anchors[p] = tok
 		}
@@ -170,6 +266,16 @@ func (m *Manager) anchoredSessionJob(pid int, sessionID string) (bool, error) {
 	m.anchorMu.Unlock()
 	if leader <= 1 || len(anchors) == 0 {
 		return false, nil
+	}
+	// Defence in depth: if PID L is held by anything other than the
+	// recorded leader (alive or its zombie), the session ID may have been
+	// reused, so prove nothing. reapSessionJobs checks this too
+	// (leaderPIDHeld), but only when the leader is unconfirmed.
+	if m.processAlive != nil && m.processAlive(leader) {
+		id, err := m.procIdentity(leader)
+		if err != nil || id.StartToken != leaderToken {
+			return false, err
+		}
 	}
 
 	before, err := m.procIdentity(pid)

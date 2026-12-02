@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -123,6 +124,10 @@ func TestDarwin_ForceDestroyReapsJobsOfDeadLeader(t *testing.T) {
 			t.Errorf("session job %d survived forced Destroy", pid)
 		}
 	}
+	// Sanity check only: the outsider is in its own session, so the scan
+	// never lists it. Rejection of listed processes outside the original
+	// session is covered by the fake tests in jobanchors_test.go, and the
+	// kernel's session-ID reuse rule was checked by hand (see PR #876).
 	if pidDead(outsider) {
 		t.Errorf("outsider %d was signalled", outsider)
 	}
@@ -183,29 +188,75 @@ func TestListSessionMembersDefault_Darwin(t *testing.T) {
 	}
 }
 
-func TestParseSessionMembers(t *testing.T) {
-	out := strings.Join([]string{
-		"  100   100 Ss   Mon Jan  2 15:04:05 2006",
-		"  101   100 S    Mon Jan  2 15:04:06 2006",
-		"  102   102 S    Mon Jan  2 15:04:07 2006", // sid 100 via getsid
-		"  103   103 Z    Mon Jan  2 15:04:07 2006", // other session
-		"  104   100 S    garbage",
-		"bogus line",
+func TestMatchAndGroupMembers(t *testing.T) {
+	list := strings.Join([]string{
+		"  100   100",
+		"  101   100",
+		"  102   102", // sid 100 via getsid (job-controlled)
+		"  103   103", // other session
+		"  200   200",
+		"  201   201",       // sid 200
+		"  202   200 extra", // malformed
+		"bogus",
 		"",
 	}, "\n")
-	sids := map[int]int{100: 100, 101: 100, 102: 100, 103: 103}
-	members := parseSessionMembers(out, 100, func(pid int) (int, error) {
+	sids := map[int]int{100: 100, 101: 100, 102: 100, 103: 103, 200: 200, 201: 200}
+	owner := matchMembers(list, map[int]bool{100: true, 200: true}, func(pid int) (int, error) {
 		if s, ok := sids[pid]; ok {
 			return s, nil
 		}
 		return 0, syscall.ESRCH
 	})
-	var pids []string
-	for _, mem := range members {
-		pids = append(pids, strconv.Itoa(mem.PID)+"@"+mem.Ident.StartToken)
+	wantOwner := map[int]int{100: 100, 101: 100, 102: 100, 200: 200, 201: 200}
+	if !reflect.DeepEqual(owner, wantOwner) {
+		t.Fatalf("owner %v, want %v", owner, wantOwner)
 	}
-	want := "100@1136214245 101@1136214246 102@1136214247"
-	if got := strings.Join(pids, " "); got != want {
-		t.Errorf("members %q, want %q", got, want)
+
+	detail := strings.Join([]string{
+		"  100 Ss   Mon Jan  2 15:04:05 2006",
+		"  101 S    Mon Jan  2 15:04:06 2006",
+		"  102 Z    Mon Jan  2 15:04:07 2006",
+		"  201 S    garbage",
+		"  999 S    Mon Jan  2 15:04:07 2006", // not requested
+		"",
+	}, "\n")
+	got := groupMembers(detail, owner)
+	var s []string
+	for _, l := range []int{100, 200} {
+		for _, mem := range got[l] {
+			s = append(s, strconv.Itoa(l)+":"+strconv.Itoa(mem.PID)+"@"+mem.Ident.StartToken+
+				map[bool]string{true: "Z", false: ""}[mem.Ident.Zombie])
+		}
+	}
+	want := "100:100@1136214245 100:101@1136214246 100:102@1136214247Z"
+	if g := strings.Join(s, " "); g != want {
+		t.Errorf("members %q, want %q", g, want)
+	}
+}
+
+// Two leaders, one ps -A: each gets only its own members.
+func TestListMembersOfDefault_TwoLeaders(t *testing.T) {
+	a, b := startDarwinLeader(t), startDarwinLeader(t)
+	all, err := listMembersOfDefault([]int{a.pid, b.pid})
+	if err != nil {
+		t.Fatalf("listMembersOfDefault: %v", err)
+	}
+	for _, l := range []*darwinLeader{a, b} {
+		got := map[int]bool{}
+		for _, mem := range all[l.pid] {
+			got[mem.PID] = true
+		}
+		for _, pid := range []int{l.pid, l.job, l.jobCtl} {
+			if !got[pid] {
+				t.Errorf("leader %d: member %d missing", l.pid, pid)
+			}
+		}
+		other := a
+		if l == a {
+			other = b
+		}
+		if got[other.job] || got[other.jobCtl] {
+			t.Errorf("leader %d lists the other session's jobs", l.pid)
+		}
 	}
 }

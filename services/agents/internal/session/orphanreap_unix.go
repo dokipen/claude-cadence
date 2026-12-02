@@ -103,6 +103,9 @@ func (m *Manager) reapSessionJobs(sess *Session, reason string, leaderConfirmed 
 	// until a pass finds nothing new. Jobs forked by the ones being killed
 	// can then still be proven in the next pass. See jobanchors_unix.go.
 	anchored := m.jobAnchors != nil
+	if anchored {
+		m.sealJobAnchors(sess.ID)
+	}
 	var witness *sessionMember
 	defer func() {
 		if witness != nil {

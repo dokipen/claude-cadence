@@ -45,6 +45,7 @@ func anchorMgr(t *testing.T, sess *Session, procs map[int]*fakeProc, passes ...[
 	}
 	m.jobAnchors = make(map[string]*jobAnchorSet)
 	m.sessionMarker = m.anchoredSessionJob
+	m.store.Add(sess)
 	return m, killed, &alive
 }
 
@@ -277,6 +278,182 @@ func TestJobAnchors_DisabledIsNoOp(t *testing.T) {
 	m.forgetJobAnchors(sess.ID)
 	if ok, _ := m.anchoredSessionJob(5001, sess.ID); ok {
 		t.Error("anchoredSessionJob proved a job with anchors disabled")
+	}
+}
+
+// A process listed only because its pgid equals L, but whose sid differs,
+// is never killed even while a live anchor proves session L.
+func TestJobAnchors_PgidOnlyMatchRejectedWithLiveAnchor(t *testing.T) {
+	sess := orphanSession()
+	procs := map[int]*fakeProc{5001: inGroup("200", "")}
+	m, killed, alive := anchorMgr(t, sess, procs, []int{5001})
+	m.recordJobAnchors(sess)
+	*alive = false
+	procs[5009] = &fakeProc{pgid: orphanLeader, sid: 9999, ident: ProcIdentity{StartToken: "300"}}
+	m.listSessionMembers = listFrom(procs, []int{5009, 5001})
+
+	m.reapAgentGroup(sess, "test")
+	for _, pid := range *killed {
+		if pid == 5009 {
+			t.Fatalf("killed %d, whose sid is not L", pid)
+		}
+	}
+	if want := []int{5001}; !reflect.DeepEqual(*killed, want) {
+		t.Errorf("killed %v, want %v", *killed, want)
+	}
+}
+
+// A pid whose start token changes between the reads around the anchor check
+// was recycled mid-proof: it is neither proven nor added as an anchor.
+func TestJobAnchors_UnstablePIDNotProven(t *testing.T) {
+	sess := orphanSession()
+	procs := map[int]*fakeProc{5001: inGroup("200", "")}
+	m, _, alive := anchorMgr(t, sess, procs, []int{5001})
+	m.recordJobAnchors(sess)
+	*alive = false
+	procs[5009] = inGroup("300", "")
+	inner := m.procIdentity
+	calls := 0
+	m.procIdentity = func(pid int) (ProcIdentity, error) {
+		if pid == 5009 {
+			calls++
+			if calls > 1 {
+				return ProcIdentity{StartToken: "301"}, nil
+			}
+		}
+		return inner(pid)
+	}
+	if ok, _ := m.anchoredSessionJob(5009, sess.ID); ok {
+		t.Error("proved a pid whose start token changed mid-check")
+	}
+	for _, p := range anchorPIDs(m, sess.ID) {
+		if p == 5009 {
+			t.Error("unstable pid added as an anchor")
+		}
+	}
+}
+
+// PID L held by a process other than the recorded leader (a possible
+// session-ID reuse) blocks every proof, even with a live anchor.
+func TestJobAnchors_LeaderPIDReusedProvesNothing(t *testing.T) {
+	sess := orphanSession()
+	procs := map[int]*fakeProc{5001: inGroup("200", "")}
+	m, _, _ := anchorMgr(t, sess, procs, []int{5001})
+	m.recordJobAnchors(sess)
+	inner := m.procIdentity
+	m.procIdentity = func(pid int) (ProcIdentity, error) {
+		if pid == orphanLeader {
+			return ProcIdentity{StartToken: "999"}, nil
+		}
+		return inner(pid)
+	}
+	if ok, _ := m.anchoredSessionJob(5001, sess.ID); ok {
+		t.Error("proved a job while PID L belongs to another process")
+	}
+}
+
+func TestJobAnchors_RecordFilters(t *testing.T) {
+	sess := orphanSession()
+	procs := map[int]*fakeProc{
+		5001:         inGroup("200", ""),
+		5002:         {pgid: orphanLeader, sid: orphanLeader, ident: ProcIdentity{StartToken: "200", Zombie: true}},
+		5003:         inGroup("legacy", ""),
+		5004:         {pgid: orphanLeader, sid: 9999, ident: ProcIdentity{StartToken: "200"}}, // pgid only
+		1:            inGroup("200", ""),
+		orphanLeader: inGroup(orphanToken, ""),
+		5005:         inSession(5005, "200"),
+	}
+	m, _, _ := anchorMgr(t, sess, procs, []int{5001, 5002, 5003, 5004, 1, orphanLeader, 5005})
+	m.recordJobAnchors(sess)
+	if got, want := anchorPIDs(m, sess.ID), []int{5001, 5005}; !reflect.DeepEqual(got, want) {
+		t.Errorf("anchors %v, want %v", got, want)
+	}
+
+	// A scan error keeps the previous snapshot.
+	m.listSessionMembers = func(int) ([]sessionMember, error) { return nil, errors.New("ps failed") }
+	m.recordJobAnchors(sess)
+	if got, want := anchorPIDs(m, sess.ID), []int{5001, 5005}; !reflect.DeepEqual(got, want) {
+		t.Errorf("after scan error: anchors %v, want %v", got, want)
+	}
+
+	// A later scan replaces the set: exited anchors drop out.
+	delete(procs, 5001)
+	m.listSessionMembers = listFrom(procs, []int{5005})
+	m.recordJobAnchors(sess)
+	if got, want := anchorPIDs(m, sess.ID), []int{5005}; !reflect.DeepEqual(got, want) {
+		t.Errorf("after rescan: anchors %v, want %v", got, want)
+	}
+
+	// A new leader PID for the same session ID starts a fresh set.
+	m.anchorMu.Lock()
+	m.jobAnchors[sess.ID].leader = 1234
+	m.anchorMu.Unlock()
+	m.recordJobAnchors(sess)
+	m.anchorMu.Lock()
+	if l := m.jobAnchors[sess.ID].leader; l != orphanLeader {
+		t.Errorf("leader %d, want %d", l, orphanLeader)
+	}
+	m.anchorMu.Unlock()
+}
+
+// Once a reap starts, a snapshot (e.g. a slow Monitor scan that passed its
+// leader check before the leader died) must not replace chained anchors.
+func TestJobAnchors_SealedSetNotReplaced(t *testing.T) {
+	sess := orphanSession()
+	procs := map[int]*fakeProc{5001: inGroup("200", ""), 5002: inGroup("200", "")}
+	m, _, _ := anchorMgr(t, sess, procs, []int{5001, 5002})
+	m.recordJobAnchors(sess)
+	m.sealJobAnchors(sess.ID)
+	m.listSessionMembers = listFrom(procs, []int{5002})
+	m.recordJobAnchors(sess)
+	if got, want := anchorPIDs(m, sess.ID), []int{5001, 5002}; !reflect.DeepEqual(got, want) {
+		t.Errorf("sealed anchors %v, want %v", got, want)
+	}
+}
+
+// A snapshot finishing after Destroy removed the record must not re-create
+// anchors that forgetSession already dropped.
+func TestJobAnchors_NoCommitAfterRecordRemoved(t *testing.T) {
+	sess := orphanSession()
+	procs := map[int]*fakeProc{5001: inGroup("200", "")}
+	m, _, _ := anchorMgr(t, sess, procs, []int{5001})
+	m.store.Delete(sess.ID)
+	m.forgetSession(sess)
+	m.recordJobAnchors(sess)
+	if got := anchorPIDs(m, sess.ID); len(got) != 0 {
+		t.Errorf("anchors %v re-created for a removed session", got)
+	}
+}
+
+func TestJobAnchors_RefreshAsyncSkipsWhileInFlight(t *testing.T) {
+	sess := orphanSession()
+	sess.State = StateRunning
+	procs := map[int]*fakeProc{5001: inGroup("200", "")}
+	m, _, _ := anchorMgr(t, sess, procs, []int{5001})
+	release := make(chan struct{})
+	started := make(chan struct{}, 4)
+	inner := m.listSessionMembers
+	m.listSessionMembers = func(l int) ([]sessionMember, error) {
+		started <- struct{}{}
+		<-release
+		return inner(l)
+	}
+	m.refreshJobAnchorsAsync([]*Session{sess})
+	<-started
+	m.anchorMu.Lock()
+	m.anchorsRefreshed = time.Time{} // due again
+	m.anchorMu.Unlock()
+	m.refreshJobAnchorsAsync([]*Session{sess}) // in flight: no-op
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for m.anchorRefreshing.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(started) != 0 {
+		t.Errorf("a second refresh ran while one was in flight")
+	}
+	if got := anchorPIDs(m, sess.ID); !reflect.DeepEqual(got, []int{5001}) {
+		t.Errorf("anchors %v after async refresh", got)
 	}
 }
 
