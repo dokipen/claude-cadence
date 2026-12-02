@@ -104,6 +104,9 @@ func (m *Manager) reapOrphanedGroup(sess *Session, reason string) {
 			return
 		}
 	}
+	if m.groupExists != nil && !m.groupExists(pgid) {
+		return // the last pass emptied the group
+	}
 	slog.Warn("orphaned session jobs still appearing after final scan pass; some may survive",
 		"id", sess.ID, "pgid", pgid, "reason", reason, "passes", orphanReapPasses)
 }
