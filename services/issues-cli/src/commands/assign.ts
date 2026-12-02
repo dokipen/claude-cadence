@@ -45,13 +45,17 @@ export function registerAssignCommand(program: Command): void {
     .command("assign <ticket-id>")
     .description("Assign a ticket to a user")
     .option("--project <id>", "Project ID (required when using ticket number)")
-    .requiredOption("--user <user>", 'User CUID, "me", or your own login')
+    .requiredOption(
+      "--user <user>",
+      'User ID, "me" (you), or your own login. Other users\' logins are not supported; pass their user ID',
+    )
     .option("--json", "Output raw JSON")
     .action(async (ticketId: string, opts: { user: string; project?: string; json?: boolean }) => {
       const spinner = ora({ text: "Assigning ticket...", isSilent: !!opts.json }).start();
       try {
-        const resolvedId = await resolveTicketId(ticketId, opts.project);
+        // Resolve --user first so a bad value fails before the ticket lookup.
         const userId = await resolveUserId(opts.user);
+        const resolvedId = await resolveTicketId(ticketId, opts.project);
         const client = getClient();
         const data = await client.request<{
           assignTicket: {

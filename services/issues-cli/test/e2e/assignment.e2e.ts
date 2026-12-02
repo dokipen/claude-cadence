@@ -71,4 +71,27 @@ describe("Assignment Management", () => {
     expect(result.exitCode).toBe(0);
     expect(result.stderr).toBe("");
   });
+
+  it("should assign with --user me", async () => {
+    const result = await suite.cli("assign", ticketId, "--user", "me");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("@testuser");
+  });
+
+  it("should assign with --user set to the caller's own login", async () => {
+    const result = await suite.cli("assign", ticketId, "--user", "testuser");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("@testuser");
+  });
+
+  it("should reject another user's login", async () => {
+    const result = await suite.cli("assign", ticketId, "--user", "someone-else");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stdout + result.stderr).toContain("User not found");
+  });
+
+  it("should reject unauthenticated assign --user me", async () => {
+    const result = await suite.unauthenticatedCli("assign", ticketId, "--user", "me");
+    expect(result.exitCode).not.toBe(0);
+  });
 });

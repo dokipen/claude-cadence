@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { setupTestSuite, type TestSuite, TEST_PROJECT_ID } from "./helpers.js";
+import { setupTestSuite, type TestSuite, TEST_PROJECT_ID, TEST_USER_ID } from "./helpers.js";
 
 describe("Auth", () => {
   let suite: TestSuite;
@@ -78,6 +78,20 @@ describe("Auth", () => {
 
     it("should reject unauthenticated 'auth status' alias", async () => {
       const result = await suite.unauthenticatedCli("auth", "status");
+      expect(result.exitCode).not.toBe(0);
+    });
+
+    it.each([["whoami"], ["status"]])("auth %s --json prints the full profile as JSON", async (cmd) => {
+      const result = await suite.cli("auth", cmd, "--json");
+      expect(result.exitCode).toBe(0);
+      expect(result.stderr).toBe("");
+      const user = JSON.parse(result.stdout);
+      expect(user.id).toBe(TEST_USER_ID);
+      expect(user.login).toBe("testuser");
+    });
+
+    it("should reject unauthenticated whoami --json", async () => {
+      const result = await suite.unauthenticatedCli("auth", "whoami", "--json");
       expect(result.exitCode).not.toBe(0);
     });
   });
