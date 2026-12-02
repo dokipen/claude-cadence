@@ -221,15 +221,22 @@ export function registerAuthCommand(program: Command): void {
       console.log("Logged out successfully.");
     });
 
-  const whoamiAction = async () => {
-    const spinner = ora("Fetching user info...").start();
+  const whoamiAction = async (opts: { json?: boolean }) => {
+    const spinner = ora({ text: "Fetching user info...", isSilent: !!opts.json }).start();
 
     try {
       const client = getClient();
-      const data = await client.request<{ me: UserProfile }>(ME);
+      const data = await client.request<{ me: UserProfile | null }>(ME);
       const user = data.me;
+      if (!user) {
+        throw new Error("Not authenticated. Run `issues auth login` first.");
+      }
 
       spinner.stop();
+      if (opts.json) {
+        console.log(JSON.stringify(user, null, 2));
+        return;
+      }
       console.log(chalk.bold("Authenticated as:"));
       console.log(`  Login:        ${user.login}`);
       console.log(`  Name:         ${user.displayName}`);
@@ -247,10 +254,12 @@ export function registerAuthCommand(program: Command): void {
   auth
     .command("whoami")
     .description("Show current authenticated user")
+    .option("--json", "Output raw JSON (includes the user id)")
     .action(whoamiAction);
 
   // Hidden alias for whoami (agents frequently guess "auth status")
   auth
     .command("status", { hidden: true })
+    .option("--json", "Output raw JSON (includes the user id)")
     .action(whoamiAction);
 }
