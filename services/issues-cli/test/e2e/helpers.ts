@@ -37,7 +37,7 @@ export function createIsolatedHome(): string {
  * `unauthenticatedCli` authenticated and send the real token to the test
  * server. Callers that want auth set ISSUES_AUTH_TOKEN explicitly.
  */
-function isolatedEnv(home: string, extra: Record<string, string>): Record<string, string> {
+export function isolatedEnv(home: string, extra: Record<string, string>): Record<string, string> {
   return buildChildEnv({ ...extra, HOME: home, USERPROFILE: home });
 }
 
