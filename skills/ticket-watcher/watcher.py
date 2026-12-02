@@ -943,7 +943,7 @@ class Watcher:
             tr["done_since"] = None
             tr["stuck_since"] = None
             # nudge_ok: the input box is readable (empty or not is `unsent`)
-            if nudge_ok and self._maybe_reap_idle_refine(
+            if nudge_ok and not down and self._maybe_reap_idle_refine(
                     n, key, tr, now, kind, unsent, tstate, ctx):
                 return
             if nudge_ok:
@@ -957,7 +957,8 @@ class Watcher:
         and untrack it. It is never relaunched: the ticket is already in
         `seen` and `launches`. Question menus / free-text prompts (HUMAN) and
         unsent input text are never IDLE-with-empty-box, so they are left
-        alone. Returns True if the session was removed."""
+        alone. Hub-stopped/error sessions are not reaped here (the caller
+        skips them). Returns True if the session was removed."""
         if self.mode != "refine" or tstate != "BACKLOG":
             return False
         if kind != IDLE or unsent or tr.get("idle_since") is None:

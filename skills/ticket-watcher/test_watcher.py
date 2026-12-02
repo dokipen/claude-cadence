@@ -1907,3 +1907,35 @@ def test_lead_idle_not_reaped_by_refine_rule(tmp_path):
         wt.tick()
         clk.t += 10 * 60
     assert hub.deleted == []
+
+
+@pytest.mark.parametrize("state", ["stopped", "error"])
+def test_refine_idle_reap_skips_hub_stopped_session(tmp_path, state):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(state=state, waiting_for_input=True,
+                         prompt_context=IDLE_BOX)
+    mk.peek.screens[sid] = IDLE_BOX
+    for _ in range(4):
+        wt.tick()
+        clk.t += 10 * 60
+    assert hub.deleted == []
+    assert not any("refine finished" in m for m in logs)
+
+
+def test_refine_idle_clock_resets_when_working(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    wt.tick()
+    clk.t += 4 * 60
+    hub.sess[sid].update(waiting_for_input=False, prompt_context="")
+    wt.tick()  # working again: idle clock resets
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    clk.t += 2 * 60
+    wt.tick()
+    assert hub.deleted == []
+    clk.t += 4 * 60
+    wt.tick()
+    assert hub.deleted == []
+    clk.t += 61
+    wt.tick()
+    assert hub.deleted == [sid]
