@@ -23,12 +23,12 @@
       <h2>1. Run the one-liner</h2>
       <p>Open Terminal and paste:</p>
       <div class="code">
-        <pre><code id="cmd">bash -c "$(curl -fsSL https://cadence.whatisbackdoor.com/install-agentd-macos.sh)"</code></pre>
-        <button type="button" id="copy" data-target="cmd">Copy</button>
+        <pre tabindex="0"><code id="cmd">bash -c "$(curl -fsSL https://cadence.whatisbackdoor.com/install-agentd-macos.sh)"</code></pre>
+        <button type="button" data-target="cmd" aria-label="Copy install command">Copy</button>
       </div>
       <p class="note">
-        Run it as your normal user, not root. It uses <code>sudo</code> where needed and
-        will ask for your password. Use this form rather than <code>curl | bash</code>,
+        Run it as your normal user, not root. The installer uses <code>sudo</code> (Homebrew
+        and agentd setup), so expect password prompts. Use this form rather than <code>curl | bash</code>,
         which breaks the interactive prompts.
       </p>
 
@@ -43,12 +43,17 @@
 
       <h2>3. Answer the installer prompts</h2>
       <ul>
-        <li><strong>Run-as user</strong> &mdash; defaults to your current user.</li>
-        <li><strong>Directories</strong> &mdash; root for repos/worktrees, config and logs.</li>
+        <li><strong>Run-as user</strong> &mdash; defaults to your current user (you're offered to create it if missing).</li>
         <li>
-          <strong>Hub connection</strong> &mdash; accept the default
-          <code>wss://cadence.whatisbackdoor.com/ws/agent</code>, pick a name for this Mac,
-          and paste the hub agent token (input is hidden). Have the token ready.
+          <strong>Directories</strong> &mdash; root for repos and worktrees (default
+          <code>/var/lib/agentd</code>, created with sudo), config and logs. Existing config
+          asks before being overwritten.
+        </li>
+        <li>
+          <strong>Hub connection</strong> &mdash; "Connect this agent to an agent-hub?" defaults to
+          <em>no</em>; answer <code>y</code> to continue. Then accept the default URL
+          <code>wss://cadence.whatisbackdoor.com/ws/agent</code>, pick a name for this Mac, and
+          paste the hub agent token (input is hidden). Have the token ready.
         </li>
       </ul>
 
@@ -64,13 +69,13 @@
       <h2>Options</h2>
       <p>Override defaults with environment variables:</p>
       <div class="code">
-        <pre><code id="opts">CADENCE_DIR=$HOME/src/claude-cadence \
+        <pre tabindex="0"><code id="opts">CADENCE_DIR=$HOME/src/claude-cadence \
 CADENCE_BRANCH=main \
 bash -c "$(curl -fsSL https://cadence.whatisbackdoor.com/install-agentd-macos.sh)"</code></pre>
-        <button type="button" data-target="opts">Copy</button>
+        <button type="button" data-target="opts" aria-label="Copy command with options">Copy</button>
       </div>
       <p>
-        Re-running the script is safe: it updates the existing clone and re-runs the installer.
+        Re-running updates an existing clone (it stops with a message if the clone has local changes or has diverged) and re-runs the installer.
         The installer refuses to replace a running agentd while sessions are live unless forced.
       </p>
 
@@ -80,6 +85,7 @@ bash -c "$(curl -fsSL https://cadence.whatisbackdoor.com/install-agentd-macos.sh
         <a href="/install-agentd-macos.sh">View the script</a>.
       </p>
     </main>
+    <div id="copy-status" class="sr-only" role="status" aria-live="polite"></div>
     <script src="/install.js"></script>
   </body>
 </html>

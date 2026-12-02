@@ -265,6 +265,8 @@ install_binary() {
     local service_dir
     service_dir="$(cd "$script_dir/.." && pwd)"
 
+    sudo mkdir -p "$INSTALL_DIR"
+
     if [[ -f "$service_dir/agentd" ]]; then
         info "Installing pre-built binary to $INSTALL_DIR/$BINARY_NAME..."
         sudo cp "$service_dir/agentd" "$INSTALL_DIR/$BINARY_NAME"
