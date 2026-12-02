@@ -1181,3 +1181,38 @@ def test_hub_network_error_in_service_counts(tmp_path):
 ])
 def test_is_network_error(e, net):
     assert w.is_network_error(e) is net
+
+
+def test_failed_non_network_tick_does_not_restore(tmp_path):
+    wt, state, logs = _net_watcher(tmp_path)
+    state["down"] = True
+    for _ in range(3):
+        wt.tick()
+    state["down"] = False
+    real = wt.issues.list_state
+
+    def bad(s):
+        raise RuntimeError("x")
+    wt.issues.list_state = bad
+    wt.tick()
+    assert not any(m == "network restored" for m in logs)
+    wt.issues.list_state = real
+    wt.tick()
+    assert sum(m == "network restored" for m in logs) == 1
+
+
+def test_peek_timeouts_do_not_mark_network_down(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context="")
+
+    def slow(host, s):
+        raise TimeoutError("timed out during opening handshake")
+    wt.peek = slow
+    for _ in range(4):
+        wt.tick()
+    assert not any("NETWORK DOWN" in m for m in logs)
+
+
+def test_timed_out_word_alone_not_network():
+    assert not w.is_network_error(RuntimeError("ticket 'job timed out' bad"))

@@ -253,7 +253,8 @@ _NET_MARKERS = (
     "eai_again", "enetunreach", "ehostunreach", "connection refused",
     "connection reset", "network is unreachable", "no route to host",
     "name or service not known", "nodename nor servname",
-    "temporary failure in name resolution", "timed out",
+    "temporary failure in name resolution",
+    "timed out after",  # subprocess.TimeoutExpired on the issues CLI
 )
 
 
@@ -367,6 +368,7 @@ class Watcher:
         self.auth_logged = False
         self._auth_hit = False
         self._net_hit = False
+        self._net_unknown = False
         self._net_fails = 0
         self.net_logged = False
         self._once = set()
@@ -412,6 +414,7 @@ class Watcher:
         self._peeks = 0
         self._auth_hit = False
         self._net_hit = False
+        self._net_unknown = False
         try:
             self._tick()
         except AuthExpired:
@@ -421,6 +424,7 @@ class Watcher:
                 # One line per outage: error text may vary between ticks.
                 self.log_once(("tickerr", "net"), "tick error: %r" % (e,))
             else:
+                self._net_unknown = True  # tick did not succeed
                 self.log_once(("tickerr", repr(e)), "tick error: %r" % (e,))
         else:
             if not self._auth_hit:
@@ -445,6 +449,8 @@ class Watcher:
             if self._net_fails >= NET_DOWN_AFTER and not self.net_logged:
                 self.net_logged = True
                 self.log(NET_MSG)
+            return
+        if self._net_unknown:
             return
         self._net_fails = 0
         self._once.discard(("tickerr", "net"))
@@ -603,7 +609,6 @@ class Watcher:
         except PeekUnavailable:
             self._no_peek_notice(tr)
         except Exception as e:
-            self._note_net(e)
             self.log_once(("peekerr", tr["sid"], repr(e)),
                           "%s: peek failed: %r" % (tr["name"], e))
         return None
