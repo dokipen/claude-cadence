@@ -482,8 +482,13 @@ func TestListAgentSessions_AgentErrorsReported(t *testing.T) {
 	for _, e := range resp.Errors {
 		errs[e.AgentName] = e.Error
 	}
-	if errs["agent-broken"] != "boom" {
-		t.Errorf("expected agent-broken error 'boom', got %v", errs)
+	if errs["agent-broken"] != "agent request failed" {
+		t.Errorf("expected generic agent-broken error, got %v", errs)
+	}
+	for name, msg := range errs {
+		if strings.Contains(msg, "boom") {
+			t.Errorf("error for %s leaks agent RPC text: %q", name, msg)
+		}
 	}
 	if errs["agent-off"] != "agent offline" {
 		t.Errorf("expected agent-off offline error, got %v", errs)
@@ -589,6 +594,33 @@ func TestSendAgentMessage_RPCFailureReturns502(t *testing.T) {
 	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"s-other","text":"hi"}`)
 	if rw.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502, got %d: %s", rw.Code, rw.Body.String())
+	}
+	if msg := errorText(t, rw); msg != "agent failed to deliver message" {
+		t.Errorf("expected generic delivery error, got %q", msg)
+	}
+}
+
+// Agent-reported errors keep their status code but never their text.
+func TestSendAgentMessage_RPCErrorTextNotLeaked(t *testing.T) {
+	const secret = "secret-agent-detail /home/someone/.config"
+	cases := []struct {
+		code   int
+		status int
+	}{
+		{hub.RPCErrNotFound, http.StatusNotFound},
+		{hub.RPCErrFailedPrecondition, http.StatusConflict},
+		{hub.RPCErrInvalidArgument, http.StatusBadRequest},
+		{hub.RPCErrInternal, http.StatusBadGateway},
+	}
+	for _, tc := range cases {
+		h, _ := setupTwoAgents(t, &hub.RPCError{Code: tc.code, Message: secret})
+		rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"s-other","text":"hi"}`)
+		if rw.Code != tc.status {
+			t.Errorf("rpc code %d: expected %d, got %d: %s", tc.code, tc.status, rw.Code, rw.Body.String())
+		}
+		if strings.Contains(rw.Body.String(), "secret-agent-detail") {
+			t.Errorf("rpc code %d: response leaks agent error text: %s", tc.code, rw.Body.String())
+		}
 	}
 }
 
@@ -732,6 +764,8 @@ func TestSendAgentMessage_UnreachableAgentReturns502(t *testing.T) {
 	}
 	if msg := errorText(t, rw); !strings.Contains(msg, "agent-broken") {
 		t.Errorf("error should name the unreachable agent, got %q", msg)
+	} else if strings.Contains(msg, "boom") {
+		t.Errorf("error leaks agent RPC text: %q", msg)
 	}
 
 	// An unverifiable sender is also a 502, not a 403.

@@ -303,8 +303,10 @@ loop:
 
 			raw, err := h.Call(callCtx, agent, "listSessions", params)
 			if err != nil {
-				slog.Debug("listSessions fan-out: call failed", "agent", info.Name, "error", err)
-				addErr(info.Name, err.Error())
+				// The RPC error text is agent-controlled: log it, but give
+				// clients only a generic message.
+				slog.Warn("listSessions fan-out: call failed", "agent", info.Name, "error", err)
+				addErr(info.Name, fanOutCallError(err))
 				return nil
 			}
 			var parsed struct {
@@ -356,6 +358,15 @@ loop:
 		errs:     errs,
 		timedOut: errors.Is(fanOutCtx.Err(), context.DeadlineExceeded),
 	}
+}
+
+// fanOutCallError is the client-facing text for a failed listSessions call.
+// It never includes the underlying error, which is logged instead.
+func fanOutCallError(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "agent timeout"
+	}
+	return "agent request failed"
 }
 
 // toSessionView annotates a wire session with project and ticket.
@@ -560,20 +571,26 @@ func countSession(results []agentSessionsResult, id string) int {
 }
 
 // writeDeliveryError maps a sendInput failure. Agent-reported "not found",
-// "failed precondition" and "invalid argument" keep their usual mapping; any
-// other failure to deliver is an upstream problem (502), as is an
-// unreachable agent.
+// "failed precondition" and "invalid argument" keep their usual status codes;
+// any other failure to deliver is an upstream problem (502), as is an
+// unreachable agent. The agent's error text never reaches the client: the
+// caller logs it.
 func writeDeliveryError(w http.ResponseWriter, err error) {
 	var callErr *hub.CallError
 	if errors.As(err, &callErr) {
 		switch callErr.RPCError.Code {
-		case hub.RPCErrNotFound, hub.RPCErrFailedPrecondition, hub.RPCErrInvalidArgument:
-			writeRPCError(w, err)
+		case hub.RPCErrNotFound:
+			writeJSONError(w, http.StatusNotFound, "session not found by agent")
+		case hub.RPCErrFailedPrecondition:
+			writeJSONError(w, http.StatusConflict, "session cannot accept input")
+		case hub.RPCErrInvalidArgument:
+			writeJSONError(w, http.StatusBadRequest, "agent rejected the message")
 		default:
-			writeJSONError(w, http.StatusBadGateway, "agent failed to deliver message: "+callErr.RPCError.Message)
+			writeJSONError(w, http.StatusBadGateway, "agent failed to deliver message")
 		}
 		return
 	}
+	// Not an agent-reported error: writeRPCError uses fixed messages.
 	writeRPCError(w, err)
 }
 
