@@ -9,6 +9,7 @@
 package redact
 
 import (
+	"path"
 	"regexp"
 	"strings"
 	"unicode"
@@ -53,32 +54,84 @@ var segmentKeys = map[string]bool{
 // "auth" or "proxy_authorization" but not "auth_mode".
 var weakSegments = map[string]bool{"auth": true, "authorization": true, "cookie": true, "cookies": true}
 
-// tailSegments mark the key secret only when they are the final segment, e.g.
-// "jwt" or "wifi_psk" but not "jwt_issuer", "otp_enabled" or "sig_alg". Unlike
-// weakSegments their values are always replaced, containers included.
-var tailSegments = map[string]bool{
+// qualifiedSegments mark the key secret wherever they appear as a segment
+// ("jwt", "wifi_psk", "otp_code", "pw_hash") unless the key ends in a
+// benignTails segment that names metadata about the secret ("jwt_issuer",
+// "otp_enabled", "sig_alg"). Unlike weakSegments their values are always
+// replaced, containers included.
+var qualifiedSegments = map[string]bool{
 	"psk": true, "bearer": true, "jwt": true, "otp": true,
 	"signature": true, "sig": true, "pw": true,
 }
 
-// shortSecretFlags are one-letter flags that carry a password or cookie in
-// common tools (mysql and sshpass -p, redis-cli -a, curl -b) but mean
-// something else elsewhere, most often a port or a count. Their value is
-// redacted only when it does not look like a number or port spec (portLikeRe),
-// so "-p 8080" and "-p 8080:80/tcp" are kept. A numeric password given with
-// one of these flags is therefore not caught.
-var shortSecretFlags = map[string]bool{"-p": true, "-a": true, "-b": true}
+var benignTails = map[string]bool{
+	"enabled": true, "enable": true, "disabled": true, "required": true,
+	"issuer": true, "audience": true, "aud": true, "iss": true,
+	"alg": true, "algorithm": true, "algo": true, "method": true, "scheme": true,
+	"mode": true, "type": true, "kind": true, "format": true, "header": true,
+	"ttl": true, "expiry": true, "lifetime": true, "timeout": true,
+	"length": true, "len": true, "digits": true, "period": true, "window": true,
+	"file": true, "path": true, "dir": true, "url": true, "uri": true, "name": true,
+}
 
-var portLikeRe = regexp.MustCompile(`^[0-9.:-]+(?:/(?:tcp|udp|sctp))?$`)
+// shortFlagCmds maps the ambiguous one-letter flags to the commands in which
+// they carry a secret: -p is a password for mysql and sshpass but a port, a
+// prompt or a parent-dirs switch elsewhere (ssh, docker, claude, mkdir); -a is
+// the redis-cli password; -b is the curl cookie. The value is redacted only
+// when one of these commands appears earlier in the same command segment, so
+// "ssh -p 2222", "claude -p prompt" and "git checkout -b x" are kept, while a
+// numeric or attached password ("mysql -p1234") is still caught.
+var shortFlagCmds = map[string]map[string]bool{
+	"-p": {"mysql": true, "mysqldump": true, "mysqladmin": true, "mysqlimport": true, "mysqlshow": true, "mysqlcheck": true, "mariadb": true, "mariadb-dump": true, "mariadb-admin": true, "sshpass": true},
+	"-a": {"redis-cli": true, "valkey-cli": true},
+	"-b": {"curl": true},
+}
 
-// flagIsSecret reports whether val, given as the value of flag, must be
-// redacted.
-func flagIsSecret(flag, val string) bool {
-	if shortSecretFlags[flag] {
-		return !portLikeRe.MatchString(strings.Trim(val, `"'`))
+// shortFlagRe matches -p/-a/-b with a separate, '='-joined or attached value.
+// The value must not start with '-' so a following flag is never swallowed.
+var shortFlagRe = regexp.MustCompile(`(\s|^)(-[pab])(=|\s*)("[^"]*"|'[^']*'|[^\s'"-]\S*)`)
+
+// argvSeparators split an argv list into command segments.
+var argvSeparators = map[string]bool{";": true, "&&": true, "||": true, "|": true, "&": true}
+
+// shortFlagCommand reports whether prefix, the text before a short flag,
+// names a command in which that flag carries a secret within its last command
+// segment (after the last ';', '&' or '|').
+func shortFlagCommand(prefix, flag string) bool {
+	if i := strings.LastIndexAny(prefix, ";&|\n"); i >= 0 {
+		prefix = prefix[i+1:]
 	}
-	sec, _ := keyClass(strings.TrimLeft(flag, "-"))
-	return sec
+	for _, w := range strings.Fields(prefix) {
+		if isShortFlagCommand(w, flag) {
+			return true
+		}
+	}
+	return false
+}
+
+func isShortFlagCommand(word, flag string) bool {
+	return shortFlagCmds[flag][path.Base(strings.Trim(word, `"'`))]
+}
+
+// scrubShortFlags redacts the value of -p/-a/-b where shortFlagCommand holds.
+func scrubShortFlags(s string) string {
+	idx := shortFlagRe.FindAllStringSubmatchIndex(s, -1)
+	var b strings.Builder
+	last := 0
+	for _, m := range idx {
+		val := s[m[8]:m[9]]
+		if strings.Contains(val, Placeholder) || !shortFlagCommand(s[:m[0]], s[m[4]:m[5]]) {
+			continue
+		}
+		b.WriteString(s[last:m[8]])
+		b.WriteString(Placeholder)
+		last = m[9]
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 // keyClass reports whether a key names a secret and whether it is "weak"
@@ -92,8 +145,12 @@ func keyClass(key string) (secret, weak bool) {
 		return true, false
 	}
 	segs := strings.Split(k, "_")
-	if tailSegments[segs[len(segs)-1]] {
-		return true, false
+	if !benignTails[segs[len(segs)-1]] {
+		for _, s := range segs {
+			if qualifiedSegments[s] {
+				return true, false
+			}
+		}
 	}
 	for i, s := range segs {
 		if !segmentKeys[s] {
@@ -144,11 +201,12 @@ func String(s string) string {
 	s = userRe.ReplaceAllString(s, "${1}${2}${3}"+Placeholder)
 	s = flagRe.ReplaceAllStringFunc(s, func(m string) string {
 		sub := flagRe.FindStringSubmatch(m)
-		if !flagIsSecret(sub[2], sub[4]) || strings.Contains(sub[4], Placeholder) {
+		if sec, _ := keyClass(strings.TrimLeft(sub[2], "-")); !sec || strings.Contains(sub[4], Placeholder) {
 			return m
 		}
 		return sub[1] + sub[2] + sub[3] + Placeholder
 	})
+	s = scrubShortFlags(s)
 	s = assignRe.ReplaceAllStringFunc(s, func(m string) string {
 		sub := assignRe.FindStringSubmatch(m)
 		if sec, _ := keyClass(sub[1]); !sec || strings.Contains(sub[2], Placeholder) {
@@ -167,9 +225,10 @@ var bareFlagRe = regexp.MustCompile(`^--?[A-Za-z0-9_.-]+$`)
 // header, -u/--user and short-flag rules as String. After a secret flag the
 // next element is redacted unless it is a long flag ("--verbose"), so a value
 // such as "-hunter2" or a numeric password is still caught. The ambiguous short
-// flags (shortSecretFlags) are stricter: only a string that starts with no '-'
-// and is not port-like is redacted.
-func argvValue(flag string, v any) (any, bool) {
+// flags (shortFlagCmds) count only when argvCommand finds their command in
+// prev, the elements before the flag; their value is then redacted unless it
+// is a flag itself.
+func argvValue(prev []any, flag string, v any) (any, bool) {
 	if !bareFlagRe.MatchString(flag) || isEmpty(v) {
 		return nil, false
 	}
@@ -194,13 +253,11 @@ func argvValue(flag string, v any) (any, bool) {
 		}
 		return nil, false
 	}
-	if shortSecretFlags[flag] {
-		if isStr && !strings.HasPrefix(str, "-") && flagIsSecret(flag, str) {
-			return Placeholder, true
+	if _, short := shortFlagCmds[flag]; short {
+		if !argvCommand(prev, flag) || (isStr && strings.HasPrefix(str, "-")) {
+			return nil, false
 		}
-		return nil, false
-	}
-	if !flagIsSecret(flag, "") {
+	} else if sec, _ := keyClass(strings.TrimLeft(flag, "-")); !sec {
 		return nil, false
 	}
 	switch v.(type) {
@@ -211,6 +268,39 @@ func argvValue(flag string, v any) (any, bool) {
 		return nil, false
 	}
 	return Placeholder, true
+}
+
+// argvCommand reports whether prev, the argv elements before a short flag,
+// holds a command in which that flag carries a secret, within the last command
+// segment (after the last ";", "&&", "||", "|" or "&" element).
+func argvCommand(prev []any, flag string) bool {
+	for i := len(prev) - 1; i >= 0; i-- {
+		w, ok := prev[i].(string)
+		if !ok {
+			continue
+		}
+		if argvSeparators[w] {
+			return false
+		}
+		if isShortFlagCommand(w, flag) {
+			return true
+		}
+	}
+	return false
+}
+
+// attachedShortRe matches an argv element with a short flag and its value in
+// one piece, such as "-phunter2" or "-p=hunter2".
+var attachedShortRe = regexp.MustCompile(`^(-[pab]=?)([^-].*)$`)
+
+// argvAttached redacts the value of an attached short flag element when its
+// command appears in prev.
+func argvAttached(prev []any, elem string) (string, bool) {
+	m := attachedShortRe.FindStringSubmatch(elem)
+	if m == nil || strings.Contains(m[2], Placeholder) || !argvCommand(prev, m[1][:2]) {
+		return "", false
+	}
+	return m[1] + Placeholder, true
 }
 
 // IsSecretKey reports whether a value under this key must be redacted.
@@ -252,18 +342,27 @@ func tree(v any, depth int) any {
 		}
 		// argv-style lists split a flag and its value into separate elements,
 		// which the per-string rules cannot connect.
-		for i := 0; i+1 < len(t); i++ {
+		for i := 0; i < len(t); i++ {
 			flag, ok := t[i].(string)
 			if !ok {
 				continue
 			}
-			if red, hit := argvValue(flag, t[i+1]); hit {
-				out[i+1] = red
+			if red, hit := argvAttached(t[:i], flag); hit {
+				out[i] = red
+				continue
+			}
+			if i+1 < len(t) {
+				if red, hit := argvValue(t[:i], flag, t[i+1]); hit {
+					out[i+1] = red
+				}
 			}
 		}
 		return out
 	case []string:
 		// A typed argv list gets the same rules as []any and keeps its type.
+		if t == nil {
+			return t
+		}
 		in := make([]any, len(t))
 		for i, s := range t {
 			in[i] = s

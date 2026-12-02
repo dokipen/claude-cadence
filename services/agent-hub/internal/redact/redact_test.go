@@ -171,8 +171,8 @@ func TestTreeAuthContainerAndCamel(t *testing.T) {
 // pw, and the ambiguous short flags -p, -a, -b.
 func TestSecretVocabulary748(t *testing.T) {
 	P := Placeholder
-	yes := []string{"passphrase", "key_passphrase", "sshPassphrase", "psk", "wifi_psk", "bearer", "jwt", "id_jwt", "otp", "signature", "sig", "request_sig", "pw", "db_pw"}
-	no := []string{"jwt_issuer", "otp_enabled", "signature_algorithm", "sig_alg", "psk_file_env", "bearer_mode", "pwd_env", "signatures", "power", "spw"}
+	yes := []string{"passphrase", "key_passphrase", "sshPassphrase", "psk", "wifi_psk", "wifiPSK", "bearer", "bearer_value", "jwt", "id_jwt", "jwt_value", "otp", "otp_code", "otp_seed", "signature", "signature_value", "sig", "request_sig", "requestSig", "sig_hex", "pw", "db_pw", "pw_hash", "x_sig_y"}
+	no := []string{"jwt_issuer", "otp_enabled", "signature_algorithm", "sig_alg", "psk_file", "psk_file_env", "bearer_mode", "pwd_env", "otp_digits", "jwt_ttl", "signatures", "power", "spw"}
 	for _, k := range yes {
 		if !IsSecretKey(k) {
 			t.Errorf("%q should be secret", k)
@@ -198,33 +198,45 @@ func TestSecretVocabulary748(t *testing.T) {
 		t.Errorf("over-redacted: %s", out)
 	}
 
-	strs := map[string]string{
-		"x --passphrase hunter2":            "x --passphrase " + P,
-		"x --passphrase=hunter2":            "x --passphrase=" + P,
-		"x --jwt abc":                       "x --jwt " + P,
-		"x --pw abc":                        "x --pw " + P,
-		"x --psk abc --otp 123456":          "x --psk " + P + " --otp " + P,
-		"x --sig abc --signature def":       "x --sig " + P + " --signature " + P,
-		"x --bearer abc":                    "x --bearer " + P,
-		"PASSPHRASE=abc JWT=def OTP=1":      "PASSPHRASE=" + P + " JWT=" + P + " OTP=" + P,
-		"mysql -u root -p hunter2 db":       "mysql -u root -p " + P + " db",
-		"sshpass -p 'hunter 2' ssh h":       "sshpass -p " + P + " ssh h",
-		"redis-cli -a hunter2 ping":         "redis-cli -a " + P + " ping",
-		"curl -b session=abc u":             "curl -b " + P + " u",
-		"curl -b 'session=abc; t=1' u":      "curl -b " + P + " u",
-		"ssh -p 2222 host":                  "ssh -p 2222 host",
-		"x -p 8080":                         "x -p 8080",
-		"docker run -p 8080:80 img":         "docker run -p 8080:80 img",
-		"docker run -p 127.0.0.1:80:80 i":   "docker run -p 127.0.0.1:80:80 i",
-		"docker run -p 3000-3005:3000/tcp":  "docker run -p 3000-3005:3000/tcp",
-		"tar -b 20 -cf x":                   "tar -b 20 -cf x",
-		"git commit -a -m msg":              "git commit -a -m msg",
-		"x -P hunter2 -A y -B z":            "x -P hunter2 -A y -B z",
-		"x --jwt-issuer me --otp-enabled y": "x --jwt-issuer me --otp-enabled y",
+	strs := []struct{ in, want string }{
+		{"x --passphrase hunter2", "x --passphrase " + P},
+		{"x --passphrase=hunter2", "x --passphrase=" + P},
+		{"x --jwt abc", "x --jwt " + P},
+		{"x --pw abc", "x --pw " + P},
+		{"x --psk abc --otp 123456", "x --psk " + P + " --otp " + P},
+		{"x --sig abc --signature def", "x --sig " + P + " --signature " + P},
+		{"x --bearer abc", "x --bearer " + P},
+		{"PASSPHRASE=abc JWT=def OTP=1", "PASSPHRASE=" + P + " JWT=" + P + " OTP=" + P},
+		{"x --jwt-issuer me --otp-enabled y", "x --jwt-issuer me --otp-enabled y"},
+		// Short flags count only after a command that uses them for a secret.
+		{"mysql -u root -p hunter2 db", "mysql -u root -p " + P + " db"},
+		{"mysql -u root -phunter2 db", "mysql -u root -p" + P + " db"},
+		{"mysql -p'hunter 2' db", "mysql -p" + P + " db"},
+		{"mysql -p=hunter2", "mysql -p=" + P},
+		{"mysql -p 123456", "mysql -p " + P},
+		{"/usr/bin/mysql -p x", "/usr/bin/mysql -p " + P},
+		{"sudo mysqldump -p x db", "sudo mysqldump -p " + P + " db"},
+		{"docker exec db mariadb -p x", "docker exec db mariadb -p " + P},
+		{"sshpass -p 'hunter 2' ssh h", "sshpass -p " + P + " ssh h"},
+		{"sshpass -p 1234 ssh h", "sshpass -p " + P + " ssh h"},
+		{"redis-cli -a hunter2 ping", "redis-cli -a " + P + " ping"},
+		{"curl -b session=abc u", "curl -b " + P + " u"},
+		{"curl -b 'session=abc; t=1' u", "curl -b " + P + " u"},
+		{"mysql -p -v", "mysql -p -v"},
+		{"ssh -p 2222 host", "ssh -p 2222 host"},
+		{"x -p hunter2", "x -p hunter2"},
+		{"claude -p 'fix the bug'", "claude -p 'fix the bug'"},
+		{"docker run -p 8080:80 img", "docker run -p 8080:80 img"},
+		{"git checkout -b feature/x", "git checkout -b feature/x"},
+		{"ls -a /tmp", "ls -a /tmp"},
+		{"gcc -pthread x.c", "gcc -pthread x.c"},
+		{"redis-cli ping; ls -a /tmp", "redis-cli ping; ls -a /tmp"},
+		{"mysql -e q && ssh -p 22 h", "mysql -e q && ssh -p 22 h"},
+		{"mysql -P 3306 -B", "mysql -P 3306 -B"},
 	}
-	for in, want := range strs {
-		if got := String(in); got != want {
-			t.Errorf("String(%q) = %q, want %q", in, got, want)
+	for _, c := range strs {
+		if got := String(c.in); got != c.want {
+			t.Errorf("String(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 
@@ -234,13 +246,21 @@ func TestSecretVocabulary748(t *testing.T) {
 		{[]any{"--pw", "x"}, []any{"--pw", P}},
 		{[]any{"--otp", 123456.0}, []any{"--otp", P}},
 		{[]any{"mysql", "-p", "hunter2"}, []any{"mysql", "-p", P}},
+		{[]any{"mysql", "-p", 123456.0}, []any{"mysql", "-p", P}},
+		{[]any{"mysql", "-phunter2"}, []any{"mysql", "-p" + P}},
+		{[]any{"/usr/bin/sshpass", "-p=x", "ssh"}, []any{"/usr/bin/sshpass", "-p=" + P, "ssh"}},
 		{[]any{"redis-cli", "-a", "hunter2"}, []any{"redis-cli", "-a", P}},
 		{[]any{"curl", "-b", "session=abc"}, []any{"curl", "-b", P}},
+		{[]any{"mysql", "-p", "-v"}, []any{"mysql", "-p", "-v"}},
+		{[]any{"mysql", "-p"}, []any{"mysql", "-p"}},
+		{[]any{"curl", "-b", ""}, []any{"curl", "-b", ""}},
 		{[]any{"ssh", "-p", "2222"}, []any{"ssh", "-p", "2222"}},
 		{[]any{"ssh", "-p", 2222.0}, []any{"ssh", "-p", 2222.0}},
-		{[]any{"docker", "-p", "8080:80"}, []any{"docker", "-p", "8080:80"}},
-		{[]any{"git", "commit", "-a", "-m", "msg"}, []any{"git", "commit", "-a", "-m", "msg"}},
-		{[]any{"x", "-p", "-v"}, []any{"x", "-p", "-v"}},
+		{[]any{"claude", "-p", "fix it"}, []any{"claude", "-p", "fix it"}},
+		{[]any{"git", "checkout", "-b", "feat"}, []any{"git", "checkout", "-b", "feat"}},
+		{[]any{"gcc", "-pthread"}, []any{"gcc", "-pthread"}},
+		{[]any{"mysql", "-e", "q", "&&", "ssh", "-p", "22"}, []any{"mysql", "-e", "q", "&&", "ssh", "-p", "22"}},
+		{[]any{"-p", "x"}, []any{"-p", "x"}},
 	}
 	for _, c := range argv {
 		if got, want := string(mustJSON(Tree(c.in))), string(mustJSON(c.want)); got != want {
@@ -265,6 +285,9 @@ func TestTreeTypedStringSlice(t *testing.T) {
 	nested := string(mustJSON(Tree(map[string]any{"args": []string{"--jwt", "abc"}})))
 	if strings.Contains(nested, "abc") {
 		t.Errorf("nested []string leaked: %s", nested)
+	}
+	if got := Tree([]string(nil)).([]string); got != nil {
+		t.Errorf("Tree([]string(nil)) = %#v, want nil", got)
 	}
 }
 

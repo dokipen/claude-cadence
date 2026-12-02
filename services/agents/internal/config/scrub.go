@@ -1,6 +1,7 @@
 package config
 
 import (
+	"path"
 	"regexp"
 	"strings"
 	"unicode"
@@ -47,32 +48,77 @@ var segmentKeys = map[string]bool{
 // "auth" or "proxy_authorization" but not "auth_mode".
 var weakSegments = map[string]bool{"auth": true, "authorization": true, "cookie": true, "cookies": true}
 
-// tailSegments mark the key secret only when they are the final segment, e.g.
-// "jwt" or "wifi_psk" but not "jwt_issuer", "otp_enabled" or "sig_alg". Unlike
-// weakSegments their values are always replaced, containers included.
-var tailSegments = map[string]bool{
+// qualifiedSegments mark the key secret wherever they appear as a segment
+// ("jwt", "wifi_psk", "otp_code", "pw_hash") unless the key ends in a
+// benignTails segment that names metadata about the secret ("jwt_issuer",
+// "otp_enabled", "sig_alg"). Unlike weakSegments their values are always
+// replaced, containers included.
+var qualifiedSegments = map[string]bool{
 	"psk": true, "bearer": true, "jwt": true, "otp": true,
 	"signature": true, "sig": true, "pw": true,
 }
 
-// shortSecretFlags are one-letter flags that carry a password or cookie in
-// common tools (mysql and sshpass -p, redis-cli -a, curl -b) but mean
-// something else elsewhere, most often a port or a count. Their value is
-// redacted only when it does not look like a number or port spec (portLikeRe),
-// so "-p 8080" and "-p 8080:80/tcp" are kept. A numeric password given with
-// one of these flags is therefore not caught.
-var shortSecretFlags = map[string]bool{"-p": true, "-a": true, "-b": true}
+var benignTails = map[string]bool{
+	"enabled": true, "enable": true, "disabled": true, "required": true,
+	"issuer": true, "audience": true, "aud": true, "iss": true,
+	"alg": true, "algorithm": true, "algo": true, "method": true, "scheme": true,
+	"mode": true, "type": true, "kind": true, "format": true, "header": true,
+	"ttl": true, "expiry": true, "lifetime": true, "timeout": true,
+	"length": true, "len": true, "digits": true, "period": true, "window": true,
+	"file": true, "path": true, "dir": true, "url": true, "uri": true, "name": true,
+}
 
-var portLikeRe = regexp.MustCompile(`^[0-9.:-]+(?:/(?:tcp|udp|sctp))?$`)
+// shortFlagCmds maps the ambiguous one-letter flags to the commands in which
+// they carry a secret: -p is a password for mysql and sshpass but a port, a
+// prompt or a parent-dirs switch elsewhere (ssh, docker, claude, mkdir); -a is
+// the redis-cli password; -b is the curl cookie. The value is redacted only
+// when one of these commands appears earlier in the same command segment, so
+// "ssh -p 2222", "claude -p prompt" and "git checkout -b x" are kept, while a
+// numeric or attached password ("mysql -p1234") is still caught.
+var shortFlagCmds = map[string]map[string]bool{
+	"-p": {"mysql": true, "mysqldump": true, "mysqladmin": true, "mysqlimport": true, "mysqlshow": true, "mysqlcheck": true, "mariadb": true, "mariadb-dump": true, "mariadb-admin": true, "sshpass": true},
+	"-a": {"redis-cli": true, "valkey-cli": true},
+	"-b": {"curl": true},
+}
 
-// flagIsSecret reports whether val, given as the value of flag, must be
-// redacted.
-func flagIsSecret(flag, val string) bool {
-	if shortSecretFlags[flag] {
-		return !portLikeRe.MatchString(strings.Trim(val, `"'`))
+// shortFlagRe matches -p/-a/-b with a separate, '='-joined or attached value.
+// The value must not start with '-' so a following flag is never swallowed.
+var shortFlagRe = regexp.MustCompile(`(\s|^)(-[pab])(=|\s*)("[^"]*"|'[^']*'|[^\s'"-]\S*)`)
+
+// shortFlagCommand reports whether prefix, the text before a short flag,
+// names a command in which that flag carries a secret within its last command
+// segment (after the last ';', '&' or '|').
+func shortFlagCommand(prefix, flag string) bool {
+	if i := strings.LastIndexAny(prefix, ";&|\n"); i >= 0 {
+		prefix = prefix[i+1:]
 	}
-	sec, _ := keyClass(strings.TrimLeft(flag, "-"))
-	return sec
+	for _, w := range strings.Fields(prefix) {
+		if shortFlagCmds[flag][path.Base(strings.Trim(w, `"'`))] {
+			return true
+		}
+	}
+	return false
+}
+
+// scrubShortFlags redacts the value of -p/-a/-b where shortFlagCommand holds.
+func scrubShortFlags(s string) string {
+	idx := shortFlagRe.FindAllStringSubmatchIndex(s, -1)
+	var b strings.Builder
+	last := 0
+	for _, m := range idx {
+		val := s[m[8]:m[9]]
+		if strings.Contains(val, RedactedPlaceholder) || !shortFlagCommand(s[:m[0]], s[m[4]:m[5]]) {
+			continue
+		}
+		b.WriteString(s[last:m[8]])
+		b.WriteString(RedactedPlaceholder)
+		last = m[9]
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 // keyClass reports whether a key names a secret and whether it is "weak"
@@ -86,8 +132,12 @@ func keyClass(key string) (secret, weak bool) {
 		return true, false
 	}
 	segs := strings.Split(k, "_")
-	if tailSegments[segs[len(segs)-1]] {
-		return true, false
+	if !benignTails[segs[len(segs)-1]] {
+		for _, s := range segs {
+			if qualifiedSegments[s] {
+				return true, false
+			}
+		}
 	}
 	for i, s := range segs {
 		if !segmentKeys[s] {
@@ -138,11 +188,12 @@ func scrubString(s string) string {
 	s = userRe.ReplaceAllString(s, "${1}${2}${3}"+RedactedPlaceholder)
 	s = flagRe.ReplaceAllStringFunc(s, func(m string) string {
 		sub := flagRe.FindStringSubmatch(m)
-		if !flagIsSecret(sub[2], sub[4]) || strings.Contains(sub[4], RedactedPlaceholder) {
+		if sec, _ := keyClass(strings.TrimLeft(sub[2], "-")); !sec || strings.Contains(sub[4], RedactedPlaceholder) {
 			return m
 		}
 		return sub[1] + sub[2] + sub[3] + RedactedPlaceholder
 	})
+	s = scrubShortFlags(s)
 	s = assignRe.ReplaceAllStringFunc(s, func(m string) string {
 		sub := assignRe.FindStringSubmatch(m)
 		if sec, _ := keyClass(sub[1]); !sec || strings.Contains(sub[2], RedactedPlaceholder) {

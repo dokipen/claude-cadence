@@ -116,43 +116,55 @@ func TestIsSecretKeyAligned(t *testing.T) {
 // Mirrors redact.TestSecretVocabulary748 in the hub.
 func TestSecretVocabulary748(t *testing.T) {
 	P := RedactedPlaceholder
-	for _, k := range []string{"passphrase", "key_passphrase", "sshPassphrase", "psk", "wifi_psk", "bearer", "jwt", "id_jwt", "otp", "signature", "sig", "request_sig", "pw", "db_pw"} {
+	for _, k := range []string{"passphrase", "key_passphrase", "sshPassphrase", "psk", "wifi_psk", "wifiPSK", "bearer", "bearer_value", "jwt", "id_jwt", "jwt_value", "otp", "otp_code", "otp_seed", "signature", "signature_value", "sig", "request_sig", "requestSig", "sig_hex", "pw", "db_pw", "pw_hash", "x_sig_y"} {
 		if sec, _ := keyClass(k); !sec {
 			t.Errorf("%q should be secret", k)
 		}
 	}
-	for _, k := range []string{"jwt_issuer", "otp_enabled", "signature_algorithm", "sig_alg", "psk_file_env", "bearer_mode", "pwd_env", "signatures", "power", "spw"} {
+	for _, k := range []string{"jwt_issuer", "otp_enabled", "signature_algorithm", "sig_alg", "psk_file", "psk_file_env", "bearer_mode", "pwd_env", "otp_digits", "jwt_ttl", "signatures", "power", "spw"} {
 		if sec, _ := keyClass(k); sec {
 			t.Errorf("%q should not be secret", k)
 		}
 	}
-	cases := map[string]string{
-		"x --passphrase hunter2":            "x --passphrase " + P,
-		"x --passphrase=hunter2":            "x --passphrase=" + P,
-		"x --jwt abc":                       "x --jwt " + P,
-		"x --pw abc":                        "x --pw " + P,
-		"x --psk abc --otp 123456":          "x --psk " + P + " --otp " + P,
-		"x --sig abc --signature def":       "x --sig " + P + " --signature " + P,
-		"x --bearer abc":                    "x --bearer " + P,
-		"PASSPHRASE=abc JWT=def OTP=1":      "PASSPHRASE=" + P + " JWT=" + P + " OTP=" + P,
-		"mysql -u root -p hunter2 db":       "mysql -u root -p " + P + " db",
-		"sshpass -p 'hunter 2' ssh h":       "sshpass -p " + P + " ssh h",
-		"redis-cli -a hunter2 ping":         "redis-cli -a " + P + " ping",
-		"curl -b session=abc u":             "curl -b " + P + " u",
-		"curl -b 'session=abc; t=1' u":      "curl -b " + P + " u",
-		"ssh -p 2222 host":                  "ssh -p 2222 host",
-		"x -p 8080":                         "x -p 8080",
-		"docker run -p 8080:80 img":         "docker run -p 8080:80 img",
-		"docker run -p 127.0.0.1:80:80 i":   "docker run -p 127.0.0.1:80:80 i",
-		"docker run -p 3000-3005:3000/tcp":  "docker run -p 3000-3005:3000/tcp",
-		"tar -b 20 -cf x":                   "tar -b 20 -cf x",
-		"git commit -a -m msg":              "git commit -a -m msg",
-		"x -P hunter2 -A y -B z":            "x -P hunter2 -A y -B z",
-		"x --jwt-issuer me --otp-enabled y": "x --jwt-issuer me --otp-enabled y",
+	cases := []struct{ in, want string }{
+		{"x --passphrase hunter2", "x --passphrase " + P},
+		{"x --passphrase=hunter2", "x --passphrase=" + P},
+		{"x --jwt abc", "x --jwt " + P},
+		{"x --pw abc", "x --pw " + P},
+		{"x --psk abc --otp 123456", "x --psk " + P + " --otp " + P},
+		{"x --sig abc --signature def", "x --sig " + P + " --signature " + P},
+		{"x --bearer abc", "x --bearer " + P},
+		{"PASSPHRASE=abc JWT=def OTP=1", "PASSPHRASE=" + P + " JWT=" + P + " OTP=" + P},
+		{"x --jwt-issuer me --otp-enabled y", "x --jwt-issuer me --otp-enabled y"},
+		// Short flags count only after a command that uses them for a secret.
+		{"mysql -u root -p hunter2 db", "mysql -u root -p " + P + " db"},
+		{"mysql -u root -phunter2 db", "mysql -u root -p" + P + " db"},
+		{"mysql -p'hunter 2' db", "mysql -p" + P + " db"},
+		{"mysql -p=hunter2", "mysql -p=" + P},
+		{"mysql -p 123456", "mysql -p " + P},
+		{"/usr/bin/mysql -p x", "/usr/bin/mysql -p " + P},
+		{"sudo mysqldump -p x db", "sudo mysqldump -p " + P + " db"},
+		{"docker exec db mariadb -p x", "docker exec db mariadb -p " + P},
+		{"sshpass -p 'hunter 2' ssh h", "sshpass -p " + P + " ssh h"},
+		{"sshpass -p 1234 ssh h", "sshpass -p " + P + " ssh h"},
+		{"redis-cli -a hunter2 ping", "redis-cli -a " + P + " ping"},
+		{"curl -b session=abc u", "curl -b " + P + " u"},
+		{"curl -b 'session=abc; t=1' u", "curl -b " + P + " u"},
+		{"mysql -p -v", "mysql -p -v"},
+		{"ssh -p 2222 host", "ssh -p 2222 host"},
+		{"x -p hunter2", "x -p hunter2"},
+		{"claude -p 'fix the bug'", "claude -p 'fix the bug'"},
+		{"docker run -p 8080:80 img", "docker run -p 8080:80 img"},
+		{"git checkout -b feature/x", "git checkout -b feature/x"},
+		{"ls -a /tmp", "ls -a /tmp"},
+		{"gcc -pthread x.c", "gcc -pthread x.c"},
+		{"redis-cli ping; ls -a /tmp", "redis-cli ping; ls -a /tmp"},
+		{"mysql -e q && ssh -p 22 h", "mysql -e q && ssh -p 22 h"},
+		{"mysql -P 3306 -B", "mysql -P 3306 -B"},
 	}
-	for in, want := range cases {
-		if got := scrubString(in); got != want {
-			t.Errorf("scrubString(%q) = %q, want %q", in, got, want)
+	for _, c := range cases {
+		if got := scrubString(c.in); got != c.want {
+			t.Errorf("scrubString(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }

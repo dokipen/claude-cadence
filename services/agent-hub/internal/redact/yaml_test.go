@@ -53,6 +53,12 @@ func TestYAML(t *testing.T) {
 			want: []string{"enabled: true", "base_port: 7681", "buffer_size: 1048575", "stale_session_ttl: 24h"},
 		},
 		{
+			name:    "#748 vocabulary: keys, comments and short flags",
+			in:      "vault:\n  passphrase: s3cr3t-pp\n  wifi_psk: s3cr3t-psk\n  jwt_issuer: keep-iss\n  otp_enabled: true\nauth:\n  jwt: s3cr3t-jwt\n  otp: 123456\n  sig: s3cr3t-sig\n# old_pw: s3cr3t-cpw\n# sig_alg: keep-alg\nprofiles:\n  p:\n    command: mysql -u root -ps3cr3t-my db && ssh -p 2222 h\n  q:\n    command: claude -p keep-prompt\n",
+			want:    []string{"jwt_issuer: keep-iss", "otp_enabled: true", "# sig_alg: keep-alg", "ssh -p 2222 h", "claude -p keep-prompt"},
+			secrets: []string{"s3cr3t-pp", "s3cr3t-psk", "s3cr3t-jwt", "123456", "s3cr3t-sig", "s3cr3t-cpw", "s3cr3t-my"},
+		},
+		{
 			name:    "alias to a secret redacts the anchor",
 			in:      "base: &tok s3cr3t-anchor\nhub:\n  token: *tok\nother: *tok\n",
 			want:    []string{"&tok", "*tok"},
