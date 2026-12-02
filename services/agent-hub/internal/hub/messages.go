@@ -41,6 +41,9 @@ type RegisterParams struct {
 	Arch       string          `json:"arch,omitempty"`
 	ConfigPath string          `json:"config_path,omitempty"`
 	Config     json.RawMessage `json:"config,omitempty"`
+	// ConfigYAML is the config file as written (issue #726), scrubbed by
+	// agentd. The hub re-redacts it before storage; it must never be logged.
+	ConfigYAML string `json:"config_yaml,omitempty"`
 }
 
 // ProfileInfo describes an agent profile.

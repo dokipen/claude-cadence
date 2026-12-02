@@ -516,7 +516,29 @@ describe("fetchAgentConfig", () => {
     expect(r).toEqual({
       name: "a/b", status: "online", lastSeen: "t", version: "1", hostname: "h",
       os: "linux", arch: "amd64", path: "/p", config: { token: "[REDACTED]" },
+      configYaml: null, configSource: null,
     });
+  });
+
+  it("maps config_yaml and config_source", async () => {
+    const yaml = "# hub\nhub:\n  token: \"[REDACTED]\"\n";
+    mockFetch({ json: () => Promise.resolve({ name: "a", config: {}, config_yaml: yaml, config_source: "file" }) });
+    const r = await fetchAgentConfig("a");
+    expect(r.configYaml).toBe(yaml);
+    expect(r.configSource).toBe("file");
+    mockFetch({ json: () => Promise.resolve({ name: "a", config: {}, config_yaml: "a: 1\n", config_source: "parsed" }) });
+    expect((await fetchAgentConfig("a")).configSource).toBe("parsed");
+  });
+
+  it("normalizes missing or unknown config_yaml/config_source to null", async () => {
+    mockFetch({ json: () => Promise.resolve({ name: "a", config: null, config_yaml: null, config_source: null }) });
+    let r = await fetchAgentConfig("a");
+    expect(r.configYaml).toBeNull();
+    expect(r.configSource).toBeNull();
+    mockFetch({ json: () => Promise.resolve({ name: "a", config: {}, config_yaml: 42, config_source: "bogus" }) });
+    r = await fetchAgentConfig("a");
+    expect(r.configYaml).toBeNull();
+    expect(r.configSource).toBeNull();
   });
 
   it("accepts null config", async () => {

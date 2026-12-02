@@ -101,6 +101,20 @@ export interface AgentConfigReport {
   path: string;
   /** Redacted config as reported by agentd; null when the agent has not reported one. */
   config: Record<string, unknown> | null;
+  /** Redacted config rendered as YAML; null when the hub does not send it (older hubs). */
+  configYaml: string | null;
+  /**
+   * Where configYaml came from: "file" = the config file as written (comments
+   * and order preserved); "parsed" = agentd is too old to send the file, so the
+   * hub rendered the parsed config (defaults included, no comments).
+   */
+  configSource: AgentConfigSource | null;
+}
+
+export type AgentConfigSource = "file" | "parsed";
+
+function configSource(v: unknown): AgentConfigSource | null {
+  return v === "file" || v === "parsed" ? v : null;
 }
 
 function str(v: unknown): string {
@@ -125,6 +139,8 @@ function validateAgentConfigReport(data: unknown): AgentConfigReport {
     arch: str(data.arch),
     path: str(data.path),
     config: config ?? null,
+    configYaml: typeof data.config_yaml === "string" ? data.config_yaml : null,
+    configSource: configSource(data.config_source),
   };
 }
 
