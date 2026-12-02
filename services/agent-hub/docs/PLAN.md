@@ -166,9 +166,15 @@ handle /ws/terminal/* {
 | POST | `/api/v1/agents/:name/sessions` | CreateSession |
 | GET | `/api/v1/agents/:name/sessions` | ListSessions |
 | GET | `/api/v1/agents/:name/sessions/:id` | GetSession |
-| DELETE | `/api/v1/agents/:name/sessions/:id` | DestroySession |
+| DELETE | `/api/v1/agents/:name/sessions/:id` | DestroySession (`?force=true` for running sessions) |
 
 Query parameters for filtering: `?profile=code-reviewer&state=running`
+
+`DELETE /api/v1/agents/:name/sessions/:id` on a running session returns
+`409 Conflict` with an `error` message explaining that the session must be
+stopped first or the request retried with `?force=true`. With `force=true`
+agentd SIGKILLs the session's whole process group (the agent and any
+background jobs it started) and removes the record.
 
 ### Request Flow
 

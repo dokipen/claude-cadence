@@ -58,12 +58,65 @@ type session struct {
 	done      chan struct{} // closed when PTY read goroutine exits AND cmd.Wait() has returned
 	waitOnce  sync.Once     // ensures cmd.Wait() is called exactly once
 	waitErr   error         // result of cmd.Wait(), set by waitOnce
+	reapMu    sync.Mutex    // serialises the group kill in Destroy against the start of cmd.Wait()
+	reaping   bool          // set under reapMu immediately before cmd.Wait() is called
 	closeOnce sync.Once     // ensures master.Close() is called exactly once (idempotent across Destroy and Reattach goroutine)
 	mu        sync.Mutex
 	ioctlMu   sync.RWMutex // held for read around ioctls on master; held for write while closing it
 	closed    bool         // set under ioctlMu when master is closed; guards ioctls against fd teardown
 	slavePath string       // /dev/pts/N path of the slave side of the PTY
 	sizeMu    sync.Mutex   // serialises PTY resizes (client resizes and repaint) across connections
+}
+
+// reap calls cmd.Wait() exactly once. reaping is set under reapMu before the
+// wait starts, so killGroup can tell whether the leader may already be reaped.
+func (s *session) reap() {
+	s.waitOnce.Do(func() {
+		s.reapMu.Lock()
+		s.reaping = true
+		s.reapMu.Unlock()
+		s.waitErr = s.cmd.Wait()
+	})
+}
+
+// killGroup SIGKILLs the session's whole process group, not just the leader,
+// so background jobs started by the agent's shell die with it.
+// pty.StartWithSize starts the child with Setsid, so its pgid equals its pid.
+//
+// Race safety: the signal is sent only while holding reapMu with reaping ==
+// false. reap sets reaping under the same lock before calling cmd.Wait(), so
+// while we hold the lock the leader has not been reaped: it is either alive
+// or a zombie, and in both cases its PID (and therefore the pgid we signal)
+// is still allocated to it and cannot have been recycled. The lock is never
+// held across the blocking wait, so Destroy cannot deadlock against the read
+// goroutine.
+//
+// Once reaping has started the group kill is skipped. POSIX does forbid
+// reusing a PID while a process group with that ID exists, so signalling a
+// non-empty group would still be safe; but if the group has emptied, the PID
+// is free and a new process could take it and lead a group of the same ID.
+// We cannot tell those cases apart without racing, so we rely on
+// session.Manager's identity-confirmed group kill instead. In practice the
+// reaper only runs after every holder of the PTY slave has closed it, which
+// normally means the group is already gone.
+//
+// As defence in depth the group is signalled only if the pid still leads its
+// own group and that group is not agentd's.
+func (s *session) killGroup() {
+	s.reapMu.Lock()
+	defer s.reapMu.Unlock()
+	if s.reaping {
+		return
+	}
+	pid := s.cmd.Process.Pid
+	if pid <= 1 {
+		return
+	}
+	pgid, err := syscall.Getpgid(pid)
+	if err != nil || pgid != pid || pgid == syscall.Getpgrp() {
+		return
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
 }
 
 // closeMaster closes the PTY master fd idempotently. The second and subsequent
@@ -197,7 +250,7 @@ func (m *PTYManager) Create(id, workdir string, command []string, env []string, 
 			if readErr != nil {
 				// Reap the child before signalling done. waitOnce ensures
 				// Destroy's cmd.Wait() call is a harmless no-op if it races.
-				sess.waitOnce.Do(func() { sess.waitErr = sess.cmd.Wait() })
+				sess.reap()
 				return
 			}
 		}
@@ -253,12 +306,13 @@ func (m *PTYManager) Destroy(id string) error {
 	m.mu.Unlock()
 
 	if sess.cmd != nil && sess.cmd.Process != nil {
+		sess.killGroup()
 		_ = sess.cmd.Process.Kill()
 	}
 	sess.closeMaster()
 	<-sess.done // wait for read goroutine to exit (it calls cmd.Wait via waitOnce)
 	if sess.cmd != nil {
-		sess.waitOnce.Do(func() { sess.waitErr = sess.cmd.Wait() }) // no-op if goroutine already reaped
+		sess.reap() // no-op if goroutine already reaped
 	}
 	return nil
 }

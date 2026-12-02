@@ -44,10 +44,13 @@ type Manager struct {
 	identCacheTTL time.Duration
 	identMu       sync.Mutex
 	identCache    map[int]identCacheEntry
-	identWarned   map[string]struct{}              // session ID + PID already warned about a lookup failure
-	killProcess   func(pid int) error              // injectable for tests; defaults to sending SIGKILL
-	ptyReconnect  func(id, slavePath string) error // injectable for tests; defaults to m.pty.Reattach
-	ptyDestroy    func(id string) error            // injectable for tests; defaults to m.pty.Destroy
+	identWarned   map[string]struct{} // session ID + PID already warned about a lookup failure
+	// killProcessGroup SIGKILLs the process group led by pid (injectable for
+	// tests; defaults to killProcessGroupDefault). Callers must confirm the
+	// process identity (agentIdentityConfirmed) first. nil disables killing.
+	killProcessGroup func(pid int) error
+	ptyReconnect     func(id, slavePath string) error // injectable for tests; defaults to m.pty.Reattach
+	ptyDestroy       func(id string) error            // injectable for tests; defaults to m.pty.Destroy
 }
 
 // NewManager creates a new session Manager.
@@ -75,7 +78,7 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 	m.procIdentity = readProcIdentity
 	m.noPTYSince = make(map[string]time.Time)
 	m.identCacheTTL = defaultIdentCacheTTL
-	m.killProcess = killProcessDefault
+	m.killProcessGroup = killProcessGroupDefault
 	if ptyManager != nil {
 		m.ptyReconnect = func(id, slavePath string) error {
 			return m.pty.Reattach(id, slavePath)
@@ -473,7 +476,9 @@ func (m *Manager) Destroy(id string, force bool) error {
 	m.reconcile(sess)
 
 	if sess.State == StateRunning && !force {
-		return &Error{Code: ErrFailedPrecondition, Message: "session is running; use force=true to destroy"}
+		return &Error{Code: ErrFailedPrecondition, Message: fmt.Sprintf(
+			"session %q is running; stop it first, or retry with force=true (DELETE ...?force=true) to kill its process group and remove it",
+			sess.ID)}
 	}
 
 	if err := m.store.Transition(id, StateDestroying); err != nil {
@@ -489,6 +494,14 @@ func (m *Manager) Destroy(id string, force bool) error {
 		}
 		return err
 	}
+
+	// Kill the agent's whole process group before tearing down the PTY. The
+	// PTY manager only holds a handle for sessions it spawned in this agentd
+	// run; after a restart (failed reattach, restoredFromDisk) there is no
+	// handle and nothing else would signal the process. This also applies to
+	// forced destroys of Error/Stopped records whose process lingers: once
+	// the record is gone the process must not outlive it.
+	m.reapAgentGroup(sess, "destroy")
 
 	if m.ptyDestroy != nil {
 		if err := m.ptyDestroy(sess.ID); err != nil {
@@ -736,8 +749,38 @@ func isProcessAlive(pid int) bool {
 	return syscall.Kill(pid, 0) == nil
 }
 
-func killProcessDefault(pid int) error {
-	return syscall.Kill(pid, syscall.SIGKILL)
+// reapAgentGroup SIGKILLs the process group of sess's agent process, but only
+// when the recorded PID is positively confirmed to be the process agentd
+// spawned (agentIdentityConfirmed: matching start token, not a zombie). Any
+// doubt means no signal: the PID may have been recycled. reason is used for
+// logging only.
+func (m *Manager) reapAgentGroup(sess *Session, reason string) {
+	if sess.AgentPID <= 0 || m.killProcessGroup == nil {
+		return
+	}
+	if m.agentIdentityConfirmed(sess) {
+		if err := m.killProcessGroup(sess.AgentPID); err != nil {
+			slog.Warn("failed to kill agent process group",
+				"id", sess.ID, "pid", sess.AgentPID, "reason", reason, "error", err)
+		}
+		return
+	}
+	if m.processAlive != nil && m.processAlive(sess.AgentPID) {
+		slog.Warn("not killing agent process: identity not confirmed",
+			"id", sess.ID, "pid", sess.AgentPID, "reason", reason)
+	}
+}
+
+// reapSkippedOnRestore kills the process of a record RestoreFromPersister
+// skips (invalid, too-long or duplicate name). The record never reaches the
+// store, so nothing could stop or destroy its process later. A PTY handle
+// reattached for it earlier in the same restore is released too.
+func (m *Manager) reapSkippedOnRestore(sess *Session) {
+	m.reapAgentGroup(sess, "restore: skipped record")
+	if m.ptyDestroy != nil {
+		_ = m.ptyDestroy(sess.ID) // usually "not found": no handle was attached
+	}
+	m.clearNoPTY(sess.ID)
 }
 
 // RestoreFromPersister loads persisted sessions from disk into the store and
@@ -761,6 +804,7 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 			// Daemon died mid-destroy. Clean up the file directly (not via the
 			// queue) since RestoreFromPersister runs before the write loop has
 			// received any ops — no ordering concern exists at this point.
+			m.reapAgentGroup(sess, "restore: mid-destroy")
 			if sess.WorktreePath != "" && m.git != nil {
 				if err := m.git.RemoveWorktree(sess.WorktreePath); err != nil {
 					slog.Warn("failed to remove worktree for mid-destroy session on restore", "id", sess.ID, "worktree", sess.WorktreePath, "error", err)
@@ -782,16 +826,7 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 			// we spawned (recorded start token matches, not a zombie). Any
 			// doubt (no token, legacy token, lookup failure) must not kill:
 			// the PID may have been recycled by an unrelated process.
-			if sess.AgentPID != 0 {
-				if m.agentIdentityConfirmed(sess) {
-					if err := m.killProcess(sess.AgentPID); err != nil {
-						slog.Warn("failed to kill orphaned process on restore", "pid", sess.AgentPID, "err", err)
-					}
-				} else if m.processAlive != nil && m.processAlive(sess.AgentPID) {
-					slog.Warn("not killing mid-create orphan on restore: process identity not confirmed",
-						"id", sess.ID, "pid", sess.AgentPID)
-				}
-			}
+			m.reapAgentGroup(sess, "restore: mid-create orphan")
 			sess.State = StateError
 			sess.ErrorMessage = "session interrupted during creation (daemon restart)"
 			needsPersist = true
@@ -831,12 +866,14 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 		if sess.Name != "" && !sessionNameRe.MatchString(sess.Name) {
 			slog.Warn("skipping session with invalid name on restore",
 				"id", sess.ID, "name", sess.Name)
+			m.reapSkippedOnRestore(sess)
 			continue
 		}
 		if len(sess.Name) > maxSessionNameLen {
 			truncated := sess.Name[:64] + "..."
 			slog.Warn("skipping session with name exceeding length limit on restore",
 				"id", sess.ID, "name", truncated)
+			m.reapSkippedOnRestore(sess)
 			continue
 		}
 
@@ -845,6 +882,7 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 			if errors.As(err, &sessErr) && sessErr.Code == ErrAlreadyExists {
 				slog.Warn("skipping duplicate session name on restore",
 					"id", sess.ID, "name", sess.Name)
+				m.reapSkippedOnRestore(sess)
 				continue
 			}
 			return fmt.Errorf("restore session %s: %w", sess.ID, err)
