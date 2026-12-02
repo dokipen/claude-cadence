@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"text/template"
 	"time"
@@ -61,7 +62,17 @@ type Manager struct {
 	listSessionMembers func(leader int) ([]sessionMember, error)
 	sessionMarker      func(pid int, sessionID string) (bool, error)
 	killVerified       func(pid int, verify func() bool) error
-	ptyReconnect       func(id, holderSocket string, pid, holderPID int) error // injectable for tests; defaults to m.pty.Reconnect
+	// Job anchors identify session jobs where their environment cannot be
+	// read (macOS, see jobanchors_unix.go). anchorMu guards jobAnchors and
+	// anchorsRefreshed. jobAnchors maps session ID to its anchor snapshot;
+	// nil disables anchors. listMembersOf lists the members of several
+	// sessions in one scan; nil falls back to listSessionMembers per leader.
+	anchorMu         sync.Mutex
+	jobAnchors       map[string]*jobAnchorSet
+	anchorsRefreshed time.Time
+	anchorRefreshing atomic.Bool // a refreshJobAnchorsAsync goroutine is running
+	listMembersOf    func(leaders []int) (map[int][]sessionMember, error)
+	ptyReconnect     func(id, holderSocket string, pid, holderPID int) error // injectable for tests; defaults to m.pty.Reconnect
 	// reconnectTried rate-limits holder reconnect retries from reconcile for
 	// restored sessions whose first reconnect failed.
 	reconnectMu       sync.Mutex
@@ -169,6 +180,11 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 	m.listSessionMembers = listSessionMembersDefault
 	m.sessionMarker = hasSessionMarkerDefault
 	m.killVerified = killVerifiedDefault
+	if useJobAnchors {
+		m.jobAnchors = make(map[string]*jobAnchorSet)
+		m.sessionMarker = m.anchoredSessionJob
+		m.listMembersOf = listMembersOfDefault
+	}
 	if ptyManager != nil {
 		m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
 			return m.pty.Reconnect(id, holderSocket, pid, holderPID)
@@ -640,6 +656,11 @@ func (m *Manager) Destroy(id string, force bool) error {
 	//
 	// This also applies to forced destroys of Error/Stopped records whose
 	// process lingers: once the record is gone the process must not outlive it.
+	//
+	// Where jobs are identified by anchors (macOS), take a fresh snapshot
+	// first, while the leader may still be alive: jobs started since the last
+	// periodic snapshot are then covered too.
+	m.recordJobAnchors(sess)
 	ownsProcess := m.ptyOwnsProcess != nil && m.ptyOwnsProcess(sess.ID)
 	if !ownsProcess {
 		m.reapAgentGroup(sess, "destroy")
@@ -980,6 +1001,10 @@ func (m *Manager) reapAgentGroup(sess *Session, reason string) {
 		return
 	}
 	if m.agentIdentityConfirmed(sess) {
+		// Snapshot anchors before the group kill: afterwards the leader is
+		// gone and can no longer vouch for the session. Destroy has usually
+		// just taken one, but the restore paths reach here without one.
+		m.recordJobAnchors(sess)
 		if err := m.killProcessGroup(sess.AgentPID); err != nil {
 			slog.Warn("failed to kill agent process group",
 				"id", sess.ID, "pid", sess.AgentPID, "reason", reason, "error", err)

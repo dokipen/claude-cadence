@@ -31,6 +31,7 @@ Users can create, list, inspect, and destroy agent sessions through the gRPC API
 ### Destroy Session
 - As a user, I can destroy a session, which terminates the PTY process
 - As a user, I can force-destroy a running session with `force=true`, which kills the session's whole process group (including background jobs), even when agentd has no PTY handle for it after a restart
+- As a user, a forced destroy also kills background jobs whose session leader has already exited. On Linux agentd finds them by their `AGENTD_SESSION_ID` environment entry. On macOS, where other processes' environments are unreadable, it uses snapshots of the session's members taken while the leader was alive (every 10s and at destroy time). If the leader died while agentd was down, those jobs are left alone on macOS.
 - As a user, attempting to destroy a running session without `force=true` returns FAILED_PRECONDITION (HTTP 409 via the hub) with a message saying to stop it first or retry with `force=true`
 - As an operator, processes recorded by session files that agentd discards on startup (mid-destroy, or skipped for an invalid or duplicate name) are killed, but only when their recorded start token proves the PID was not reused
 - As a user, I receive NOT_FOUND for unknown session IDs

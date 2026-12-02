@@ -16,6 +16,13 @@ import (
 	"time"
 )
 
+// useJobAnchors is false on Linux: session jobs carry a readable
+// AGENTD_SESSION_ID marker in /proc/<pid>/environ.
+const useJobAnchors = false
+
+// listMembersOfDefault is unused without job anchors.
+var listMembersOfDefault func(leaders []int) (map[int][]sessionMember, error)
+
 // listSessionMembersDefault scans /proc for processes whose process group ID
 // or session ID is leader. Processes that exit mid-scan, or whose stat cannot
 // be parsed, are skipped.
