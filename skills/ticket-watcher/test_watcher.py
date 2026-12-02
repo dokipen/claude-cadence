@@ -4095,3 +4095,122 @@ def test_local_origin_branch_commit(repo):
     _git(repo, "update-ref", "refs/remotes/origin/761-hub-auth", new)
     assert sig(761, ours=True) == \
         "branch 761-hub-auth has a commit in the last 30 min"
+
+
+# ------------------------------- hub says working, screen says otherwise (#765)
+
+def _working_lead(tmp_path, n=1, **kw):
+    """Lead session the hub reports running / waiting_for_input=False."""
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, **kw)
+    wt.sleep = lambda s: None
+    iss.set(n, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"][str(n)]["sid"]
+    assert hub.sess[sid]["state"] == "running"
+    assert hub.sess[sid]["waiting_for_input"] is False
+    return mk, wt, iss, hub, clk, logs, sid
+
+
+def test_hub_working_permission_dialog_approved(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    mk.peek.screens[sid] = PERM
+    wt.tick()  # first check is one interval after tracking starts
+    assert hub.sent == []
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+    assert logs.count(
+        "#1 hub reports working but screen is a permission dialog") == 1
+    assert any(m.startswith("#1 approved:") for m in logs)
+
+
+def test_hub_working_sensitive_dialog_held(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    mk.peek.screens[sid] = PERM.replace("rm x", "sudo rm x")
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    assert hub.sent == []
+    assert any(m.startswith("#1 HELD (sensitive)") for m in logs)
+
+
+def test_hub_working_stale_dialog_above_output_not_approved(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    mk.peek.screens[sid] = PERM + "\n⏺ Bash(rm x)\n  ⎿ done\n✻ Working… (esc to interrupt)"
+    for _ in range(3):
+        clk.t += w.WORK_PEEK_INTERVAL
+        wt.tick()
+    assert hub.sent == []
+
+
+def test_hub_working_idle_box_nudged_after_nudge_after(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    mk.peek.screens[sid] = "⏺ Done.\n\n❯ \n" + IDLE_BOX
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()  # first look: not yet known to be stalled
+    tr = wt.s["tracked"]["1"]
+    assert tr["idle_since"] is None
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()  # same screen again: stalled at the idle box
+    assert tr["idle_since"] == clk.t
+    assert logs.count("#1 hub reports working but screen is idle") == 1
+    calls = len(mk.peek.calls)
+    clk.t += 30
+    wt.tick()  # a stalled session is peeked every tick
+    assert len(mk.peek.calls) == calls + 1
+    clk.t += 9 * 60
+    wt.tick()
+    assert hub.sent == []
+    clk.t += 60
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+    assert any("nudged #1" in m for m in logs)
+
+
+def test_hub_working_changing_screen_never_idle(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    for i in range(15):
+        mk.peek.screens[sid] = "✻ Working… (%ds)\n\n❯ \n%s" % (i, IDLE_BOX)
+        clk.t += w.WORK_PEEK_INTERVAL
+        wt.tick()
+    assert wt.s["tracked"]["1"]["idle_since"] is None
+    assert hub.sent == []
+    assert not any("hub reports working" in m for m in logs)
+
+
+def test_hub_working_live_spinner_unchanged_not_idle(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    mk.peek.screens[sid] = "✻ Working… (esc to interrupt)\n\n❯ \n" + IDLE_BOX
+    for _ in range(15):
+        clk.t += w.WORK_PEEK_INTERVAL
+        wt.tick()
+    assert wt.s["tracked"]["1"]["idle_since"] is None and hub.sent == []
+
+
+def test_hub_working_peeked_at_most_once_per_interval(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    mk.peek.calls.clear()
+    for i in range(4):
+        mk.peek.screens[sid] = "✻ Working… (%ds)" % i
+        clk.t += w.WORK_PEEK_INTERVAL // 2
+        wt.tick()
+    assert len(mk.peek.calls) == 2
+
+
+def test_hub_working_peeks_round_robin_under_cap(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, max_sessions=15)
+    for n in range(1, 16):
+        iss.set(n, "REFINED")
+    wt.tick()
+    sids = [t["sid"] for t in wt.s["tracked"].values()]
+    assert len(sids) == 15
+    for i, sid in enumerate(sids):
+        mk.peek.screens[sid] = "✻ Working… (%d)" % i
+    mk.peek.calls.clear()
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    first = list(mk.peek.calls)
+    assert len(first) == w.MAX_PEEKS_PER_TICK
+    clk.t += 30
+    wt.tick()
+    assert len(mk.peek.calls) <= 2 * w.MAX_PEEKS_PER_TICK
+    assert set(mk.peek.calls) == set(sids)
