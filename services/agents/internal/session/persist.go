@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -261,8 +262,16 @@ func (p *Persister) LoadAll() ([]*Session, error) {
 	// reaped, since the ID and the process it names belong to the kept record.
 	// An unreadable or corrupt <id>.json was already skipped above, so a
 	// readable copy then wins in its place.
+	//
+	// The persister only ever writes and deletes <id>.json, so a file left
+	// under another name would outlive the session: after a destroy it would
+	// be the only file for that ID and the next restart would restore it
+	// again. So a dropped copy is renamed aside (see setAside), and a kept
+	// copy is renamed to <id>.json, the file a later destroy deletes.
 	keep := make(map[string]string, len(all)) // id -> file kept
+	loadedFiles := make(map[string]bool, len(all))
 	for _, l := range all {
+		loadedFiles[l.file] = true
 		if l.file == l.sess.ID+".json" {
 			keep[l.sess.ID] = l.file
 		} else if _, ok := keep[l.sess.ID]; !ok {
@@ -273,10 +282,68 @@ func (p *Persister) LoadAll() ([]*Session, error) {
 	for _, l := range all {
 		if keep[l.sess.ID] != l.file {
 			slog.Warn("persist: session file duplicates another file's session ID, skipping",
-				"file", l.file, "id", l.sess.ID, "kept", keep[l.sess.ID])
+				"file", l.file, "id", l.sess.ID, "kept", keep[l.sess.ID], "set_aside_as", p.setAside(l.file))
 			continue
+		}
+		if canonical := l.sess.ID + ".json"; l.file != canonical {
+			if loadedFiles[canonical] {
+				// <id>.json holds another session's record (a misnamed
+				// file): renaming over it would lose that record. Leave
+				// both in place; this one is adopted on a later restart
+				// once that name is free.
+				slog.Warn("persist: canonical name holds another session's record, not renaming",
+					"file", l.file, "id", l.sess.ID, "canonical", canonical)
+			} else {
+				p.adopt(l.file, canonical, l.sess.ID)
+			}
 		}
 		sessions = append(sessions, l.sess)
 	}
 	return sessions, nil
+}
+
+// setAside renames a duplicate session file to <file>.dup (or <file>.dup.N if
+// that name is taken), a name LoadAll ignores, and returns the new name. The
+// copy is kept rather than deleted, since a backup may be intentional, but it
+// is no longer restored and its duplicate warning is not repeated on every
+// restart. Set-aside files are never pruned; remove them by hand once no
+// longer wanted. Returns "" if the file could not be renamed.
+func (p *Persister) setAside(file string) string {
+	src := filepath.Join(p.dir, file)
+	for i := 0; i < 100; i++ {
+		name := file + ".dup"
+		if i > 0 {
+			name = fmt.Sprintf("%s.dup.%d", file, i)
+		}
+		dst := filepath.Join(p.dir, name)
+		if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+			continue
+		}
+		if err := os.Rename(src, dst); err != nil {
+			slog.Warn("persist: failed to set aside duplicate session file", "file", file, "error", err)
+			return ""
+		}
+		return name
+	}
+	slog.Warn("persist: failed to set aside duplicate session file: no free .dup name", "file", file)
+	return ""
+}
+
+// adopt renames the only readable file for a session ID to <id>.json, so that
+// the persister's own saves and deletes act on it. An <id>.json that LoadAll
+// skipped as unreadable or corrupt is set aside first rather than overwritten;
+// if it cannot be, the file is left under its own name.
+func (p *Persister) adopt(file, canonical, id string) {
+	if _, err := os.Lstat(filepath.Join(p.dir, canonical)); !os.IsNotExist(err) {
+		aside := p.setAside(canonical)
+		if aside == "" {
+			return
+		}
+		slog.Warn("persist: set aside unloadable canonical session file", "file", canonical, "id", id, "set_aside_as", aside)
+	}
+	if err := os.Rename(filepath.Join(p.dir, file), filepath.Join(p.dir, canonical)); err != nil {
+		slog.Warn("persist: failed to rename session file to its canonical name", "file", file, "id", id, "error", err)
+		return
+	}
+	slog.Info("persist: renamed session file to its canonical name", "file", file, "id", id, "canonical", canonical)
 }
