@@ -132,6 +132,7 @@ func main() {
 	var gitClient *git.Client
 	if cfg.RootDir != "" {
 		gitClient = git.NewClient(cfg.RootDir)
+		gitClient.SetStripEnv(cfg.CredentialEnvVars())
 	}
 	var vaultClient *vault.Client
 	if cfg.Vault != nil {

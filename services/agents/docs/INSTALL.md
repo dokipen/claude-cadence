@@ -394,7 +394,12 @@ Sessions start from agentd's own environment (so `PATH`, `HOME` and the like car
 | the name in `hub.token_env_var` (e.g. `HUB_AGENT_TOKEN`) | When a `hub:` block sets it |
 | the name in `auth.token_env_var` (e.g. `AGENTD_TOKEN`) | When set |
 
-Names match exactly (case-sensitively). The list is computed from the config when agentd starts. Variables with other names, including `HUB_API_TOKEN` when it is not one of the names above, are inherited as before.
+Names match exactly (case-sensitively). The list is computed from the config when agentd starts. Variables with other names, including `HUB_API_TOKEN` when it is not one of the names above, are inherited as before. The same variables are also kept from agentd's git subprocesses (clone, fetch, worktree) and any hooks or credential helpers they run. Remote config writes cannot change the `*_env_var` names above, since renaming one would stop the old variable being stripped.
+
+Limits:
+
+- Stripping applies when a session is created. A session that was already running (including one that survives an agentd restart or upgrade) keeps the environment it started with.
+- This is hygiene against accidental inheritance, not an isolation boundary. Sessions run as agentd's user, so a session process can still read agentd's environment (`/proc/<pid>/environ` on Linux, `ps eww` on macOS) and agentd's config file. Literal `token`, `secret_id` and `role_id` values in the config are not affected by stripping. Run agentd as a separate user if sessions must not be able to reach its credentials.
 
 A profile that legitimately needs one of these values can get it in either of two ways:
 
