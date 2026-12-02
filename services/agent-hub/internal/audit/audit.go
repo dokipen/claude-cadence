@@ -8,7 +8,14 @@
 // holder can cause) therefore rotates only the denied log and cannot evict
 // change history. The attempted record of a change still in flight is never
 // rotated out before its outcome is written, and an attempted record left
-// without an outcome by a hub restart gets an unknown outcome at Open.
+// without an outcome by a hub restart gets an unknown outcome at Open (it is
+// found in the newest maxListScanBytes of the change log).
+//
+// Denied records are not gating, so the denied log is written without a
+// per-record fsync (a crash may lose its last few records), and while its
+// rotation is failing it stops growing at twice its cap, dropping and
+// counting further denied records. Change records are always synced, and
+// rotation failures never drop them.
 package audit
 
 import (
@@ -168,14 +175,20 @@ func Open(path string, opts ...Option) (*Store, error) {
 	if o.maxBytes > 0 && o.maxFiles < 1 {
 		return nil, errors.New("audit max files must be at least 1 when rotation is enabled")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create audit dir: %w", err)
 	}
-	changes, err := openLog(path, o.maxBytes, o.maxFiles)
+	// An existing directory is not chmodded (it may be shared), but one that
+	// others can write to lets them replace or plant audit files.
+	if fi, err := os.Stat(dir); err == nil && fi.Mode().Perm()&0o022 != 0 {
+		slog.Warn("audit dir is writable by other users; 0700 is recommended", "dir", dir, "mode", fi.Mode().Perm().String())
+	}
+	changes, err := openLog(path, o.maxBytes, o.maxFiles, false)
 	if err != nil {
 		return nil, err
 	}
-	denied, err := openLog(path+DeniedSuffix, o.maxBytes, o.maxFiles)
+	denied, err := openLog(path+DeniedSuffix, o.maxBytes, o.maxFiles, true)
 	if err != nil {
 		changes.close()
 		return nil, err
@@ -189,23 +202,13 @@ func Open(path string, opts ...Option) (*Store, error) {
 }
 
 // resolveInterrupted appends an unknown outcome for every attempted record
-// in the change log that has no outcome.
+// in the change log that has no outcome, oldest first.
 func (s *Store) resolveInterrupted() error {
-	recs, err := s.changes.list("", 0)
+	recs, err := s.changes.unresolvedAttempted()
 	if err != nil {
 		return fmt.Errorf("scan audit log for interrupted changes: %w", err)
 	}
-	resolved := map[string]bool{}
 	for _, r := range recs {
-		if r.Outcome != OutcomeAttempted {
-			resolved[r.ID] = true
-		}
-	}
-	for _, r := range recs {
-		if r.Outcome != OutcomeAttempted || resolved[r.ID] {
-			continue
-		}
-		resolved[r.ID] = true
 		slog.Warn("recording unknown outcome for interrupted config change", "id", r.ID, "agent", r.Agent, "action", r.Action)
 		if err := s.Append(Record{ID: r.ID, Time: time.Now().UTC(), Principal: r.Principal, Agent: r.Agent,
 			Action: r.Action, Outcome: OutcomeUnknown, Forced: r.Forced, LiveSessions: r.LiveSessions,
@@ -226,6 +229,11 @@ func (s *Store) Close() error {
 // scrubbed and diff values re-redacted before writing, as defense in depth.
 func (s *Store) Append(rec Record) error {
 	rec.Error = redact.String(rec.Error)
+	if rec.Outcome == OutcomeDenied {
+		// On a refusal these come from the caller unvalidated.
+		rec.Agent = redact.String(rec.Agent)
+		rec.RemoteAddr = redact.String(rec.RemoteAddr)
+	}
 	diff := make([]Change, len(rec.Diff))
 	for i, c := range rec.Diff {
 		c.Old = redact.Tree(c.Old)
@@ -258,7 +266,8 @@ func (s *Store) Append(rec Record) error {
 // (still bounded by maxListScanBytes per log). Lines that fail to parse or
 // exceed maxLineBytes are skipped. A record repeated in a fresh file after
 // rotation (a carried in-flight attempted record) is returned once,
-// preferring the original.
+// preferring the original. Records with equal times keep a stable order:
+// change records before denied records, and within one log in file order.
 //
 // List takes neither log's append mutex: it opens every file up front and
 // reads through its own handles, backwards from the sizes observed then, so
@@ -280,13 +289,33 @@ func (s *Store) List(agent string, limit int) ([]Record, error) {
 // scanBackward feeds the complete lines of f[0:size] to handle, newest first,
 // reading at most budget bytes from the end and stopping early once done
 // reports true. It returns the number of bytes read.
-func scanBackward(f *os.File, size, budget int64, buf []byte, handle func([]byte), done func() bool) (int64, error) {
-	// tail holds bytes after pos that end at a line boundary (terminator
-	// stripped) but whose line start has not been read yet. aligned is false
-	// while skipping the bytes of a line that cannot be used: the partial
-	// line at EOF, or one longer than maxLineBytes.
-	var tail []byte
+func scanBackward(f *os.File, size, budget int64, handle func([]byte), done func() bool) (int64, error) {
+	// parts holds the bytes after pos that end at a line boundary (terminator
+	// stripped) but whose line start has not been read yet, as chunks in
+	// reverse file order. They are joined only once the line start is found,
+	// so a line spanning many chunks is copied once, not once per chunk.
+	// aligned is false while skipping the bytes of a line that cannot be
+	// used: the partial line at EOF, or one longer than maxLineBytes.
+	var parts [][]byte
+	partsLen := 0
 	aligned := false
+	join := func(head []byte) []byte {
+		if len(parts) == 0 {
+			return head
+		}
+		out := make([]byte, 0, len(head)+partsLen)
+		out = append(out, head...)
+		for i := len(parts) - 1; i >= 0; i-- {
+			out = append(out, parts[i]...)
+		}
+		return out
+	}
+	keep := func(b []byte) {
+		parts, partsLen = append(parts, b), partsLen+len(b)
+		if partsLen > maxLineBytes {
+			parts, partsLen, aligned = nil, 0, false // skip the rest of this oversized line
+		}
+	}
 	pos := size
 	floor := pos - budget
 	if floor < 0 {
@@ -298,12 +327,10 @@ func scanBackward(f *os.File, size, budget int64, buf []byte, handle func([]byte
 			n = pos - floor
 		}
 		pos -= n
-		if _, err := f.ReadAt(buf[:n], pos); err != nil {
+		data := make([]byte, n)
+		if _, err := f.ReadAt(data, pos); err != nil {
 			return size - pos, fmt.Errorf("read audit file: %w", err)
 		}
-		data := make([]byte, 0, int(n)+len(tail))
-		data = append(append(data, buf[:n]...), tail...)
-		tail = nil
 		if !aligned {
 			i := bytes.LastIndexByte(data, '\n')
 			if i < 0 {
@@ -311,6 +338,16 @@ func scanBackward(f *os.File, size, budget int64, buf []byte, handle func([]byte
 			}
 			data, aligned = data[:i], true
 		}
+		i := bytes.LastIndexByte(data, '\n')
+		if i < 0 {
+			keep(data) // the pending line starts in an earlier chunk
+			continue
+		}
+		if len(data)-i-1+partsLen <= maxLineBytes {
+			handle(join(data[i+1:]))
+		}
+		parts, partsLen = nil, 0
+		data = data[:i]
 		for !done() {
 			i := bytes.LastIndexByte(data, '\n')
 			if i < 0 {
@@ -319,16 +356,12 @@ func scanBackward(f *os.File, size, budget int64, buf []byte, handle func([]byte
 			handle(data[i+1:])
 			data = data[:i]
 		}
-		if len(data) > maxLineBytes {
-			aligned = false // skip the rest of this oversized line
-			continue
-		}
-		tail = data
+		keep(data)
 	}
 	// At the start of the file, the remaining bytes are the first line. At
 	// the scan floor they may be a line fragment, so they are dropped.
 	if pos == 0 && aligned && !done() {
-		handle(tail)
+		handle(join(nil))
 	}
 	return size - pos, nil
 }

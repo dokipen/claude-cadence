@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,22 +62,40 @@ func TestDeniedFloodDoesNotEvictChangeHistory(t *testing.T) {
 }
 
 func TestListMergesLogsInTimeOrderWithLimit(t *testing.T) {
-	s, _ := Open(filepath.Join(t.TempDir(), "audit.jsonl"))
+	s, err := Open(filepath.Join(t.TempDir(), "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	// Interleave by time: change records at even seconds, denied at odd.
 	for i := 0; i < 6; i++ {
-		if i%2 == 0 {
-			s.Append(Record{ID: "c" + string(rune('0'+i)), Time: time.Unix(int64(i), 0), Agent: "a", Outcome: OutcomeSucceeded})
-		} else {
-			s.Append(Record{ID: "x" + string(rune('0'+i)), Time: time.Unix(int64(i), 0), Agent: "a", Outcome: OutcomeDenied})
+		rec := Record{ID: fmt.Sprintf("c%d", i), Time: time.Unix(int64(i), 0), Agent: "a", Outcome: OutcomeSucceeded}
+		if i%2 == 1 {
+			rec.ID, rec.Outcome = fmt.Sprintf("x%d", i), OutcomeDenied
+		}
+		if err := s.Append(rec); err != nil {
+			t.Fatal(err)
 		}
 	}
-	all, _ := s.List("", 0)
-	if ids(all) != "c0:succeeded,x1:denied,c2:succeeded,x3:denied,c4:succeeded,x5:denied" {
+	// Equal times: change records first, then denied (stable merge).
+	for _, rec := range []Record{{ID: "x7", Outcome: OutcomeDenied}, {ID: "c7", Outcome: OutcomeSucceeded}} {
+		rec.Time, rec.Agent = time.Unix(7, 0), "a"
+		if err := s.Append(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all, err := s.List("", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids(all) != "c0:succeeded,x1:denied,c2:succeeded,x3:denied,c4:succeeded,x5:denied,c7:succeeded,x7:denied" {
 		t.Fatalf("List = %s", ids(all))
 	}
-	got, _ := s.List("a", 3)
-	if ids(got) != "x3:denied,c4:succeeded,x5:denied" {
+	got, err := s.List("a", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids(got) != "x5:denied,c7:succeeded,x7:denied" {
 		t.Fatalf("List(limit 3) = %s", ids(got))
 	}
 }
@@ -171,6 +190,9 @@ func TestFailedShiftKeepsHistory(t *testing.T) {
 	}
 	three := mustRead(t, path+".3")
 	one := mustRead(t, path+".1")
+	if three == "" || one == "" {
+		t.Fatal("setup: .1 and .3 must hold records")
+	}
 	// A non-empty directory squats on .2: shifting it onto .3 fails. A
 	// remove-oldest-first rotation would already have deleted .3 by then.
 	os.Remove(path + ".2")

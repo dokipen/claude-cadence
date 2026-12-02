@@ -36,6 +36,7 @@ func TestOpenCreatesPrivateFileAndTightensMode(t *testing.T) {
 }
 
 func TestAppendRedactsAndListFilters(t *testing.T) {
+	shrinkScan(t, 256, 4096) // the over-long line below need not be 4 MiB
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
 	s, err := Open(path)
 	if err != nil {
@@ -131,7 +132,19 @@ func TestSecretPathsAndMerge(t *testing.T) {
 	}
 }
 
+// shrinkScan sets small read chunks and line bound for one test, so edge
+// cases that depend only on their relative sizes run fast.
+func shrinkScan(t *testing.T, chunk, line int) {
+	t.Helper()
+	oldChunk, oldLine := listChunkBytes, maxLineBytes
+	t.Cleanup(func() { listChunkBytes, maxLineBytes = oldChunk, oldLine })
+	listChunkBytes, maxLineBytes = chunk, line
+}
+
 func TestListTailEdgeCases(t *testing.T) {
+	// Records span several chunks and oversized lines span many: the
+	// sizes matter only relative to each other.
+	shrinkScan(t, 256, 4096)
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
 	s, err := Open(path)
 	if err != nil {
@@ -360,11 +373,13 @@ func TestListMatchesNaiveReader(t *testing.T) {
 		}
 		data := buf.Bytes()
 		path := filepath.Join(t.TempDir(), "audit.jsonl")
-		if err := os.WriteFile(path, data, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		// Open first, then write: Open would terminate the trailing partial
+		// line, which here stands for an append still in progress.
 		s, err := Open(path)
 		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		listChunkBytes = 1 + rng.Intn(100)

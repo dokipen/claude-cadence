@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -29,8 +32,10 @@ var maxPending = 1024
 // log on every record. A variable so tests can shrink it.
 var rotateRetryDelay = time.Minute
 
-// maxPruneFiles bounds the scan for stale rotated files beyond maxFiles.
-const maxPruneFiles = 1000
+// hardCapFactor bounds a log that sheds records (the denied log) to this many
+// times maxBytes while rotation is failing: past that, its records are
+// dropped and counted instead of growing the file without bound.
+const hardCapFactor = 2
 
 // listChunkBytes is the read size when scanning a log backwards, and
 // maxListScanBytes bounds how much of one log's tail a List call reads:
@@ -54,6 +59,13 @@ type logFile struct {
 	size     int64
 	maxBytes int64 // 0 disables rotation
 	maxFiles int
+	// shed marks a log whose records are not gating (the denied log): they
+	// are written without a per-record fsync, so a flood of them does not
+	// queue fsyncs or hold the lock for one, and while rotation is failing
+	// they are dropped (and counted in dropped) once the current file
+	// reaches hardCapFactor x maxBytes.
+	shed    bool
+	dropped int64
 	// carried is the number of bytes of pending lines at the head of the
 	// current file. A file holding nothing more is not rotated again:
 	// rotating it would only re-carry the same lines.
@@ -78,9 +90,9 @@ type pendingLine struct {
 
 // openLog prepares and opens a log: existing rotated files are tightened to
 // mode 0600, rotated files beyond maxFiles are removed, and the current file
-// is opened for append.
-func openLog(path string, maxBytes int64, maxFiles int) (*logFile, error) {
-	l := &logFile{path: path, maxBytes: maxBytes, maxFiles: maxFiles, pending: map[string]pendingLine{}}
+// is opened for append. shed is set for the denied log (see logFile.shed).
+func openLog(path string, maxBytes int64, maxFiles int, shed bool) (*logFile, error) {
+	l := &logFile{path: path, maxBytes: maxBytes, maxFiles: maxFiles, shed: shed, pending: map[string]pendingLine{}}
 	if err := l.tightenRotated(); err != nil {
 		return nil, err
 	}
@@ -95,22 +107,43 @@ func openLog(path string, maxBytes int64, maxFiles int) (*logFile, error) {
 func (l *logFile) rotatedPath(i int) string { return fmt.Sprintf("%s.%d", l.path, i) }
 
 // openCurrent opens the current file for append (mode 0600) and records its
-// size. Caller holds mu (or has exclusive access).
+// size. A symlink is refused, not followed. A torn last line (a crash
+// mid-write) is terminated with a newline, so the next record does not land
+// on it and become unreadable too. Caller holds mu (or has exclusive access).
 func (l *logFile) openCurrent() error {
-	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_RDWR|oNoFollow, 0o600)
 	if err != nil {
 		return fmt.Errorf("open audit file: %w", err)
-	}
-	if err := f.Chmod(0o600); err != nil {
-		f.Close()
-		return fmt.Errorf("chmod audit file: %w", err)
 	}
 	fi, err := f.Stat()
 	if err != nil {
 		f.Close()
 		return fmt.Errorf("stat audit file: %w", err)
 	}
-	l.f, l.size, l.carried = f, fi.Size(), 0
+	if !fi.Mode().IsRegular() {
+		f.Close()
+		return fmt.Errorf("audit file %s is not a regular file", l.path)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return fmt.Errorf("chmod audit file: %w", err)
+	}
+	size := fi.Size()
+	if size > 0 {
+		var last [1]byte
+		if _, err := f.ReadAt(last[:], size-1); err != nil {
+			f.Close()
+			return fmt.Errorf("read audit file: %w", err)
+		}
+		if last[0] != '\n' {
+			if _, err := f.Write([]byte{'\n'}); err != nil {
+				f.Close()
+				return fmt.Errorf("terminate torn audit line: %w", err)
+			}
+			size++
+		}
+	}
+	l.f, l.size, l.carried = f, size, 0
 	return nil
 }
 
@@ -132,21 +165,27 @@ func (l *logFile) tightenRotated() error {
 
 // pruneBeyondMaxFiles removes rotated files numbered above maxFiles, left
 // behind when max_files was lowered: they would otherwise never be read or
-// removed. Only regular files are removed (a symlink is not followed). The
-// scan stops at the first missing number.
+// removed. Only regular files named path.N (N all digits) are removed, gaps
+// in the numbering included; a symlink is not followed.
 func (l *logFile) pruneBeyondMaxFiles() {
 	if l.maxBytes == 0 {
 		return // rotation disabled: path.N files are not ours to manage
 	}
-	for i := l.maxFiles + 1; i <= l.maxFiles+maxPruneFiles; i++ {
-		p := l.rotatedPath(i)
-		fi, err := os.Lstat(p)
-		if err != nil {
-			return
-		}
-		if !fi.Mode().IsRegular() {
+	entries, err := os.ReadDir(filepath.Dir(l.path))
+	if err != nil {
+		slog.Warn("failed to scan audit dir for files beyond max_files", "path", l.path, "error", err)
+		return
+	}
+	prefix := filepath.Base(l.path) + "."
+	for _, e := range entries {
+		suffix, ok := strings.CutPrefix(e.Name(), prefix)
+		if !ok || suffix == "" || strings.Trim(suffix, "0123456789") != "" {
 			continue
 		}
+		if n, err := strconv.Atoi(suffix); (err == nil && n <= l.maxFiles) || !e.Type().IsRegular() {
+			continue
+		}
+		p := filepath.Join(filepath.Dir(l.path), e.Name())
 		if err := os.Remove(p); err != nil {
 			slog.Warn("failed to remove audit file beyond max_files", "path", p, "error", err)
 			continue
@@ -159,16 +198,27 @@ func (l *logFile) pruneBeyondMaxFiles() {
 // a fresh current file and re-writes the pending attempted records into it.
 // No file is removed separately: each rename atomically replaces its target,
 // so only the rename onto path.N drops data (the oldest file), and a failed
-// rename never loses a file that should have been kept. Caller holds mu. On
-// error l.f may be nil; the next append retries opening the current file.
+// rename never loses a file that should have been kept. Only the files below
+// the lowest free slot are shifted, so a retry after a partly done shift
+// fills the gap it left instead of shifting again over kept files. Caller
+// holds mu. On error l.f may be nil; the next append retries opening the
+// current file.
 func (l *logFile) rotate() error {
-	// Every record was synced after its write, so a Close error loses
-	// nothing; the handle is unusable either way.
+	// Records were synced after their write (or are shed records, where a
+	// lost tail is accepted), so a Close error loses nothing that matters;
+	// the handle is unusable either way.
 	if err := l.f.Close(); err != nil {
 		slog.Warn("closing audit file for rotation", "path", l.path, "error", err)
 	}
 	l.f = nil
-	for i := l.maxFiles - 1; i >= 1; i-- {
+	top := l.maxFiles
+	for i := 1; i < l.maxFiles; i++ {
+		if _, err := os.Lstat(l.rotatedPath(i)); errors.Is(err, os.ErrNotExist) {
+			top = i
+			break
+		}
+	}
+	for i := top - 1; i >= 1; i-- {
 		if err := os.Rename(l.rotatedPath(i), l.rotatedPath(i+1)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("shift audit file: %w", err)
 		}
@@ -178,6 +228,10 @@ func (l *logFile) rotate() error {
 	}
 	if err := l.openCurrent(); err != nil {
 		return err
+	}
+	if l.dropped > 0 {
+		slog.Warn("audit log rotated again; records were dropped while it was over its cap", "path", l.path, "dropped", l.dropped)
+		l.dropped = 0
 	}
 	if len(l.pending) == 0 {
 		return nil
@@ -218,10 +272,10 @@ func (l *logFile) close() error {
 	return err
 }
 
-// append writes line and syncs it, rotating first if it would push the
-// current file past the cap. For an attempted record, carriedLine (its
-// carried form) is pinned once the write is durable; any other outcome
-// releases the pinned attempted record with the same id.
+// append writes line and syncs it (unless the log is shed), rotating first
+// if it would push the current file past the cap. For an attempted record,
+// carriedLine (its carried form) is pinned once the write is durable; any
+// other outcome releases the pinned attempted record with the same id.
 func (l *logFile) append(line []byte, id, outcome string, carriedLine []byte) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -248,12 +302,28 @@ func (l *logFile) append(line []byte, id, outcome string, carriedLine []byte) er
 			}
 		}
 	}
+	if l.shed && l.maxBytes > 0 && time.Now().Before(l.rotateRetryAt) && l.size+int64(len(line)) > hardCapFactor*l.maxBytes {
+		// Rotation is failing: a flood must not grow this log without bound.
+		if l.dropped == 0 {
+			slog.Error("audit log is over its cap and cannot rotate; dropping its records until it does", "path", l.path)
+		}
+		l.dropped++
+		return nil
+	}
 	if _, err := l.f.Write(line); err != nil {
+		// Drop a partial write so the next record does not land on a torn
+		// line. If that fails, reopening terminates the torn line instead.
+		if terr := l.f.Truncate(l.size); terr != nil {
+			l.f.Close()
+			l.f = nil
+		}
 		return fmt.Errorf("write audit record: %w", err)
 	}
 	l.size += int64(len(line))
-	if err := l.f.Sync(); err != nil {
-		return fmt.Errorf("sync audit record: %w", err)
+	if !l.shed {
+		if err := l.f.Sync(); err != nil {
+			return fmt.Errorf("sync audit record: %w", err)
+		}
 	}
 	// Only once the record is durable: an attempted record becomes pinned,
 	// and an outcome releases its attempted record (which is now in the
@@ -292,10 +362,13 @@ func (l *logFile) addPending(id string, line []byte) {
 	}
 }
 
-// list returns up to limit most recent records of this log, oldest first,
-// optionally filtered by agent name. See Store.List for the semantics; it
-// does not take mu.
-func (l *logFile) list(agent string, limit int) ([]Record, error) {
+// scan feeds the complete lines of this log to handle, newest first: the
+// current file, then path.1 .. path.N, reading at most maxListScanBytes in
+// all and stopping early once done reports true. It does not take mu: every
+// file is opened up front and read backwards from the size observed then, so
+// concurrent appends and rotations are never blocked, and a file that a
+// concurrent rotation made visible under two names is read once.
+func (l *logFile) scan(handle func([]byte), done func() bool) error {
 	type openFile struct {
 		f  *os.File
 		fi os.FileInfo
@@ -318,12 +391,12 @@ func (l *logFile) list(agent string, limit int) ([]Record, error) {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			return nil, fmt.Errorf("open audit file: %w", err)
+			return fmt.Errorf("open audit file: %w", err)
 		}
 		fi, err := f.Stat()
 		if err != nil {
 			f.Close()
-			return nil, fmt.Errorf("stat audit file: %w", err)
+			return fmt.Errorf("stat audit file: %w", err)
 		}
 		dup := !fi.Mode().IsRegular() // e.g. a directory squatting on path.N
 		for _, of := range files {
@@ -338,7 +411,62 @@ func (l *logFile) list(agent string, limit int) ([]Record, error) {
 		}
 		files = append(files, openFile{f: f, fi: fi})
 	}
+	budget := maxListScanBytes
+	for _, of := range files {
+		if budget <= 0 || done() {
+			break
+		}
+		scanned, err := scanBackward(of.f, of.fi.Size(), budget, handle, done)
+		if err != nil {
+			return err
+		}
+		budget -= scanned
+	}
+	return nil
+}
 
+// unresolvedAttempted returns the attempted records of this log that have no
+// outcome, oldest first. Scanning newest first, an outcome is always met
+// before its attempted record, so only the ID and outcome of each line are
+// decoded, and only unresolved attempted records are kept in memory. Like
+// list, it reads at most maxListScanBytes: an older attempted record is not
+// found.
+func (l *logFile) unresolvedAttempted() ([]Record, error) {
+	seen := map[string]bool{} // IDs with an outcome, or already collected
+	var open []Record         // newest first
+	handle := func(line []byte) {
+		if len(line) == 0 || len(line) > maxLineBytes {
+			return
+		}
+		var h struct {
+			ID      string `json:"id"`
+			Outcome string `json:"outcome"`
+		}
+		if json.Unmarshal(line, &h) != nil || seen[h.ID] {
+			return
+		}
+		seen[h.ID] = true
+		if h.Outcome != OutcomeAttempted {
+			return
+		}
+		var rec Record
+		if json.Unmarshal(line, &rec) == nil {
+			open = append(open, rec)
+		}
+	}
+	if err := l.scan(handle, func() bool { return false }); err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(open)-1; i < j; i, j = i+1, j-1 {
+		open[i], open[j] = open[j], open[i]
+	}
+	return open, nil
+}
+
+// list returns up to limit most recent records of this log, oldest first,
+// optionally filtered by agent name. See Store.List for the semantics; it
+// does not take mu.
+func (l *logFile) list(agent string, limit int) ([]Record, error) {
 	var newest []Record      // newest first
 	seen := map[string]int{} // ID+outcome -> index in newest
 	originals := 0           // records in newest that are not carried copies
@@ -377,19 +505,9 @@ func (l *logFile) list(agent string, limit int) ([]Record, error) {
 		}
 	}
 
-	budget := maxListScanBytes
-	buf := make([]byte, listChunkBytes)
-	for _, of := range files {
-		if budget <= 0 || done() {
-			break
-		}
-		scanned, err := scanBackward(of.f, of.fi.Size(), budget, buf, handle, done)
-		if err != nil {
-			return nil, err
-		}
-		budget -= scanned
+	if err := l.scan(handle, done); err != nil {
+		return nil, err
 	}
-
 	out := make([]Record, len(newest))
 	for i, rec := range newest {
 		out[len(newest)-1-i] = rec
