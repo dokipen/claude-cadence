@@ -12,6 +12,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
 
+	"github.com/dokipen/claude-cadence/services/agent-hub/internal/identity"
 	sharedrelay "github.com/dokipen/claude-cadence/services/shared/relay"
 )
 
@@ -72,8 +73,22 @@ type Hub struct {
 	keepaliveInterval time.Duration
 	agentTTL          time.Duration
 
-	cancel context.CancelFunc
-	done   chan struct{}
+	// regMu serialises the identity policy decision with Register in
+	// AcceptRegistration, and guards identityMode and pins.
+	regMu        sync.Mutex
+	identityMode IdentityMode
+	pins         *identity.Store
+
+	// handshakeTimeout bounds each read and write of the register handshake
+	// (RegisterHandshakeTimeout; tests shorten it).
+	handshakeTimeout time.Duration
+	// beforePinHook, if set (tests only), runs in decideAndRegister after
+	// Register and before a verified identity is pinned.
+	beforePinHook func(name string)
+
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopOnce sync.Once
 }
 
 // New creates a new Hub. maxTerminalSessions sets the maximum number of
@@ -87,6 +102,9 @@ func New(heartbeatInterval, heartbeatTimeout, keepaliveInterval, agentTTL time.D
 		heartbeatTimeout:    heartbeatTimeout,
 		keepaliveInterval:   keepaliveInterval,
 		agentTTL:            agentTTL,
+		identityMode:        IdentityModeTransitional,
+		pins:                identity.NewMemoryStore(),
+		handshakeTimeout:    RegisterHandshakeTimeout,
 		done:                make(chan struct{}),
 	}
 }
@@ -106,8 +124,14 @@ func (h *Hub) Start() {
 	go h.reaper(ctx)
 }
 
-// Stop shuts down the hub, draining terminal proxy sessions and closing agent connections.
+// Stop shuts down the hub, draining terminal proxy sessions and closing agent
+// connections. It must follow Start. Stop is idempotent: calls after the
+// first return immediately.
 func (h *Hub) Stop() {
+	h.stopOnce.Do(h.stop)
+}
+
+func (h *Hub) stop() {
 	// Cancel the reaper goroutine.
 	if h.cancel != nil {
 		h.cancel()
@@ -183,12 +207,39 @@ func (h *Hub) OnlineAgentCount() int {
 // already exists, the old connection is closed and replaced. If the existing
 // entry is online, a changed AdvertiseAddress is rejected with
 // ErrAdvertiseAddressChanged; an offline entry is replaced regardless.
+//
+// The replaced connection is closed after the registry lock is released, so a
+// stalled peer's close handshake never blocks other hub operations.
 func (h *Hub) Register(name string, conn *websocket.Conn, params *RegisterParams) (*ConnectedAgent, error) {
+	agent, prev, err := h.register(name, conn, params)
+	if err != nil {
+		return nil, err
+	}
+	closeReplaced(prev)
+	return agent, nil
+}
+
+// closeReplaced closes the connection of an agent entry that a registration
+// replaced. Call it with no hub lock held: Close can wait several seconds
+// for a stalled peer.
+func closeReplaced(prev *ConnectedAgent) {
+	if prev == nil {
+		return
+	}
+	if conn := prev.Conn(); conn != nil {
+		conn.Close(websocket.StatusGoingAway, "replaced by new connection")
+	}
+}
+
+// register is Register without closing the replaced entry's connection: it
+// returns the replaced entry (nil if the name was free) for the caller to
+// close, or to restore with unregister, once its locks are released.
+func (h *Hub) register(name string, conn *websocket.Conn, params *RegisterParams) (agent, prev *ConnectedAgent, err error) {
 	// Build the agent (which parses and redacts its config report, up to
 	// MaxConfigReportBytes of YAML) before taking the registry lock, so a
 	// large report does not stall every other register/lookup. It has no side
 	// effects and is simply dropped if the registration is rejected.
-	agent := NewConnectedAgent(name, conn, params)
+	agent = NewConnectedAgent(name, conn, params)
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -201,7 +252,7 @@ func (h *Hub) Register(name string, conn *websocket.Conn, params *RegisterParams
 				"existing", existing.TtydConfig.AdvertiseAddress,
 				"requested", params.Ttyd.AdvertiseAddress,
 			)
-			return nil, ErrAdvertiseAddressChanged
+			return nil, nil, ErrAdvertiseAddressChanged
 		}
 		// An offline entry serves nothing, so the hijack guard does not apply.
 		slog.Info("AdvertiseAddress changed on reconnect; replacing offline entry",
@@ -226,18 +277,36 @@ func (h *Hub) Register(name string, conn *websocket.Conn, params *RegisterParams
 		if online >= h.maxAgentConnections {
 			slog.Warn("rejecting agent registration: max agent connections reached",
 				"agent", name, "online", online, "max", h.maxAgentConnections)
-			return nil, ErrMaxAgentConnections
+			return nil, nil, ErrMaxAgentConnections
 		}
 	}
 
 	if exists {
 		slog.Warn("replacing existing agent connection", "agent", name)
-		existing.Conn().Close(websocket.StatusGoingAway, "replaced by new connection")
+		prev = existing
 	}
 
 	h.agents[name] = agent
 	slog.Info("agent registered", "agent", name, "profiles", len(params.Profiles))
-	return agent, nil
+	return agent, prev, nil
+}
+
+// unregister undoes a register whose registration was refused afterwards: if
+// agent still owns the name slot it puts prev back (or frees the slot when
+// prev is nil) and marks agent offline. prev's connection was never closed,
+// so a restored entry keeps serving. The caller closes agent's connection.
+func (h *Hub) unregister(name string, agent, prev *ConnectedAgent) {
+	h.mu.Lock()
+	if cur, ok := h.agents[name]; ok && cur == agent {
+		if prev != nil {
+			h.agents[name] = prev
+		} else {
+			delete(h.agents, name)
+		}
+	}
+	h.mu.Unlock()
+	agent.SetStatus(StatusOffline)
+	slog.Info("agent registration undone", "agent", name, "restored_previous", prev != nil)
 }
 
 // MarkOffline sets an agent's status to offline without removing it.

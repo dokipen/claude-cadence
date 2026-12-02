@@ -91,3 +91,32 @@ log:
 #  path: "/var/lib/agent-hub/config-audit.jsonl"
 #  max_bytes: 16777216   # default 16 MiB, minimum 65536
 #  max_files: 4          # default 4
+
+# Per-agent identity. Every agentd shares the hub_auth token, so the token alone
+# does not prove which agent is connecting. An agentd that sends an ed25519
+# identity proves possession of its key at register; the first verified key for
+# an agent name is pinned to it (trust on first use), and from then on only that
+# key can register the name, whether the current holder is online, offline, or
+# reaped. Pins survive a hub restart only when pin_file is set; without it they
+# are kept in memory only and every name is unpinned again after a restart. A
+# pinned name also refuses agentds that send no identity.
+#
+#   mode: transitional (default) accepts agentds without an identity for
+#         unpinned names, with a warning; required refuses them.
+#   pin_file: JSON file of name -> key pins (mode 0600, directory 0700). Empty
+#         keeps pins in memory only, lost on restart (startup warning).
+#         Required when mode is required. The systemd unit provides
+#         /var/lib/agent-hub (StateDirectory).
+#
+# Upgrade path: deploy the hub with mode transitional -> upgrade every agentd
+# -> check `agent-hub pins list` shows every agent -> set mode: required.
+#
+# Manage pins with the agent-hub binary (run as the service user):
+#   agent-hub pins --config /etc/agent-hub/config.yaml list
+#   agent-hub pins --config /etc/agent-hub/config.yaml release NAME   # next registration pins anew (e.g. after an agentd re-key)
+#   agent-hub pins --config /etc/agent-hub/config.yaml pin NAME PUBKEY_B64
+# Changes apply to the running hub immediately; an already connected agent stays
+# connected until it reconnects.
+agent_identity:
+  mode: transitional
+  pin_file: "/var/lib/agent-hub/agent-pins.json"

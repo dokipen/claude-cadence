@@ -95,6 +95,29 @@ type HubConfig struct {
 	// agentd injects into sessions as AGENT_HUB_URL. Optional: when empty it
 	// is derived from URL (see ResolveAPIURL).
 	APIURL string `yaml:"api_url,omitempty"`
+	// IdentityFile is the absolute path of this agentd's hub identity key
+	// (#798), proven at register so the hub can bind the agent name to it.
+	// Optional: defaults to <session.dir>/hub-identity.key (see
+	// Config.HubIdentityFile). The file holds a private key; the path is not
+	// secret.
+	IdentityFile string `yaml:"identity_file,omitempty"`
+}
+
+// hubIdentityFileName is the default identity key file name in session.dir.
+// It must not end in .json: the session persister loads every *.json there.
+const hubIdentityFileName = "hub-identity.key"
+
+// HubIdentityFile returns the hub identity key path: hub.identity_file when
+// set, else hub-identity.key in session.dir, else "" (no identity: the hub
+// cannot bind this agent's name to a key).
+func (c *Config) HubIdentityFile() string {
+	if c.Hub != nil && c.Hub.IdentityFile != "" {
+		return c.Hub.IdentityFile
+	}
+	if c.Session.Dir != "" {
+		return filepath.Join(c.Session.Dir, hubIdentityFileName)
+	}
+	return ""
 }
 
 // hubAgentWSPath is the agent WebSocket endpoint path on the hub; it is
@@ -638,6 +661,9 @@ func validate(cfg *Config) error {
 			if _, err := cfg.Hub.ResolveAPIURL(); err != nil {
 				return err
 			}
+		}
+		if cfg.Hub.IdentityFile != "" && !filepath.IsAbs(cfg.Hub.IdentityFile) {
+			return fmt.Errorf("hub.identity_file %q must be an absolute path", cfg.Hub.IdentityFile)
 		}
 	}
 

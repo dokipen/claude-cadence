@@ -7,3 +7,10 @@ terminal:
   token_env_var: AGENTD_TOKEN
 allowed_origins:
   - "http://localhost"
+# The container image has no writable state volume, so pins are kept in memory
+# (lost on container restart; the hub logs a warning). To persist them, mount a
+# volume writable by the agent-hub user and set pin_file to a path inside it,
+# e.g. /var/lib/agent-hub/agent-pins.json. See config.example.yaml.
+agent_identity:
+  mode: transitional
+  pin_file: ""

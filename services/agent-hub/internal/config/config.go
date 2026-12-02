@@ -32,6 +32,8 @@ type Config struct {
 	ConfigWrite ConfigWriteConfig `yaml:"config_write"`
 	// Audit configures the persistent audit log for config writes.
 	Audit AuditConfig `yaml:"audit"`
+	// AgentIdentity configures per-agent identity pinning (issue #798).
+	AgentIdentity AgentIdentityConfig `yaml:"agent_identity"`
 	// TrustedProxies lists reverse proxy addresses (bare IPs or CIDRs) whose
 	// X-Forwarded-For / X-Real-IP headers are honoured when resolving the
 	// client IP for rate limiting and audit records. Empty: headers are
@@ -39,6 +41,24 @@ type Config struct {
 	TrustedProxies []string `yaml:"trusted_proxies"`
 	// TrustedProxyNets is TrustedProxies parsed by Load.
 	TrustedProxyNets []*net.IPNet `yaml:"-"`
+}
+
+// Agent identity modes.
+const (
+	// AgentIdentityModeTransitional accepts agentds without an identity unless
+	// their name is pinned.
+	AgentIdentityModeTransitional = "transitional"
+	// AgentIdentityModeRequired refuses agentds without an identity.
+	AgentIdentityModeRequired = "required"
+)
+
+// AgentIdentityConfig holds per-agent identity settings.
+type AgentIdentityConfig struct {
+	// Mode is "transitional" (default) or "required".
+	Mode string `yaml:"mode"`
+	// PinFile is the JSON file holding agent name -> public key pins. Empty
+	// keeps pins in memory only (lost on restart). Required in required mode.
+	PinFile string `yaml:"pin_file"`
 }
 
 // ParseTrustedProxies parses bare IPs and CIDRs into networks. A bare IP
@@ -252,6 +272,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.Audit.MaxFiles == 0 {
 		cfg.Audit.MaxFiles = 4
 	}
+	if cfg.AgentIdentity.Mode == "" {
+		cfg.AgentIdentity.Mode = AgentIdentityModeTransitional
+	}
 }
 
 func parseDurations(cfg *Config) error {
@@ -386,6 +409,17 @@ func validate(cfg *Config) error {
 	}
 	if cfg.Audit.MaxFiles > maxAuditMaxFiles {
 		return fmt.Errorf("audit.max_files must be at most %d", maxAuditMaxFiles)
+	}
+
+	switch cfg.AgentIdentity.Mode {
+	case "", AgentIdentityModeTransitional: // "" is defaulted to transitional
+	case AgentIdentityModeRequired:
+		if cfg.AgentIdentity.PinFile == "" {
+			return fmt.Errorf("agent_identity.pin_file required when agent_identity.mode is %q", AgentIdentityModeRequired)
+		}
+	default:
+		return fmt.Errorf("invalid agent_identity.mode %q: must be %q or %q",
+			cfg.AgentIdentity.Mode, AgentIdentityModeTransitional, AgentIdentityModeRequired)
 	}
 
 	nets, err := ParseTrustedProxies(cfg.TrustedProxies)

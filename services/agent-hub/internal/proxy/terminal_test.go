@@ -24,7 +24,18 @@ func startTestHub(t *testing.T, mockTtydAddr string) (*hub.Hub, string) {
 	h.Start()
 	t.Cleanup(h.Stop)
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(agentRegistrationHandler(t, h))
+	t.Cleanup(srv.Close)
+
+	return h, srv.URL
+}
+
+// agentRegistrationHandler accepts agent WebSocket connections, runs the
+// production register handshake (hub.AcceptRegistration) and serves the
+// agent until it disconnects.
+func agentRegistrationHandler(t *testing.T, h *hub.Hub) http.Handler {
+	t.Helper()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			InsecureSkipVerify: true,
 		})
@@ -32,39 +43,31 @@ func startTestHub(t *testing.T, mockTtydAddr string) (*hub.Hub, string) {
 			t.Errorf("accept ws: %v", err)
 			return
 		}
-
-		// Read register.
-		_, data, err := conn.Read(r.Context())
+		agent, err := h.AcceptRegistration(r.Context(), conn)
 		if err != nil {
-			return
-		}
-		var req hub.Request
-		json.Unmarshal(data, &req)
-		var params hub.RegisterParams
-		json.Unmarshal(req.Params, &params)
-
-		resp, _ := hub.NewResponse(req.ID, &hub.RegisterResult{Accepted: true})
-		respData, _ := json.Marshal(resp)
-		conn.Write(r.Context(), websocket.MessageText, respData)
-
-		agent, err := h.Register(params.Name, conn, &params)
-		if err != nil {
-			conn.Close(websocket.StatusPolicyViolation, err.Error())
 			return
 		}
 		h.HandleAgentConnection(r.Context(), agent)
-	}))
-	t.Cleanup(srv.Close)
-
-	return h, srv.URL
+	})
 }
 
 // connectAgent registers an agent that responds to getTerminalEndpoint with
 // a URL whose hostname matches the advertised address.
 // advertiseIP is the bare IP registered with the hub (validated by
 // ValidateAdvertiseAddress). ttydAddr is the host:port used in the response URL.
+//
+// The mock ttyd servers listen on 127.0.0.1, which the production register
+// handshake rejects as an advertise address. A loopback IP is therefore
+// advertised (and used in the response URL) as the hostname "localhost",
+// which passes validation and still dials the same listener.
 func connectAgent(t *testing.T, url, name, advertiseIP, ttydAddr string) {
 	t.Helper()
+	if ip := net.ParseIP(advertiseIP); ip != nil && ip.IsLoopback() {
+		advertiseIP = "localhost"
+		if _, port, err := net.SplitHostPort(ttydAddr); err == nil {
+			ttydAddr = net.JoinHostPort("localhost", port)
+		}
+	}
 	respURL := "ws://" + ttydAddr + "/ws/terminal/any"
 	connectAgentWithMismatch(t, url, name, advertiseIP, respURL)
 }
@@ -742,7 +745,6 @@ func TestHandleTerminalProxy_RelayKeepalivePreventsBrowserDrop(t *testing.T) {
 	}
 }
 
-
 // connectRelayAgent registers an agent that responds to getTerminalEndpoint
 // with {relay: true}. After sending that response it echoes every binary
 // frame it receives back to the hub as a binary frame using the same session
@@ -1091,35 +1093,8 @@ func TestHandleTerminalProxy_SessionLimit(t *testing.T) {
 	h.Start()
 	t.Cleanup(h.Stop)
 
-	// Reuse the agent-registration HTTP server pattern from startTestHub.
-	agentSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-			InsecureSkipVerify: true,
-		})
-		if err != nil {
-			t.Errorf("accept ws: %v", err)
-			return
-		}
-		_, data, err := conn.Read(r.Context())
-		if err != nil {
-			return
-		}
-		var req hub.Request
-		json.Unmarshal(data, &req)
-		var params hub.RegisterParams
-		json.Unmarshal(req.Params, &params)
-
-		resp, _ := hub.NewResponse(req.ID, &hub.RegisterResult{Accepted: true})
-		respData, _ := json.Marshal(resp)
-		conn.Write(r.Context(), websocket.MessageText, respData)
-
-		agent, err := h.Register(params.Name, conn, &params)
-		if err != nil {
-			conn.Close(websocket.StatusPolicyViolation, err.Error())
-			return
-		}
-		h.HandleAgentConnection(r.Context(), agent)
-	}))
+	// Reuse the agent-registration HTTP server from startTestHub.
+	agentSrv := httptest.NewServer(agentRegistrationHandler(t, h))
 	t.Cleanup(agentSrv.Close)
 
 	// Register the agent.
@@ -1315,34 +1290,7 @@ func TestHandleTerminalProxy_RelaySessionLimit(t *testing.T) {
 	t.Cleanup(h.Stop)
 
 	// Start the agent registration server backed by our hub.
-	agentSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-			InsecureSkipVerify: true,
-		})
-		if err != nil {
-			t.Errorf("accept ws: %v", err)
-			return
-		}
-		_, data, err := conn.Read(r.Context())
-		if err != nil {
-			return
-		}
-		var req hub.Request
-		json.Unmarshal(data, &req)
-		var params hub.RegisterParams
-		json.Unmarshal(req.Params, &params)
-
-		resp, _ := hub.NewResponse(req.ID, &hub.RegisterResult{Accepted: true})
-		respData, _ := json.Marshal(resp)
-		conn.Write(r.Context(), websocket.MessageText, respData)
-
-		agent, err := h.Register(params.Name, conn, &params)
-		if err != nil {
-			conn.Close(websocket.StatusPolicyViolation, err.Error())
-			return
-		}
-		h.HandleAgentConnection(r.Context(), agent)
-	}))
+	agentSrv := httptest.NewServer(agentRegistrationHandler(t, h))
 	t.Cleanup(agentSrv.Close)
 
 	// Register a relay agent.

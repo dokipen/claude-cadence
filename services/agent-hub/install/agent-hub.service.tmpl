@@ -15,6 +15,11 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=agent-hub
 
+# /var/lib/agent-hub: writable state (agent identity pins, audit log) under
+# ProtectSystem=strict, owned by the service user.
+StateDirectory=agent-hub
+StateDirectoryMode=0700
+
 NoNewPrivileges=true
 ProtectSystem=strict
 PrivateTmp=true
