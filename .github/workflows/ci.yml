@@ -322,7 +322,11 @@ jobs:
       - run: npm run build
       # The installed plugin runs the committed bundle (#802), so it must match the source.
       - name: Check committed bundle is up to date
-        run: git diff --exit-code -- dist/index.js || { echo "::error::services/issues-mcp/dist/index.js is stale: run npm run build and commit it"; exit 1; }
+        run: |
+          git diff --exit-code -- dist/index.js || {
+            echo "::error::services/issues-mcp/dist/index.js is stale: run npm run build and commit it"
+            exit 1
+          }
       # Production dependencies are inlined into the shipped bundle.
       - name: Audit bundled dependencies
         run: npm audit --omit=dev --audit-level=high
@@ -353,7 +357,11 @@ jobs:
       - run: npm run build
       # The installed plugin runs the committed bundle (#802), so it must match the source.
       - name: Check committed bundle is up to date
-        run: git diff --exit-code -- dist/index.js || { echo "::error::services/agent-hub-mcp/dist/index.js is stale: run npm run build and commit it"; exit 1; }
+        run: |
+          git diff --exit-code -- dist/index.js || {
+            echo "::error::services/agent-hub-mcp/dist/index.js is stale: run npm run build and commit it"
+            exit 1
+          }
       # Production dependencies are inlined into the shipped bundle.
       - name: Audit bundled dependencies
         run: npm audit --omit=dev --audit-level=high
