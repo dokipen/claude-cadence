@@ -133,34 +133,45 @@ var bareFlagRe = regexp.MustCompile(`^--?[A-Za-z0-9_.-]+$`)
 
 // argvValue redacts v when it is the value of the bare flag element preceding
 // it in an argv list, e.g. ["--password", "hunter2"]. It applies the same flag,
-// header and -u/--user rules as String. Like String, a value starting with '-'
-// is taken to be the next flag and left alone.
-func argvValue(flag, v string) (string, bool) {
-	if !bareFlagRe.MatchString(flag) || v == "" || strings.HasPrefix(v, "-") {
-		return "", false
+// header and -u/--user rules as String. After a secret flag the next element is
+// redacted unless it is a long flag ("--verbose"), so a value such as
+// "-hunter2" or a numeric password is still caught.
+func argvValue(flag string, v any) (any, bool) {
+	if !bareFlagRe.MatchString(flag) || isEmpty(v) {
+		return nil, false
 	}
+	str, isStr := v.(string)
 	switch flag {
 	case "-H", "--header":
-		i := strings.IndexByte(v, ':')
-		if i <= 0 || !secretHeaderRe.MatchString(strings.ToLower(strings.TrimSpace(v[:i]))) {
-			return "", false
+		if !isStr || strings.HasPrefix(str, "-") {
+			return nil, false
 		}
-		if s := String(v); strings.Contains(s, Placeholder) {
-			return s, true // e.g. "Authorization: Bearer [REDACTED]"
+		i := strings.IndexByte(str, ':')
+		if i <= 0 || !secretHeaderRe.MatchString(strings.ToLower(strings.TrimSpace(str[:i]))) {
+			return nil, false
 		}
-		rest := v[i+1:]
+		// The header name is secret, so the whole value is replaced: a partial
+		// scrub such as "Cookie: sid=abc; token=[REDACTED]" would still leak.
+		rest := str[i+1:]
 		ws := rest[:len(rest)-len(strings.TrimLeft(rest, " \t"))]
-		return v[:i+1] + ws + Placeholder, true
+		return str[:i+1] + ws + Placeholder, true
 	case "-u", "--user":
-		if strings.Contains(v, ":") {
+		if isStr && !strings.HasPrefix(str, "-") && strings.Contains(str, ":") {
 			return Placeholder, true
 		}
-		return "", false
+		return nil, false
 	}
-	if sec, _ := keyClass(strings.TrimLeft(flag, "-")); sec {
-		return Placeholder, true
+	if sec, _ := keyClass(strings.TrimLeft(flag, "-")); !sec {
+		return nil, false
 	}
-	return "", false
+	switch v.(type) {
+	case map[string]any, []any:
+		return nil, false // structured values are handled by tree's own rules
+	}
+	if isStr && strings.HasPrefix(str, "--") {
+		return nil, false
+	}
+	return Placeholder, true
 }
 
 // IsSecretKey reports whether a value under this key must be redacted.
@@ -207,10 +218,8 @@ func tree(v any, depth int) any {
 			if !ok {
 				continue
 			}
-			if v, ok := t[i+1].(string); ok {
-				if red, hit := argvValue(flag, v); hit {
-					out[i+1] = red
-				}
+			if red, hit := argvValue(flag, t[i+1]); hit {
+				out[i+1] = red
 			}
 		}
 		return out

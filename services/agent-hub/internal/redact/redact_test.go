@@ -57,14 +57,23 @@ func TestTreeArgvLists(t *testing.T) {
 		{[]any{"-password", "hunter2"}, []any{"-password", P}},
 		{[]any{"run", "--api-key", "k 1", "--model", "x"}, []any{"run", "--api-key", P, "--model", "x"}},
 		{[]any{"--token", "--verbose"}, []any{"--token", "--verbose"}},
+		{[]any{"--password", "-hunter2"}, []any{"--password", P}},
+		{[]any{"--password", 12345.0}, []any{"--password", P}},
+		{[]any{"--password", true}, []any{"--password", P}},
+		{[]any{"--password", nil}, []any{"--password", nil}},
+		{[]any{"--model", 3.0}, []any{"--model", 3.0}},
 		{[]any{"--token", ""}, []any{"--token", ""}},
-		{[]any{"--token", 7}, []any{"--token", 7}},
 		{[]any{"--token=a", "b"}, []any{"--token=" + P, "b"}},
 		{[]any{"--token-env", "MYTOK"}, []any{"--token-env", "MYTOK"}},
 		{[]any{"--path", "/x", "--passthrough", "y"}, []any{"--path", "/x", "--passthrough", "y"}},
 		{[]any{"-H", "X-Api-Key: abc"}, []any{"-H", "X-Api-Key: " + P}},
 		{[]any{"--header", "X-Secret:abc"}, []any{"--header", "X-Secret:" + P}},
-		{[]any{"-H", "Authorization: Bearer abc"}, []any{"-H", "Authorization: Bearer " + P}},
+		{[]any{"-H", "Authorization: Bearer abc"}, []any{"-H", "Authorization: " + P}},
+		{[]any{"-H", "Authorization: Basic Ym9iOnB3"}, []any{"-H", "Authorization: " + P}},
+		{[]any{"-H", "Cookie: sid=abc; token=zzz"}, []any{"-H", "Cookie: " + P}},
+		{[]any{"-H", "X-Api-Key: abc sk-aaaaaaaaaaaaaaaaaaaaaa"}, []any{"-H", "X-Api-Key: " + P}},
+		{[]any{"--api-key", "k1", "--api-key", "k2"}, []any{"--api-key", P, "--api-key", P}},
+		{[]any{"--password", "--token", "x"}, []any{"--password", "--token", P}},
 		{[]any{"-H", "Accept: json"}, []any{"-H", "Accept: json"}},
 		{[]any{"-u", "bob:hunter2"}, []any{"-u", P}},
 		{[]any{"--user", "bob"}, []any{"--user", "bob"}},
@@ -79,8 +88,8 @@ func TestTreeArgvLists(t *testing.T) {
 	}
 	// Nested in a config and in an audit-style diff value.
 	out := string(mustJSON(Tree(map[string]any{"p": map[string]any{"args": []any{"x", "--password", "hunter2"}}})))
-	if strings.Contains(out, "hunter2") {
-		t.Errorf("leaked nested argv secret: %s", out)
+	if want := `{"p":{"args":["x","--password","` + P + `"]}}`; out != want {
+		t.Errorf("nested argv = %s, want %s", out, want)
 	}
 }
 
