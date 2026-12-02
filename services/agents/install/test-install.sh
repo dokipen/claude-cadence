@@ -88,5 +88,17 @@ has "linux: MainPID reports running" "Service is running." "$r"
 out="$(PATH="$STUBS:$PATH" bash -c 'source "$1"; echo sourced' _ "$HERE/install.sh" 2>&1 </dev/null)"
 check "sourcing install.sh does not run main" "sourced" "$out"
 
+# The systemd unit renders every placeholder, __ENV_PATH__ included (#799): an
+# unrendered EnvironmentFile=-__ENV_PATH__ is a relative path systemd ignores.
+unit="$(bash -c '
+    source "$1"
+    INSTALL_DIR=/usr/local/bin BINARY_NAME=agentd CLEANUP_BINARY_NAME=agentd-cleanup
+    AGENTD_CONFIG_DIR=/etc/agentd AGENTD_USER=u AGENTD_GROUP=g
+    AGENTD_ROOT_DIR=/var/lib/agentd AGENTD_LOG_DIR=/var/log/agentd DAEMON_PATH=/usr/bin
+    render_template "$2" /dev/stdout
+' _ "$HERE/install.sh" "$HERE/agentd.service.tmpl" 2>&1)"
+has "systemd unit: EnvironmentFile rendered" "EnvironmentFile=-/etc/agentd/env" "$unit"
+check "systemd unit: no placeholders left" 0 "$(printf '%s\n' "$unit" | grep -c '__[A-Z_]*__' || true)"
+
 if [[ $fails -gt 0 ]]; then echo "$fails failure(s)"; exit 1; fi
 echo "all passed"

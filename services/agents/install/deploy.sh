@@ -448,6 +448,30 @@ deploy_remote() {
     # Refuse to kill live sessions unless --force
     check_live_remote "$remote_config"
 
+    # EnvironmentFile lives in a managed drop-in that every run overwrites, like
+    # 10-killmode.conf (#799). Earlier deploys appended it to the unit instead:
+    # their unprivileged grep could not read the root-only unit, so each run
+    # appended another copy. Strip those lines (and the template's own one) so
+    # the drop-in is the only place the env file is set. The check runs under
+    # sudo, and a read failure (grep exit 2, ssh 255) stops the deploy here,
+    # before anything is stopped, instead of passing for "not present".
+    local unit="/etc/systemd/system/agentd.service" env_line_ere grep_rc=0
+    env_line_ere="^EnvironmentFile=-?($remote_env|__ENV_PATH__)\$"
+    ssh -- "$HOST" "sudo grep -Eq '$env_line_ere' \"$unit\"" || grep_rc=$?
+    case "$grep_rc" in
+        0)
+            info "Removing EnvironmentFile lines from $HOST:$unit (moved to a drop-in)..."
+            # -i.suffix: the one in-place form GNU and BSD sed share.
+            ssh -- "$HOST" "sudo sed -E -i.deploy-bak '\\#$env_line_ere#d' \"$unit\" && sudo rm -f \"$unit.deploy-bak\""
+            ;;
+        1) ;;
+        *) error "Could not read $HOST:$unit (exit $grep_rc). Check that agentd is installed there and that sudo works over ssh; nothing was changed." ;;
+    esac
+    info "Ensuring EnvironmentFile drop-in on $HOST..."
+    printf '%s\n' "# Managed by deploy.sh (#799): agentd's env file (HUB_AGENT_TOKEN)." \
+        "[Service]" "EnvironmentFile=$remote_env" \
+        | ssh -- "$HOST" "sudo mkdir -p \"$KILLMODE_DROPIN_DIR\" && sudo tee \"$KILLMODE_DROPIN_DIR/20-env.conf\" > /dev/null"
+
     # KillMode=process, so stop/restart signal only agentd and leave session
     # children alone (#701). A drop-in reaches units rendered before the template
     # had it (this path never re-renders the unit). systemd stops a unit with the
@@ -498,14 +522,6 @@ hub:
   token_env_var: "HUB_AGENT_TOKEN"
   reconnect_interval: "5s"
 EOF
-    fi
-
-    # Ensure EnvironmentFile in systemd unit
-    if ssh "$HOST" "grep -q 'EnvironmentFile' /etc/systemd/system/agentd.service 2>/dev/null"; then
-        info "EnvironmentFile already present in systemd unit."
-    else
-        info "Adding EnvironmentFile to agentd systemd unit..."
-        ssh "$HOST" "sudo sed -i '/^\[Service\]/a EnvironmentFile=$remote_env' /etc/systemd/system/agentd.service"
     fi
 
     # Restart
