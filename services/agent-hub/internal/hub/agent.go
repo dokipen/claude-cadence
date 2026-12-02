@@ -272,6 +272,19 @@ func (a *ConnectedAgent) Touch() {
 	a.lastSeen = time.Now()
 }
 
+// TouchIfOnline updates the last-seen timestamp unless the agent is offline.
+// The check and the update share one lock, so a frame read in the window
+// between markOfflineIfCurrent setting the status and closing the connection
+// cannot refresh an offline agent. An offline ConnectedAgent never comes back
+// online: a reconnect registers a new one.
+func (a *ConnectedAgent) TouchIfOnline() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.status != StatusOffline {
+		a.lastSeen = time.Now()
+	}
+}
+
 // RegisterTerminalRelay creates a buffered channel for terminal frames for the
 // given session. Returns the receive channel and a cleanup function that
 // removes the registration and closes the channel. Calling the cleanup

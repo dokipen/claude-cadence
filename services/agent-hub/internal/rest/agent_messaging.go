@@ -31,7 +31,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"regexp"
 	"slices"
@@ -572,10 +571,11 @@ type messageLimiter struct {
 // client IP, 10/min burst 5 per verified sender, 20/min burst 10 per target
 // session.
 //
-// The IP limit is a coarse flood cap, not a per-caller limit: it keys on
-// RemoteAddr, so behind a reverse proxy every caller shares one bucket. It is
-// sized so normal multi-agent traffic stays well under it while a caller
-// rotating "from" values is still bounded.
+// The IP limit is a coarse flood cap, not a per-caller limit: it keys on the
+// resolved client IP (see clientIP), so behind a reverse proxy not listed in
+// trusted_proxies every caller shares one bucket. It is sized so normal
+// multi-agent traffic stays well under it while a caller rotating "from"
+// values is still bounded.
 func newMessageLimiter() *messageLimiter {
 	return &messageLimiter{
 		ip:     newKeyedLimiter(rate.Every(time.Minute/300), 60, messageLimiterMaxEntries),
@@ -588,16 +588,6 @@ func newMessageLimiter() *messageLimiter {
 func (m *messageLimiter) allowIP(ip string) bool      { return m.ip.allow(ip, m.now()) }
 func (m *messageLimiter) allowSender(key string) bool { return m.sender.allow(key, m.now()) }
 func (m *messageLimiter) allowTarget(key string) bool { return m.target.allow(key, m.now()) }
-
-// clientIP is the request's peer address. X-Forwarded-For is not trusted,
-// matching the generic per-IP limiter.
-func clientIP(r *http.Request) string {
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return ip
-}
 
 // parseSessionToken returns the session id and issuing agent name a messaging
 // token claims, or ok=false when the token is not
