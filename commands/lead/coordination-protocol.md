@@ -21,9 +21,10 @@ When delegating to any agent, include all of the following:
 ### Discovering New Issues
 When agents discover related work outside the ticket's stated scope (a nearby bug, a flaky test, a review suggestion, a missing check):
 - **Fix it in the current PR.** Scope creep is fine. Every ticket filed gets refined and worked by the watchers, so a ticket costs more than the fix.
-- Mention the extra work in the PR body so reviewers know why the diff is wider than the ticket.
-- File a new ticket only when the work is **both large and unrelated** to this ticket. Before creating it, search for a duplicate (see ticket-provider skill — **Search / List Tickets** operation); if one exists, comment there instead. When you do create one, label it `agent-discovered` and assign a priority:
-  - **GitHub:** Add a priority label (`priority:high`, `priority:medium`, or `priority:low`)
-  - **Issues API:** Set the native priority field (`--priority HIGH`, `MEDIUM`, or `LOW`)
+- Mention the extra work in the PR body so reviewers know why the diff is wider than the ticket. The extra work gets the same review, and Phase 6 QA Triggers apply to the final diff, not the ticket's original scope.
+- File a new ticket only when the work is **both large and unrelated** to this ticket. In that case:
+  - Search for a duplicate first (see ticket-provider skill — **Search / List Tickets** operation). If one exists, comment there instead.
+  - Label the new ticket `agent-discovered`.
+  - Assign a priority, low unless the finding warrants higher. **GitHub:** a priority label (`priority:high`, `priority:medium`, or `priority:low`). **Issues API:** the native priority field (`--priority HIGH`, `MEDIUM`, or `LOW`).
 - Specialist agents do not create tickets. They report the finding and recommend fixing it in the PR; the lead decides.
-- Fold follow-ups in **before** merging. Once the PR merges the ticket closes, and the lead watcher deletes the session of a lead whose ticket is closed, so anything started after the merge is cut off mid-work and any ticket it claimed is left `IN_PROGRESS` with no agent. Do not start new work after the merge: finish Phase 7 cleanup and stop. If something turns up after the merge, apply the rule above (comment on an existing ticket, or file one only if large and unrelated) and leave it for the watchers; do not claim it from this session.
+- Fold follow-ups in **before** merging. Once the PR merges the ticket closes, and the lead watcher deletes the session of a lead whose ticket is closed, so anything started after the merge is cut off mid-work and any ticket it claimed is left `IN_PROGRESS` with no agent. Do not start new work after the merge. The merge is the last step the session can count on; the Phase 7 steps after it are best-effort, because the session may be deleted at any point once the ticket closes. If something turns up after the merge, apply the rule above (comment on an existing ticket, or file one only if large and unrelated) and leave it for the watchers; do not claim it from this session.

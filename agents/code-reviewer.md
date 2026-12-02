@@ -1,7 +1,7 @@
 ---
 name: code-reviewer
 description: Review code for quality, best practices, and maintainability. Use for PR reviews and code audits.
-tools: Read, Grep, Glob, Bash, Search, mcp__issues__ticket_get, mcp__issues__ticket_list, mcp__issues__ticket_create, mcp__issues__ticket_update, mcp__issues__ticket_transition, mcp__issues__comment_add, mcp__issues__label_list, mcp__issues__label_add, mcp__issues__label_remove
+tools: Read, Grep, Glob, Bash, Search, mcp__issues__ticket_get, mcp__issues__ticket_list, mcp__issues__ticket_update, mcp__issues__ticket_transition, mcp__issues__comment_add, mcp__issues__label_list, mcp__issues__label_add, mcp__issues__label_remove
 model: sonnet
 ---
 
@@ -125,7 +125,7 @@ Before reviewing, understand the project's stack and conventions:
    - **≤ 8 findings total:** one-line bullet per Suggestion (no detail blocks)
    - **> 8 findings total:** collapse all Suggestions into a single combined bullet (e.g., "Minor suggestions: X, Y, Z")
 
-**Deferred findings:** One-line summary with recommended target and priority. No multi-paragraph justification.
+**Deferred findings (large and unrelated only):** One-line reason and priority. No multi-paragraph justification.
 
 ## Deferred Findings
 

@@ -55,7 +55,7 @@ For each task from the Phase 1 breakdown, delegate to an agent:
 
 #### Deferred Findings Convention
 
-**The default is to fix every finding in this PR, Suggestions included.** Scope creep is fine: a ticket costs more than the fix, because every ticket filed is refined and worked by the watchers. Run the fix-review loop on them like any other finding.
+**The default is to fix every finding in this PR, Suggestions included.** Scope creep is fine: a ticket costs more than the fix, because every ticket filed is refined and worked by the watchers. These extra fixes go through the same fix-review loop as any other finding: re-review them (with `security-engineer` when a fix touches auth, permissions, scripts or agent definitions), and if the 3-cycle cap is hit, escalate instead of merging. Phase 6 QA Triggers are checked against the final PR diff, so scope creep into a trigger path still gets manual QA.
 
 Deferring is the exception. Defer a finding only when it is **both large and unrelated** to this ticket (see [Discovering New Issues](coordination-protocol.md#discovering-new-issues)). Then:
 
@@ -164,6 +164,8 @@ docker compose -p <PROJECT_NAME> down
 ```
 
 ### Phase 7: Merge and Cleanup
+
+> **Merging ends the session's useful life.** The merge closes the ticket, and the lead watcher then deletes the session of a lead whose ticket is closed, so steps 2–6 below are best-effort and may be cut off. All work, follow-ups included, must be in the PR before step 1. Do not start anything new after the merge.
 
 1. Wait for PR checks to pass, then merge. Use a 10-minute timeout to avoid blocking on stuck checks (`--watch` returns immediately if checks are already green):
    ```bash
