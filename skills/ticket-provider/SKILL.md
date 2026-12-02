@@ -231,9 +231,9 @@ EOF
 
 ### Claim Ticket (assign + transition to IN_PROGRESS)
 
-Claiming a ticket takes **both** steps: assign it to yourself, then move it to `IN_PROGRESS`. Do not skip the assign step. `/lead-watch` skips tickets assigned to someone else, so an unassigned ticket can still be picked up by a second session on the same ticket and branch.
+Claiming a ticket takes **both** steps: assign it to yourself, then move it to `IN_PROGRESS`. Do not skip the assign step: `/lead-watch` only skips tickets assigned to someone other than its own user, so an unassigned ticket looks free and can get a second session launched on the same ticket and branch.
 
-1. **Assign** the ticket to the current user (always, even if it is already `IN_PROGRESS`).
+1. **Assign** the ticket to the current user (always, even if it is already `IN_PROGRESS`). Check the assignee in the ticket view first: if it is already assigned to someone else, **stop and escalate** instead of reassigning it.
 2. **Transition** to `IN_PROGRESS`. Check the ticket's current state first, then go through the required intermediate states:
    - If `BACKLOG`: transition BACKLOG → REFINED → IN_PROGRESS
    - If `REFINED`: transition → IN_PROGRESS
@@ -250,6 +250,7 @@ Assign first, then chain `mcp__issues__ticket_transition` calls as needed. `tick
 ```bash
 issues auth whoami --json | jq -r '.id'
 ```
+If this prints nothing or `null` (CLI not authenticated, or `jq` missing), stop and report it rather than calling `ticket_assign` with an empty `userId`.
 ```
 # Step 1 — assign to yourself:
 mcp__issues__ticket_assign
@@ -269,7 +270,7 @@ mcp__issues__ticket_transition
 
 **Issues API (CLI fallback):**
 ```bash
-issues assign TICKET_ID --project "$PROJECT" --user me --json   # --user accepts me, your login, or a user CUID
+issues assign TICKET_ID --project "$PROJECT" --user me --json
 issues ticket transition TICKET_ID --to REFINED --json          # if currently BACKLOG
 issues ticket transition TICKET_ID --to IN_PROGRESS --json
 ```
