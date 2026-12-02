@@ -156,7 +156,8 @@ func (d *sessionDirectory) locate(ctx context.Context, deadline time.Duration, i
 		errs    []agentFanOutError
 		asked   []string
 	)
-	if agents, ok := d.lookup(ids); ok {
+	agents, ok, ambiguous := d.lookup(ids)
+	if ok {
 		fo := fanOutListSessions(ctx, d.h, fanOutOptions{deadline: deadline, agents: agents})
 		d.record(fo.results)
 		if allFound(fo.results, ids) {
@@ -176,15 +177,23 @@ func (d *sessionDirectory) locate(ctx context.Context, deadline time.Duration, i
 			missing = append(missing, id)
 		}
 	}
-	fo := fanOutListSessions(ctx, d.h, fanOutOptions{deadline: deadline, exclude: asked, stopOnIDs: missing})
+	// An ID the index knows to be on several agents must be seen on all of
+	// them so the caller can refuse it, so that fan-out never stops early.
+	// (An ID never indexed as ambiguous is first-answer-wins, best effort.)
+	stopOn := missing
+	if ambiguous {
+		stopOn = nil
+	}
+	fo := fanOutListSessions(ctx, d.h, fanOutOptions{deadline: deadline, exclude: asked, stopOnIDs: stopOn})
 	d.record(fo.results)
 	return append(results, fo.results...), append(errs, fo.errs...)
 }
 
-// lookup returns the distinct agents the index holds for ids, or false if
+// lookup returns the distinct agents the index holds for ids, or ok=false if
 // any ID is unindexed, ambiguous, or indexed on a connection that is no
-// longer the online one for that name. The hub is consulted outside d.mu.
-func (d *sessionDirectory) lookup(ids []string) ([]string, bool) {
+// longer the online one for that name. ambiguous reports an ID indexed on
+// more than one agent. The hub is consulted outside d.mu.
+func (d *sessionDirectory) lookup(ids []string) (agents []string, ok, ambiguous bool) {
 	type hit struct {
 		name string
 		conn *hub.ConnectedAgent
@@ -195,7 +204,7 @@ func (d *sessionDirectory) lookup(ids []string) ([]string, bool) {
 		owners := d.bySession[id]
 		if len(owners) != 1 {
 			d.mu.Unlock()
-			return nil, false
+			return nil, false, len(owners) > 1
 		}
 		for name, conn := range owners {
 			hits = append(hits, hit{name, conn})
@@ -205,18 +214,17 @@ func (d *sessionDirectory) lookup(ids []string) ([]string, bool) {
 
 	live := d.stamp()
 	seen := make(map[string]bool, len(hits))
-	var agents []string
 	for _, e := range hits {
 		if conn := live[e.name]; conn == nil || conn != e.conn {
 			d.prune(live)
-			return nil, false
+			return nil, false, false
 		}
 		if !seen[e.name] {
 			seen[e.name] = true
 			agents = append(agents, e.name)
 		}
 	}
-	return agents, true
+	return agents, true, false
 }
 
 // record replaces each answering agent's index entries with the sessions it

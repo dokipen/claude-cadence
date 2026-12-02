@@ -239,13 +239,13 @@ func TestSessionDirectory_MessageIndexMissPopulatesIndex(t *testing.T) {
 	dir := newSessionDirectory(h)
 	mux := directoryMux(h, dir)
 
-	if _, ok := dir.lookup([]string{"s-lead"}); ok {
+	if _, ok, _ := dir.lookup([]string{"s-lead"}); ok {
 		t.Fatal("index should start empty")
 	}
 	if rw := doMessage(t, mux, "s-lead", `{"text":"hi"}`); rw.Code != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d: %s", rw.Code, rw.Body.String())
 	}
-	agents, ok := dir.lookup([]string{"s-lead"})
+	agents, ok, _ := dir.lookup([]string{"s-lead"})
 	if !ok || len(agents) != 1 || agents[0] != "agent-a" {
 		t.Errorf("expected s-lead indexed on agent-a after the fallback fan-out, got %v %v", agents, ok)
 	}
@@ -281,7 +281,7 @@ func TestSessionDirectory_MessageStaleIndexFallsBack(t *testing.T) {
 	if n := len(sendInputs(bCalls)); n != 2 {
 		t.Errorf("expected 2 sendInput calls on agent-b, got %d", n)
 	}
-	if agents, ok := dir.lookup([]string{"s-lead"}); !ok || agents[0] != "agent-b" {
+	if agents, ok, _ := dir.lookup([]string{"s-lead"}); !ok || agents[0] != "agent-b" {
 		t.Errorf("expected the index refreshed to agent-b, got %v %v", agents, ok)
 	}
 }
@@ -313,7 +313,7 @@ func TestSessionDirectory_IndexInvalidatedOnDisconnect(t *testing.T) {
 	aConn.Close(websocket.StatusNormalClosure, "going offline")
 	waitOffline(t, h, "agent-a")
 
-	if _, ok := dir.lookup([]string{"s-lead"}); ok {
+	if _, ok, _ := dir.lookup([]string{"s-lead"}); ok {
 		t.Fatal("index must not resolve to a disconnected agent")
 	}
 	if rw := doMessage(t, mux, "s-lead", `{"text":"hi"}`); rw.Code != http.StatusBadGateway {
@@ -339,7 +339,7 @@ func TestSessionDirectory_IndexIgnoresReplacedConnection(t *testing.T) {
 	fresh := &mutableAgent{sessions: cadenceSessions}
 	_, freshCalls := connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, fresh.handler())
 
-	if _, ok := dir.lookup([]string{"s-lead"}); ok {
+	if _, ok, _ := dir.lookup([]string{"s-lead"}); ok {
 		t.Fatal("index must not resolve through a replaced connection")
 	}
 	if rw := doMessage(t, mux, "s-lead", `{"text":"hi"}`); rw.Code != http.StatusAccepted {
@@ -496,7 +496,7 @@ func TestSessionDirectory_DuplicateSessionIDIsAmbiguous(t *testing.T) {
 	mux := directoryMux(h, dir)
 
 	doDiscovery(t, mux, "")
-	if _, ok := dir.lookup([]string{"s-dup"}); ok {
+	if _, ok, _ := dir.lookup([]string{"s-dup"}); ok {
 		t.Fatal("an ID reported by two agents must not resolve from the index")
 	}
 	if dir.indexLen() != 1 {
@@ -515,7 +515,7 @@ func TestSessionDirectory_DuplicateSessionIDIsAmbiguous(t *testing.T) {
 	bConn.Close(websocket.StatusNormalClosure, "going offline")
 	waitOffline(t, h, "agent-b")
 	doDiscovery(t, mux, "") // stamp changed: fresh fan-out and record
-	agents, ok := dir.lookup([]string{"s-dup"})
+	agents, ok, _ := dir.lookup([]string{"s-dup"})
 	if !ok || len(agents) != 1 || agents[0] != "agent-a" {
 		t.Fatalf("expected s-dup to resolve to agent-a alone, got %v %v", agents, ok)
 	}
@@ -530,29 +530,30 @@ func TestSessionDirectory_DuplicateSessionIDIsAmbiguous(t *testing.T) {
 func TestSendAgentMessage_DuplicateTargetIs409(t *testing.T) {
 	h, wsURL := newMessagingTestHub(t)
 	dup := wireSession{ID: "s-dup", Name: "dup", AgentProfile: "cadence", State: "running"}
-	// Both agents answer slowly enough that both are in flight before the
-	// fan-out can stop early, so both reports are collected.
-	a := &mutableAgent{sessions: []wireSession{dup}, delay: 100 * time.Millisecond}
-	b := &mutableAgent{sessions: []wireSession{dup}, delay: 100 * time.Millisecond}
+	a := &mutableAgent{sessions: []wireSession{dup}}
+	b := &mutableAgent{sessions: []wireSession{dup}}
 	_, aCalls := connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, a.handler())
 	_, bCalls := connectFakeAgent(t, h, wsURL, "agent-b", cadenceProfiles, b.handler())
 	dir := newSessionDirectory(h)
+	mux := directoryMux(h, dir)
 
-	// Exercise the full fan-out path directly with both agents answering.
-	results, _ := dir.locate(context.Background(), messageFanOutDeadline, "s-dup", "s-absent")
-	if countSession(results, "s-dup") != 2 {
-		t.Fatalf("expected both agents to report s-dup, got %+v", results)
+	doDiscovery(t, mux, "") // both agents report s-dup: ambiguous in the index
+	if _, _, ambiguous := dir.lookup([]string{"s-dup"}); !ambiguous {
+		t.Fatal("expected s-dup to be ambiguous")
 	}
 
-	rw := doMessage(t, directoryMux(h, dir), "s-dup", `{"from":"s-absent","text":"hi"}`)
-	if rw.Code != http.StatusConflict {
-		t.Fatalf("expected 409 for a duplicate target, got %d: %s", rw.Code, rw.Body.String())
+	// Anonymous sender, no delays: the fallback must not stop at the first
+	// agent that reports s-dup.
+	for i := 0; i < 20; i++ {
+		rw := doMessage(t, mux, "s-dup", `{"text":"hi"}`)
+		if rw.Code != http.StatusConflict {
+			t.Fatalf("attempt %d: expected 409 for a duplicate target, got %d: %s", i, rw.Code, rw.Body.String())
+		}
 	}
 	if len(sendInputs(aCalls))+len(sendInputs(bCalls)) != 0 {
 		t.Error("nothing may be delivered for an ambiguous target")
 	}
 }
-
 func TestSessionDirectory_RecordDropOwnerKeepsOther(t *testing.T) {
 	h, wsURL := newMessagingTestHub(t)
 	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(nil, nil))
@@ -566,12 +567,12 @@ func TestSessionDirectory_RecordDropOwnerKeepsOther(t *testing.T) {
 		{agentName: "agent-a", agent: aConn, sessions: []wireSession{dup}},
 		{agentName: "agent-b", agent: bConn, sessions: []wireSession{dup}},
 	})
-	if _, ok := dir.lookup([]string{"s-dup"}); ok {
+	if _, ok, _ := dir.lookup([]string{"s-dup"}); ok {
 		t.Fatal("ambiguous ID resolved")
 	}
 	// agent-b stops reporting it: agent-a's entry must survive.
 	dir.record([]agentSessionsResult{{agentName: "agent-b", agent: bConn}})
-	if agents, ok := dir.lookup([]string{"s-dup"}); !ok || agents[0] != "agent-a" {
+	if agents, ok, _ := dir.lookup([]string{"s-dup"}); !ok || agents[0] != "agent-a" {
 		t.Fatalf("expected agent-a to remain the owner, got %v %v", agents, ok)
 	}
 }
