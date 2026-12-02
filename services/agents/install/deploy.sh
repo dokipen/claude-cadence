@@ -140,6 +140,14 @@ check_live_remote() {
     warn_caller "$live"
 }
 
+# validate_token TOKEN — the token is written into env files that start.sh /
+# systemd read; reject anything that could break out of a KEY=value line.
+validate_token() {
+    if [[ ! "$1" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
+        error "Hub token contains unexpected characters; refusing to write it to env files."
+    fi
+}
+
 # ere_escape STRING — escape ERE metacharacters for pgrep/pkill -f.
 ere_escape() {
     printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'
@@ -316,6 +324,8 @@ detach_deploy() {
     log_dir="${AGENTD_DEPLOY_LOG_DIR:-$HOME/.local/state/agentd-deploy}"
     # shellcheck disable=SC2174  # -m on the deepest (log) dir is what we want
     mkdir -p -m 700 "$log_dir"
+    # Tighten our default dir even if it pre-existed (not a user-chosen one).
+    [[ -n "${AGENTD_DEPLOY_LOG_DIR:-}" ]] || chmod 700 "$log_dir"
     log="$log_dir/deploy-$ts-$$.log"
     (umask 077 && : > "$log")
 
@@ -335,6 +345,7 @@ detach_deploy() {
     # that the child reads and deletes.
     local token_file=""
     if [[ -n "${AGENTD_DEPLOY_HUB_TOKEN:-}" ]]; then
+        validate_token "$AGENTD_DEPLOY_HUB_TOKEN"
         token_file="$log_dir/hub-token-$ts-$$"
         (umask 077 && printf '%s' "$AGENTD_DEPLOY_HUB_TOKEN" > "$token_file")
         DETACH_ENV+=("AGENTD_DEPLOY_HUB_TOKEN_FILE=$token_file")
@@ -373,23 +384,6 @@ fi
 
 info "Deploying agentd '$NAME' ($MODE)..."
 
-# --- Build from the current checkout ---
-# Always rebuild so a stale binary left in the service dir is never shipped
-# (#721). Go's build cache keeps this cheap when nothing changed.
-
-build_binary() {
-    local target="$1"
-    command -v go >/dev/null 2>&1 || error "go is required to build agentd from this checkout."
-    info "Building agentd ($target) from $(git -C "$SERVICE_DIR" describe --tags --always --dirty 2>/dev/null || echo dev)..."
-    make -C "$SERVICE_DIR" --no-print-directory "$target" || error "Build failed ('make $target' in $SERVICE_DIR)."
-}
-
-if [[ "$MODE" == "remote" ]]; then
-    build_binary build-linux
-else
-    build_binary build
-fi
-
 # --- Read HUB_AGENT_TOKEN from hub's env file ---
 
 HUB_AGENT_TOKEN=""
@@ -409,10 +403,23 @@ else
         error "Could not read HUB_AGENT_TOKEN from $HUB_HOST:/etc/agent-hub/env. Deploy agent-hub first."
     fi
 fi
-# The token is written into env files that start.sh / systemd read; reject
-# anything that could break out of a KEY=value line.
-if [[ ! "$HUB_AGENT_TOKEN" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
-    error "HUB_AGENT_TOKEN contains unexpected characters; refusing to write it to env files."
+validate_token "$HUB_AGENT_TOKEN"
+
+# --- Build from the current checkout ---
+# Always rebuild so a stale binary left in the service dir is never shipped
+# (#721). Go's build cache keeps this cheap when nothing changed.
+
+build_binary() {
+    local target="$1"
+    command -v go >/dev/null 2>&1 || error "go is required to build agentd from this checkout."
+    info "Building agentd ($target) from $(git -C "$SERVICE_DIR" describe --tags --always --dirty 2>/dev/null || echo dev)..."
+    make -C "$SERVICE_DIR" --no-print-directory "$target" || error "Build failed ('make $target' in $SERVICE_DIR)."
+}
+
+if [[ "$MODE" == "remote" ]]; then
+    build_binary build-linux
+else
+    build_binary build
 fi
 
 # ===========================================================================

@@ -80,6 +80,7 @@ EOF
 cat > "$STUBS/make" <<'EOF'
 #!/usr/bin/env bash
 echo "make $*" >> "$CALLS"
+[[ -z "${STUB_MAKE_FAIL:-}" ]] || exit 2
 # make -C <dir> --no-print-directory <target>
 dir="$2"; target="${*: -1}"
 case "$target" in
@@ -279,6 +280,20 @@ reset
 run AGENTD_DEPLOY_HUB_TOKEN='bad;$(touch x)' -- --force
 check "unsafe token refused" 1 "$rc"
 check "no env file written" "no" "$(exists "$SB/config/env")"
+
+# 14b. --detach validates the token in the caller (no file written).
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN='bad;$(touch x)' -- --detach
+check "unsafe token refused before detaching" 1 "$rc"
+check "no token file written" "" "$(find "$SB/logs" -name 'hub-token-*' 2>/dev/null)"
+lacks "nothing launched (bad token)" "bootstrap" "$(calls)"
+
+# 14c. The child consumes the token file even if the build then fails.
+reset
+tokfile="$TMP/tok2"; printf 'tok-123' > "$tokfile"
+run AGENTD_DEPLOY_HUB_TOKEN_FILE="$tokfile" STUB_MAKE_FAIL=1 -- --force
+check "build failure exits non-zero" 1 "$rc"
+check "token file deleted despite build failure" "no" "$(exists "$tokfile")"
 
 # 15. Remote, in-session, caller lives on the target host: refuse.
 reset
