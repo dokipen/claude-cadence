@@ -554,6 +554,7 @@ func TestSendAgentMessage_DuplicateTargetIs409(t *testing.T) {
 		t.Error("nothing may be delivered for an ambiguous target")
 	}
 }
+
 func TestSessionDirectory_RecordDropOwnerKeepsOther(t *testing.T) {
 	h, wsURL := newMessagingTestHub(t)
 	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(nil, nil))
