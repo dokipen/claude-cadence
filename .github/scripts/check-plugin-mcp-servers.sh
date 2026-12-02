@@ -58,8 +58,11 @@ const path = require("node:path");
 // A path a server is started from must not depend on the session's cwd.
 // Anything with a "/" or a script extension that is still relative after
 // expansion would resolve against the user's project, not the plugin.
+// Flags (-x, --opt=a/b), URLs and npm package specs (@scope/pkg) are not
+// paths and are left alone.
 function relativePath(value) {
-  return !path.isAbsolute(value) && (value.includes("/") || /\.(c|m)?[jt]s$/.test(value));
+  if (path.isAbsolute(value) || /^[-@]/.test(value) || /^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return false;
+  return value.includes("/") || /\.(c|m)?[jt]s$/.test(value);
 }
 
 // Claude Code's expansion: ${VAR} and ${VAR:-default}. Anything else that

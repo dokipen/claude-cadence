@@ -132,6 +132,10 @@ expect fail "untracked bundle is not shipped" "$WORK/untracked" 'MODULE_NOT_FOUN
 make_repo "$WORK/stub-ok" "$(stub_only ok)"
 expect pass "a well-behaved stub server passes" "$WORK/stub-ok"
 
+# Non-path args with a "/" (the stub ignores extra args) must not be flagged.
+make_repo "$WORK/non-path-args" "$(stub_only ok) | .mcpServers.stub.args += [\"--config=a/b\", \"--url=http://x/y\", \"@scope/pkg\"]"
+expect pass "flag values, URLs and @scope/pkg args are not flagged as paths" "$WORK/non-path-args"
+
 make_repo "$WORK/tools-error" "$(stub_only tools-error)"
 expect fail "a tools/list error fails" "$WORK/tools-error" 'bad tools/list response'
 
