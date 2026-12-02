@@ -51,23 +51,36 @@ def strip_ansi(text):
     return _ANSI.sub("", text or "").replace("\x07", "")
 
 
+# Claude's prompt suggestion ("ghost" text) is drawn dim (SGR 2) right after
+# the input marker, e.g. '❯\xa0\x1b[2mkeep monitoring...\x1b[22m'. Drop it
+# before ANSI is stripped so it is never read as unsent human text.
+_GHOST = re.compile(
+    r"([❯>][ \t\xa0]*(?:\x1b\[[0-9;]*m)*)\x1b\[2m[^\x1b\r\n]*")
+
+
+def drop_ghost(text):
+    """Remove dim prompt-suggestion text that follows the input marker."""
+    return _GHOST.sub(r"\1", text or "")
+
+
 _FOOTER = re.compile(
     r"auto\s*mode\s*on|\?\s*for\s*shortcuts|accept\s*edits\s*on|"
     r"plan\s*mode\s*on|bypass\s*permissions\s*on|\(shift\+tab\s*to\s*cycle\)",
     re.I)
-_INPUT_LINE = re.compile(r"^[ \t]*[❯>][ \t]?(.*)$", re.M)
+_INPUT_LINE = re.compile(r"^[ \t]*[❯>][ \t\xa0]?(.*)$", re.M)
 
 
 def idle_input_text(ctx):
     """Unsent text sitting in the input box of an idle screen ('' if none)."""
-    t = _clean_tail(ctx or "")[-600:]
+    # TUIs redraw with CR + cursor moves; a bare CR starts a new screen line.
+    t = _clean_tail(ctx or "").replace("\r\n", "\n").replace("\r", "\n")[-600:]
     ms = list(_FOOTER.finditer(t))
     if not ms:
         return ""
     lines = _INPUT_LINE.findall(t[:ms[-1].start()])
     if not lines:
         return ""
-    txt = lines[-1].strip(" \t─│")
+    txt = lines[-1].strip(" \t\xa0─│")
     if not txt or txt.startswith('Try "') or re.match(r"\d+\.\s", txt):
         return ""
     return txt
@@ -314,7 +327,6 @@ IDLE, WORKING, PERMISSION, HUMAN, UNKNOWN = (
     "idle", "working", "permission", "human", "unknown")
 MAX_PEEKS_PER_TICK = 10
 NUDGE_INTERVAL = 10 * 60  # seconds between nudges to one session
-MAX_IDLE_AGE = 6 * 3600  # idle_since older than this is implausible
 NUDGE_TEXT = (
     "Nudge from the lead-watch session (it is in charge): follow the /lead "
     "skill prompt through to the end. Check CI yourself (gh pr checks <PR> "
@@ -358,7 +370,7 @@ class Watcher:
         self._peeks = 0
         self.s = {"seen": [], "queue": [], "tracked": {}, "launches": {},
                   "baselined": False, "orphans": [],
-                  "orphan_candidates": []}
+                  "orphan_candidates": [], "adopted": []}
         self.load()
 
     # -- persistence / logging
@@ -383,10 +395,12 @@ class Watcher:
         self.s.setdefault("orphans", [])
         if not isinstance(self.s.get("orphan_candidates"), list):
             self.s["orphan_candidates"] = []
+        if not isinstance(self.s.get("adopted"), list):
+            self.s["adopted"] = []
+        # Idle time from before a restart is unknown: start counting afresh.
         now = self.clock()
         for tr in self.s["tracked"].values():
-            ids = tr.get("idle_since")
-            if ids is not None and now - ids > MAX_IDLE_AGE:
+            if tr.get("idle_since") is not None:
                 tr["idle_since"] = now
 
     def save(self):
@@ -491,6 +505,7 @@ class Watcher:
         eligible = [n for n in sorted(ip)
                     if str(n) not in self.s["tracked"]
                     and n not in self.s["queue"]
+                    and n not in self.s["adopted"]
                     and self.s["launches"].get(str(n), 0) < 3]
         if not eligible:
             self.s["orphan_candidates"] = []
@@ -576,7 +591,11 @@ class Watcher:
         for n in list(sorted(self.s["queue"])):
             try:
                 if existing is None:
-                    existing = {x["name"] for x in self.hub.sessions(self.host)}
+                    if any(q in self.s["orphans"] for q in self.s["queue"]):
+                        lst = self.hub.sessions_strict(self.host)  # fail closed
+                    else:
+                        lst = self.hub.sessions(self.host)
+                    existing = {x["name"] for x in lst}
                 self._launch_one(n, by_num, existing)
             except AuthExpired:
                 raise
@@ -666,7 +685,7 @@ class Watcher:
             return None
         self._peeks += 1
         try:
-            return strip_ansi(self.peek(self.host, tr["sid"]))
+            return strip_ansi(drop_ghost(self.peek(self.host, tr["sid"])))
         except PeekUnavailable:
             self._no_peek_notice(tr)
         except Exception as e:
@@ -711,9 +730,11 @@ class Watcher:
             self.log("#%d: session %s now named %r, untracking without touching"
                      % (n, tr["name"], sess.get("name")))
             del self.s["tracked"][key]
+            if n not in self.s["adopted"]:  # human-owned: never relaunch
+                self.s["adopted"].append(n)
             return
         state = sess.get("state")
-        hub_ctx = sess.get("prompt_context") or ""
+        hub_ctx = strip_ansi(drop_ghost(sess.get("prompt_context") or ""))
         waiting = bool(sess.get("waiting_for_input"))
         stopped = state == "stopped"
 
@@ -746,6 +767,13 @@ class Watcher:
         if kind == PERMISSION and from_peek and not dialog_at_tail(ctx):
             kind = HUMAN if waiting else WORKING
         unsent = idle_input_text(ctx) if kind == IDLE else ""
+        if unsent and not from_peek:
+            # Hub context is ANSI-stripped, so a dim prompt suggestion
+            # (ghost text) looks typed. Confirm on a raw peek, ghost removed;
+            # if the peek is unavailable, keep treating it as unsent.
+            raw = self._peek(tr)
+            if raw is not None and raw.strip() and is_idle_box(raw):
+                unsent = idle_input_text(raw)
         if kind == IDLE:
             if tr.get("idle_since") is None:
                 tr["idle_since"] = now
@@ -766,7 +794,17 @@ class Watcher:
                 self.log("#%d needs human: %s" % (n, snippet(ctx)))
         elif kind == IDLE and unsent:
             if tr.get("nudge_unsent") and _is_nudge_text(unsent):
-                pass  # our own nudge text, not a human
+                # Our own nudge text, not a human: retry its Enter, paced.
+                if now - (tr.get("last_nudge") or 0) >= NUDGE_INTERVAL:
+                    tr["last_nudge"] = now
+                    try:
+                        self.hub.send(self.host, tr["sid"], "\r")
+                        self.log("#%d: re-sent Enter for unsent nudge" % n)
+                    except AuthExpired:
+                        raise
+                    except Exception as e:
+                        self.log_once(("nudge-enter", n, repr(e)),
+                                      "#%d: Enter retry failed: %r" % (n, e))
             elif tr.get("unsent") != unsent:
                 tr["unsent"] = unsent
                 self.log("#%d needs human: unsent text in input box: %s"

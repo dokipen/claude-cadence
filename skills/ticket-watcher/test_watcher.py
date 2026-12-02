@@ -1402,10 +1402,132 @@ def test_idle_since_reset_after_nudge(tmp_path):
     assert len(hub.sent) == 2
 
 
-def test_idle_since_implausible_reset_on_load(tmp_path):
+def test_idle_since_reset_on_load(tmp_path):
     wt, hub, clk, logs, sid = _flaky_idle(tmp_path, set())
-    wt.save()
-    wt.s["tracked"]["1"]["idle_since"] = clk.t - 7 * 3600
+    wt.s["tracked"]["1"]["idle_since"] = clk.t - 30 * 60
     wt.save()
     wt.load()
     assert wt.s["tracked"]["1"]["idle_since"] == clk.t
+
+
+def test_nudge_enter_retried_after_interval(tmp_path):
+    wt, hub, clk, logs, sid = _flaky_idle(tmp_path, {1, 2})
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT)]
+    hub.sess[sid]["prompt_context"] = (
+        "\u276f " + w.NUDGE_TEXT[:60] + "\n" + IDLE_BOX)
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT)]  # paced
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+    assert any("re-sent Enter for unsent nudge" in m for m in logs)
+
+
+# Raw terminal bytes captured from a live idle Claude session (ghost
+# prompt suggestion drawn dim after the input marker).
+RAW_GHOST = ("\u2500" * 20 + "\r\x1b[1B\x1b[39m\u276f\xa0\x1b[2mkeep "
+             "monitoring and let me know when they're refined\r\x1b[1B"
+             "\x1b[22m\x1b[38;5;244m" + "\u2500" * 20 + "\r\x1b[2C\x1b[1B"
+             "\x1b[38;5;220m\u23f5\u23f5 auto mode on\x1b[38;5;246m \u00b7 "
+             "\x1b[38;5;44m1 monitor\x1b[39m")
+
+
+def test_ghost_suggestion_is_not_unsent_text():
+    assert "keep monitoring" in w.strip_ansi(RAW_GHOST)
+    clean = w.strip_ansi(w.drop_ghost(RAW_GHOST))
+    assert "keep monitoring" not in clean
+    assert w.idle_input_text(clean) == ""
+
+
+def test_typed_text_is_kept_by_drop_ghost():
+    raw = RAW_GHOST.replace("\x1b[2mkeep", "keep")
+    clean = w.strip_ansi(w.drop_ghost(raw))
+    assert w.idle_input_text(clean).startswith("keep monitoring")
+
+
+def test_empty_box_with_nbsp_has_no_unsent_text():
+    ctx = "x\n\u276f\xa0\n" + "\u2500" * 10 + "\n  \u23f5\u23f5 auto mode on"
+    assert w.idle_input_text(ctx) == ""
+
+
+def test_ghost_suggestion_does_not_block_nudge(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.tick()
+    iss.set(1, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    # agentd hands the hub ANSI-stripped text: the ghost looks typed there.
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(RAW_GHOST))
+    mk.peek.screens[sid] = RAW_GHOST
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+    assert not any("needs human" in m for m in logs)
+
+
+def test_typed_text_confirmed_by_peek_blocks_nudge(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.tick()
+    iss.set(1, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    typed = RAW_GHOST.replace("\x1b[2mkeep", "keep")
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(typed))
+    mk.peek.screens[sid] = typed
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == []
+    assert any("needs human: unsent text" in m for m in logs)
+
+
+def test_unsent_hub_text_without_peek_blocks_nudge(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.tick()
+    iss.set(1, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(RAW_GHOST))
+    mk.peek.unavailable = True
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == []
+
+
+def test_renamed_session_ticket_never_orphan_relaunched(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    iss.set(5, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["5"]["sid"]
+    hub.sess[sid]["name"] = "my-own-session"
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    assert "5" not in wt.s["tracked"]
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    mk().tick()  # adopted survives restart
+    assert len(hub.created) == 1
+
+
+def test_orphan_launch_fails_closed_on_strict_list_error(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    wt.s["orphans"].append(5)
+    wt.s["queue"].append(5)
+    hub.strict_error = RuntimeError("404")
+    wt._launch_queue([], {5: {"number": 5, "blockers": []}})
+    assert hub.created == []
