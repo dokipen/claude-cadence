@@ -56,6 +56,16 @@ port_in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
 # pid_is_ours <name>: prints the pid from $QA/<name>.pid if that process is
 # alive and was started from $QA/bin/<binary> (guards against pid reuse).
+pid_started_alive() {
+    # pid_started_alive <name>: true while the pid just launched into
+    # $QA/<name>.pid is alive. Use only during startup, before the binary
+    # has exec'd; afterwards use pid_is_ours.
+    local pid
+    [[ -f "$QA/$1.pid" ]] || return 1
+    pid="$(cat "$QA/$1.pid")"
+    [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+}
+
 pid_is_ours() {
     local name="$1" bin pid cmdline
     case "$name" in
@@ -132,12 +142,16 @@ start_processes() {
         QA_HUB_API_TOKEN="$api_token" QA_HUB_AGENT_TOKEN="$agent_token" > "$QA/hub.pid"
 
     # The hub is up when it answers an authenticated request with our token,
-    # which also proves the listener on this port is our hub.
+    # which also proves the listener on this port is our hub. While waiting,
+    # stop only if the launched pid has died. Right after launch its command
+    # line can still read "nohup ..." or "env ...", before exec, so
+    # pid_is_ours would wrongly fail. Seen on Linux.
     for _ in $(seq 1 50); do
-        pid_is_ours hub >/dev/null || break
+        pid_started_alive hub || break
         if hub "$QA_HUB_URL/api/v1/agents" >/dev/null 2>&1; then ok=1; break; fi
         sleep 0.2
     done
+    [[ -n "$ok" ]] && pid_is_ours hub >/dev/null || ok=""
     [[ -n "$ok" ]] || { echo "ERROR: QA hub did not start; see $QA/logs/" >&2; return 1; }
 
     run_clean agentd "$QA/bin/agentd" --config "$QA/agentd.yaml" -- \
@@ -145,10 +159,11 @@ start_processes() {
 
     ok=""
     for _ in $(seq 1 50); do
-        pid_is_ours agentd >/dev/null || break
+        pid_started_alive agentd || break
         if hub "$QA_HUB_URL/api/v1/agents/$QA_AGENT_NAME" >/dev/null 2>&1; then ok=1; break; fi
         sleep 0.2
     done
+    [[ -n "$ok" ]] && pid_is_ours agentd >/dev/null || ok=""
     [[ -n "$ok" ]] || { echo "ERROR: QA agentd did not register with the QA hub; see $QA/logs/" >&2; return 1; }
 }
 
