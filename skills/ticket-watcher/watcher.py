@@ -28,7 +28,9 @@ def _clean_tail(ctx):
 
 def is_idle_box(ctx):
     t = _clean_tail(ctx)[-120:]
-    return "auto mode on" in t or "? for shortcuts" in t
+    return any(k in t for k in ("auto mode on", "? for shortcuts",
+                                 "accept edits on", "plan mode on",
+                                 "bypass permissions on"))
 
 
 def is_permission_dialog(ctx):
@@ -49,6 +51,13 @@ def snippet(ctx, n=160):
 
 
 # ---------------------------------------------------------------- real I/O
+
+def unwrap_session(r):
+    """The hub returns {"session": {...}}; tolerate a bare object."""
+    if isinstance(r, dict) and isinstance(r.get("session"), dict):
+        return r["session"]
+    return r
+
 
 class Hub:
     """Agent-hub REST API (no token needed)."""
@@ -81,7 +90,8 @@ class Hub:
         return r.get("sessions", [])
 
     def session(self, host, sid):
-        return self._req("GET", "/agents/%s/sessions/%s" % (host, sid))
+        r = self._req("GET", "/agents/%s/sessions/%s" % (host, sid))
+        return unwrap_session(r)
 
     def create(self, host, profile, name, prompt):
         return self._req("POST", "/agents/%s/sessions" % host, {

@@ -248,3 +248,14 @@ def test_auth_expired_logged_once(tmp_path):
     wt.tick()
     auth = [m for m in logs if "AUTH EXPIRED" in m]
     assert len(auth) == 1 and "issues auth login" in auth[0]
+
+
+def test_idle_box_accept_edits_variant():
+    ctx = "stuff\n⏵⏵ accept edits on (shift+tab to cycle)"
+    assert w.is_idle_box(ctx) and not w.is_permission_dialog(PERM + "\n" + ctx)
+
+
+def test_unwrap_session():
+    assert w.unwrap_session({"session": {"id": "a"}}) == {"id": "a"}
+    assert w.unwrap_session({"id": "a"}) == {"id": "a"}
+    assert w.unwrap_session(None) is None
