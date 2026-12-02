@@ -36,6 +36,8 @@ echo $! > "$REFINED/pid"
 
 Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project`, `--hub`, `--include 733,734` (also launch these already-REFINED tickets) or `--include all` (launch every existing REFINED ticket; cap and blocker rules still apply). Pass through anything the user supplied.
 
+**Orphans and nudges.** Besides REFINED tickets, the watcher relaunches an IN_PROGRESS ticket that has no session (no hub session named `<prefix>-lead-N`, not tracked; max 3 launches; only after it is seen as an orphan on 2 consecutive ticks (logs `orphan candidate #N`, then `orphan #N ... relaunching`); the scan is skipped, never treated as "no sessions", when the hub session list is unavailable (404) or empty while sessions are tracked; a startup note says it is enabled; a session renamed by a human is never replaced; a lead must keep its `<prefix>-lead-N` name, so a human working a ticket in a differently named session should run the watcher with `--no-orphans`) and nudges a tracked lead sitting idle for more than `--nudge-after` minutes (default 10; at most once per 10 min; logs `nudged #N`). Nudges are sent as text, then a separate Enter input one second later. Prompt suggestions (dim ghost text) are never submitted or treated as human input. Hub `stopped` is never treated as liveness.
+
 **Baseline notice.** Tickets already in REFINED at first start are the baseline and are **not** launched unless listed in `--include`. After starting, read the first log lines and tell the user prominently: "N existing REFINED tickets were NOT launched; restart with `--include a,b,c` (or `--include all`) to work them." Restarting with the same `--state-dir` is safe: tracked tickets are never relaunched.
 
 **Warnings.**
@@ -54,7 +56,7 @@ Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project
 Starting the watcher is not the end of the command. Immediately arm a `Monitor` on the log so you see events as they happen (re-arm each time it expires, until the user stops the watcher):
 
 ```bash
-tail -n 0 -F "$STATE/watcher.log" | cut -c1-300 | grep --line-buffered -E "launched|approved|needs human|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored"
+tail -n 0 -F "$STATE/watcher.log" | cut -c1-300 | grep --line-buffered -E "launched|approved|needs human|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored|orphan|nudged"
 ```
 
 React to events:
@@ -63,6 +65,7 @@ React to events:
 - `AUTH EXPIRED` — tell the user to run `gh auth token | issues auth login --pat -`; the watcher keeps polling.
 - `NETWORK DOWN` — the watcher has failed 3 ticks in a row on connection errors (`fetch failed`, connection refused, …), almost always because the session that launched it is gone. Restart it from this live session: kill the saved PID and relaunch with the same `--state-dir` (see Warnings). Tell the user if a restart does not log `network restored` or new events. `network restored` on its own means the outage cleared; no action needed.
 - `error` / `Traceback` — read the log, diagnose, and report. If the watcher died, restart it with the same `--state-dir` (state persists, so nothing is relaunched).
+- `orphan ...` / `nudged #N` — informational. You (the monitoring agent) are in charge of stalled leads: if a lead keeps stalling after nudges, nudge it yourself or investigate. Never hand QA, CI checks, or merging back to the user; those belong to the lead sessions and to you. Escalate to the user only genuine product decisions.
 - A launched ticket with no `done` after a long time — check its session and ticket state and say what is blocking it.
 
 Silence is not success: also confirm the PID in `"$STATE/pid"` is still alive when you report status.
