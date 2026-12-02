@@ -1,7 +1,7 @@
 ---
 name: ticket-refiner
 description: Review and refine tickets for quality and completeness. Use for ticket refinement sessions. Supports both GitHub Issues and issues-api backends.
-tools: Read, Grep, Glob, Bash, Search, mcp__issues__ticket_get, mcp__issues__ticket_list, mcp__issues__ticket_create, mcp__issues__ticket_update, mcp__issues__ticket_transition, mcp__issues__comment_add, mcp__issues__label_list, mcp__issues__label_add, mcp__issues__label_remove
+tools: Read, Grep, Glob, Bash, Search, mcp__issues__ticket_get, mcp__issues__ticket_list, mcp__issues__ticket_create, mcp__issues__ticket_update, mcp__issues__ticket_transition, mcp__issues__comment_add, mcp__issues__label_list, mcp__issues__label_add, mcp__issues__label_remove, mcp__issues__ticket_block_add, mcp__issues__ticket_block_remove
 model: sonnet
 ---
 
@@ -13,6 +13,11 @@ model: sonnet
      - Bash: Run `gh` / `issues` CLI commands to check/update tickets
      - mcp__issues__*: Preferred for ticket operations (no shell escaping required).
        If a tool call fails, fall back to the equivalent `issues` CLI command.
+     - mcp__issues__ticket_block_add / ticket_block_remove: Refinement criteria
+       require blockers to be linked as real relationships, never left only in a
+       comment. The refiner must be able to add a missing blocker (and remove a
+       wrong one) itself rather than hand the link back to the parent session.
+       CLI fallback: `issues block add|remove --blocker X --blocked Y --project P --json`.
      - No Edit/Write: This agent reviews and updates tickets via CLI,
        not source code files.
 -->
