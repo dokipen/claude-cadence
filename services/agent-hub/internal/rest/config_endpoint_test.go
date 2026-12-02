@@ -101,8 +101,43 @@ func TestIntegration_AgentConfigEndpoint(t *testing.T) {
 	}
 	var bare map[string]any
 	_ = json.Unmarshal([]byte(body), &bare)
-	if v, ok := bare["config"]; !ok || v != nil {
-		t.Errorf("config should be null, got %v", bare["config"])
+	for _, k := range []string{"config", "config_yaml", "config_source"} {
+		if v, ok := bare[k]; !ok || v != nil {
+			t.Errorf("%s should be null, got %v", k, bare[k])
+		}
+	}
+
+	// JSON-only report (older agentd) -> parsed config rendered as YAML.
+	if got["config_source"] != "parsed" {
+		t.Errorf("config_source = %v, want parsed", got["config_source"])
+	}
+	if y, _ := got["config_yaml"].(string); !strings.Contains(y, "token_env_var: HUB_TOKEN_ENV") || !strings.Contains(y, "[REDACTED]") {
+		t.Errorf("parsed config_yaml = %q", y)
+	}
+
+	// File YAML (as written) is re-redacted by the hub and served verbatim.
+	registerAgentWithReport(t, baseURL, agentToken, &hub.RegisterParams{
+		Name:       "yaml-agent",
+		Config:     json.RawMessage(`{"hub":{"token":"RAWSECRET4"}}`),
+		ConfigYAML: "# old token: RAWSECRET5\nhub:\n  token: RAWSECRET4 # inline\n  name: yaml-agent\n",
+	})
+	waitForAgent(t, h, "yaml-agent")
+	code, body = doReq(t, "GET", baseURL+"/api/v1/agents/yaml-agent/config", apiToken)
+	if code != 200 {
+		t.Fatalf("yaml status %d", code)
+	}
+	for _, raw := range []string{"RAWSECRET4", "RAWSECRET5"} {
+		if strings.Contains(body, raw) {
+			t.Errorf("response leaks %s: %s", raw, body)
+		}
+	}
+	var withYAML map[string]any
+	_ = json.Unmarshal([]byte(body), &withYAML)
+	if withYAML["config_source"] != "file" {
+		t.Errorf("config_source = %v, want file", withYAML["config_source"])
+	}
+	if y, _ := withYAML["config_yaml"].(string); !strings.Contains(y, "# inline") || !strings.Contains(y, "name: yaml-agent") {
+		t.Errorf("file config_yaml lost comments or keys: %q", y)
 	}
 
 	// 404 unknown.

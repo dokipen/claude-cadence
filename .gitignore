@@ -3,3 +3,4 @@
 .env.dev
 __pycache__/
 .pytest_cache/
+.qa-agents/

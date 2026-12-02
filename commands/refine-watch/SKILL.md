@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # /refine-watch
 
-Start a detached background watcher for this repo's issues-api cadence project. Whenever a ticket becomes **BACKLOG**, it launches an agentd session that runs `/refine N`, auto-approves Claude *permission* prompts in the sessions it launched, and deletes each session when its work is done. Internals: see the `ticket-watcher` skill.
+Start a detached background watcher for this repo's issues-api cadence project. Whenever a ticket becomes **BACKLOG**, it launches an agentd session that runs `/refine N`, auto-approves Claude *permission* prompts in the sessions it launched (except sensitive ones on the hold list, which it logs as `HELD` and leaves for you), and deletes each session when its work is done. Internals: see the `ticket-watcher` skill.
 
 ## Filesystem Scope
 
@@ -70,7 +70,7 @@ Starting the watcher is not the end of the command. Immediately arm a `Monitor` 
     else stale=0; fi
     sleep 120
   done ) &
-tail -n 0 -F "$STATE/watcher.log" | awk '/launched|approved|needs human|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored/ { gsub(/[[:cntrl:]]/, " "); print substr($0, 1, 300); fflush() }'
+tail -n 0 -F "$STATE/watcher.log" | awk '/launched|approved|needs human|HELD|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored/ { gsub(/[[:cntrl:]]/, " "); print substr($0, 1, 300); fflush() }'
 ```
 
 Every stage must flush per line: do not add `cut`, `head`, or `sed` without `-u` to this pipeline, since they buffer when writing to a pipe and the Monitor then receives nothing. `awk` qualifies because it calls `fflush()` after each match (it also strips control characters and truncates to 300 chars). This works as-is with BSD awk (macOS) and gawk. **mawk** (the default `awk` on Debian/Ubuntu) also buffers its *input*, so there use `mawk -W interactive` or install gawk.
@@ -82,6 +82,8 @@ React to events:
 - `WATCHER DEAD` — the watcher process is gone. Read the last lines of `watcher.log` for the cause, then restart it (step 5) with the same `--state-dir`; state persists, so nothing is relaunched. The old Monitor keeps tailing the log after this event, so stop it (`TaskStop`) before arming a new one, or events arrive twice. If the user stopped it on purpose, stop monitoring instead.
 - `WATCHER STALE` — the PID is alive but no tick has finished for over `STALE_AFTER` seconds (default 5 minutes): it is hung (often on a request that lost the network). Check `watcher.log` for errors or `NETWORK DOWN`, then restart it from this live session. Before killing, confirm the saved PID is still the watcher (`ps -o command= -p "$(cat "$STATE/pid")"` shows `watcher.py`); if it shows something else, the watcher died and its PID was reused, so treat it as `WATCHER DEAD` and kill nothing. Kill it (use `kill -9` if it does not exit within a few seconds), then relaunch with the same `--state-dir` (see Warnings).
 - `needs human: ...` — the session is waiting on something that is not a permission prompt (question menu, free text). Tell the user what it asks and, if they answer, send it with the agent-hub input API. Never answer on their behalf.
+- `#N HELD (sensitive): <command>` — a permission prompt matched the hold list (`sudo`, `rm -rf`, `--force`/force push, recursive `chmod`/`chown` outside the repo, `.claude/settings*.json`/`settings.local.json`, `launchctl`/`systemctl`, `kill`/`pkill`); the watcher will never approve it. A refine session should rarely need any of these, so do not approve it yourself: reject it (`{"text":"\x1b"}`) or tell the user what it wants to run and let them decide.
+- `#N HELD (dialog top not found): <visible text>` — the watcher could not read the whole command (too long for the hub's 15-line context and no full-screen peek), so it did not approve. Peek the session (`watcher.py peek <sid>`); approve it (`{"text":"\r"}`) only if the full command is a plainly harmless read-only refine step, otherwise handle it like a sensitive `HELD`.
 - `AUTH EXPIRED` — tell the user to run `gh auth token | issues auth login --pat -`; the watcher keeps polling.
 - `NETWORK DOWN` — the watcher has failed 3 ticks in a row on connection errors (`fetch failed`, connection refused, …), almost always because the session that launched it is gone. Restart it from this live session: kill the saved PID and relaunch with the same `--state-dir` (see Warnings). Tell the user if a restart does not log `network restored` or new events. `network restored` on its own means the outage cleared; no action needed.
 - `error` / `Traceback` — read the log, diagnose, and report. If the watcher died, restart it with the same `--state-dir` (state persists, so nothing is relaunched).
