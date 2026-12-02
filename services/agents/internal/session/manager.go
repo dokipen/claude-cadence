@@ -888,11 +888,12 @@ type skippedRestore struct {
 // live session regardless of directory order. A skipped record that aliases a
 // restored session (a copied or backup .json) must not touch it:
 //   - Same ID: the PTY handle under that ID belongs to (or is shared with)
-//     the restored session, so neither kill nor release it. Reattach refuses
-//     an ID that already has a handle, so a skipped duplicate whose ID was
-//     restored before it never reattached at all. If the skipped copy sorted
-//     first and did reattach, the live record's own reattach failed, it fell
-//     back to restoredFromDisk, and that handle now serves it.
+//     the restored session, so neither kill nor release it. A record whose
+//     ID was already restored is dropped by RestoreFromPersister before it
+//     is processed, so only a copy that sorted first and was skipped (for
+//     example for an invalid name) gets here. If it reattached, the live
+//     record's own reattach failed, it fell back to restoredFromDisk, and
+//     that handle now serves it.
 //   - Same AgentPID and AgentStartToken: same process, so do not kill it.
 //     A handle reattached for this record under its own distinct ID is still
 //     released. Releasing detaches from the PTY holder without killing
@@ -966,6 +967,19 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 
 	var skipped []skippedRestore
 	for _, sess := range sessions {
+		// A second file carrying an ID already restored (a copied or backup
+		// .json under another file name) must not replace the live record,
+		// whose process or PTY handle may already be reattached. Skip it
+		// before any per-state side effects: the mid-destroy path would
+		// delete the live record's file, the mid-create path could reap its
+		// process, and a reconnect would race the live handle. It is not
+		// queued for reaping either: the ID, and anything it names, belongs
+		// to the restored session.
+		if _, ok := m.store.Get(sess.ID); ok {
+			slog.Warn("skipping session with duplicate ID on restore",
+				"id", sess.ID, "name", sess.Name, "pid", sess.AgentPID)
+			continue
+		}
 		m.clearNoPTY(sess.ID)
 		needsPersist := false
 		reattached := false
