@@ -44,11 +44,11 @@ func TestServeTerminal_AfterHolderReconnect(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	pid, _ := m1.PID("st1")
-	socket, _ := m1.HolderInfo("st1")
+	socket, holderPID := m1.HolderInfo("st1")
 	m1.Detach()
 
 	m2 := internalpty.NewPTYManager(cfg)
-	if err := m2.Reconnect("st1", socket, pid); err != nil {
+	if err := m2.Reconnect("st1", socket, pid, holderPID); err != nil {
 		t.Fatalf("Reconnect: %v", err)
 	}
 	t.Cleanup(func() { _ = m2.Destroy("st1") })

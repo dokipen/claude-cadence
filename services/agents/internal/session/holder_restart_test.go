@@ -180,7 +180,7 @@ func TestHolderSession_DestroyAfterFailedReconnectKillsHolder(t *testing.T) {
 	defer p2.Stop()
 	pty2 := newHolderPTY(t, holderDir)
 	m2 := NewManager(NewStoreWithPersister(p2), pty2, nil, nil, profiles, 0)
-	m2.ptyReconnect = func(string, string, int) error { return os.ErrDeadlineExceeded }
+	m2.ptyReconnect = func(string, string, int, int) error { return os.ErrDeadlineExceeded }
 	if err := m2.RestoreFromPersister(p2); err != nil {
 		t.Fatal(err)
 	}

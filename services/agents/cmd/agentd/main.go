@@ -109,6 +109,14 @@ func main() {
 			os.Exit(1)
 		}
 		holderDir = abs
+		if !pty.HolderDirFits(holderDir) {
+			// Without holders, sessions work as before but do not survive a restart.
+			slog.Error("PTY holder dir is too long for unix socket paths; sessions will not survive agentd restarts. Set pty.holder_dir to a shorter absolute path",
+				"dir", holderDir)
+			holderDir = ""
+		} else {
+			slog.Info("PTY holders enabled: sessions survive agentd restarts", "holder_dir", holderDir)
+		}
 	}
 	ptyManager := pty.NewPTYManager(pty.PTYConfig{
 		BufferSize:  cfg.PTY.BufferSize,

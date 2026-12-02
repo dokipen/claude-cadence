@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"os"
 	"path/filepath"
 	"time"
 )
@@ -124,12 +126,19 @@ func writeFrame(w io.Writer, typ byte, payload []byte) error {
 }
 
 func readFrame(r io.Reader) (byte, []byte, error) {
+	return readFrameMax(r, maxFramePayload)
+}
+
+// readFrameMax reads a frame whose payload may be at most limit bytes. The
+// holder reads agentd's frames with limit 0: the only one it accepts (kill)
+// is empty, so a client cannot make it allocate.
+func readFrameMax(r io.Reader, limit uint32) (byte, []byte, error) {
 	var hdr [frameHeaderLen]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return 0, nil, err
 	}
 	n := binary.BigEndian.Uint32(hdr[1:])
-	if n > maxFramePayload {
+	if n > limit {
 		return 0, nil, fmt.Errorf("pty holder: frame payload too large (%d bytes)", n)
 	}
 	payload := make([]byte, n)
@@ -144,4 +153,18 @@ func readFrame(r io.Reader) (byte, []byte, error) {
 func holderSocketPath(dir, id string) string {
 	sum := sha256.Sum256([]byte(id))
 	return filepath.Join(dir, hex.EncodeToString(sum[:8])+".sock")
+}
+
+// HolderDirFits reports whether holder sockets in dir fit within the unix
+// socket path limit on every supported platform.
+func HolderDirFits(dir string) bool {
+	return len(holderSocketPath(dir, "x")) < maxSunPath
+}
+
+// peerIsSameUser reports whether the process on the other end of c runs as
+// this process's effective uid. The socket and its directory are owner-only,
+// so this is defense in depth.
+func peerIsSameUser(c *net.UnixConn) bool {
+	_, uid, err := peerCred(c)
+	return err == nil && uid == os.Geteuid()
 }

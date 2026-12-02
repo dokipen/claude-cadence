@@ -1075,7 +1075,7 @@ func TestRestoreFromPersister_Running_AlivePID_PTYReconnected(t *testing.T) {
 	var reconnectCalledID string
 	var reconnectCalledPath string
 	var reconnectCalledPID int
-	m.ptyReconnect = func(id, holderSocket string, pid int) error {
+	m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
 		reconnectCalledID = id
 		reconnectCalledPath = holderSocket
 		reconnectCalledPID = pid
@@ -1135,7 +1135,7 @@ func TestRestoreFromPersister_Running_AlivePID_PTYReconnectFails(t *testing.T) {
 	m := newManagerWithStore(store, map[string]bool{}, alivePIDs)
 
 	reconnectAttempted := false
-	m.ptyReconnect = func(id, holderSocket string, pid int) error {
+	m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
 		reconnectAttempted = true
 		return fmt.Errorf("holder gone: %s", holderSocket)
 	}
@@ -1185,7 +1185,7 @@ func TestRestoreFromPersister_Running_AlivePID_NoSlavePath(t *testing.T) {
 	m := newManagerWithStore(store, map[string]bool{}, alivePIDs)
 
 	reconnectCalled := false
-	m.ptyReconnect = func(id, holderSocket string, pid int) error {
+	m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
 		reconnectCalled = true
 		return nil
 	}
@@ -1236,7 +1236,7 @@ func TestRestoreFromPersister_Running_DeadPID_NoReconnect(t *testing.T) {
 	m := newManagerWithStore(store, map[string]bool{}, alivePIDs)
 
 	reconnectCalled := false
-	m.ptyReconnect = func(id, holderSocket string, pid int) error {
+	m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
 		reconnectCalled = true
 		return nil
 	}
@@ -1280,7 +1280,7 @@ func TestRestoreFromPersister_Running_AlivePID_SlavePathOnly_NoFalseReconnect(t 
 	store := NewStore()
 	m := newManagerWithStore(store, map[string]bool{}, map[int]bool{999: true})
 	reconnectCalled := false
-	m.ptyReconnect = func(id, holderSocket string, pid int) error {
+	m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
 		reconnectCalled = true
 		return nil
 	}

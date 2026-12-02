@@ -1,8 +1,12 @@
 package pty
 
 import (
+	"bufio"
 	"errors"
+	"fmt"
+	"net"
 	"os"
+	"os/exec"
 	"strings"
 	"syscall"
 	"testing"
@@ -16,6 +20,9 @@ import (
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == HolderArg {
 		os.Exit(HolderMain())
+	}
+	if len(os.Args) > 2 && os.Args[1] == miniAgentdArg {
+		miniAgentd(os.Args[2])
 	}
 	os.Exit(m.Run())
 }
@@ -148,11 +155,10 @@ func TestHolder_SurvivesManagerRestart(t *testing.T) {
 		t.Fatalf("child (%v) or holder (%v) died with the manager", pidAlive(pid), pidAlive(holderPID))
 	}
 	// The holder keeps draining while no agentd is attached, so the child
-	// is never blocked on a full tty buffer.
-	time.Sleep(500 * time.Millisecond)
+	// is never blocked on a full tty buffer: it finishes its output then.
 
 	m2 := newHolderManager(dir)
-	if err := m2.Reconnect("r1", socket, pid); err != nil {
+	if err := m2.Reconnect("r1", socket, pid, holderPID); err != nil {
 		t.Fatalf("Reconnect: %v", err)
 	}
 	waitForBuffer(t, m2, "r1", "DRAINED")
@@ -210,13 +216,13 @@ func TestHolder_ReconnectRejectsBadTargets(t *testing.T) {
 	m1.Detach()
 
 	m2 := newHolderManager(dir)
-	if err := m2.Reconnect("b1", socket, pid+100000); err == nil {
+	if err := m2.Reconnect("b1", socket, pid+100000, 0); err == nil {
 		t.Error("Reconnect with a mismatched pid succeeded")
 	}
-	if err := m2.Reconnect("b1", dir+"/missing.sock", pid); err == nil {
+	if err := m2.Reconnect("b1", dir+"/missing.sock", pid, 0); err == nil {
 		t.Error("Reconnect to a missing socket succeeded")
 	}
-	if err := m2.Reconnect("b1", "/elsewhere/x.sock", pid); err == nil {
+	if err := m2.Reconnect("b1", "/elsewhere/x.sock", pid, 0); err == nil {
 		t.Error("Reconnect to a socket outside the holder dir succeeded")
 	}
 	// A failed reconnect must leave nothing registered.
@@ -224,7 +230,10 @@ func TestHolder_ReconnectRejectsBadTargets(t *testing.T) {
 		t.Errorf("PID after failed reconnects = %v, want not found", err)
 	}
 	// The holder is still fine; a correct reconnect works.
-	if err := m2.Reconnect("b1", socket, pid); err != nil {
+	if err := m2.Reconnect("b1", socket, pid, holderPID+1); err == nil {
+		t.Error("Reconnect with a mismatched holder pid succeeded")
+	}
+	if err := m2.Reconnect("b1", socket, pid, holderPID); err != nil {
 		t.Fatalf("Reconnect: %v", err)
 	}
 	if err := m2.Destroy("b1"); err != nil {
@@ -255,8 +264,17 @@ func TestHolder_SweepKillsOrphansAndKeepsClaimed(t *testing.T) {
 	exitedSock, exitedHolder := m1.HolderInfo("exited")
 	_ = m1.WriteInput("exited", []byte("\n"))
 	m1.Detach()
+	// A stale socket (nothing listening) is removed; a regular file with a
+	// .sock name is not a socket and is left alone.
 	stale := dir + "/0000000000000000.sock"
-	if err := os.WriteFile(stale, nil, 0o600); err != nil {
+	sl, err := net.ListenUnix("unix", &net.UnixAddr{Name: stale, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sl.SetUnlinkOnClose(false)
+	_ = sl.Close()
+	notSocket := dir + "/1111111111111111.sock"
+	if err := os.WriteFile(notSocket, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -271,10 +289,13 @@ func TestHolder_SweepKillsOrphansAndKeepsClaimed(t *testing.T) {
 			t.Errorf("socket %s survived the sweep", p)
 		}
 	}
+	if !fileExists(notSocket) {
+		t.Error("sweep removed a regular file that is not a socket")
+	}
 	if !pidAlive(keptPID) || !pidAlive(keptHolder) || !fileExists(keptSock) {
 		t.Fatal("sweep touched a claimed holder")
 	}
-	if err := m2.Reconnect("kept", keptSock, keptPID); err != nil {
+	if err := m2.Reconnect("kept", keptSock, keptPID, keptHolder); err != nil {
 		t.Fatalf("Reconnect kept: %v", err)
 	}
 	_ = m2.Destroy("kept")
@@ -304,7 +325,7 @@ func TestHolder_ChildCrashCleansUp(t *testing.T) {
 func TestHolder_SocketPathTooLong(t *testing.T) {
 	long := "/" + strings.Repeat("d", 120)
 	m := NewPTYManager(PTYConfig{HolderDir: long, HolderCommand: HolderCommandForTest()})
-	if _, err := m.spawnHolder("x", "/", []string{"true"}, nil, 80, 24); err == nil || !strings.Contains(err.Error(), "too long") {
+	if _, _, err := m.spawnHolder("x", "/", []string{"true"}, nil, 80, 24); err == nil || !strings.Contains(err.Error(), "too long") {
 		t.Errorf("spawnHolder with long dir = %v, want too-long error", err)
 	}
 }
@@ -322,5 +343,190 @@ func TestHolderFrames_RoundTrip(t *testing.T) {
 	bad := string([]byte{'O', 0xff, 0xff, 0xff, 0xff})
 	if _, _, err := readFrame(strings.NewReader(bad)); err == nil {
 		t.Error("readFrame accepted an oversized frame")
+	}
+}
+
+func TestHolderDirFits(t *testing.T) {
+	if !HolderDirFits("/home/agentd/.local/share/agentd/sessions/holders") {
+		t.Error("typical session dir reported as too long")
+	}
+	if HolderDirFits("/" + strings.Repeat("d", 90)) {
+		t.Error("90-byte dir reported as fitting (socket name adds 22 bytes)")
+	}
+}
+
+// A command that exits before agentd first connects to its holder must still
+// produce a session (finished, with its exit status and output), as the
+// in-process path does, not a Create error.
+func TestHolder_FastExitRegistersFinishedSession(t *testing.T) {
+	dir := shortTempDir(t)
+	m := newHolderManager(dir)
+	// Exit while agentd is still waiting for the ready report: the holder
+	// reaps the child before the first dial.
+	if err := m.Create("fx", t.TempDir(), []string{"sh", "-c", "echo FAST; exit 7"}, nil, 80, 24); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	waitFor(t, "exit status", func() bool { _, err := m.WaitError("fx"); return err == nil })
+	waitErr, _ := m.WaitError("fx")
+	if waitErr == nil || waitErr.Error() != "exit status 7" {
+		t.Errorf("WaitError = %v, want exit status 7", waitErr)
+	}
+	if pid, err := m.PID("fx"); err != nil || pid <= 0 {
+		t.Errorf("PID = %d, %v; want the exited child's pid", pid, err)
+	}
+	_, holderPID := m.HolderInfo("fx")
+	if err := m.Destroy("fx"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "holder exit", func() bool { return !pidAlive(holderPID) })
+}
+
+func TestHolder_RefusesUnsafeHolderDirAndPaths(t *testing.T) {
+	dir := shortTempDir(t)
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkHolderDir(dir); err == nil {
+		t.Error("checkHolderDir accepted a group/other-readable dir")
+	}
+	link := dir + "-link"
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(link) })
+	if err := checkHolderDir(link); err == nil {
+		t.Error("checkHolderDir accepted a symlink")
+	}
+
+	m := newHolderManager(dir)
+	victim := dir + "/victim"
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.KillHolder(victim)            // not a .sock name
+	m.KillHolder("/etc/hosts.sock") // outside the holder dir
+	if !fileExists(victim) {
+		t.Error("KillHolder removed a file that is not a holder socket")
+	}
+	if err := m.Reconnect("v", victim, 1, 0); err == nil {
+		t.Error("Reconnect accepted a non-socket path")
+	}
+}
+
+func TestRingBuffer_WrapMatchesBytewise(t *testing.T) {
+	rb := NewRingBuffer(10)
+	var all []byte
+	for _, chunk := range []string{"abc", "defgh", "ijklmnop", "q", "0123456789ABCDEF", "xyz"} {
+		_, _ = rb.Write([]byte(chunk))
+		all = append(all, chunk...)
+		want := all
+		if len(want) > 10 {
+			want = want[len(want)-10:]
+		}
+		if got := string(rb.Snapshot()); got != string(want) {
+			t.Fatalf("after %q: snapshot %q, want %q", chunk, got, want)
+		}
+	}
+}
+
+// miniAgentdArg makes the test binary act as a minimal agentd: it creates one
+// holder-backed session in dir, prints "<socket> <pid> <holderPID>" and
+// blocks until killed. Used to SIGKILL a real process that owns sessions.
+const miniAgentdArg = "__mini-agentd"
+
+func miniAgentd(dir string) {
+	m := NewPTYManager(PTYConfig{HolderDir: dir, HolderCommand: HolderCommandForTest()})
+	if err := m.Create("k1", "/", []string{"sh", "-c", "echo KILLED-PARENT-TEST; while read l; do echo \"got:$l\"; done"}, nil, 80, 24); err != nil {
+		fmt.Println("ERR", err)
+		os.Exit(1)
+	}
+	pid, _ := m.PID("k1")
+	socket, holderPID := m.HolderInfo("k1")
+	fmt.Println(socket, pid, holderPID)
+	select {}
+}
+
+// TestHolder_SurvivesAgentdSIGKILL kills a real process that owns a
+// holder-backed session with SIGKILL (no cleanup runs), then reconnects from
+// this process: the child keeps its pid, its terminal works, and destroying
+// the session afterwards leaves no holder behind.
+func TestHolder_SurvivesAgentdSIGKILL(t *testing.T) {
+	dir := shortTempDir(t)
+	exe, _ := os.Executable()
+	cmd := exec.Command(exe, miniAgentdArg, dir)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil {
+		t.Fatalf("mini agentd: %v", err)
+	}
+	var socket string
+	var pid, holderPID int
+	if _, err := fmt.Sscan(line, &socket, &pid, &holderPID); err != nil {
+		t.Fatalf("mini agentd output %q: %v", line, err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(holderPID, syscall.SIGKILL); _ = syscall.Kill(pid, syscall.SIGKILL) })
+
+	_ = cmd.Process.Signal(syscall.SIGKILL)
+	_ = cmd.Wait()
+	time.Sleep(200 * time.Millisecond)
+	if !pidAlive(pid) || !pidAlive(holderPID) {
+		t.Fatalf("after SIGKILL of the owner: child alive %v, holder alive %v", pidAlive(pid), pidAlive(holderPID))
+	}
+
+	m := newHolderManager(dir)
+	m.SweepHolders(map[string]bool{socket: true})
+	if err := m.Reconnect("k1", socket, pid, holderPID); err != nil {
+		t.Fatalf("Reconnect after SIGKILL: %v", err)
+	}
+	waitForBuffer(t, m, "k1", "KILLED-PARENT-TEST")
+	if err := m.WriteInput("k1", []byte("still-here\n")); err != nil {
+		t.Fatal(err)
+	}
+	waitForBuffer(t, m, "k1", "got:still-here")
+	if err := m.Destroy("k1"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "child exit", func() bool { return !pidAlive(pid) })
+	waitFor(t, "holder exit", func() bool { return !pidAlive(holderPID) })
+	if fileExists(socket) {
+		t.Errorf("socket %s left after destroy", socket)
+	}
+}
+
+// TestHolder_DisplacedClientRedials checks that when another client displaces
+// agentd's connection, agentd redials and keeps streaming; the session stays
+// live and nothing is lost from the ring buffer.
+func TestHolder_DisplacedClientRedials(t *testing.T) {
+	dir := shortTempDir(t)
+	m := newHolderManager(dir)
+	if err := m.Create("d1", t.TempDir(), []string{"sh", "-c", "echo UP; while read l; do echo \"got:$l\"; done"}, nil, 80, 24); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Destroy("d1") })
+	waitForBuffer(t, m, "d1", "UP")
+	socket, _ := m.HolderInfo("d1")
+
+	intruder, err := dialHolder(socket) // displaces m's connection
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	intruder.close()
+
+	if err := m.WriteInput("d1", []byte("after-displace\n")); err != nil {
+		t.Fatal(err)
+	}
+	waitForBuffer(t, m, "d1", "got:after-displace")
+	if _, err := m.WaitError("d1"); err == nil {
+		t.Fatal("session ended after its connection was displaced")
+	}
+	b, _ := m.ReadBuffer("d1")
+	if !strings.Contains(string(b), "UP") {
+		t.Error("ring buffer lost earlier output across the redial")
 	}
 }

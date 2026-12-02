@@ -46,7 +46,11 @@ type Manager struct {
 	identCache    map[int]identCacheEntry
 	identWarned   map[string]struct{}              // session ID + PID already warned about a lookup failure
 	killProcess   func(pid int) error              // injectable for tests; defaults to sending SIGKILL
-	ptyReconnect  func(id, holderSocket string, pid int) error // injectable for tests; defaults to m.pty.Reconnect
+	ptyReconnect  func(id, holderSocket string, pid, holderPID int) error // injectable for tests; defaults to m.pty.Reconnect
+	// reconnectTried rate-limits holder reconnect retries from reconcile for
+	// restored sessions whose first reconnect failed.
+	reconnectMu    sync.Mutex
+	reconnectTried map[string]time.Time
 	ptyDestroy    func(id string) error            // injectable for tests; defaults to m.pty.Destroy
 }
 
@@ -77,11 +81,11 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 	m.identCacheTTL = defaultIdentCacheTTL
 	m.killProcess = killProcessDefault
 	if ptyManager != nil {
-		m.ptyReconnect = func(id, holderSocket string, pid int) error {
-			return m.pty.Reconnect(id, holderSocket, pid)
+		m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
+			return m.pty.Reconnect(id, holderSocket, pid, holderPID)
 		}
 	} else {
-		m.ptyReconnect = func(id, holderSocket string, pid int) error {
+		m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
 			return fmt.Errorf("pty manager not configured")
 		}
 	}
@@ -553,6 +557,9 @@ func (m *Manager) reconcile(sess *Session) {
 
 	// Check if PTY session still exists.
 	ptyExists := m.ptyHasSession(sess.ID)
+	if !ptyExists && m.retryHolderReconnect(sess, now) {
+		ptyExists = true
+	}
 	if !ptyExists {
 		// A missing PTY handle does not mean the agent exited: after a daemon
 		// restart (restoredFromDisk) or a lost handle the agent process may
@@ -608,6 +615,39 @@ func (m *Manager) reconcile(sess *Session) {
 	}
 }
 
+// holderReconnectRetry is the minimum gap between reconnect attempts that
+// reconcile makes for a live session whose holder is not attached.
+const holderReconnectRetry = 30 * time.Second
+
+// retryHolderReconnect re-attempts the holder reconnect for a live session
+// that has a holder socket but no PTY handle (its reconnect at restore failed,
+// e.g. a slow holder). Attempts are rate-limited per session. Returns true if
+// the session is now attached.
+func (m *Manager) retryHolderReconnect(sess *Session, now time.Time) bool {
+	if sess.HolderSocket == "" || sess.State != StateRunning || m.ptyReconnect == nil || !m.agentAlive(sess) {
+		return false
+	}
+	m.reconnectMu.Lock()
+	if m.reconnectTried == nil {
+		m.reconnectTried = make(map[string]time.Time)
+	}
+	if last, ok := m.reconnectTried[sess.ID]; ok && now.Sub(last) < holderReconnectRetry {
+		m.reconnectMu.Unlock()
+		return false
+	}
+	m.reconnectTried[sess.ID] = now
+	m.reconnectMu.Unlock()
+	if err := m.ptyReconnect(sess.ID, sess.HolderSocket, sess.AgentPID, sess.HolderPID); err != nil {
+		slog.Debug("holder reconnect retry failed", "id", sess.ID, "error", err)
+		return false
+	}
+	m.reconnectMu.Lock()
+	delete(m.reconnectTried, sess.ID)
+	m.reconnectMu.Unlock()
+	slog.Info("reconnected to PTY holder on retry", "id", sess.ID, "name", sess.Name, "pid", sess.AgentPID)
+	return true
+}
+
 // recoverIfAlive re-checks a Stopped session whose agent process may still be
 // alive (e.g. a spurious Stopped transition). If so it transitions the session
 // back to Running, clears StoppedAt and updates sess in place. Returns true if
@@ -632,7 +672,7 @@ func (m *Manager) recoverIfAlive(sess *Session) bool {
 	sess.State = StateRunning
 	sess.StoppedAt = time.Time{}
 	if sess.HolderSocket != "" && m.ptyReconnect != nil && !m.ptyHasSession(sess.ID) {
-		if err := m.ptyReconnect(sess.ID, sess.HolderSocket, sess.AgentPID); err != nil {
+		if err := m.ptyReconnect(sess.ID, sess.HolderSocket, sess.AgentPID, sess.HolderPID); err != nil {
 			slog.Warn("recoverIfAlive: PTY holder reconnect failed; keeping session running",
 				"id", sess.ID, "holderSocket", sess.HolderSocket, "error", err)
 		}
@@ -835,7 +875,7 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 				// Process is alive and a PTY holder owns its terminal — reconnect
 				// so the session is fully live again. Reconnect succeeds only if
 				// the holder answers with the same child pid and a working master.
-				if err := m.ptyReconnect(sess.ID, sess.HolderSocket, sess.AgentPID); err == nil {
+				if err := m.ptyReconnect(sess.ID, sess.HolderSocket, sess.AgentPID, sess.HolderPID); err == nil {
 					// PTY reconnected — session is fully live, no fallback guard needed.
 					needsPersist = false
 				} else {

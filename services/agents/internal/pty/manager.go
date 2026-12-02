@@ -245,14 +245,18 @@ func (m *PTYManager) createWithHolder(id, workdir string, command, env []string,
 	m.pending[id] = struct{}{}
 	m.mu.Unlock()
 
-	socket, err := m.spawnHolder(id, workdir, command, env, cols, rows)
-	m.mu.Lock()
-	delete(m.pending, id)
-	m.mu.Unlock()
+	socket, _, err := m.spawnHolder(id, workdir, command, env, cols, rows)
 	if err != nil {
+		m.mu.Lock()
+		delete(m.pending, id)
+		m.mu.Unlock()
 		return fmt.Errorf("pty: start holder: %w", err)
 	}
-	if err := m.attachHolder(id, socket, 0); err != nil {
+	// attachHolder registers the session and releases the reservation.
+	if err := m.attachHolder(id, socket, 0, 0, true); err != nil {
+		m.mu.Lock()
+		delete(m.pending, id)
+		m.mu.Unlock()
 		m.KillHolder(socket)
 		return fmt.Errorf("pty: attach holder: %w", err)
 	}

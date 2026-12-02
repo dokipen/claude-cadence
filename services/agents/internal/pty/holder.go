@@ -16,25 +16,34 @@ import (
 	"github.com/creack/pty"
 )
 
+// clientQueueLen bounds the frames queued for a connected agentd. Output
+// frames are at most 32 KiB, so a full queue is about 2 MiB. If agentd falls
+// this far behind it is dropped; it redials and resyncs from the snapshot.
+const clientQueueLen = 64
+
 // HolderMain runs the current process as a per-session PTY holder and returns
 // its exit code. agentd starts it by re-executing its own binary with
 // HolderArg (see spawnHolder); main must call it before any other setup.
 //
 // The holder owns the PTY master, is the child's parent, and outlives agentd:
-//   - it ignores SIGHUP and SIGPIPE (it cannot rely on the child for this:
+//   - it survives SIGHUP and SIGPIPE (it cannot rely on the child for this:
 //     Node resets inherited dispositions) and runs in its own session (agentd
 //     starts it with Setsid), so launchd's process-group handling and the
 //     hangup of agentd's terminal do not reach it;
 //   - it is the only reader of the master and always drains it into its own
-//     ring buffer, so the child never blocks on a full tty buffer while agentd
-//     is down;
+//     ring buffer, never blocking on agentd, so the child never stalls on a
+//     full tty buffer, whether or not agentd is attached;
 //   - it serves one agentd connection at a time on a unix socket, handing it a
 //     dup of the master (SCM_RIGHTS) for input and size ioctls, and streaming
 //     the ring buffer snapshot, output and the child's exit status.
 //
 // Inputs: a holderSpec JSON on stdin. Output: one holderReady JSON on fd 3.
 func HolderMain() int {
-	signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
+	// Handle (not ignore) these signals: an ignored disposition would be
+	// inherited across exec by the agent, while handled ones reset to default.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGHUP, syscall.SIGPIPE)
+	// The ready pipe must not leak into the agent.
+	syscall.CloseOnExec(3)
 
 	ready := os.NewFile(3, "holder-ready")
 	report := func(r holderReady) {
@@ -61,9 +70,11 @@ func HolderMain() int {
 		spec.BufferSize = defaultBufferSize
 	}
 
-	// A leftover socket file at this path can only be stale: agentd picks the
-	// path per session and never starts two holders for one session.
-	_ = os.Remove(spec.Socket)
+	// A leftover socket at this path can only be stale: agentd picks the path
+	// per session and never starts two holders for one session.
+	if fi, err := os.Lstat(spec.Socket); err == nil && fi.Mode()&os.ModeSocket != 0 {
+		_ = os.Remove(spec.Socket)
+	}
 	oldMask := syscall.Umask(0o077)
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: spec.Socket, Net: "unix"})
 	syscall.Umask(oldMask)
@@ -72,9 +83,7 @@ func HolderMain() int {
 	}
 	defer func() { _ = ln.Close() }() // also unlinks the socket
 
-	cmd := exec.Command(spec.Argv[0], spec.Argv[1:]...) //nolint:gosec // argv comes from agentd over a private pipe
-	cmd.Dir = spec.Dir
-	cmd.Env = spec.Env
+	cmd := &exec.Cmd{Path: spec.Argv[0], Args: spec.Argv, Dir: spec.Dir, Env: spec.Env}
 	master, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: spec.Rows, Cols: spec.Cols})
 	if err != nil {
 		return fail(fmt.Errorf("start: %w", err))
@@ -105,8 +114,8 @@ type holder struct {
 
 	closeOnce sync.Once
 
-	mu     sync.Mutex // guards client, exited, exit and every write to client
-	client *net.UnixConn
+	mu     sync.Mutex // guards client, exited and exit; never held across socket I/O
+	client *holderClient
 	exited bool
 	exit   holderExit
 
@@ -114,38 +123,58 @@ type holder struct {
 	collectOnce sync.Once
 }
 
+// holderClient is one connected agentd. Frames are queued under holder.mu and
+// written by the client's own goroutine, so a slow or stalled agentd never
+// blocks the master drain.
+type holderClient struct {
+	conn      *net.UnixConn
+	out       chan clientFrame
+	closeOnce sync.Once
+}
+
+type clientFrame struct {
+	data     []byte
+	withFD   bool // attach a dup of the master (hello frame)
+	exitMark bool // successful write delivers the exit status
+}
+
+func (c *holderClient) close() {
+	c.closeOnce.Do(func() {
+		close(c.out)
+		_ = c.conn.Close()
+	})
+}
+
 func (h *holder) closeMaster() {
 	h.closeOnce.Do(func() { _ = h.master.Close() })
 }
 
-// send writes one frame to c with a deadline. Caller holds h.mu.
-func (h *holder) send(c *net.UnixConn, typ byte, payload []byte) error {
-	_ = c.SetWriteDeadline(time.Now().Add(holderWriteTimeout))
-	return writeFrame(c, typ, payload)
-}
-
-// dropClientLocked disconnects the current client. Caller holds h.mu.
-func (h *holder) dropClientLocked() {
-	if h.client != nil {
-		_ = h.client.Close()
+// enqueueLocked queues a frame for the current client, dropping the client
+// if its queue is full. Caller holds h.mu.
+func (h *holder) enqueueLocked(f clientFrame) {
+	c := h.client
+	if c == nil {
+		return
+	}
+	select {
+	case c.out <- f:
+	default:
 		h.client = nil
+		c.close()
 	}
 }
 
 // drain reads the master until the child side hangs up, then reaps the child
-// and reports its exit status to the connected client, if any.
+// and queues its exit status for the connected client, if any.
 func (h *holder) drain() {
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := h.master.Read(buf)
 		if n > 0 {
+			frame := encodeFrame(frameOutput, buf[:n])
 			h.mu.Lock()
 			_, _ = h.rb.Write(buf[:n])
-			if h.client != nil {
-				if werr := h.send(h.client, frameOutput, buf[:n]); werr != nil {
-					h.dropClientLocked()
-				}
-			}
+			h.enqueueLocked(clientFrame{data: frame})
 			h.mu.Unlock()
 		}
 		if err != nil {
@@ -167,20 +196,13 @@ func (h *holder) drain() {
 	h.mu.Lock()
 	h.exited = true
 	h.exit = exit
-	if h.client != nil {
-		h.deliverExitLocked(h.client)
-	}
+	h.enqueueLocked(h.exitFrameLocked())
 	h.mu.Unlock()
 }
 
-// deliverExitLocked sends the exit frame to c. Caller holds h.mu.
-func (h *holder) deliverExitLocked(c *net.UnixConn) {
+func (h *holder) exitFrameLocked() clientFrame {
 	payload, _ := json.Marshal(h.exit)
-	if err := h.send(c, frameExit, payload); err != nil {
-		h.dropClientLocked()
-		return
-	}
-	h.collectOnce.Do(func() { close(h.collected) })
+	return clientFrame{data: encodeFrame(frameExit, payload), exitMark: true}
 }
 
 func (h *holder) acceptLoop(ln *net.UnixListener) {
@@ -193,43 +215,40 @@ func (h *holder) acceptLoop(ln *net.UnixListener) {
 	}
 }
 
-// serve registers c as the client (displacing any previous one), sends the
-// hello (with the master fd), the ring buffer snapshot and, if the child has
-// already exited, its exit status; then handles kill requests until c closes.
-func (h *holder) serve(c *net.UnixConn) {
-	h.mu.Lock()
-	h.dropClientLocked()
+// serve registers conn as the client (displacing any previous one) and queues
+// the hello (with the master fd), the ring buffer snapshot and, if the child
+// has already exited, its exit status. Taking the snapshot and registering
+// the client under one lock hold means no output is lost or duplicated. It
+// then handles kill requests until conn closes.
+func (h *holder) serve(conn *net.UnixConn) {
+	if !peerIsSameUser(conn) {
+		_ = conn.Close()
+		return
+	}
+	c := &holderClient{conn: conn, out: make(chan clientFrame, clientQueueLen)}
 
+	h.mu.Lock()
+	if old := h.client; old != nil {
+		old.close()
+	}
 	hello, _ := json.Marshal(holderHello{
 		Version:   holderProtoVersion,
 		PID:       h.cmd.Process.Pid,
 		HolderPID: os.Getpid(),
 		Exited:    h.exited,
 	})
-	frame := encodeFrame(frameHello, hello)
-	_ = c.SetWriteDeadline(time.Now().Add(holderWriteTimeout))
-	var err error
+	c.out <- clientFrame{data: encodeFrame(frameHello, hello), withFD: !h.exited}
+	c.out <- clientFrame{data: encodeFrame(frameSnapshot, h.rb.Snapshot())}
 	if h.exited {
-		_, err = c.Write(frame)
-	} else {
-		err = h.sendWithMaster(c, frame)
-	}
-	if err == nil {
-		err = h.send(c, frameSnapshot, h.rb.Snapshot())
-	}
-	if err != nil {
-		h.mu.Unlock()
-		_ = c.Close()
-		return
+		c.out <- h.exitFrameLocked()
 	}
 	h.client = c
-	if h.exited {
-		h.deliverExitLocked(c)
-	}
 	h.mu.Unlock()
 
+	go h.writeLoop(c)
+
 	for {
-		typ, _, err := readFrame(c)
+		typ, _, err := readFrameMax(conn, 0)
 		if err != nil {
 			break
 		}
@@ -243,7 +262,33 @@ func (h *holder) serve(c *net.UnixConn) {
 		h.client = nil
 	}
 	h.mu.Unlock()
-	_ = c.Close()
+	c.close()
+}
+
+// writeLoop writes queued frames to c with a deadline per frame. A write
+// error drops the client.
+func (h *holder) writeLoop(c *holderClient) {
+	for f := range c.out {
+		_ = c.conn.SetWriteDeadline(time.Now().Add(holderWriteTimeout))
+		var err error
+		if f.withFD {
+			err = h.sendWithMaster(c.conn, f.data)
+		} else {
+			_, err = c.conn.Write(f.data)
+		}
+		if err != nil {
+			h.mu.Lock()
+			if h.client == c {
+				h.client = nil
+			}
+			h.mu.Unlock()
+			c.close()
+			return
+		}
+		if f.exitMark {
+			h.collectOnce.Do(func() { close(h.collected) })
+		}
+	}
 }
 
 // sendWithMaster writes frame with a dup of the master fd attached. The fd is
