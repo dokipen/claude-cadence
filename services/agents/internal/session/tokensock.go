@@ -11,6 +11,12 @@ package session
 // in, and no other. A process cannot make itself a descendant of another
 // session's agent, so it cannot be handed that session's token.
 //
+// Pids can be reused, so every link is checked twice. The caller's identity
+// (start time) is read when its connection is accepted and must still match
+// when the request is handled, and each hop's parent pid and identity are
+// read again after the walk: a process that exited mid-walk, and whose pid
+// now names a process in another session, breaks the chain and is refused.
+//
 // Same-uid processes can still read each other's memory with a debugger
 // (ptrace, task_for_pid where allowed). That stays a documented limit: only
 // separate uids would close it.
@@ -44,13 +50,30 @@ const (
 	// maxAncestry bounds the parent chain walked from a caller to its
 	// session's agent process.
 	maxAncestry = 64
+
+	// maxTokenLookups bounds concurrent lookups. On macOS each one forks
+	// ps(1) a few times per ancestor; callers past the limit get 503.
+	maxTokenLookups = 8
 )
 
-// errNotInSession is returned when a caller's parent chain reaches no live
-// session agent.
-var errNotInSession = errors.New("caller is not running inside an agentd session")
+var (
+	// errNotInSession is returned when a caller's parent chain reaches no
+	// live session agent.
+	errNotInSession = errors.New("caller is not running inside an agentd session")
+	// errAgentMismatch marks a session whose recorded agent process cannot
+	// be confirmed (pid reused, no start token, or another boot).
+	errAgentMismatch = errors.New("session agent process cannot be confirmed")
+)
 
 type connCtxKey struct{}
+
+// tokenConn is what the token socket learns about a connection when it is
+// accepted: the connecting process and its identity at that moment.
+type tokenConn struct {
+	pid, uid int
+	id       ProcIdentity
+	err      error
+}
 
 // tokenResponse is the JSON body returned by the token socket.
 type tokenResponse struct {
@@ -61,9 +84,9 @@ type tokenResponse struct {
 // ServeTokenSocket listens on the unix socket at path and serves session
 // tokens until the returned stop function is called. path must be absolute
 // and fit in sun_path. A stale socket left at path by an earlier agentd is
-// replaced; any other file there is an error. New sessions get path in
-// their environment as AGENTD_TOKEN_SOCKET. Call it before creating or
-// restoring sessions.
+// replaced; a socket another process still serves, or any other file, is
+// an error. New sessions get path in their environment as
+// AGENTD_TOKEN_SOCKET. Call it before creating or restoring sessions.
 func (m *Manager) ServeTokenSocket(path string) (stop func(), err error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("token socket path %q must be absolute", path)
@@ -77,6 +100,10 @@ func (m *Manager) ServeTokenSocket(path string) (stop func(), err error) {
 	if fi, err := os.Lstat(path); err == nil {
 		if fi.Mode()&os.ModeSocket == 0 {
 			return nil, fmt.Errorf("token socket path %q exists and is not a socket", path)
+		}
+		if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
+			_ = c.Close()
+			return nil, fmt.Errorf("token socket %q is served by another process (another agentd using the same session dir?)", path)
 		}
 		if err := os.Remove(path); err != nil {
 			return nil, fmt.Errorf("remove stale token socket: %w", err)
@@ -93,6 +120,7 @@ func (m *Manager) ServeTokenSocket(path string) (stop func(), err error) {
 		return nil, fmt.Errorf("chmod token socket: %w", err)
 	}
 	m.tokenSocket = path
+	m.tokenSem = make(chan struct{}, maxTokenLookups)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc(TokenSocketPath, m.handleSessionToken)
@@ -102,10 +130,14 @@ func (m *Manager) ServeTokenSocket(path string) (stop func(), err error) {
 		ReadTimeout:       5 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		MaxHeaderBytes:    8 << 10,
+		// Pin the caller when its connection is accepted, so a request sent
+		// later (after the caller exited and its pid was reused) is refused.
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-			return context.WithValue(ctx, connCtxKey{}, c)
+			return context.WithValue(ctx, connCtxKey{}, m.identifyConn(c))
 		},
 	}
+	// One request per connection: the pinned caller must be fresh.
+	srv.SetKeepAlivesEnabled(false)
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("token socket server stopped", "error", err)
@@ -114,9 +146,32 @@ func (m *Manager) ServeTokenSocket(path string) (stop func(), err error) {
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 		_ = os.Remove(path)
 	}, nil
+}
+
+// identifyConn reads the peer credentials of c and the identity of the
+// connecting process.
+func (m *Manager) identifyConn(c net.Conn) tokenConn {
+	uc, ok := c.(*net.UnixConn)
+	if !ok {
+		return tokenConn{err: errors.New("not a unix socket connection")}
+	}
+	pid, uid, err := peercred.Get(uc)
+	if err != nil {
+		return tokenConn{err: fmt.Errorf("peer credentials: %w", err)}
+	}
+	tc := tokenConn{pid: pid, uid: uid}
+	if uid != os.Geteuid() || m.procParent == nil {
+		return tc
+	}
+	if _, tc.id, err = m.procParent(pid); err != nil {
+		tc.err = fmt.Errorf("caller identity: %w", err)
+	}
+	return tc
 }
 
 func (m *Manager) handleSessionToken(w http.ResponseWriter, r *http.Request) {
@@ -126,25 +181,31 @@ func (m *Manager) handleSessionToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	uc, ok := r.Context().Value(connCtxKey{}).(*net.UnixConn)
-	if !ok {
-		http.Error(w, "not a unix socket connection", http.StatusInternalServerError)
-		return
-	}
-	pid, uid, err := peercred.Get(uc)
-	if err != nil {
-		slog.Warn("token socket: cannot read peer credentials", "error", err)
+	tc, ok := r.Context().Value(connCtxKey{}).(tokenConn)
+	if !ok || tc.err != nil {
+		slog.Warn("token socket: cannot identify caller", "error", tc.err)
 		http.Error(w, "cannot identify caller", http.StatusForbidden)
 		return
 	}
-	if uid != os.Geteuid() {
-		slog.Warn("token socket: refused caller with another uid", "pid", pid, "uid", uid)
+	if tc.uid != os.Geteuid() {
+		slog.Warn("token socket: refused caller with another uid", "pid", tc.pid, "uid", tc.uid)
 		http.Error(w, "caller runs as another user", http.StatusForbidden)
 		return
 	}
-	sess, err := m.sessionForPID(pid)
+	select {
+	case m.tokenSem <- struct{}{}:
+		defer func() { <-m.tokenSem }()
+	default:
+		http.Error(w, "agentd is busy; retry", http.StatusServiceUnavailable)
+		return
+	}
+	sess, err := m.sessionForPID(tc.pid, &tc.id)
 	if err != nil {
-		slog.Info("token socket: refused caller", "pid", pid, "reason", err)
+		if errors.Is(err, errAgentMismatch) {
+			slog.Warn("token socket: refused caller", "pid", tc.pid, "reason", err)
+		} else {
+			slog.Info("token socket: refused caller", "pid", tc.pid, "reason", err)
+		}
 		http.Error(w, errNotInSession.Error(), http.StatusForbidden)
 		return
 	}
@@ -154,25 +215,26 @@ func (m *Manager) handleSessionToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot mint session token", http.StatusInternalServerError)
 		return
 	}
-	slog.Debug("token socket: served token", "id", sess.ID, "pid", pid)
+	slog.Debug("token socket: served token", "id", sess.ID, "pid", tc.pid)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(tokenResponse{SessionID: sess.ID, Token: tok})
 }
 
+// procHop is one link of a caller's parent chain.
+type procHop struct {
+	pid, ppid int
+	id        ProcIdentity
+}
+
 // sessionForPID returns the live session whose agent process is pid or an
-// ancestor of pid. The caller's identity (start time) is read before and
-// after the walk; if pid exited or was reused meanwhile, the walk may describe
-// another process, so it is refused.
-func (m *Manager) sessionForPID(pid int) (*Session, error) {
-	if pid <= 0 || m.procIdentity == nil || m.parentPID == nil {
+// ancestor of pid. pinned, when non-nil, is pid's identity when it
+// connected; a different process now holding pid is refused. After the walk
+// every hop's parent pid and identity are read again; if any changed (a
+// process exited and its pid was reused mid-walk) the chain may lead into
+// another session, so it is refused.
+func (m *Manager) sessionForPID(pid int, pinned *ProcIdentity) (*Session, error) {
+	if pid <= 1 || m.procParent == nil || m.procIdentity == nil {
 		return nil, errNotInSession
-	}
-	before, err := m.procIdentity(pid)
-	if err != nil {
-		return nil, fmt.Errorf("caller identity: %w", err)
-	}
-	if before.Zombie || before.StartToken == "" {
-		return nil, errors.New("caller has exited")
 	}
 
 	// Agent pids of live sessions. A pid claimed by two sessions (a
@@ -190,23 +252,34 @@ func (m *Manager) sessionForPID(pid int) (*Session, error) {
 	}
 
 	var found *Session
+	var hops []procHop
 	cur := pid
-	for i := 0; i < maxAncestry && cur > 1; i++ {
+	for i := 0; i < maxAncestry && found == nil; i++ {
 		if s, ok := leaders[cur]; ok {
 			if ambiguous[cur] {
 				return nil, fmt.Errorf("agent pid %d is claimed by more than one session", cur)
 			}
 			if !m.agentIdentityConfirmed(s) {
-				return nil, fmt.Errorf("session %s agent pid %d is not the process it spawned", s.ID, cur)
+				return nil, fmt.Errorf("session %s agent pid %d: %w", s.ID, cur, errAgentMismatch)
+			}
+			if cur == pid && pinned != nil && pinned.StartToken != s.AgentStartToken {
+				return nil, errors.New("caller exited before its request was handled")
 			}
 			found = s
 			break
 		}
-		ppid, err := m.parentPID(cur)
+		ppid, id, err := m.procParent(cur)
 		if err != nil {
-			return nil, fmt.Errorf("parent of pid %d: %w", cur, err)
+			return nil, fmt.Errorf("pid %d: %w", cur, err)
 		}
-		if ppid == cur {
+		if id.Zombie || id.StartToken == "" {
+			return nil, fmt.Errorf("pid %d has exited", cur)
+		}
+		if cur == pid && pinned != nil && id != *pinned {
+			return nil, errors.New("caller exited before its request was handled")
+		}
+		hops = append(hops, procHop{pid: cur, ppid: ppid, id: id})
+		if ppid <= 1 || ppid == cur {
 			break
 		}
 		cur = ppid
@@ -215,9 +288,14 @@ func (m *Manager) sessionForPID(pid int) (*Session, error) {
 		return nil, errNotInSession
 	}
 
-	after, err := m.procIdentity(pid)
-	if err != nil || after != before {
-		return nil, errors.New("caller exited during lookup")
+	for _, h := range hops {
+		ppid, id, err := m.procParent(h.pid)
+		if err != nil || ppid != h.ppid || id != h.id {
+			return nil, fmt.Errorf("parent chain changed at pid %d during lookup", h.pid)
+		}
+	}
+	if !m.agentIdentityConfirmed(found) {
+		return nil, fmt.Errorf("session %s agent pid %d: %w", found.ID, found.AgentPID, errAgentMismatch)
 	}
 	return found, nil
 }

@@ -39,7 +39,8 @@ type Manager struct {
 	tokenSocket   string // token socket path, injected into sessions as AGENTD_TOKEN_SOCKET (#788)
 	tokenMu       sync.Mutex
 	msgTokens     map[string]string          // session ID -> messaging token, in memory only (#788)
-	parentPID     func(pid int) (int, error) // injectable; nil makes the token socket refuse every caller
+	procParent    func(pid int) (int, ProcIdentity, error) // parent pid + identity; injectable; nil makes the token socket refuse every caller
+	tokenSem      chan struct{}                            // bounds concurrent token socket lookups
 	credentialEnv map[string]bool            // agentd's own credential env vars, stripped from inherited session env
 	ptyHasSession func(id string) bool       // injectable for tests; defaults to checking pty.PID
 	processAlive  func(pid int) bool
@@ -100,7 +101,7 @@ var reservedEnvKeys = map[string]bool{
 	"AGENTD_SESSION_ID":    true,
 	"AGENT_HUB_URL":        true,
 	"CADENCE_API_URL":      true,
-	"AGENTD_SESSION_TOKEN": true, // SessionTokenEnv (#739)
+	"AGENTD_SESSION_TOKEN": true, // SessionTokenEnv (#739); no longer set, still reserved and stripped (#788)
 	"AGENTD_TOKEN_SOCKET":  true, // TokenSocketEnv (#788)
 }
 
@@ -197,7 +198,7 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 	}
 	m.processAlive = isProcessAlive
 	m.procIdentity = readProcIdentity
-	m.parentPID = readParentPID
+	m.procParent = readProcParent
 	m.bootID = currentBootID()
 	m.noPTYSince = make(map[string]time.Time)
 	m.identCacheTTL = defaultIdentCacheTTL
@@ -1143,6 +1144,14 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 		m.clearNoPTY(sess.ID)
 		needsPersist := false
 		reattached := false
+		// Tokens live only in agentd's memory (#788), so none issued before
+		// this start can be served again. Drop the old hash so a token that
+		// may sit in a pre-#788 session's environment stops verifying; the
+		// session's next token request mints a new one.
+		if sess.MessageTokenHash != "" {
+			sess.MessageTokenHash = ""
+			needsPersist = true
+		}
 		switch sess.State {
 		case StateDestroying:
 			// Daemon died mid-destroy. Clean up the file directly (not via the

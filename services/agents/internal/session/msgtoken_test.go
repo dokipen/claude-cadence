@@ -90,9 +90,11 @@ func TestVerifyMessageTokenHash(t *testing.T) {
 	}
 }
 
-// A session restored from disk after an agentd restart keeps its messaging
-// identity: its persisted hash still verifies the original token.
-func TestRestore_MessageTokenStillVerifies(t *testing.T) {
+// A session restored from disk after an agentd restart loses its old token:
+// agentd keeps tokens in memory only, and a pre-#788 session's token may sit
+// in its environment where other sessions can read it (#788). The session's
+// next token request mints a new one.
+func TestRestore_DropsMessageTokenHash(t *testing.T) {
 	dir := t.TempDir()
 
 	sess := makeSession(StateStopped)
@@ -113,11 +115,11 @@ func TestRestore_MessageTokenStillVerifies(t *testing.T) {
 		t.Fatalf("RestoreFromPersister: %v", err)
 	}
 
-	if !m.VerifyMessageTokenHash(sess.ID, hashMessageToken(tok)) {
-		t.Error("restored session's token no longer verifies")
+	if m.VerifyMessageTokenHash(sess.ID, hashMessageToken(tok)) {
+		t.Error("token issued before the restart still verifies")
 	}
-	if m.VerifyMessageTokenHash(sess.ID, hashMessageToken(tok+"x")) {
-		t.Error("restored session accepted a wrong token")
+	if got, _ := m.store.MessageTokenHash(sess.ID); got != "" {
+		t.Errorf("restored hash = %q, want cleared", got)
 	}
 	if m.VerifyMessageTokenHash(legacy.ID, hashMessageToken(legacy.ID+".any")) {
 		t.Error("legacy record without a hash must not verify")

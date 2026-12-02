@@ -9,13 +9,22 @@ import (
 	"strings"
 )
 
-// readParentPID returns pid's parent pid from /proc/PID/stat (field 4).
-func readParentPID(pid int) (int, error) {
+// readProcParent returns pid's parent pid and identity, read together from
+// one /proc/PID/stat snapshot.
+func readProcParent(pid int) (int, ProcIdentity, error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return 0, err
+		return 0, ProcIdentity{}, err
 	}
-	return parseProcStatPPID(string(data))
+	ppid, err := parseProcStatPPID(string(data))
+	if err != nil {
+		return 0, ProcIdentity{}, err
+	}
+	id, err := parseProcStat(string(data))
+	if err != nil {
+		return 0, ProcIdentity{}, err
+	}
+	return ppid, id, nil
 }
 
 // parseProcStatPPID parses the ppid (field 4) from a /proc/PID/stat line.

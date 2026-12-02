@@ -76,31 +76,43 @@ func shortTempDir(t *testing.T) string {
 type fakeProcs struct {
 	parent map[int]int
 	start  map[int]string
-	// reuse, when set for a pid, replaces start[pid] from the second
-	// identity read on (the caller exiting and its pid being reused
-	// mid-walk).
-	reuse map[int]string
-	reads map[int]int
+	// reuse and reparent, when set for a pid, replace its start token or
+	// parent from the second procParent read on: the process exited (its
+	// pid reused) or its parent exited (it was reparented) mid-walk.
+	reuse    map[int]string
+	reparent map[int]int
+	reads    map[int]int
 }
 
+func newFakeProcs(parent map[int]int, start map[int]string) *fakeProcs {
+	return &fakeProcs{parent: parent, start: start, reuse: map[int]string{}, reparent: map[int]int{}, reads: map[int]int{}}
+}
+
+// identity backs agentIdentityConfirmed (the session's agent process).
 func (f *fakeProcs) identity(pid int) (ProcIdentity, error) {
 	tok, ok := f.start[pid]
 	if !ok {
 		return ProcIdentity{}, errors.New("no such process")
 	}
-	f.reads[pid]++
-	if r, ok := f.reuse[pid]; ok && f.reads[pid] > 1 {
-		tok = r
-	}
 	return ProcIdentity{StartToken: tok}, nil
 }
 
-func (f *fakeProcs) ppid(pid int) (int, error) {
+func (f *fakeProcs) procParent(pid int) (int, ProcIdentity, error) {
 	p, ok := f.parent[pid]
 	if !ok {
-		return 0, errors.New("no such process")
+		return 0, ProcIdentity{}, errors.New("no such process")
 	}
-	return p, nil
+	f.reads[pid]++
+	tok := f.start[pid]
+	if f.reads[pid] > 1 {
+		if r, ok := f.reuse[pid]; ok {
+			tok = r
+		}
+		if r, ok := f.reparent[pid]; ok {
+			p = r
+		}
+	}
+	return p, ProcIdentity{StartToken: tok}, nil
 }
 
 func TestSessionForPID(t *testing.T) {
@@ -111,18 +123,16 @@ func TestSessionForPID(t *testing.T) {
 	// ├─ 400 agent of a session whose pid was reused (start token differs)
 	// └─ 500 agent pid claimed by two sessions ─ 501
 	newProcs := func() *fakeProcs {
-		return &fakeProcs{
-			parent: map[int]int{100: 1, 101: 100, 102: 101, 103: 102, 200: 1, 201: 200, 202: 201, 300: 1, 400: 1, 401: 400, 500: 1, 501: 500, 600: 600},
-			start:  map[int]string{1: "1", 100: "10", 101: "11", 102: "12", 103: "13", 200: "20", 201: "21", 202: "22", 300: "30", 400: "40", 401: "41", 500: "50", 501: "51", 600: "60"},
-			reuse:  map[int]string{},
-			reads:  map[int]int{},
-		}
+		return newFakeProcs(
+			map[int]int{100: 1, 101: 100, 102: 101, 103: 102, 200: 1, 201: 200, 202: 201, 300: 1, 400: 1, 401: 400, 500: 1, 501: 500, 600: 600},
+			map[int]string{1: "1", 100: "10", 101: "11", 102: "12", 103: "13", 200: "20", 201: "21", 202: "22", 300: "30", 400: "40", 401: "41", 500: "50", 501: "51", 600: "60"},
+		)
 	}
 	setup := func(f *fakeProcs) *Manager {
 		m := newCreateTestManager(nil)
 		m.processAlive = func(int) bool { return true }
 		m.procIdentity = f.identity
-		m.parentPID = f.ppid
+		m.procParent = f.procParent
 		add := func(id string, pid int, tok string, st SessionState) {
 			m.store.Add(&Session{ID: id, Name: id, State: st, AgentPID: pid, AgentStartToken: tok})
 		}
@@ -136,33 +146,62 @@ func TestSessionForPID(t *testing.T) {
 	}
 
 	tests := []struct {
-		name   string
-		pid    int
-		reuse  map[int]string
-		wantID string // "" = refused
+		name     string
+		pid      int
+		pinned   string // caller start token at accept; "" = as now
+		reuse    map[int]string
+		reparent map[int]int
+		parent   map[int]int    // overrides of the process table
+		start    map[int]string // overrides of the process table
+		wantID   string         // "" = refused
 	}{
-		{"agent itself", 101, nil, "A"},
-		{"child", 102, nil, "A"},
-		{"grandchild (MCP server)", 103, nil, "A"},
-		{"other session", 202, nil, "B"},
-		{"holder is outside the session", 100, nil, ""},
-		{"unrelated process", 300, nil, ""},
-		{"stopped session's pid is not a leader", 300, nil, ""},
-		{"reused agent pid", 401, nil, ""},
-		{"duplicate agent pid", 501, nil, ""},
-		{"init", 1, nil, ""},
-		{"self-parented process", 600, nil, ""},
-		{"unknown pid", 999, nil, ""},
-		{"caller exited and pid reused during walk", 103, map[int]string{103: "99"}, ""},
+		{name: "agent itself", pid: 101, wantID: "A"},
+		{name: "child", pid: 102, wantID: "A"},
+		{name: "grandchild (MCP server)", pid: 103, wantID: "A"},
+		{name: "other session", pid: 202, wantID: "B"},
+		{name: "holder is outside the session", pid: 100},
+		{name: "unrelated process", pid: 300},
+		{name: "stopped session's pid is not a leader", pid: 300},
+		{name: "reused agent pid", pid: 401},
+		{name: "duplicate agent pid", pid: 501},
+		{name: "init", pid: 1},
+		{name: "self-parented process", pid: 600},
+		{name: "unknown pid", pid: 999},
+		{name: "caller exited and pid reused before the request", pid: 103, pinned: "7"},
+		{name: "agent caller exited and pid reused before the request", pid: 101, pinned: "7"},
+		{name: "caller exited and pid reused during walk", pid: 103, reuse: map[int]string{103: "99"}},
+		{
+			// 103's parent 102 exited and its pid now names a process under
+			// B's agent: the walk reaches B, but 103 was reparented to init.
+			name:     "ancestor pid reused into another session during walk",
+			pid:      103,
+			parent:   map[int]int{102: 201},
+			start:    map[int]string{102: "77"},
+			reparent: map[int]int{103: 1},
+		},
+		{name: "ancestor reused during walk", pid: 103, reuse: map[int]string{102: "88"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newProcs()
+			for k, v := range tt.parent {
+				f.parent[k] = v
+			}
+			for k, v := range tt.start {
+				f.start[k] = v
+			}
 			for k, v := range tt.reuse {
 				f.reuse[k] = v
 			}
+			for k, v := range tt.reparent {
+				f.reparent[k] = v
+			}
+			pinned := &ProcIdentity{StartToken: f.start[tt.pid]}
+			if tt.pinned != "" {
+				pinned.StartToken = tt.pinned
+			}
 			m := setup(f)
-			sess, err := m.sessionForPID(tt.pid)
+			sess, err := m.sessionForPID(tt.pid, pinned)
 			switch {
 			case tt.wantID == "" && err == nil:
 				t.Fatalf("sessionForPID(%d) = %s, want refusal", tt.pid, sess.ID)
@@ -176,8 +215,8 @@ func TestSessionForPID(t *testing.T) {
 
 	t.Run("no parent reader refuses", func(t *testing.T) {
 		m := setup(newProcs())
-		m.parentPID = nil
-		if _, err := m.sessionForPID(103); err == nil {
+		m.procParent = nil
+		if _, err := m.sessionForPID(103, nil); err == nil {
 			t.Fatal("want refusal without a parent-pid reader")
 		}
 	})
@@ -223,8 +262,8 @@ func TestSessionToken_StableThenRemintedAfterRestart(t *testing.T) {
 	if err := m2.RestoreFromPersister(p2); err != nil {
 		t.Fatal(err)
 	}
-	if !m2.VerifyMessageTokenHash(sess.ID, hashMessageToken(tok1)) {
-		t.Fatal("restored hash should verify the old token until a new one is minted")
+	if m2.VerifyMessageTokenHash(sess.ID, hashMessageToken(tok1)) {
+		t.Fatal("a token from before the restart still verifies")
 	}
 	tok2, err := m2.SessionToken(sess.ID)
 	if err != nil {
@@ -301,6 +340,36 @@ func TestServeTokenSocket_ReplacesStaleSocketAndIsOwnerOnly(t *testing.T) {
 	stop()
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Errorf("socket not removed on stop: %v", err)
+	}
+}
+
+func TestServeTokenSocket_RefusesLiveSocketAndBusy(t *testing.T) {
+	dir := shortTempDir(t)
+	path := filepath.Join(dir, "token.sock")
+	m1 := newCreateTestManager(nil)
+	stop, err := m1.ServeTokenSocket(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+
+	// A second agentd on the same path must not steal the live socket.
+	if _, err := newCreateTestManager(nil).ServeTokenSocket(path); err == nil {
+		t.Fatal("second ServeTokenSocket replaced a live socket")
+	}
+	if status, _, err := fetchSessionToken(path); err != nil || status != http.StatusForbidden {
+		t.Fatalf("first server no longer answers: %d %v", status, err)
+	}
+
+	// With every lookup slot taken, callers get 503 instead of queueing.
+	for i := 0; i < cap(m1.tokenSem); i++ {
+		m1.tokenSem <- struct{}{}
+	}
+	if status, _, err := fetchSessionToken(path); err != nil || status != http.StatusServiceUnavailable {
+		t.Errorf("busy server answered %d %v, want 503", status, err)
+	}
+	for i := 0; i < cap(m1.tokenSem); i++ {
+		<-m1.tokenSem
 	}
 }
 

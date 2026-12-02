@@ -21,6 +21,20 @@ import (
 // no other, neither session sees a token in its environment, and a process
 // outside every session is refused.
 func TestTokenSocket_RealSessions(t *testing.T) {
+	testTokenSocketRealSessions(t, func(*testing.T) *pty.PTYManager {
+		return pty.NewPTYManager(pty.PTYConfig{BufferSize: 65536})
+	})
+}
+
+// The same with PTY holders (persistent agentd): the agent's parent is a
+// holder process outside the session, as in production.
+func TestTokenSocket_RealHolderSessions(t *testing.T) {
+	testTokenSocketRealSessions(t, func(t *testing.T) *pty.PTYManager {
+		return newHolderPTY(t, shortTempDir(t))
+	})
+}
+
+func testTokenSocketRealSessions(t *testing.T, newPTY func(*testing.T) *pty.PTYManager) {
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -36,7 +50,7 @@ func TestTokenSocket_RealSessions(t *testing.T) {
 		"grandchild": {Type: "shell", Command: `sh -c '"` + exe + `" ` + tokenClientArg + ` ` + outB +
 			`; true'; exec sleep 3600`},
 	}
-	ptyMgr := pty.NewPTYManager(pty.PTYConfig{BufferSize: 65536})
+	ptyMgr := newPTY(t)
 	m := NewManager(NewStore(), ptyMgr, nil, nil, profiles, 0)
 	m.SetHubAgentName("agent-7.lan")
 	stop, err := m.ServeTokenSocket(sock)
@@ -133,5 +147,11 @@ func TestTokenSocket_RealSessions(t *testing.T) {
 	m.tokenMu.Unlock()
 	if kept {
 		t.Error("destroyed session's token is still held in memory")
+	}
+	if m.VerifyMessageTokenHash(a.ID, hashMessageToken(tokens[a.ID])) {
+		t.Error("destroyed session's token still verifies")
+	}
+	if !m.VerifyMessageTokenHash(b.ID, hashMessageToken(tokens[b.ID])) {
+		t.Error("destroying A broke B's token")
 	}
 }

@@ -36,8 +36,9 @@ function socketPath(): string {
   if (!raw) {
     throw new SessionTokenError(
       `${TOKEN_SOCKET_ENV} is not set. Messages can only be sent from an agentd session; agentd ` +
-        "sets this variable in every session it starts (sessions created before the token socket " +
-        "existed do not have it and must be restarted)."
+        "sets this variable in every session it starts when it has a hub configured and its token " +
+        "socket started (check agentd's log for \"token socket disabled\"). Sessions created before " +
+        "the token socket existed do not have it and must be restarted."
     );
   }
   return raw;
