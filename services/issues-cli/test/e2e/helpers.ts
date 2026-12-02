@@ -46,6 +46,8 @@ function isolatedEnv(home: string): Record<string, string> {
 export interface TestServer {
   url: string;
   authToken: string;
+  /** A valid, unrevoked refresh token for the test user (seeded in the DB). */
+  refreshToken: string;
   cleanup: () => void;
 }
 
@@ -82,9 +84,12 @@ export async function createTestServer(): Promise<TestServer> {
   // Create a test user directly via SQL
   const sqlFile = join(tmpDir, "create-test-user.sql");
   const now = new Date().toISOString();
+  const refreshToken = randomBytes(32).toString("hex");
+  const refreshExpires = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
   writeFileSync(sqlFile, [
     `INSERT INTO User (id, githubId, login, displayName, avatarUrl, createdAt, updatedAt) VALUES ('${TEST_USER_ID}', 12345, 'testuser', 'Test User', NULL, '${now}', '${now}');`,
     `INSERT INTO Project (id, name, repository, createdAt, updatedAt) VALUES ('${TEST_PROJECT_ID}', '${TEST_PROJECT_NAME}', '${TEST_PROJECT_REPO}', '${now}', '${now}');`,
+    `INSERT INTO RefreshToken (id, token, userId, expiresAt, revoked, createdAt) VALUES ('test-refresh-token-0', '${refreshToken}', '${TEST_USER_ID}', '${refreshExpires}', 0, '${now}');`,
   ].join("\n"));
 
   execSync(`npx prisma db execute --file ${sqlFile} --schema prisma/schema.prisma`, {
@@ -151,7 +156,7 @@ export async function createTestServer(): Promise<TestServer> {
     }
   };
 
-  return { url, authToken, cleanup };
+  return { url, authToken, refreshToken, cleanup };
 }
 
 export interface CliResult {
@@ -260,6 +265,8 @@ export function runCliWithStdin(
 export interface TestSuite {
   url: string;
   authToken: string;
+  /** Valid refresh token for the test user; see TestServer.refreshToken. */
+  refreshToken: string;
   /** Temp HOME every CLI call in this suite runs with. */
   home: string;
   cleanup: () => void;
@@ -279,7 +286,7 @@ export interface TestSuite {
  */
 export async function setupTestSuite(): Promise<TestSuite> {
   const server = await createTestServer();
-  const { url, authToken } = server;
+  const { url, authToken, refreshToken } = server;
   const home = createIsolatedHome();
   const cli = (...args: string[]) => runCli(url, args, { home, authToken });
   const cliInDir = (cwd: string, ...args: string[]) => runCli(url, args, { home, authToken, cwd });
@@ -290,5 +297,5 @@ export async function setupTestSuite(): Promise<TestSuite> {
     server.cleanup();
     rmSync(home, { recursive: true, force: true });
   };
-  return { url, authToken, home, cleanup, cli, cliInDir, unauthenticatedCli, cliWithStdin };
+  return { url, authToken, refreshToken, home, cleanup, cli, cliInDir, unauthenticatedCli, cliWithStdin };
 }
