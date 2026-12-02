@@ -37,9 +37,12 @@ type Manager struct {
 	ptyHasSession func(id string) bool // injectable for tests; defaults to checking pty.PID
 	processAlive  func(pid int) bool
 	procIdentity  func(pid int) (ProcIdentity, error) // injectable; nil disables identity/zombie checks
-	noPTYHold     time.Duration                       // max time a live-PID session may lack a PTY handle; 0 = unlimited
-	noPTYMu       sync.Mutex
-	noPTYSince    map[string]time.Time // session ID -> first time seen live without a PTY handle
+	// bootID identifies the current boot (read once by NewManager; it cannot
+	// change while agentd runs). Empty when unavailable.
+	bootID     string
+	noPTYHold  time.Duration // max time a live-PID session may lack a PTY handle; 0 = unlimited
+	noPTYMu    sync.Mutex
+	noPTYSince map[string]time.Time // session ID -> first time seen live without a PTY handle
 	// identCacheTTL is how long a procIdentity result is reused per PID
 	// (0 disables caching; NewManager sets defaultIdentCacheTTL).
 	identCacheTTL time.Duration
@@ -102,6 +105,7 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 	}
 	m.processAlive = isProcessAlive
 	m.procIdentity = readProcIdentity
+	m.bootID = currentBootID()
 	m.noPTYSince = make(map[string]time.Time)
 	m.identCacheTTL = defaultIdentCacheTTL
 	m.killProcessGroup = killProcessGroupDefault
@@ -452,9 +456,14 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	// transition leaves a record that RestoreFromPersister can positively
 	// identify before killing the orphan.
 	startToken := m.captureStartToken(sessionID, pid)
+	bootID := ""
+	if startToken != "" {
+		bootID = m.bootID
+	}
 	_, _ = m.store.Update(sessionID, func(s *Session) {
 		s.AgentPID = pid
 		s.AgentStartToken = startToken
+		s.AgentBootID = bootID
 		s.PTYSlavePath = ptySlavePath
 		s.HolderSocket = holderSocket
 		s.HolderPID = holderPID
@@ -462,6 +471,7 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	if err := m.store.Transition(sessionID, StateRunning, func(s *Session) {
 		s.AgentPID = pid
 		s.AgentStartToken = startToken
+		s.AgentBootID = bootID
 		s.WebsocketURL = ""
 		s.PTYSlavePath = ptySlavePath
 		s.HolderSocket = holderSocket
@@ -888,11 +898,9 @@ type skippedRestore struct {
 // live session regardless of directory order. A skipped record that aliases a
 // restored session (a copied or backup .json) must not touch it:
 //   - Same ID: the PTY handle under that ID belongs to (or is shared with)
-//     the restored session, so neither kill nor release it. Reattach refuses
-//     an ID that already has a handle, so a skipped duplicate whose ID was
-//     restored before it never reattached at all. If the skipped copy sorted
-//     first and did reattach, the live record's own reattach failed, it fell
-//     back to restoredFromDisk, and that handle now serves it.
+//     the restored session, so neither kill nor release it. Persister.LoadAll
+//     returns each ID once, so this is a safeguard: a same-ID copy is
+//     dropped before restore and never gets here.
 //   - Same AgentPID and AgentStartToken: same process, so do not kill it.
 //     A handle reattached for this record under its own distinct ID is still
 //     released. Releasing detaches from the PTY holder without killing
@@ -922,13 +930,17 @@ func (m *Manager) reapSkippedOnRestore(sk skippedRestore) {
 
 // liveSessionWithProcess returns a session in the store that records the same
 // agent process (AgentPID and non-empty AgentStartToken) as sess, or nil.
+// Records whose boot ids are both set and differ are different processes; a
+// missing boot id on either side still counts as the same process, since
+// this answer only ever prevents a kill.
 func (m *Manager) liveSessionWithProcess(sess *Session) *Session {
 	if sess.AgentPID <= 0 || sess.AgentStartToken == "" {
 		return nil
 	}
 	for _, other := range m.store.List() {
 		if other.ID != sess.ID && other.AgentPID == sess.AgentPID &&
-			other.AgentStartToken == sess.AgentStartToken {
+			other.AgentStartToken == sess.AgentStartToken &&
+			!bootIDsDiffer(other.AgentBootID, sess.AgentBootID) {
 			return other
 		}
 	}

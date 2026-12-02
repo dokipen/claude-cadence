@@ -48,6 +48,8 @@ jobs:
             # The Go and MCP filters also match ci.yml so that workflow edits exercise these jobs.
             agent-service:
               - 'services/agents/**'
+              # agentd's scrub_parity_test.go checks scrub.go against this file.
+              - 'services/agent-hub/internal/redact/redact.go'
               - '.github/workflows/ci.yml'
             agent-hub:
               - 'services/agent-hub/**'
@@ -357,6 +359,8 @@ jobs:
         run: |
           shopt -s globstar
           shellcheck commands/**/*.sh skills/**/*.sh scripts/**/*.sh
+      - name: Test pr-preflight verify-command parsing
+        run: bash skills/create-pr/scripts/tests/test-pr-preflight-parsing.sh
       - name: Cleanup workspace
         if: always()
         run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete

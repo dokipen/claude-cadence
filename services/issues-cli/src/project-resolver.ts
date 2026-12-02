@@ -1,6 +1,7 @@
 import { gql } from "graphql-request";
 import { getClient } from "./client.js";
 import { getRepoSlugFromOrigin } from "./git.js";
+import { isCuid } from "./cuid.js";
 
 const LIST_PROJECTS = gql`
   query ListProjects {
@@ -21,16 +22,8 @@ const GET_PROJECT_BY_NAME = gql`
   }
 `;
 
-/**
- * CUIDs are 25-character lowercase alphanumeric strings starting with 'c'.
- *
- * Note: This is a heuristic. A project name that happens to match the CUID
- * pattern would be treated as an ID. In practice this is unlikely since
- * project names are human-readable strings like "claude-cadence".
- */
-export function isCuid(value: string): boolean {
-  return /^c[a-z0-9]{24,}$/.test(value);
-}
+// Re-exported for existing importers (resolve-ticket, resolve-label).
+export { isCuid };
 
 /**
  * Resolve the project ID from the --project flag or by inferring from git origin.

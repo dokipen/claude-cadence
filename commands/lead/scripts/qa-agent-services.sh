@@ -21,6 +21,9 @@
 #                         `curl -K .qa-agents/curl.cfg ...` so the token never
 #                         appears on a command line
 #   agentd.yaml, hub.yaml configs; edit them, then `restart`
+#   holder_dir            only when <state>/sessions/holders is too long for
+#                         unix sockets: the short private /tmp/cqa.* dir used
+#                         as pty.holder_dir instead (removed on down)
 #   logs/                 hub and agentd logs
 #
 # Env overrides:
@@ -170,6 +173,47 @@ Tear down with:              $0 down $WORKTREE_DIR
 EOF
 }
 
+# Holder sockets are <holder_dir>/<16 hex>.sock and must stay under the
+# 104-byte unix socket path limit (pty.HolderDirFits), so the holder dir must
+# be shorter than 104 - 22 = 82 bytes. The default (<session.dir>/holders)
+# under a .worktrees/<branch> path is too long, and agentd would then run
+# without holders, so QA sessions could never survive a restart (#777).
+HOLDER_DIR_MAX=81
+HOLDER_TMP_RE='^/(private/)?tmp/cqa\.[A-Za-z0-9]+$'
+
+# Print the holder dir to configure: empty for agentd's default when it fits,
+# otherwise a fresh private dir under /tmp, recorded in $QA/holder_dir.
+make_holder_dir() {
+    local default="$QA/sessions/holders" dir
+    if (( ${#default} <= HOLDER_DIR_MAX )); then
+        return 0
+    fi
+    local made
+    made="$(mktemp -d /tmp/cqa.XXXXXX)"
+    chmod 700 "$made"
+    # agentd refuses a symlinked holder dir; macOS /tmp is a symlink.
+    dir="$(cd -P "$made" && pwd -P)"
+    if [[ ! "$dir" =~ $HOLDER_TMP_RE ]]; then
+        rmdir "$made" 2>/dev/null || true
+        echo "ERROR: unexpected holder dir $dir" >&2
+        exit 1
+    fi
+    printf '%s\n' "$dir" > "$QA/holder_dir"
+    printf '%s\n' "$dir"
+}
+
+# Remove the short holder dir recorded by make_holder_dir, if any.
+remove_holder_dir() {
+    [[ -f "$QA/holder_dir" ]] || return 0
+    local dir
+    dir="$(cat "$QA/holder_dir")"
+    if [[ "$dir" =~ $HOLDER_TMP_RE ]]; then
+        rm -rf "$dir"
+    else
+        echo "warning: not removing unexpected holder dir $dir" >&2
+    fi
+}
+
 # On a failed start, stop whatever did start rather than leaving it running.
 on_start_error() {
     echo "Start failed; stopping any QA processes that came up." >&2
@@ -181,6 +225,7 @@ cmd_up() {
         echo "ERROR: a QA pair is already running for this worktree; use 'restart', or 'down' first" >&2
         exit 1
     fi
+    [[ -d "$QA" ]] && remove_holder_dir
     rm -rf "$QA"
     mkdir -p "$QA/bin" "$QA/root" "$QA/sessions" "$QA/logs"
     chmod 700 "$QA"
@@ -221,10 +266,15 @@ log:
   path: "$QA/logs/hub.log"
 EOF
 
+    local holder_dir pty_yaml=""
+    holder_dir="$(make_holder_dir)"
+    [[ -n "$holder_dir" ]] && pty_yaml=$'pty:\n  holder_dir: "'"$holder_dir"'"'
+
     cat > "$QA/agentd.yaml" <<EOF
 root_dir: "$QA/root"
 session:
   dir: "$QA/sessions"
+$pty_yaml
 log:
   level: "debug"
   format: "text"
@@ -297,6 +347,7 @@ cmd_down() {
         fi
     done
 
+    remove_holder_dir
     rm -rf "$QA"
     echo "QA pair torn down; removed $QA"
 }
