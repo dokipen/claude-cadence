@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -204,6 +205,11 @@ func MergeSecrets(in, stored *Config) error {
 	for name, p := range in.Profiles {
 		sp := sProf[name]
 		prefix := fmt.Sprintf("profiles.%s.", name)
+		// inherit_env lets sessions see agentd's own credentials (#759), so
+		// like the credential destinations it is changed only on the host.
+		if !slices.Equal(p.InheritEnv, sp.InheritEnv) {
+			return invalid("%sinherit_env cannot be changed remotely; edit the config on the agentd host", prefix)
+		}
 		if err := mergeSecret(&p.VaultSecret, sp.VaultSecret, prefix+"vault_secret"); err != nil {
 			return err
 		}

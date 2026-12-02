@@ -144,6 +144,7 @@ func main() {
 	}
 	manager := session.NewManager(store, ptyManager, gitClient, vaultClient, cfg.Profiles, cfg.PTY.MaxSessions)
 	manager.SetNoPTYHold(cfg.Cleanup.NoPTYHold)
+	manager.SetCredentialEnvVars(cfg.CredentialEnvVars())
 	if cfg.Hub != nil {
 		if hubAPIURL, err := cfg.Hub.ResolveAPIURL(); err != nil {
 			slog.Warn("not injecting AGENT_HUB_URL into sessions", "error", err)

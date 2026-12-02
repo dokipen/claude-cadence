@@ -130,6 +130,7 @@ profiles:
     command: "claude --model sonnet --permission-mode accept --cwd {{.WorktreePath}} {{.ExtraArgs}}"
     description: "Claude Code agent"
     vault_secret: ""   # optional — Vault path for repo credentials
+    inherit_env: []    # optional — agentd credential env vars this profile may still inherit (see "Session environment: stripped credential variables")
 
 ```
 
@@ -377,8 +378,38 @@ Notes:
 
 - Without a `hub:` block, agentd does not set `AGENT_HUB_URL` (a value already in agentd's own environment is still inherited, as with any variable).
 - `AGENT_HUB_URL` is reserved like `AGENTD_SESSION_ID` (whether or not a hub is configured, case-insensitively): a create-session request that sets it in `env` is rejected, and the injected value overrides inherited and Vault-provided values.
+- `CADENCE_API_URL` is reserved in request `env` too, because `agent-hub-mcp` falls back to it when `AGENT_HUB_URL` is absent. agentd never sets it; a value in agentd's own environment or a Vault secret still reaches sessions.
 - `HUB_API_TOKEN` is **not** injected. agentd's hub token is an agent credential and stays out of session environments. If your hub requires a token for its REST API, provide `HUB_API_TOKEN` to sessions yourself (e.g. from a Vault secret or agentd's service environment).
 - `hub.api_url`, like `hub.url`, cannot be changed through remote config writes; edit it on the agentd host.
+
+### Session environment: stripped credential variables
+
+Sessions start from agentd's own environment (so `PATH`, `HOME` and the like carry over), **except** the variables agentd reads its own credentials from. agentd removes these from every session's inherited environment:
+
+| Variable | When stripped |
+|----------|---------------|
+| `VAULT_TOKEN` | Always (agentd's default Vault token variable) |
+| the name in `vault.token_env_var` | When a `vault:` block sets it |
+| the name in `vault.secret_id_env_var` | When a `vault:` block sets it |
+| the name in `hub.token_env_var` (e.g. `HUB_AGENT_TOKEN`) | When a `hub:` block sets it |
+| the name in `auth.token_env_var` (e.g. `AGENTD_TOKEN`) | When set |
+
+Names match exactly (case-sensitively). The list is computed from the config when agentd starts. Variables with other names, including `HUB_API_TOKEN` when it is not one of the names above, are inherited as before.
+
+A profile that legitimately needs one of these values can get it in either of two ways:
+
+- **`inherit_env`** — list the variable names in the profile, and its sessions inherit them from agentd's environment unchanged:
+
+  ```yaml
+  profiles:
+    vault-tool:
+      command: "my-vault-tool"
+      inherit_env: [VAULT_TOKEN]
+  ```
+
+  `inherit_env` takes effect for sessions created after agentd restarts. Like `hub.url` and `vault.address`, it cannot be changed through remote config writes; edit it on the agentd host.
+
+- **Explicit value** — a Vault secret on the profile (`vault_secret`) or the create-session request's `env` may set the variable; explicit values are never stripped.
 
 ### Installing with hub support
 

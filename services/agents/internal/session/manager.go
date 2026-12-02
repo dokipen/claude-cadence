@@ -34,6 +34,7 @@ type Manager struct {
 	profiles      map[string]config.Profile
 	maxSessions   int
 	hubAPIURL     string               // injected into sessions as AGENT_HUB_URL when non-empty
+	credentialEnv map[string]bool      // agentd's own credential env vars, stripped from inherited session env
 	ptyHasSession func(id string) bool // injectable for tests; defaults to checking pty.PID
 	processAlive  func(pid int) bool
 	procIdentity  func(pid int) (ProcIdentity, error) // injectable; nil disables identity/zombie checks
@@ -66,15 +67,54 @@ type Manager struct {
 // reservedEnvKeys are set by agentd itself and cannot be supplied via request
 // env (matched case-insensitively). AGENT_HUB_URL is reserved even without a
 // hub, so a request can never point agent-hub-mcp at another host.
+// CADENCE_API_URL is reserved for the same reason: agent-hub-mcp falls back to
+// it when AGENT_HUB_URL is absent (#759). agentd never sets it; an inherited
+// or Vault-provided value still reaches the session.
 var reservedEnvKeys = map[string]bool{
 	"AGENTD_SESSION_ID": true,
 	"AGENT_HUB_URL":     true,
+	"CADENCE_API_URL":   true,
 }
 
 // SetHubAPIURL sets the hub REST base URL injected into new sessions as
 // AGENT_HUB_URL. An empty string disables injection.
 func (m *Manager) SetHubAPIURL(u string) {
 	m.hubAPIURL = u
+}
+
+// SetCredentialEnvVars sets the names of agentd's own credential env vars
+// (config.Config.CredentialEnvVars). New sessions do not inherit them from
+// agentd's environment unless their profile lists them in inherit_env. Vault
+// secrets and request env may still set them explicitly. Names match exactly.
+func (m *Manager) SetCredentialEnvVars(names []string) {
+	set := make(map[string]bool, len(names))
+	for _, n := range names {
+		if n != "" {
+			set[n] = true
+		}
+	}
+	m.credentialEnv = set
+}
+
+// inheritedEnv returns environ minus the credential env vars the profile has
+// not opted into via inherit_env.
+func (m *Manager) inheritedEnv(environ []string, profile config.Profile) []string {
+	if len(m.credentialEnv) == 0 {
+		return environ
+	}
+	allowed := make(map[string]bool, len(profile.InheritEnv))
+	for _, k := range profile.InheritEnv {
+		allowed[k] = true
+	}
+	out := make([]string, 0, len(environ))
+	for _, e := range environ {
+		k, _, _ := strings.Cut(e, "=")
+		if m.credentialEnv[k] && !allowed[k] {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 // NewManager creates a new session Manager.
@@ -304,7 +344,9 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	// Start from the daemon's own environment so PATH, HOME, etc. are
 	// inherited. Vault secrets and request env vars override anything inherited.
 	// TERM is defaulted to xterm-256color below if not already present.
-	envSlice := os.Environ()
+	// agentd's own credential env vars (hub/auth/vault tokens) are dropped
+	// unless the profile opts in with inherit_env (#759).
+	envSlice := m.inheritedEnv(os.Environ(), profile)
 
 	// Vault secrets as env vars.
 	if vaultSecrets != nil {
