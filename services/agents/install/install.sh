@@ -192,19 +192,74 @@ setup_hub() {
     fi
 }
 
-# Returns 0 if the URL points to a LAN/internal host (RFC 1918 range or internal TLD).
+# Returns 0 if the IP is private or link-local: RFC 1918, 169.254/16, IPv6
+# ULA (fc00::/7) or link-local (fe80::/10).
+is_lan_ip() {
+    local ip
+    ip="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    [[ "$ip" =~ ^10\.[0-9]+\.[0-9]+\.[0-9]+$ ]]                    && return 0
+    [[ "$ip" =~ ^172\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+$ ]]    && return 0
+    [[ "$ip" =~ ^192\.168\.[0-9]+\.[0-9]+$ ]]                      && return 0
+    [[ "$ip" =~ ^169\.254\.[0-9]+\.[0-9]+$ ]]                      && return 0
+    [[ "$ip" =~ ^f[cd][0-9a-f]{0,2}: ]]                            && return 0
+    [[ "$ip" =~ ^fe[89ab][0-9a-f]: ]]                              && return 0
+    return 1
+}
+
+# Prints the host's addresses, one per line (empty if it doesn't resolve).
+resolve_host_ips() {
+    local host="$1"
+    if command -v dscacheutil >/dev/null 2>&1; then
+        dscacheutil -q host -a name "$host" 2>/dev/null |
+            awk '$1 == "ip_address:" || $1 == "ipv6_address:" { print $2 }'
+    elif command -v getent >/dev/null 2>&1; then
+        getent ahosts "$host" 2>/dev/null | awk '{ print $1 }' | sort -u
+    fi
+}
+
+# Returns 0 if the URL points to a LAN/internal host: an internal TLD, or a
+# host that is or resolves to a private address. A public-looking hostname can
+# resolve to a LAN address on the home network (split DNS), and macOS still
+# blocks it without the Local Network permission (#801).
 is_lan_url() {
-    local url="$1"
-    # RFC 1918 address ranges
-    [[ "$url" =~ ://10\.[0-9]+\.[0-9]+\.[0-9]+ ]]          && return 0
-    [[ "$url" =~ ://172\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+ ]] && return 0
-    [[ "$url" =~ ://192\.168\.[0-9]+\.[0-9]+ ]]             && return 0
+    local url="$1" host
     # Common internal/private TLD suffixes
     [[ "$url" =~ \.(local|internal|lan|home|localdomain|corp)(/|:|$) ]] && return 0
+    host="${url#*://}"
+    host="${host%%/*}"
+    host="${host##*@}"
+    if [[ "$host" == \[*\]* ]]; then
+        host="${host#\[}"
+        host="${host%%\]*}"
+    else
+        host="${host%%:*}"
+    fi
+    [[ -n "$host" ]] || return 1
+    is_lan_ip "$host" && return 0
+    local ip
+    while IFS= read -r ip; do
+        [[ -n "$ip" ]] && is_lan_ip "$ip" && return 0
+    done < <(resolve_host_ips "$host")
     return 1
 }
 
 # --- Config generation ---
+
+DEFAULT_PROFILE_REPO="https://github.com/dokipen/claude-cadence.git"
+
+# The origin of the claude-cadence clone this installer runs from, else upstream.
+default_profile_repo() {
+    local repo_root url
+    repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+    url="$(git -C "$repo_root" remote get-url origin 2>/dev/null || true)"
+    printf '%s' "${url:-$DEFAULT_PROFILE_REPO}"
+}
+
+# Escape a value for a double-quoted YAML scalar.
+yaml_escape() {
+    local s="${1//\\/\\\\}"
+    printf '%s' "${s//\"/\\\"}"
+}
 
 generate_config() {
     local os="$1"
@@ -235,10 +290,20 @@ EOF
 EOF
     fi
 
+    # agentd refuses to start with no profiles, and launchd/systemd would then
+    # restart it forever (#801). Start with a shell profile on this clone's repo.
+    local repo_url
+    repo_url="$(default_profile_repo)"
     cat >> "$config_path" <<EOF
 
-# Add agent profiles below:
-profiles: {}
+# Agent profiles. agentd needs at least one; add your agent profiles here
+# (see config.example.yaml).
+profiles:
+  shell:
+    type: shell
+    repo: "$(yaml_escape "$repo_url")"
+    command: "bash -l"
+    description: "Login shell in a worktree of claude-cadence"
 EOF
 
     if [[ -n "$HUB_URL" ]]; then
@@ -294,9 +359,10 @@ install_binary() {
 
 install_cleanup_binary() {
     local script_dir
-    script_dir="$(cd "$(dirname "$0")" && pwd)"
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     local plugin_scripts_dir
-    local expected_scripts_dir="$script_dir/../../../../skills/project-ops/scripts"
+    # services/agents/install -> repo root is three levels up.
+    local expected_scripts_dir="$script_dir/../../../skills/project-ops/scripts"
     plugin_scripts_dir="$(cd "$expected_scripts_dir" && pwd)" || plugin_scripts_dir=""
     local src_script="${plugin_scripts_dir:+$plugin_scripts_dir/cleanup-worktrees-scheduled.sh}"
 
@@ -586,7 +652,7 @@ main() {
     info "Root:   $AGENTD_ROOT_DIR"
     echo
     info "Next steps:"
-    info "  1. Edit $AGENTD_CONFIG_DIR/config.yaml to add agent profiles"
+    info "  1. Edit $AGENTD_CONFIG_DIR/config.yaml to add agent profiles (only a 'shell' profile is set up)"
     local next_step=2
     if [[ -n "$HUB_URL" ]]; then
         if [[ "$os" == "darwin" ]]; then

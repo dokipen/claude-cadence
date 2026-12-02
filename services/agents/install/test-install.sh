@@ -100,5 +100,46 @@ unit="$(bash -c '
 has "systemd unit: EnvironmentFile rendered" "EnvironmentFile=-/etc/agentd/env" "$unit"
 check "systemd unit: no placeholders left" 0 "$(printf '%s\n' "$unit" | grep -c '__[A-Z_]*__' || true)"
 
+# The cleanup script is found in this repo's skills/project-ops/scripts (#801):
+# the path used to resolve one directory above the repo root. sudo is stubbed
+# to log its arguments, so nothing is installed.
+printf '#!/usr/bin/env bash\necho "sudo $*" >> "$SUDO_LOG"\n' > "$STUBS/sudo"
+chmod +x "$STUBS/sudo"
+out="$(env PATH="$STUBS:$PATH" SUDO_LOG="$TMP/sudo.log" bash -c '
+    source "$1"
+    INSTALL_DIR=/usr/local/bin CLEANUP_BINARY_NAME=agentd-cleanup
+    install_cleanup_binary
+' _ "$HERE/install.sh" 2>&1)" || true
+has "cleanup script found in the repo" "Cleanup script installed" "$out"
+has "cleanup script copied from skills/project-ops" "skills/project-ops/scripts/cleanup-worktrees-scheduled.sh /usr/local/bin/agentd-cleanup" "$(cat "$TMP/sudo.log" 2>/dev/null)"
+
+# is_lan_url resolves hostnames (#801): a public-looking name that resolves to a
+# LAN address still needs the macOS Local Network permission. The resolver is
+# stubbed: STUB_IPS is what every lookup returns.
+cat > "$STUBS/dscacheutil" <<'EOF'
+#!/usr/bin/env bash
+for ip in $STUB_IPS; do
+    if [[ "$ip" == *:* ]]; then echo "ipv6_address: $ip"; else echo "ip_address: $ip"; fi
+done
+EOF
+cat > "$STUBS/getent" <<'EOF'
+#!/usr/bin/env bash
+for ip in $STUB_IPS; do echo "$ip STREAM ${*: -1}"; done
+EOF
+chmod +x "$STUBS/dscacheutil" "$STUBS/getent"
+lan() { # url, then VAR=value stub settings; prints lan|wan
+    local url="$1"; shift
+    env PATH="$STUBS:$PATH" "$@" bash -c 'source "$1"; is_lan_url "$2" && echo lan || echo wan' _ "$HERE/install.sh" "$url"
+}
+check "literal RFC 1918 IP is LAN" "lan" "$(lan wss://192.168.1.5:8080/ws/agent STUB_IPS=)"
+check ".local name is LAN" "lan" "$(lan wss://hub.local/ws/agent STUB_IPS=)"
+check "hostname resolving to 192.168.x is LAN" "lan" "$(lan wss://cadence.example.com/ws/agent STUB_IPS=192.168.1.20)"
+check "hostname resolving to 10.x is LAN" "lan" "$(lan wss://cadence.example.com:443/ws/agent STUB_IPS=10.0.0.7)"
+check "hostname resolving to 172.16-31.x is LAN" "lan" "$(lan https://cadence.example.com STUB_IPS=172.20.1.1)"
+check "hostname resolving to IPv6 ULA is LAN" "lan" "$(lan wss://cadence.example.com/ws/agent STUB_IPS=fd12:3456::1)"
+check "hostname resolving to public IP is not LAN" "wan" "$(lan wss://cadence.example.com/ws/agent STUB_IPS=203.0.113.9)"
+check "172.32.x is not LAN" "wan" "$(lan wss://cadence.example.com/ws/agent STUB_IPS=172.32.0.1)"
+check "unresolvable hostname is not LAN" "wan" "$(lan wss://cadence.example.com/ws/agent STUB_IPS=)"
+
 if [[ $fails -gt 0 ]]; then echo "$fails failure(s)"; exit 1; fi
 echo "all passed"
