@@ -28,6 +28,23 @@ Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project
 
 Tickets already in BACKLOG at first start are the baseline and are **not** launched unless listed in `--include`.
 
+## Monitor (required after starting)
+
+Starting the watcher is not the end of the command. Immediately arm a `Monitor` on the log so you see events as they happen (re-arm each time it expires, until the user stops the watcher):
+
+```bash
+tail -n 0 -F "$STATE/watcher.log" | cut -c1-300 | grep --line-buffered -E "launched|approved|needs human|done|deleted|AUTH|error|Traceback|stopped|giving up"
+```
+
+React to events:
+
+- `needs human: ...` — the session is waiting on something that is not a permission prompt (question menu, free text). Tell the user what it asks and, if they answer, send it with the agent-hub input API. Never answer on their behalf.
+- `AUTH EXPIRED` — tell the user to run `issues auth login`; the watcher keeps polling.
+- `error` / `Traceback` — read the log, diagnose, and report. If the watcher died, restart it with the same `--state-dir` (state persists, so nothing is relaunched).
+- A launched ticket with no `done` after a long time — check its session and ticket state and say what is blocking it.
+
+Silence is not success: also confirm the PID in `"$STATE/pid"` is still alive when you report status.
+
 ## Check
 
 ```bash

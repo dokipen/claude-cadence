@@ -19,3 +19,5 @@ Rules: only touch sessions this watcher launched; approve only "Do you want to â
 `watcher.py peek <session-id> [--host H]` prints the live screen read-only (sends nothing).
 
 Tests: `python3 -m pytest skills/ticket-watcher`.
+
+The `/refine-watch` and `/lead-watch` commands require the invoking agent to arm a `Monitor` on `watcher.log` and react to `needs human`, `AUTH EXPIRED` and errors; see the commands.
