@@ -9,6 +9,7 @@ Python 3 stdlib only (optional `websockets` for `peek`).
 """
 import argparse
 import collections
+import itertools
 import json
 import os
 import re
@@ -246,8 +247,10 @@ def blocked_files(ctx):
 # prompt_dialog() (and its joins of hard-wrapped lines): the command/file
 # shown and the question line, never the PreToolUse hook hint ("...
 # settings.json to update hooks"). Command patterns match a command word
-# (`_cmd`) and flags as whole tokens (`(?<!\S)`); path patterns (hooks, MCP,
-# shell rc, ssh, CI workflows, settings) match anywhere in the text. Body
+# (`_cmd`; `_cmdpos` for words common in prose) and flags as whole tokens
+# (`(?<!\S)`). Code-execution config paths (hooks, MCP, shell rc, CI
+# workflows) are held when a Bash command writes them and in any file
+# edit/create dialog; `.ssh` and the settings files on any mention. Body
 # lines are capped at MAX_LINE_LEN chars so matching time stays bounded; a
 # capped dialog is held. Best effort: a deny-list on screen text cannot see
 # through quoting, variables or scripts.
@@ -258,30 +261,28 @@ def blocked_files(ctx):
 # lookbehind made it test every position, ~100x slower); the
 # start-of-word check is a lookbehind placed after the literal.
 #
-# The rest of a simple command is scanned by _run(word): up to _SEP_MAX
-# chars that are not a command separator, one run per lookahead (two in
-# sequence was cubic). A run also stops where the same command word starts
-# again (`rm -r x rm -f`, `x/rm`, a bare `git` argument): exactly where the
-# regex will start its next attempt, so each char is scanned from one start
-# only and "rm -r rm -r ..." stays linear (without the stop it was
-# starts x _SEP_MAX, ~0.2-1 s CPU for a 60-line window). The stop drops
-# nothing: a pattern needing a single thing after the word finds it from
-# the last start before it. A pattern needing two things (`rm` -r and -f,
-# `git` push and -f) has a branch per order in _pairs(): the first need
-# must be found before the stop; the second before it, or past up to
-# _HOPS more stops, and reaching the stop after the last hop is enough
-# (fail closed). From the last start before the earlier of the two
-# needles, that holds whenever the unstopped scan would match.
+# The rest of a simple command is scanned by _run(word): chars that are not
+# a command separator, one run per lookahead (two in sequence was cubic),
+# with no length cap (a cap lost flags at the end of long or wrapped
+# commands). A run stops where the same command word starts again
+# (`rm -r x rm -f`, `x/rm`, a bare `git` argument): exactly where the regex
+# will start its next attempt, so each char is scanned from one start only
+# and "rm -r rm -r ..." stays linear. The stop drops nothing: a pattern
+# needing a single thing after the word finds it from the last start
+# before it. A pattern needing two things (`rm` -r and -f, `git` push and
+# -f) has a branch per order in _pairs(): the first need must be found
+# before the stop; the second before it, or past up to _HOPS more stops,
+# and reaching the stop after the last hop is enough (fail closed). From
+# the last start before the earlier of the two needles, that holds
+# whenever the unstopped scan would match. No alternation inside a repeat
+# may let two branches match the same char (see _run, _WRAP): that made a
+# failing match exponential.
 MAX_LINE_LEN = 1000  # chars of one dialog line matched; longer is held
-# A run reaches a whole (capped) line, so a flag at the far end of a long
-# command line is still seen.
-_SEP_MAX = MAX_LINE_LEN
 # Stops a second need may look past before failing closed: a commit message
 # naming `git` again ("git commit -m 'push the git fix'") is not held.
 _HOPS = 3
 # A path that is the whole name, or a directory followed by "/...".
 _DIR = r"(?:/|(?![\w.-]))"
-_SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "fish")
 
 
 def _cmd(word):
@@ -310,96 +311,173 @@ def _word(lit):
     return r"%s(?<!\w%s)\b" % (re.escape(lit), "." * len(lit))
 
 
-def _run(word, tail=r"\s", stop=r"|;&\n"):
-    """Rest of the simple command after command word `word`: up to
-    _SEP_MAX chars that are not `stop`, ending where `word` + `tail` starts
-    again as a command word (see above)."""
+_GID = itertools.count()
+
+
+def _run(word, need, first, tail=r"\s", stop=r"|;&\n"):
+    """Rest of the simple command after command word `word`, up to the
+    first place `need` (which can only start with a char in `first`)
+    matches, or else up to a `stop` char or where `word` + `tail` starts
+    again as a command word (see above); follow it with `need` or with
+    the stop test.
+
+    Linear by construction: the run is an unrolled loop
+    `[^F..]*(?:X[^F..]*)*`, F the word's first letter and X one char (an F
+    that does not start the word again, or a `first` char where `need`
+    does not match), whose parts are disjoint, so no char can be matched
+    two ways (an overlapping alternation here was exponential in the count
+    of F letters). It is also atomic (a lookahead captures it and a backref
+    takes it, so nothing backtracks into it): `need` is tried once per
+    `first` char, not at every char."""
     f = word[0]
-    return r"(?:[^%s%s]|(?<=[\w.-])%s|%s(?!%s%s)){0,%d}" % (
-        f, stop, f, f, re.escape(word[1:]), tail, _SEP_MAX)
+    assert f not in first
+    plain = r"[^%s%s%s]*" % (f, stop, re.escape(first))
+    step = r"(?:(?<=[\w.-])%s|(?<![\w.-])%s(?!%s%s)|(?!%s)[%s])" % (
+        f, f, re.escape(word[1:]), tail, need, re.escape(first))
+    g = "r%d" % next(_GID)
+    return r"(?=(?P<%s>%s(?:%s%s)*))(?P=%s)" % (g, plain, step, plain, g)
 
 
-def _after(word, need, tail=r"\s", stop=r"|;&\n"):
+def _after(word, need, first, tail=r"\s", stop=r"|;&\n"):
     """Command word `word` (+ `tail`) followed, in the same simple command,
-    by text matching `need`."""
-    return r"%s%s(?=%s%s)" % (_cmd(word), tail, _run(word, tail, stop), need)
+    by text matching `need`, which can only start with a char in
+    `first`."""
+    return r"%s%s(?=%s%s)" % (_cmd(word), tail,
+                              _run(word, need, first, tail, stop), need)
 
 
-def _pairs(word, *pairs):
+def _pairs(word, *pairs, fail_closed=True, hops=_HOPS):
     """Command word `word` followed, in the same simple command, by both
-    needs of any one of `pairs` (a, b), in either order. Each order is a
-    branch (see above): the first need found before the stop, the second
-    before it or the stop reached. A guard first requires any need at all
-    before the stop, so a command with none costs one run, not two per
-    branch."""
-    head, run = _cmd(word) + r"\s", _run(word)
+    needs of any one of `pairs` ((a, first_a), (b, first_b)), in either
+    order. Each order is a branch (see above): the first need found before
+    the stop; the second before it or past up to `hops` stops, and reaching
+    the stop after the last hop fails closed (unless not `fail_closed`). A
+    guard first requires any need at all before the stop, so a command
+    with none costs one run, not two per branch."""
+    head = _cmd(word) + r"\s"
     needs = [n for p in pairs for n in p]
+    anyneed = r"(?:%s)" % "|".join(n for n, _ in needs)
+    anyfirst = "".join(sorted(set("".join(f for _, f in needs))))
+    last = r"(?=%s)" % head if fail_closed else r"(?!)"
 
-    def second(y, hops=_HOPS):
-        # y before the stop; or continue past up to `hops` stops; past the
-        # last one, reaching a stop is enough (fail closed).
-        if not hops:
-            return r"(?:%s|(?=%s))" % (y, head)
-        return r"(?:%s|%s%s%s)" % (y, head, run, second(y, hops - 1))
+    def second(y, fy, left=hops):
+        nxt = last if not left else head + second(y, fy, left - 1)
+        return r"%s(?:%s|%s)" % (_run(word, y, fy), y, nxt)
 
-    branches = [r"(?=%s%s)(?=%s%s)" % (run, x, run, second(y))
-                for a, b in pairs for x, y in ((a, b), (b, a))]
-    return r"%s(?=%s(?:%s))(?:%s)" % (
-        head, run, "|".join(needs), "|".join(branches))
+    branches = [r"(?=%s%s)(?=%s)" % (_run(word, x, fx), x, second(y, fy))
+                for a, b in pairs for (x, fx), (y, fy) in ((a, b), (b, a))]
+    return r"%s(?=%s%s)(?:%s)" % (
+        head, _run(word, anyneed, anyfirst), anyneed, "|".join(branches))
+
+
+# Command position, for words that are common in prose (`eval`, `su`, `dd`):
+# the start of a line, after a separator `; & | ( { !` (so `$(`, `<(`, a
+# backtick, `&&`, `||` too) and one optional space, a path ("/bin/su"),
+# `-c "` (`sh -c "eval ..."`), or a prefix command such as `sudo`. The
+# dialog text is whitespace-joined, so line starts are seen in `joins`,
+# which begin with a whole body line.
+_PREFIX = ("sudo", "doas", "env", "xargs", "exec", "nohup", "time",
+           "command", "builtin", "then", "do", "else")
+_CTX = ([r"^", r"[;&|(`{!]", r"[;&|(`{!]\s", r"/", r"-c\s['\"]"]
+        + [r"(?<![\w.-])%s\s" % p for p in _PREFIX])
+
+
+def _cmdpos(word, after=r"(?![\w.-])"):
+    """Literal `word` in command position (see _CTX)."""
+    e = re.escape(word)
+    return r"%s%s(?:%s)" % (e, after, "|".join(
+        r"(?<=%s%s)" % (c, e) for c in _CTX))
 
 
 _FLAG = _tok("-")
-# What a remote script must not be piped into: a shell, or an interpreter
-# reading the program from stdin (not `python3 -c ...`, `perl -ne ...`,
-# `node -e/-p ...`, `python -m json.tool`, which only read data).
-_INTO = (r"\|\s*(?:(?:sudo|doas|env)(?:\s+-\S*)*\s+)?(?:\S*/)?"
-         r"(?:(?:sh|bash|zsh|dash|ksh|fish)(?![\w.-])"
-         r"|(?:python[\d.]*|node|perl|ruby)(?![\w.-])"
-         r"(?!\s+-[a-zA-Z]*[cemp]\b))")
+# Optional `\` and path before a command name ("\sh", "/usr/bin/curl").
+_PFX = r"\\?(?:[^\s|;&()<>`'\"]*/)?"
+# Wrapper commands before the real one, each with its -flags / VAR=x args
+# (`sudo -E`, `/usr/bin/env FOO=1`, `xargs`, `command`, `busybox`, ...).
+# Each part starts with a distinct char class, so the repeats cannot split
+# the same text two ways.
+_WRAP = (_PFX + r"(?:sudo|doas|env|xargs|nohup|exec|command|builtin|busybox"
+         r"|time)(?:\s+(?:-\S*|\w+=\S*))*\s+")
+_WRAPS = r"(?:%s)*" % _WRAP
+_SH = ("sh", "bash", "zsh", "dash", "ksh", "fish", "tcsh", "csh")
+_INTERP = ("perl", "ruby", "node", "deno", "php", "pwsh")
+# What a remote script must not be piped into (`|` or `|&`): a shell, an
+# interpreter (which can read and run its stdin even with -c/-e: `python3
+# -c 'exec(input())'`; only `python -m json.tool` is exempt), `source` or
+# `.` of /dev/stdin, or `awk -f -`.
+_INTO = (r"\|&?\s*" + _WRAPS + _PFX + r"(?:(?:%s)(?![\w.-])" % "|".join(
+    _SH + _INTERP)
+    + r"|(?:python|pypy)[\d.]*(?![\w.-])(?!\s+-m\s*json\.tool\b)"
+    r"|(?:source|\.)\s+/dev/stdin\b|awk\s+-f\s*-(?!\S))")
+# A download run as code by command substitution: $(curl u), `curl u`,
+# <(curl u), with spaces, a path or wrappers (`<(command /usr/bin/curl`).
+_FETCH = _WRAPS + _PFX + r"(?:curl|wget)\b"
+_SUBST = r"(?:\$\(|`)\s*" + _FETCH
 _CH_PATH = r"(?:%s)" % "|".join(
     _tok(p, quote=True) for p in ("/", "~", "$", ".."))
 _CH_REC = _FLAG + r"(?:[a-zA-Z]*R|-recursive\b)"
+# Config that runs code (hooks, MCP servers, shell rc, CI workflows).
+# Held in Bash dialogs only when the command writes it (_CFG_WRITE), and
+# always in file edit/create dialogs (_CFG_FILE). `.ssh` and the settings
+# files are held on any mention.
+_RC = (".bashrc", ".bash_profile", ".bash_login", ".zshrc", ".zshenv",
+       ".zprofile", ".zlogin", ".profile")
+_CFG = r"(?:%s)" % "|".join(
+    [r"\.claude/hooks" + _DIR, r"\.git/hooks" + _DIR,
+     r"\.github/workflows" + _DIR, _path(".mcp.json") + r"(?![\w.])"]
+    + [_path(rc) + r"(?![\w.-])" for rc in _RC])
+_CFG_WRITE = (
+    # redirect target: > x, >> x, >| x, &> x, 2> x
+    r">[>|]?\s*['\"]?[^\s'\"<>|;&]*" + _CFG,
+) + tuple(_after(c, _CFG, ".") for c in (
+    "cp", "mv", "ln", "install", "rsync", "tee", "touch", "truncate", "rm",
+    "chmod", "chown", "vi", "vim", "nvim", "nano", "emacs", "code")) + (
+    # -i and the path between two `sed`s, not fail closed: a script of many
+    # `sed -i` lines (joined into one line in the text) is common
+    _pairs("sed", ((_FLAG + r"(?:[a-zA-Z]*i|-in-place\b)", "-"),
+                   (_CFG, ".")), fail_closed=False, hops=0),
+    _pairs("perl", ((_FLAG + r"[a-zA-Z]*i", "-"), (_CFG, ".")),
+           fail_closed=False, hops=0),
+)
+_CFG_FILE = (r"^(?i:(?:edit|create|write|overwrite) file|notebook edit)\b"
+             r"(?=.{0,%d}?%s)" % (3 * MAX_LINE_LEN, _CFG))
 DEFAULT_HOLD = (
     _cmd("sudo") + r"\b",
     _cmd("doas") + r"\b",
     # rm with -r/-R/--recursive and -f, in one flag cluster (-rf) or apart
-    _pairs("rm", (_FLAG + r"(?:[a-zA-Z]*[rR]|-recursive\b)",
-                  _FLAG + r"[a-zA-Z]*f")),
+    _pairs("rm", ((_FLAG + r"(?:[a-zA-Z]*[rR]|-recursive\b)", "-"),
+                  (_FLAG + r"[a-zA-Z]*f", "-"))),
     # force push (-f, +ref, src:+dst), remote ref deletion (--delete,
     # :ref), reset --hard, clean -f
     _pairs("git",
-           (_word("push"), r"(?:%s(?:f|d|-delete|-mirror)\b|%s\S|%s\S|:\+\S)"
-            % (_FLAG, _tok("+"), _tok(":"))),
-           (_word("reset"), _FLAG + r"-hard\b"),
-           (_word("clean"), _FLAG + r"[a-zA-Z]*f")),
+           ((_word("push"), "p"),
+            (r"(?:%s(?:f|d|-delete|-mirror)\b|%s\S|%s\S|:\+\S)"
+             % (_FLAG, _tok("+"), _tok(":")), "-+:")),
+           ((_word("reset"), "r"), (_FLAG + r"-hard\b", "-")),
+           ((_word("clean"), "c"), (_FLAG + r"[a-zA-Z]*f", "-"))),
     r"--force\b(?<!\S--force)",
     # recursive chmod/chown on a path outside the repo (absolute, ~, $VAR, ..)
-    _pairs("chmod", (_CH_REC, _CH_PATH)),
-    _pairs("chown", (_CH_REC, _CH_PATH)),
-    _after("find", _FLAG + r"delete\b"),
-    _cmd("dd") + r"(?![\w.-])",
-    _cmd("su") + r"(?![\w.-])",
-    _cmd("eval") + r"(?![\w.-])",
+    _pairs("chmod", ((_CH_REC, "-"), (_CH_PATH, "/~$."))),
+    _pairs("chown", ((_CH_REC, "-"), (_CH_PATH, "/~$."))),
+    _after("find", _FLAG + r"delete\b", "-"),
+    # common in prose, so only in command position (`x; su -`, `sudo dd`)
+    _cmdpos("dd"),
+    _cmdpos("su"),
+    _cmdpos("eval"),
     _cmd("shred") + r"(?![\w.-])",
     _cmd("mkfs") + r"(?:\.\w+)?(?![\w.-])",
-    # remote script run by a shell: curl u | sh, wget -qO- u | sudo bash,
-    # curl u | python3, bash <(curl u), sh -c "$(curl u)"
-    _after("curl", _INTO, tail=r"\b", stop=r";\n"),
-    _after("wget", _INTO, tail=r"\b", stop=r";\n"),
-    r"curl(?<=<\(curl)\b",
-    r"wget(?<=<\(wget)\b",
-) + tuple(_after(s, r"\$\(\s*(?:curl|wget)\b") for s in _SHELLS) + (
+    # remote script run as code: curl u | sh, wget -qO- u | sudo bash,
+    # curl u |& python3 -c ..., bash <(curl u), sh -c "$(curl u)"
+    _after("curl", _INTO, "|", tail=r"\b", stop=r";\n"),
+    _after("wget", _INTO, "|", tail=r"\b", stop=r";\n"),
+    r"<\(\s*" + _FETCH,
+) + tuple(_after(s, _SUBST, "$`") for s in _SH + _INTERP) + tuple(
+    _after(s, _SUBST, "$`", tail=r"[\d.]*\s") for s in ("python", "pypy")) + (
     r"settings\.local\.json(?![\w.])",
     r"\.claude/settings[\w.-]*\.json(?![\w.])",
-    # config that runs code: hooks, MCP servers, shell rc, ssh, CI workflows
-    r"\.claude/hooks" + _DIR,
-    _path(".mcp.json") + r"(?![\w.])",
-    r"\.git/hooks" + _DIR,
-) + tuple(_path(rc) + r"(?![\w.-])" for rc in (
-    ".bashrc", ".bash_profile", ".bash_login", ".zshrc", ".zshenv",
-    ".zprofile", ".zlogin", ".profile")) + (
+    _CFG_FILE,
+) + _CFG_WRITE + (
     _path(".ssh") + _DIR,
-    r"\.github/workflows" + _DIR,
     _cmd("launchctl") + r"\b",
     _cmd("systemctl") + r"\b",
     _cmd("kill") + r"(?![\w-])",
@@ -427,7 +505,7 @@ _FILE_HEADER = re.compile(
 
 # Chars of each side of a line wrap kept in joins: at least a run, so a
 # join sees as much of a wrapped command as the text does.
-_JOIN_SPAN = _SEP_MAX
+_JOIN_SPAN = MAX_LINE_LEN
 _BOX_EDGE = re.compile(r"^([ \t\xa0]*)[│┃][ \t\xa0]*")
 
 Dialog = collections.namedtuple("Dialog", "text top_found joins too_long",
@@ -459,9 +537,11 @@ def prompt_dialog(ctx, max_lines=60):
     prompt context is only the last lines of the screen), so the caller must
     not approve on it alone. `joins` holds each pair of adjacent body lines
     (the last/first _JOIN_SPAN chars) concatenated without a space, so a token the terminal hard-wrapped
-    (".claude/sett" + "ings.json") can still be matched; for a file dialog
-    whose path wrapped onto a second bare path-like line, also the path line
-    joined with it. Body lines longer than MAX_LINE_LEN are cut to it and
+    (".claude/sett" + "ings.json") can still be matched, and each join
+    starts with a whole body line (command-position patterns use that as a
+    line start); for a file dialog whose path wrapped onto a second bare
+    path-like line, also the header + " " + the path line joined with it
+    (file-dialog patterns are anchored on the header). Body lines longer than MAX_LINE_LEN are cut to it and
     `too_long` is True: the caller must not approve on the cut text."""
     lines = _clean_tail(ctx or "").replace("\r\n", "\n").replace(
         "\r", "\n").split("\n")
@@ -488,7 +568,10 @@ def prompt_dialog(ctx, max_lines=60):
         if len(rest) >= 2:
             cont = rest[1].strip(" │┃\t\xa0")
             if _PATH.match(cont[:MAX_LINE_LEN]):
-                extra.append(rest[0].strip(" │┃\t\xa0") + cont)
+                # Keep the header in front: file-dialog-only patterns
+                # (_CFG_FILE) are anchored on it.
+                extra.append(lines[top].strip(" │┃\t\xa0") + " "
+                             + rest[0].strip(" │┃\t\xa0") + cont)
     body = [x.strip(" │┃\t") for x in window if not _HOOK_HINT.match(x)]
     body = [x for x in body if x]
     too_long = any(len(x) > MAX_LINE_LEN for x in body + extra)

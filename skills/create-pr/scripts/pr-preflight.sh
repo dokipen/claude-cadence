@@ -36,6 +36,50 @@ run_with_globstar() {
   eval "$cmd"
 }
 
+# Print the verification command from the "## Verification" section of a
+# CLAUDE.md file (default: ./CLAUDE.md). Prints nothing if none is found.
+#
+# - Fenced code blocks anywhere in the file are tracked, so a "## Verification"
+#   heading inside a fence (e.g. a documentation example) is ignored.
+# - If the section contains a fenced block, the first non-blank line inside the
+#   first fence is used (an empty fence yields no command).
+# - Otherwise the first non-blank line of the section that is not a heading,
+#   an HTML comment, or a "<placeholder>" line is used.
+# - The section ends at the next "## " heading.
+extract_verify_cmd() {
+  local file="${1:-CLAUDE.md}"
+  [ -f "$file" ] || return 0
+  awk '
+    function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+    BEGIN { in_verify=0; in_code=0; in_comment=0; fenced=0; done=0; bare="" }
+    /^[[:space:]]*(```|~~~)/ {
+      if (!in_code) { in_code=1; if (in_verify) fenced=1; next }
+      in_code=0
+      if (in_verify && fenced) exit
+      next
+    }
+    in_code {
+      if (in_verify && fenced && $0 ~ /[^[:space:]]/) { print trim($0); done=1; exit }
+      next
+    }
+    !in_verify { if ($0 ~ /^## Verification[[:space:]]*$/) in_verify=1; next }
+    /^## / { exit }
+    in_comment { if ($0 ~ /-->/) in_comment=0; next }
+    /^[[:space:]]*<!--/ { if ($0 !~ /-->/) in_comment=1; next }
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*<[^>]*>[[:space:]]*$/ { next }
+    bare == "" && /[^[:space:]]/ { bare = trim($0) }
+    END { if (!done && !fenced && bare != "") print bare }
+  ' "$file"
+}
+
+# --print-verify-cmd [FILE]: print the parsed verification command and exit
+# (used by tests; runs no checks).
+if [ "${1:-}" = "--print-verify-cmd" ]; then
+  extract_verify_cmd "${2:-CLAUDE.md}"
+  exit 0
+fi
+
 echo "PR Pre-flight Checks"
 echo "===================="
 echo ""
@@ -55,18 +99,7 @@ echo ""
 
 # Step 2: Run verification command from CLAUDE.md
 echo "2. Running verification..."
-VERIFY_CMD=""
-
-# Look for verification command in CLAUDE.md (skipping headings inside fenced code blocks)
-if [ -f "CLAUDE.md" ]; then
-  VERIFY_CMD=$(awk '
-    BEGIN { in_verify=0; in_code=0 }
-    /^## Verification[[:space:]]*$/ { in_verify=1; next }
-    in_verify && /^## / { exit }
-    in_verify && /^```/ { if (!in_code) { in_code=1; next } else { exit } }
-    in_verify && in_code && /[^[:space:]]/ { print; exit }
-  ' CLAUDE.md)
-fi
+VERIFY_CMD=$(extract_verify_cmd CLAUDE.md)
 
 if [ -n "$VERIFY_CMD" ]; then
   echo "   Running: ${VERIFY_CMD}"

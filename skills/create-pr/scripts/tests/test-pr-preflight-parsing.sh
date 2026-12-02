@@ -25,20 +25,11 @@ if [[ ! -f "$PREFLIGHT" ]]; then
     exit 2
 fi
 
-# Helper: run the live VERIFY_CMD extraction from pr-preflight.sh against a
-# given CLAUDE.md directory.  Grep-extracts the actual VERIFY_CMD=... line
-# from the script so that any future changes to the awk command are picked up
-# automatically by these tests.
+# Helper: run the live verification-command parser from pr-preflight.sh
+# (via its --print-verify-cmd mode, which runs no checks) against a given
+# CLAUDE.md file.
 run_awk() {
-    local claude_dir
-    claude_dir="$(dirname "$1")"
-    (
-        cd "$claude_dir" || exit 1
-        VERIFY_CMD=""
-        # shellcheck disable=SC2094,SC2016
-        eval "$(grep 'VERIFY_CMD=\$(awk' "$PREFLIGHT")"
-        echo "$VERIFY_CMD"
-    )
+    bash "$PREFLIGHT" --print-verify-cmd "$1"
 }
 
 # ---------------------------------------------------------------------------
@@ -213,6 +204,104 @@ if [[ -z "$result_t7" ]]; then
     ok "Test7: empty fenced block returns empty VERIFY_CMD (not closing fence marker)"
 else
     fail "Test7: expected empty string, got '$result_t7'"
+fi
+
+# Helper for the remaining cases: write CLAUDE.md content (stdin) to a fresh
+# temp dir and assert the parsed command equals $2.
+check_case() {
+    local name="$1" expected="$2" dir result
+    dir="$(mktemp -d)"
+    CLEANUP_DIRS+=("$dir")
+    cat > "$dir/CLAUDE.md"
+    result="$(run_awk "$dir/CLAUDE.md")"
+    if [[ "$result" = "$expected" ]]; then
+        ok "$name"
+    else
+        fail "$name: expected '$expected', got '$result'"
+    fi
+}
+
+echo "--- Test 8: Bare command followed by another section (repo CLAUDE.md shape) ---"
+check_case "Test8: bare command, stops at next ## heading" \
+    'shellcheck commands/**/*.sh skills/**/*.sh' << 'EOF'
+# Project
+
+```markdown
+## Verification
+<your verify command here, e.g.: flutter analyze && flutter test>
+```
+
+## Verification
+shellcheck commands/**/*.sh skills/**/*.sh
+
+## Ticket Provider
+provider: issues-api
+EOF
+
+echo "--- Test 9: Missing section: empty ---"
+check_case "Test9: no ## Verification section returns empty" '' << 'EOF'
+# Project
+
+## Build
+make
+EOF
+
+echo "--- Test 10: Section with no command before next heading: empty ---"
+check_case "Test10: empty section does not borrow the next section's line" '' << 'EOF'
+## Verification
+
+## Build
+make
+EOF
+
+echo "--- Test 11: Placeholder line only: empty ---"
+check_case "Test11: <placeholder> line is not a command" '' << 'EOF'
+## Verification
+<your verify command here, e.g.: flutter analyze && flutter test>
+EOF
+
+echo "--- Test 12: HTML comments and sub-headings skipped ---"
+check_case "Test12: skips HTML comments (single and multi-line) and ### headings" \
+    'npm test' << 'EOF'
+## Verification
+<!-- one-line comment -->
+<!--
+multi-line comment
+-->
+### Notes
+npm test
+EOF
+
+echo "--- Test 13: Fence wins over prose line before it ---"
+check_case "Test13: fenced command preferred over preceding prose" \
+    'make check' << 'EOF'
+## Verification
+Run the following:
+
+```bash
+make check
+```
+EOF
+
+echo "--- Test 14: ## Verification inside a ~~~ fence is ignored ---"
+check_case "Test14: tilde-fenced example heading skipped, real bare command used" \
+    'cargo test' << 'EOF'
+~~~markdown
+## Verification
+example-command
+~~~
+
+## Verification
+cargo test
+EOF
+
+echo "--- Test 15: Missing CLAUDE.md: empty, exit 0 ---"
+TMPDIR_T15="$(mktemp -d)"
+CLEANUP_DIRS+=("$TMPDIR_T15")
+if result_t15="$(run_awk "$TMPDIR_T15/CLAUDE.md")" && [[ -z "$result_t15" ]]; then
+    ok "Test15: missing CLAUDE.md returns empty with exit 0"
+else
+    fail "Test15: expected empty output and exit 0, got '$result_t15'"
 fi
 
 # ---------------------------------------------------------------------------
