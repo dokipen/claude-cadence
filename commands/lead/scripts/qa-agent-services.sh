@@ -188,11 +188,16 @@ make_holder_dir() {
     if (( ${#default} <= HOLDER_DIR_MAX )); then
         return 0
     fi
-    dir="$(mktemp -d /tmp/cqa.XXXXXX)"
-    chmod 700 "$dir"
+    local made
+    made="$(mktemp -d /tmp/cqa.XXXXXX)"
+    chmod 700 "$made"
     # agentd refuses a symlinked holder dir; macOS /tmp is a symlink.
-    dir="$(cd -P "$dir" && pwd -P)"
-    [[ "$dir" =~ $HOLDER_TMP_RE ]] || { echo "ERROR: unexpected holder dir $dir" >&2; exit 1; }
+    dir="$(cd -P "$made" && pwd -P)"
+    if [[ ! "$dir" =~ $HOLDER_TMP_RE ]]; then
+        rmdir "$made" 2>/dev/null || true
+        echo "ERROR: unexpected holder dir $dir" >&2
+        exit 1
+    fi
     printf '%s\n' "$dir" > "$QA/holder_dir"
     printf '%s\n' "$dir"
 }
