@@ -77,7 +77,14 @@ types indicate unexpected failures.
 | Error sessions | `error_session_count > 0` — inspect `error_message` field | HIGH |
 | Fast exits (bad config/env) | `fast_exit_count >= 2` | MEDIUM–HIGH |
 | Stuck creating | `stuck_creating_count >= 2` | MEDIUM |
-| Repeated hub disconnects | `hub_disconnect_count > 5` | MEDIUM |
+| Repeated hub disconnects | more than 5 `hub_disconnect` events **without** `stable_period: true` | MEDIUM |
+
+For hub disconnects: `hub_disconnect_count` counts every `hub_disconnect` event. Events with
+`stable_period: true` came from a connection that had been up for a while and then dropped:
+laptop sleep/wake, a hub restart, a network blip. They are expected, so don't count them
+toward the heuristic; count only the agent's other `hub_disconnect` events (dial failures and
+connections that dropped before stabilizing). Many `stable_period` events close together
+can still point to a hub that keeps restarting, so check `hub_events` around them.
 
 For hard crashes: agentd was OOM-killed or SIGKILL'd. Look for `hub_timeout` events in
 `hub_events` naming the affected agent. The agent itself cannot log its own death.

@@ -21,7 +21,10 @@
 #                         `curl -K .qa-agents/curl.cfg ...` so the token never
 #                         appears on a command line
 #   agentd.yaml, hub.yaml configs; edit them, then `restart`
-#   logs/                 hub and agentd logs
+#   logs/                 hub.out and agentd.out: each process's stderr, in
+#                         slog JSON. log.path in each config points at its
+#                         .out file because the diagnostics endpoints parse
+#                         log.path as JSON (the services log only to stderr)
 #
 # Env overrides:
 #   QA_HUB_PORT   first port to try for the hub (default 14200; scans upward)
@@ -217,8 +220,8 @@ heartbeat:
 agent_ttl: "5m"
 log:
   level: "info"
-  format: "text"
-  path: "$QA/logs/hub.log"
+  format: "json"
+  path: "$QA/logs/hub.out"
 EOF
 
     cat > "$QA/agentd.yaml" <<EOF
@@ -227,8 +230,8 @@ session:
   dir: "$QA/sessions"
 log:
   level: "debug"
-  format: "text"
-  path: "$QA/logs/agentd.log"
+  format: "json"
+  path: "$QA/logs/agentd.out"
 hub:
   url: "ws://127.0.0.1:$port/ws/agent"
   name: "$name"
