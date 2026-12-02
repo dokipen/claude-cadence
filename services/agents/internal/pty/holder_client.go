@@ -130,17 +130,42 @@ func (m *PTYManager) ensureHolderDir() error {
 	return checkHolderDir(dir)
 }
 
+// holderDirs returns the configured holder dir followed by the previous
+// ones, cleaned and without duplicates or empty entries.
+func (m *PTYManager) holderDirs() []string {
+	seen := make(map[string]bool)
+	var dirs []string
+	for _, d := range append([]string{m.cfg.HolderDir}, m.cfg.PreviousHolderDirs...) {
+		if d == "" {
+			continue
+		}
+		d = filepath.Clean(d)
+		if !seen[d] {
+			seen[d] = true
+			dirs = append(dirs, d)
+		}
+	}
+	return dirs
+}
+
 // validHolderSocket reports whether socket is a socket name directly inside
-// the configured holder dir. Socket paths come from persisted session files,
-// so they are checked before agentd dials, signals or removes anything.
+// the configured holder dir or a previous one. Socket paths come from
+// persisted session files, so they are checked before agentd dials, signals
+// or removes anything.
 func (m *PTYManager) validHolderSocket(socket string) error {
-	if m.cfg.HolderDir == "" {
+	dirs := m.holderDirs()
+	if len(dirs) == 0 {
 		return errors.New("pty holder: no holder dir configured")
 	}
-	if filepath.Dir(socket) != filepath.Clean(m.cfg.HolderDir) || !strings.HasSuffix(socket, ".sock") {
-		return fmt.Errorf("pty holder: socket %q is not a holder socket in %q", socket, m.cfg.HolderDir)
+	if strings.HasSuffix(socket, ".sock") {
+		parent := filepath.Dir(socket)
+		for _, d := range dirs {
+			if parent == d {
+				return nil
+			}
+		}
 	}
-	return nil
+	return fmt.Errorf("pty holder: socket %q is not a holder socket in %q", socket, strings.Join(dirs, ", "))
 }
 
 // removeSocketFile removes path only if it is a unix socket.
@@ -148,6 +173,39 @@ func removeSocketFile(path string) {
 	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
 		_ = os.Remove(path)
 	}
+}
+
+// removeHolderLog removes the log file of the holder at socket, if it is a
+// regular file.
+func removeHolderLog(socket string) {
+	path := holderLogPath(socket)
+	if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
+		_ = os.Remove(path)
+	}
+}
+
+// holderLogTailMax is how much of a holder's log agentd quotes in its own log.
+const holderLogTailMax = 2 << 10
+
+// holderLogTail returns the last holderLogTailMax bytes of the holder's log
+// file, or "" if there is none.
+func holderLogTail(socket string) string {
+	f, err := os.OpenFile(holderLogPath(socket), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return ""
+	}
+	off := fi.Size() - holderLogTailMax
+	if off < 0 {
+		off = 0
+	}
+	buf := make([]byte, fi.Size()-off)
+	n, _ := f.ReadAt(buf, off)
+	return strings.TrimSpace(string(buf[:n]))
 }
 
 // spawnHolder starts a holder process for a new session and waits until its
@@ -182,9 +240,20 @@ func (m *PTYManager) spawnHolder(id, workdir string, command, env []string, cols
 	spec, err := json.Marshal(holderSpec{
 		Argv: child, Dir: workdir, Env: env,
 		Cols: cols, Rows: rows, BufferSize: m.cfg.BufferSize, Socket: socket,
+		LingerMS: holderLinger.Milliseconds(),
 	})
 	if err != nil {
 		return "", 0, err
+	}
+
+	// The holder's stderr goes to an owner-only log file next to its socket.
+	// O_NOFOLLOW: the dir is checked, but never write through a planted link.
+	logFile, lerr := os.OpenFile(holderLogPath(socket), os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+	if lerr != nil {
+		slog.Warn("pty holder: cannot open log file; holder errors will not be recorded", "socket", socket, "error", lerr)
+		logFile = nil
+	} else {
+		defer func() { _ = logFile.Close() }()
 	}
 
 	readyR, readyW, err := os.Pipe()
@@ -198,6 +267,9 @@ func (m *PTYManager) spawnHolder(id, workdir string, command, env []string, cols
 	hcmd.Env = []string{} // the holder needs none; the agent's env travels in the spec
 	hcmd.Stdin = bytes.NewReader(spec)
 	hcmd.ExtraFiles = []*os.File{readyW} // fd 3
+	if logFile != nil {
+		hcmd.Stderr = logFile
+	}
 	// Own session and process group: signals aimed at agentd's group
 	// (launchd, a controlling terminal) must not reach the holder.
 	hcmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -256,7 +328,13 @@ func (hc *holderConn) close() {
 // dialHolder connects to the holder at socket, checks that the peer is a
 // process of this user whose pid matches the hello, and reads the hello
 // (taking the master fd it carries) and the ring buffer snapshot.
+//
+// At most maxConcurrentHolderDials dials run at once: each may allocate up to
+// a full ring buffer snapshot (~1 MiB), and at startup every restored session
+// reconnects and every unclaimed socket is swept at about the same time.
 func dialHolder(socket string) (*holderConn, error) {
+	holderDialSem <- struct{}{}
+	defer func() { <-holderDialSem }()
 	c, err := net.DialTimeout("unix", socket, holderDialTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("pty holder: dial %s: %w", socket, err)
@@ -492,7 +570,8 @@ func (m *PTYManager) holderReadLoop(sess *session, r *bufio.Reader) {
 			sess.holder.mu.Unlock()
 			nr, rerr := m.redialHolder(sess)
 			if rerr != nil {
-				slog.Warn("pty holder connection lost", "session", sess.id, "error", err, "redial_error", rerr)
+				slog.Warn("pty holder connection lost", "session", sess.id, "error", err, "redial_error", rerr,
+					"holder_log", holderLogTail(sess.holder.socket))
 				sess.waitErr = fmt.Errorf("pty holder lost: %w", err)
 				return
 			}
@@ -516,7 +595,8 @@ func (m *PTYManager) holderReadLoop(sess *session, r *bufio.Reader) {
 
 // redialHolder reconnects a live session to its holder, retrying for up to
 // about 30s. The ring buffer is replaced by the holder's snapshot, which
-// includes anything missed; attached terminals are not replayed the gap.
+// includes anything missed. Attached terminals are not replayed the gap;
+// instead the program is made to repaint (see forceRepaint).
 func (m *PTYManager) redialHolder(sess *session) (*bufio.Reader, error) {
 	var lastErr error
 	delay := 100 * time.Millisecond
@@ -557,6 +637,12 @@ func (m *PTYManager) redialHolder(sess *session) (*bufio.Reader, error) {
 		sess.holder.mu.Unlock()
 		sess.rb.Reset(hc.snapshot)
 		slog.Info("pty holder reconnected", "session", sess.id)
+		if sess.hasWriters() {
+			// Attached terminals missed whatever the child wrote while the
+			// link was down. Make the program redraw rather than replaying
+			// raw bytes out of context.
+			go sess.forceRepaint(sess.holder.closed, repaintGap)
+		}
 		return hc.r, nil
 	}
 	return nil, lastErr
@@ -604,6 +690,7 @@ func (m *PTYManager) destroyHolderSession(sess *session) {
 	} else if isStaleSocketErr(err) {
 		removeSocketFile(l.socket)
 	}
+	removeHolderLog(l.socket)
 }
 
 // Reconnect attaches to the live holder of a session created by a previous
@@ -616,7 +703,7 @@ func (m *PTYManager) Reconnect(id, socket string, agentPID, holderPID int) error
 	if err := m.validHolderSocket(socket); err != nil {
 		return fmt.Errorf("pty: reconnect: %w", err)
 	}
-	if err := checkHolderDir(m.cfg.HolderDir); err != nil {
+	if err := checkHolderDir(filepath.Dir(socket)); err != nil {
 		return fmt.Errorf("pty: reconnect: %w", err)
 	}
 	if agentPID <= 0 {
@@ -651,16 +738,24 @@ func (m *PTYManager) KillHolder(socket string) {
 		slog.Warn("pty holder: refusing to kill", "error", err)
 		return
 	}
+	if err := checkHolderDir(filepath.Dir(socket)); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("pty holder: refusing to kill", "error", err)
+		}
+		return
+	}
 	hc, err := dialHolder(socket)
 	if err != nil {
 		if isStaleSocketErr(err) {
 			removeSocketFile(socket)
+			removeHolderLog(socket)
 		} else {
 			slog.Warn("pty holder: could not reach holder to stop it; leaving its socket for the next sweep",
-				"socket", socket, "error", err)
+				"socket", socket, "error", err, "holder_log", holderLogTail(socket))
 		}
 		return
 	}
+	defer removeHolderLog(socket)
 	_ = hc.conn.SetWriteDeadline(time.Now().Add(holderWriteTimeout))
 	if werr := writeFrame(hc.conn, frameKill, nil); werr == nil {
 		// Wait for the exit frame or the holder hanging up.
@@ -675,26 +770,14 @@ func (m *PTYManager) KillHolder(socket string) {
 	hc.close()
 }
 
-// SweepHolders handles holder sockets left in the holder dir at startup.
-// Sockets in keep (sessions restored as live, whether or not their reconnect
-// succeeded) and sockets of registered sessions are left alone. Any other
-// socket belongs to an orphaned holder, which is stopped, or is stale and is
-// removed. Only unix sockets are considered. Call after restoring sessions.
+// SweepHolders handles holder sockets left in the holder dir, and in any
+// previous holder dir, at startup. Sockets in keep (sessions restored as
+// live, whether or not their reconnect succeeded) and sockets of registered
+// sessions are left alone. Any other socket belongs to an orphaned holder,
+// which is stopped, or is stale and is removed. Only unix sockets are
+// considered. Log files whose socket is gone and unclaimed are removed.
+// Call after restoring sessions.
 func (m *PTYManager) SweepHolders(keep map[string]bool) {
-	if m.cfg.HolderDir == "" {
-		return
-	}
-	if err := checkHolderDir(m.cfg.HolderDir); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			slog.Warn("pty holder sweep skipped", "dir", m.cfg.HolderDir, "error", err)
-		}
-		return
-	}
-	entries, err := os.ReadDir(m.cfg.HolderDir)
-	if err != nil {
-		slog.Warn("pty holder sweep: read dir failed", "dir", m.cfg.HolderDir, "error", err)
-		return
-	}
 	m.mu.RLock()
 	owned := make(map[string]bool, len(m.sessions))
 	for _, s := range m.sessions {
@@ -703,23 +786,50 @@ func (m *PTYManager) SweepHolders(keep map[string]bool) {
 		}
 	}
 	m.mu.RUnlock()
+	claimed := func(socket string) bool { return keep[socket] || owned[socket] }
+
 	var wg sync.WaitGroup
-	for _, e := range entries {
-		if e.Type()&os.ModeSocket == 0 || !strings.HasSuffix(e.Name(), ".sock") {
+	var logs []string
+	for _, dir := range m.holderDirs() {
+		if err := checkHolderDir(dir); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				slog.Warn("pty holder sweep skipped", "dir", dir, "error", err)
+			}
 			continue
 		}
-		path := filepath.Join(m.cfg.HolderDir, e.Name())
-		if keep[path] || owned[path] {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			slog.Warn("pty holder sweep: read dir failed", "dir", dir, "error", err)
 			continue
 		}
-		slog.Info("pty holder sweep: cleaning up unclaimed holder socket", "socket", path)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			m.KillHolder(path)
-		}()
+		for _, e := range entries {
+			path := filepath.Join(dir, e.Name())
+			if e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".log") {
+				logs = append(logs, path)
+				continue
+			}
+			if e.Type()&os.ModeSocket == 0 || !strings.HasSuffix(e.Name(), ".sock") || claimed(path) {
+				continue
+			}
+			slog.Info("pty holder sweep: cleaning up unclaimed holder socket", "socket", path)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				m.KillHolder(path) // dials are bounded by holderDialSem
+			}()
+		}
 	}
 	wg.Wait()
+	for _, l := range logs {
+		socket := strings.TrimSuffix(l, ".log") + ".sock"
+		if claimed(socket) {
+			continue
+		}
+		if _, err := os.Lstat(socket); err == nil {
+			continue // a holder KillHolder could not reach; kept for the next sweep
+		}
+		removeHolderLog(socket)
+	}
 }
 
 // Detach releases every holder-backed session without stopping it: the

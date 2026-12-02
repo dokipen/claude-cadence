@@ -118,10 +118,26 @@ func main() {
 			slog.Info("PTY holders enabled: sessions survive agentd restarts", "holder_dir", holderDir)
 		}
 	}
+	// Remember every holder dir used with this session dir, so changing
+	// pty.holder_dir does not strand holders in the old one: they are still
+	// reconnected or swept. (Holders under a previous session.dir are not
+	// tracked: their sessions are not restored either. Stop them by hand.)
+	var previousHolderDirs []string
+	if holderDir != "" && cfg.Session.Dir != "" {
+		prev, err := pty.RecordHolderDir(filepath.Join(cfg.Session.Dir, "holder-dirs.json"), holderDir)
+		if err != nil {
+			slog.Warn("could not update the PTY holder dir record", "error", err)
+		}
+		if len(prev) > 0 {
+			slog.Info("PTY holder dirs from earlier runs will be swept", "dirs", prev)
+		}
+		previousHolderDirs = prev
+	}
 	ptyManager := pty.NewPTYManager(pty.PTYConfig{
-		BufferSize:  cfg.PTY.BufferSize,
-		MaxSessions: cfg.PTY.MaxSessions,
-		HolderDir:   holderDir,
+		BufferSize:         cfg.PTY.BufferSize,
+		MaxSessions:        cfg.PTY.MaxSessions,
+		HolderDir:          holderDir,
+		PreviousHolderDirs: previousHolderDirs,
 	})
 	var store *session.Store
 	if persister != nil {

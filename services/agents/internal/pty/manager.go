@@ -50,6 +50,10 @@ type PTYConfig struct {
 	// process (see HolderMain) whose unix socket lives in this directory, so
 	// the session survives an agentd restart. Empty keeps the in-process PTY.
 	HolderDir string
+	// PreviousHolderDirs are holder dirs that earlier agentd runs used (the
+	// holder dir setting changed since). Holders found there are reconnected
+	// or swept like those in HolderDir; new holders always go in HolderDir.
+	PreviousHolderDirs []string
 	// HolderCommand overrides the argv used to start a holder. Defaults to
 	// this executable with HolderArg. Tests point it at the test binary.
 	HolderCommand []string
@@ -89,6 +93,46 @@ func (s *session) emit(chunk []byte) {
 	for _, w := range writers {
 		_, _ = w.Write(chunk)
 	}
+}
+
+// hasWriters reports whether a terminal client is attached.
+func (s *session) hasWriters() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.writers) > 0
+}
+
+// forceRepaint makes the program on the PTY redraw its screen: it bumps the
+// row count by one (SIGWINCH) and, after gap, restores it (a second SIGWINCH
+// at the real size). The restore happens only if the size is still the bump,
+// so a client resize in between wins. A close of stop cuts the gap short;
+// the restore still runs so the PTY is never left bumped.
+func (s *session) forceRepaint(stop <-chan struct{}, gap time.Duration) {
+	s.sizeMu.Lock()
+	size, err := s.getsize()
+	if err != nil {
+		s.sizeMu.Unlock()
+		return
+	}
+	orig := *size
+	bump := orig
+	bump.Rows++
+	_ = s.setsize(&bump)
+	s.sizeMu.Unlock()
+
+	// Do not hold the lock across the gap so client resizes are not blocked.
+	t := time.NewTimer(gap)
+	select {
+	case <-t.C:
+	case <-stop:
+		t.Stop()
+	}
+
+	s.sizeMu.Lock()
+	if cur, err := s.getsize(); err == nil && cur.Rows == bump.Rows && cur.Cols == bump.Cols {
+		_ = s.setsize(&orig)
+	}
+	s.sizeMu.Unlock()
 }
 
 // reap calls cmd.Wait() exactly once. reaping is set under reapMu before the
@@ -550,34 +594,7 @@ func (m *PTYManager) ServeTerminal(ctx context.Context, id string, conn *websock
 			case <-rctx.Done():
 				return
 			}
-			sess.sizeMu.Lock()
-			size, sizeErr := sess.getsize()
-			if sizeErr != nil {
-				sess.sizeMu.Unlock()
-				return
-			}
-			orig := *size
-			bump := orig
-			bump.Rows++
-			_ = sess.setsize(&bump)
-			sess.sizeMu.Unlock()
-
-			// Do not hold the lock across the gap so client resizes are not blocked.
-			gap := time.NewTimer(gapDur)
-			select {
-			case <-gap.C:
-			case <-rctx.Done():
-				gap.Stop()
-			}
-
-			// Restore only if the size is still our bump: if a client resize
-			// intervened, the client's size wins and must not be overwritten.
-			// Runs even when cancelled so the PTY is never left bumped.
-			sess.sizeMu.Lock()
-			if cur, err := sess.getsize(); err == nil && cur.Rows == bump.Rows && cur.Cols == bump.Cols {
-				_ = sess.setsize(&orig)
-			}
-			sess.sizeMu.Unlock()
+			sess.forceRepaint(rctx.Done(), gapDur)
 		}()
 	} else if len(snapshot) > 0 {
 		// Shell sessions: replay buffered output to give the client recent context.

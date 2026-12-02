@@ -2,6 +2,7 @@ package session
 
 import (
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -523,49 +524,161 @@ func TestRecoverIfAlive_ReconnectsPTY(t *testing.T) {
 	}
 }
 
-// A restored live session whose holder reconnect failed is retried from
-// reconcile, at most once per holderReconnectRetry, and is attached (not held
-// without a PTY or stopped) once the retry succeeds.
-func TestReconcile_RetriesHolderReconnect(t *testing.T) {
-	ptySessions := map[string]bool{}
-	m := newTestManager(ptySessions, map[int]bool{42: true})
-	calls := 0
-	fail := true
+// fakeHolderReconnect is a ptyReconnect stand-in whose attempts block until
+// the test releases them, so tests can observe an attempt in flight.
+type fakeHolderReconnect struct {
+	t        *testing.T
+	started  chan string
+	release  chan error // the result of the attempt being released
+	mu       sync.Mutex
+	calls    int
+	attached map[string]bool
+}
+
+func newFakeHolderReconnect(t *testing.T, m *Manager) *fakeHolderReconnect {
+	f := &fakeHolderReconnect{t: t, started: make(chan string, 4), release: make(chan error), attached: map[string]bool{}}
 	m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
-		calls++
 		if pid != 42 || holderPID != 43 || holderSocket != "/h/r.sock" {
 			t.Errorf("ptyReconnect(%q, %q, %d, %d)", id, holderSocket, pid, holderPID)
 		}
-		if fail {
-			return errors.New("holder busy")
+		f.mu.Lock()
+		f.calls++
+		f.mu.Unlock()
+		f.started <- id
+		err := <-f.release
+		if err == nil {
+			f.mu.Lock()
+			f.attached[id] = true
+			f.mu.Unlock()
 		}
-		ptySessions[id] = true
-		return nil
+		return err
 	}
+	m.ptyHasSession = func(id string) bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.attached[id]
+	}
+	return f
+}
+
+func (f *fakeHolderReconnect) expectStart() {
+	f.t.Helper()
+	select {
+	case <-f.started:
+	case <-time.After(5 * time.Second):
+		f.t.Fatal("reconcile did not start a reconnect attempt")
+	}
+}
+
+func (f *fakeHolderReconnect) expectNoStart() {
+	f.t.Helper()
+	select {
+	case id := <-f.started:
+		f.t.Fatalf("unexpected reconnect attempt for %s", id)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func waitNotInFlight(t *testing.T, m *Manager, id string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		m.reconnectMu.Lock()
+		busy := m.reconnectInFlight[id]
+		m.reconnectMu.Unlock()
+		if !busy {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("reconnect attempt still in flight")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func expireRetryGap(m *Manager, id string) {
+	m.reconnectMu.Lock()
+	m.reconnectTried[id] = time.Now().Add(-holderReconnectRetry)
+	m.reconnectMu.Unlock()
+}
+
+// A restored live session whose holder reconnect failed is retried from
+// reconcile in the background (reconcile never waits on a dial), at most once
+// per holderReconnectRetry and one attempt at a time, and is attached (not
+// held without a PTY or stopped) once a retry succeeds.
+func TestReconcile_RetriesHolderReconnect(t *testing.T) {
+	m := newTestManager(map[string]bool{}, map[int]bool{42: true})
+	f := newFakeHolderReconnect(t, m)
 	sess := &Session{
 		ID: "sess-retry", Name: "retry", State: StateRunning, AgentPID: 42,
 		HolderSocket: "/h/r.sock", HolderPID: 43, CreatedAt: time.Now(),
 	}
 	m.store.Add(sess)
 
-	m.reconcile(sess)
-	m.reconcile(sess) // within the retry gap: no second attempt
-	if calls != 1 {
-		t.Fatalf("reconnect attempts = %d, want 1", calls)
-	}
+	m.reconcile(sess) // returns while the attempt is blocked
+	f.expectStart()
 	if sess.State != StateRunning {
 		t.Fatalf("state = %s, want running while the agent is alive", sess.State)
 	}
+	expireRetryGap(m, sess.ID)
+	m.reconcile(sess) // an attempt is in flight: no second one
+	f.expectNoStart()
+	f.release <- errors.New("holder busy")
+	waitNotInFlight(t, m, sess.ID)
 
-	fail = false
-	m.reconnectMu.Lock()
-	m.reconnectTried[sess.ID] = time.Now().Add(-holderReconnectRetry)
-	m.reconnectMu.Unlock()
+	m.reconcile(sess) // within the retry gap: no attempt
+	f.expectNoStart()
+
+	expireRetryGap(m, sess.ID)
 	m.reconcile(sess)
-	if calls != 2 || !ptySessions[sess.ID] {
-		t.Fatalf("after retry: attempts %d, attached %v; want 2, true", calls, ptySessions[sess.ID])
+	f.expectStart()
+	f.release <- nil
+	waitNotInFlight(t, m, sess.ID)
+	if !m.ptyHasSession(sess.ID) {
+		t.Fatal("session not attached after a successful retry")
 	}
+	m.reconcile(sess)
+	f.expectNoStart()
 	if sess.State != StateRunning {
 		t.Errorf("state = %s, want running", sess.State)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.calls != 2 {
+		t.Errorf("reconnect attempts = %d, want 2", f.calls)
+	}
+	m.reconnectMu.Lock()
+	defer m.reconnectMu.Unlock()
+	if _, ok := m.reconnectTried[sess.ID]; ok {
+		t.Error("retry gap not cleared after a successful reconnect")
+	}
+}
+
+// A background reconnect that succeeds after its session stopped being
+// Running must not leave an orphaned PTY handle: it is destroyed.
+func TestReconcile_HolderReconnectAfterStopDestroysHandle(t *testing.T) {
+	m := newTestManager(map[string]bool{}, map[int]bool{42: true})
+	f := newFakeHolderReconnect(t, m)
+	destroyed := make(chan string, 1)
+	m.ptyDestroy = func(id string) error { destroyed <- id; return nil }
+	sess := &Session{
+		ID: "sess-race", Name: "race", State: StateRunning, AgentPID: 42,
+		HolderSocket: "/h/r.sock", HolderPID: 43, CreatedAt: time.Now(),
+	}
+	m.store.Add(sess)
+
+	m.reconcile(sess)
+	f.expectStart()
+	if err := m.store.Transition(sess.ID, StateDestroying); err != nil {
+		t.Fatal(err)
+	}
+	f.release <- nil
+	select {
+	case id := <-destroyed:
+		if id != sess.ID {
+			t.Errorf("destroyed %q, want %q", id, sess.ID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("handle attached after the session left Running was not destroyed")
 	}
 }

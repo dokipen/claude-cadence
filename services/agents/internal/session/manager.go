@@ -53,10 +53,11 @@ type Manager struct {
 	ptyReconnect     func(id, holderSocket string, pid, holderPID int) error // injectable for tests; defaults to m.pty.Reconnect
 	// reconnectTried rate-limits holder reconnect retries from reconcile for
 	// restored sessions whose first reconnect failed.
-	reconnectMu    sync.Mutex
-	reconnectTried map[string]time.Time
-	ptyDestroy     func(id string) error // injectable for tests; defaults to m.pty.Destroy
-	ptyRelease     func(id string) error // injectable for tests; defaults to m.pty.Release
+	reconnectMu       sync.Mutex
+	reconnectTried    map[string]time.Time
+	reconnectInFlight map[string]bool       // a background retry is running for the session
+	ptyDestroy        func(id string) error // injectable for tests; defaults to m.pty.Destroy
+	ptyRelease        func(id string) error // injectable for tests; defaults to m.pty.Release
 	// ptyOwnsProcess reports whether the PTY handle for id spawned its process
 	// in this agentd run (injectable for tests; defaults to
 	// m.pty.OwnsProcess, or false without a PTY manager or when nil).
@@ -619,10 +620,8 @@ func (m *Manager) reconcile(sess *Session) {
 
 	// Check if PTY session still exists.
 	ptyExists := m.ptyHasSession(sess.ID)
-	if !ptyExists && m.retryHolderReconnect(sess, now) {
-		ptyExists = true
-	}
 	if !ptyExists {
+		m.retryHolderReconnect(sess, now)
 		// A missing PTY handle does not mean the agent exited: after a daemon
 		// restart (restoredFromDisk) or a lost handle the agent process may
 		// still be alive. Only mark Stopped when the process is dead or has no
@@ -681,33 +680,63 @@ func (m *Manager) reconcile(sess *Session) {
 // reconcile makes for a live session whose holder is not attached.
 const holderReconnectRetry = 30 * time.Second
 
-// retryHolderReconnect re-attempts the holder reconnect for a live session
-// that has a holder socket but no PTY handle (its reconnect at restore failed,
-// e.g. a slow holder). Attempts are rate-limited per session. Returns true if
-// the session is now attached.
-func (m *Manager) retryHolderReconnect(sess *Session, now time.Time) bool {
+// retryHolderReconnect starts a new holder reconnect attempt, in the
+// background, for a live session that has a holder socket but no PTY handle
+// (its reconnect at restore failed, e.g. a slow holder). Attempts are
+// rate-limited per session and at most one runs at a time. A dial can take
+// up to the holder dial timeout, and reconcile runs inside Get, List and
+// Destroy, so it never waits for the attempt; a later reconcile sees the
+// handle. Until then the session is covered by the no-PTY hold.
+func (m *Manager) retryHolderReconnect(sess *Session, now time.Time) {
 	if sess.HolderSocket == "" || sess.State != StateRunning || m.ptyReconnect == nil || !m.agentAlive(sess) {
-		return false
+		return
 	}
 	m.reconnectMu.Lock()
 	if m.reconnectTried == nil {
 		m.reconnectTried = make(map[string]time.Time)
+		m.reconnectInFlight = make(map[string]bool)
+	}
+	if m.reconnectInFlight[sess.ID] {
+		m.reconnectMu.Unlock()
+		return
 	}
 	if last, ok := m.reconnectTried[sess.ID]; ok && now.Sub(last) < holderReconnectRetry {
 		m.reconnectMu.Unlock()
-		return false
+		return
 	}
 	m.reconnectTried[sess.ID] = now
+	m.reconnectInFlight[sess.ID] = true
 	m.reconnectMu.Unlock()
-	if err := m.ptyReconnect(sess.ID, sess.HolderSocket, sess.AgentPID, sess.HolderPID); err != nil {
-		slog.Debug("holder reconnect retry failed", "id", sess.ID, "error", err)
-		return false
-	}
-	m.reconnectMu.Lock()
-	delete(m.reconnectTried, sess.ID)
-	m.reconnectMu.Unlock()
-	slog.Info("reconnected to PTY holder on retry", "id", sess.ID, "name", sess.Name, "pid", sess.AgentPID)
-	return true
+
+	id, name, socket, pid, holderPID := sess.ID, sess.Name, sess.HolderSocket, sess.AgentPID, sess.HolderPID
+	go func() {
+		err := m.ptyReconnect(id, socket, pid, holderPID)
+		m.reconnectMu.Lock()
+		delete(m.reconnectInFlight, id)
+		if err == nil {
+			delete(m.reconnectTried, id)
+		} else {
+			// Measure the gap from the end of a failed attempt, so a slow
+			// dial is not followed straight away by the next one.
+			m.reconnectTried[id] = time.Now()
+		}
+		m.reconnectMu.Unlock()
+		if err != nil {
+			slog.Debug("holder reconnect retry failed", "id", id, "error", err)
+			return
+		}
+		// The session may have been stopped or destroyed while the attempt
+		// ran. Then the fresh handle belongs to nobody: tear it down, as
+		// Destroy would have.
+		if cur, ok := m.store.Get(id); !ok || cur.State != StateRunning {
+			slog.Info("session left running state during holder reconnect; destroying the new handle", "id", id)
+			if m.ptyDestroy != nil {
+				_ = m.ptyDestroy(id)
+			}
+			return
+		}
+		slog.Info("reconnected to PTY holder on retry", "id", id, "name", name, "pid", pid)
+	}()
 }
 
 // recoverIfAlive re-checks a Stopped session whose agent process may still be

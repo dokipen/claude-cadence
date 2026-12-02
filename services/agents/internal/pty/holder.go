@@ -55,6 +55,7 @@ func HolderMain() int {
 		ready = nil
 	}
 	fail := func(err error) int {
+		holderLogf("start failed: %v", err)
 		report(holderReady{Error: err.Error()})
 		return 1
 	}
@@ -96,15 +97,43 @@ func HolderMain() int {
 		collected: make(chan struct{}),
 	}
 	report(holderReady{PID: cmd.Process.Pid, HolderPID: os.Getpid()})
+	holderLogf("started child pid %d", cmd.Process.Pid)
+
+	linger := holderLinger
+	if spec.LingerMS > 0 {
+		linger = time.Duration(spec.LingerMS) * time.Millisecond
+	}
 
 	go h.acceptLoop(ln)
 	h.drain()
 
 	select {
 	case <-h.collected:
-	case <-time.After(holderLinger):
+		holderLogf("exit status collected; exiting")
+	case <-time.After(linger):
+		holderLogf("no client collected the exit status within %s; exiting", linger)
 	}
 	return 0
+}
+
+// holderLogMu guards holderLogged, the bytes holderLogf has written.
+var (
+	holderLogMu  sync.Mutex
+	holderLogged int
+)
+
+// holderLogf writes a timestamped line to the holder's stderr, which agentd
+// points at the holder's log file (see holderLogPath). Output stops at
+// maxHolderLog bytes so a misbehaving client cannot fill the disk.
+func holderLogf(format string, args ...any) {
+	line := time.Now().UTC().Format(time.RFC3339) + " " + fmt.Sprintf(format, args...) + "\n"
+	holderLogMu.Lock()
+	defer holderLogMu.Unlock()
+	if holderLogged+len(line) > maxHolderLog {
+		return
+	}
+	holderLogged += len(line)
+	_, _ = os.Stderr.WriteString(line)
 }
 
 type holder struct {
@@ -197,6 +226,7 @@ func (h *holder) enqueueLocked(f clientFrame) {
 	default:
 		h.client = nil
 		c.close()
+		holderLogf("dropping client: output queue full")
 	}
 }
 
@@ -232,6 +262,7 @@ func (h *holder) drain() {
 		exit.Status = waitErr.Error()
 	}
 
+	holderLogf("child exited: code %d (%s)", exit.Code, exit.Status)
 	h.mu.Lock()
 	h.exited = true
 	h.exit = exit
@@ -261,6 +292,7 @@ func (h *holder) acceptLoop(ln *net.UnixListener) {
 // then handles kill requests until conn closes.
 func (h *holder) serve(conn *net.UnixConn) {
 	if !peerIsSameUser(conn) {
+		holderLogf("rejected connection from a process of another user")
 		_ = conn.Close()
 		return
 	}
@@ -298,6 +330,7 @@ func (h *holder) serve(conn *net.UnixConn) {
 			break
 		}
 		if typ == frameKill {
+			holderLogf("kill requested")
 			h.kill()
 		}
 	}
@@ -324,11 +357,15 @@ func (h *holder) writeLoop(c *holderClient) {
 		}
 		if err != nil {
 			h.mu.Lock()
-			if h.client == c {
+			current := h.client == c
+			if current {
 				h.client = nil
 			}
 			h.mu.Unlock()
 			c.close()
+			if current {
+				holderLogf("dropping client: write: %v", err)
+			}
 			return
 		}
 		if f.exitMark {
