@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # ---------------------------------------------------------------- detection
@@ -36,6 +37,52 @@ def is_idle_box(ctx):
     if i < 0:
         return False
     return not any(k in flat[i:] for k in ("entertoselect", "esctocancel"))
+
+
+_ANSI = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"      # OSC (incl. OSC-8 hyperlinks)
+    r"|\x1b\][^\x07\x1b]*$"                      # unterminated trailing OSC
+    r"|\x1b\[[0-9;?<>=!]*[ -/]*[@-~]"             # CSI
+    r"|\x1b[()][A-Za-z0-9]|\x1b[=>78MDEHc]", re.M)
+
+
+def strip_ansi(text):
+    """Remove ANSI CSI and OSC (incl. OSC-8) sequences from a peeked screen."""
+    return _ANSI.sub("", text or "").replace("\x07", "")
+
+
+_FOOTER = re.compile(
+    r"auto\s*mode\s*on|\?\s*for\s*shortcuts|accept\s*edits\s*on|"
+    r"plan\s*mode\s*on|bypass\s*permissions\s*on|\(shift\+tab\s*to\s*cycle\)",
+    re.I)
+_INPUT_LINE = re.compile(r"^[ \t]*[❯>][ \t]?(.*)$", re.M)
+
+
+def idle_input_text(ctx):
+    """Unsent text sitting in the input box of an idle screen ('' if none)."""
+    t = _clean_tail(ctx or "")[-600:]
+    ms = list(_FOOTER.finditer(t))
+    if not ms:
+        return ""
+    lines = _INPUT_LINE.findall(t[:ms[-1].start()])
+    if not lines:
+        return ""
+    txt = lines[-1].strip(" \t─│")
+    if not txt or txt.startswith('Try "') or re.match(r"\d+\.\s", txt):
+        return ""
+    return txt
+
+
+def screen_is_dead(screen):
+    """Peeked screen is blank or shows a shell prompt (session really gone)."""
+    t = strip_ansi(screen).strip()
+    if not t:
+        return True
+    if is_idle_box(t):
+        return False
+    last = t.splitlines()[-1].strip()
+    return bool(re.search(r"[@:~/]", last)) and len(last) < 200 \
+        and last[-1] in "$%#"
 
 
 def is_permission_dialog(ctx):
@@ -64,11 +111,22 @@ def unwrap_session(r):
     return r
 
 
+def validate_hub_url(url):
+    u = urllib.parse.urlsplit(url or "")
+    if u.scheme not in ("http", "https") or not u.netloc:
+        raise ValueError("hub URL must be http(s)://host[/api/v1], got %r" % url)
+    return url.rstrip("/")
+
+
+def _q(x):
+    return urllib.parse.quote(str(x), safe="")
+
+
 class Hub:
     """Agent-hub REST API (no token needed)."""
 
     def __init__(self, base):
-        self.base = base.rstrip("/")
+        self.base = validate_hub_url(base)
 
     def _req(self, method, path, body=None):
         data = json.dumps(body).encode() if body is not None else None
@@ -91,30 +149,98 @@ class Hub:
         return (self._req("GET", "/sessions") or {}).get("agents", [])
 
     def sessions(self, host):
-        r = self._req("GET", "/agents/%s/sessions" % host) or {}
+        r = self._req("GET", "/agents/%s/sessions" % _q(host)) or {}
         return r.get("sessions", [])
 
     def session(self, host, sid):
-        r = self._req("GET", "/agents/%s/sessions/%s" % (host, sid))
+        r = self._req("GET", "/agents/%s/sessions/%s" % (_q(host), _q(sid)))
         return unwrap_session(r)
 
     def create(self, host, profile, name, prompt):
-        return self._req("POST", "/agents/%s/sessions" % host, {
+        return self._req("POST", "/agents/%s/sessions" % _q(host), {
             "agent_profile": profile, "session_name": name,
             "extra_args": [prompt]})
 
     def send(self, host, sid, text):
-        return self._req("POST", "/agents/%s/sessions/%s/input" % (host, sid),
-                         {"text": text})
+        return self._req("POST", "/agents/%s/sessions/%s/input"
+                         % (_q(host), _q(sid)), {"text": text})
 
     def delete(self, host, sid):
         # 404 -> None -> treated as success
         return self._req("DELETE", "/agents/%s/sessions/%s?force=true"
-                         % (host, sid))
+                         % (_q(host), _q(sid)))
+
+
+class PeekUnavailable(Exception):
+    """The optional `websockets` package is not installed."""
+
+
+def peek_screen(hub_url, host, sid, seconds=3.0):
+    """Read-only terminal peek: returns raw screen text (frames starting '0').
+    Sends nothing, not even a resize."""
+    try:
+        import websockets.sync.client as ws
+    except ImportError:
+        raise PeekUnavailable()
+    base = validate_hub_url(hub_url)
+    base = base.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
+    base = base.rsplit("/api/v1", 1)[0]
+    url = "%s/ws/terminal/%s/%s" % (base, _q(host), _q(sid))
+    out, deadline = [], time.time() + seconds
+    with ws.connect(url, subprotocols=["tty"], open_timeout=seconds) as c:
+        while time.time() < deadline:
+            try:
+                m = c.recv(timeout=1)
+            except TimeoutError:
+                continue
+            except Exception:  # connection closed
+                break
+            if isinstance(m, bytes):
+                m = m.decode("utf-8", "replace")
+            if m.startswith("0"):
+                out.append(m[1:])
+    return "".join(out)
 
 
 class AuthExpired(Exception):
     pass
+
+
+class IssuesError(RuntimeError):
+    pass
+
+
+AUTH_MSG = 'AUTH EXPIRED: run "gh auth token | issues auth login --pat -"'
+
+
+def issues_json(args, opener=None):
+    """Run the `issues` CLI and parse its JSON (preceded by a spinner line).
+    `opener` forces the first JSON char ('{' or '['); default: whichever
+    comes first."""
+    try:
+        p = subprocess.run(["issues", *args], capture_output=True, text=True,
+                           timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise IssuesError("issues %s: %s" % (args[0], e))
+    out = (p.stdout or "") + (p.stderr or "")
+    if "Authentication required" in out:
+        raise AuthExpired()
+    if p.returncode != 0:
+        raise IssuesError("issues %s failed: %s" % (" ".join(args[:2]), out[-300:]))
+    stdout = p.stdout or ""
+    if opener:
+        i = stdout.find(opener)
+    else:
+        i = min([x for x in (stdout.find("{"), stdout.find("[")) if x >= 0],
+                default=-1)
+    if i < 0:
+        raise IssuesError("no JSON in `issues %s` output: %s"
+                          % (" ".join(args[:2]), stdout[-200:]))
+    try:
+        return json.loads(stdout[i:])
+    except ValueError as e:
+        raise IssuesError("bad JSON from `issues %s`: %s"
+                          % (" ".join(args[:2]), e))
 
 
 class Issues:
@@ -124,21 +250,10 @@ class Issues:
         self.project = project
 
     def _run(self, *args):
-        p = subprocess.run(["issues", *args], capture_output=True, text=True,
-                           timeout=60)
-        out = (p.stdout or "") + (p.stderr or "")
-        if "Authentication required" in out:
-            raise AuthExpired()
-        if p.returncode != 0:
-            raise RuntimeError("issues %s failed: %s" % (args[0], out[-300:]))
-        i = min([x for x in (p.stdout.find("{"), p.stdout.find("[")) if x >= 0],
-                default=-1)
-        if i < 0:
-            raise RuntimeError("no JSON in issues output")
-        return json.loads(p.stdout[i:])
+        return issues_json(args)
 
     def list_state(self, state):
-        """Return [{number, state, blockers:[{number,state}]}] for a state."""
+        """Return [{number, state, blockers:[...]}] for a state."""
         out, after = [], None
         for _ in range(10):
             args = ["ticket", "list", "--project", self.project,
@@ -161,29 +276,43 @@ class Issues:
 
 def _norm(t):
     return {"number": t["number"], "state": t["state"],
-            "blockers": [{"number": b.get("number"), "state": b.get("state")}
+            "blockers": [{"number": b.get("number"), "state": b.get("state"),
+                          "id": b.get("id"), "title": b.get("title")}
                          for b in (t.get("blockedBy") or [])]}
+
+
+def blocker_label(b):
+    if b.get("number") is not None:
+        return "#%s" % b["number"]
+    return str(b.get("title") or b.get("id") or "?")
 
 
 # ---------------------------------------------------------------- watcher
 
-IDLE, WORKING, PERMISSION, HUMAN = "idle", "working", "permission", "human"
+IDLE, WORKING, PERMISSION, HUMAN, UNKNOWN = (
+    "idle", "working", "permission", "human", "unknown")
+MAX_PEEKS_PER_TICK = 10
 
 
 class Watcher:
     def __init__(self, mode, hub, issues, host, profile, prefix, state_dir,
-                 max_sessions=None, include=(), clock=time.time, log=None):
+                 max_sessions=None, include=(), include_all=False,
+                 clock=time.time, log=None, peek=None):
         assert mode in ("refine", "lead")
         self.mode, self.hub, self.issues = mode, hub, issues
         self.host, self.profile, self.prefix = host, profile, prefix
         self.source = "BACKLOG" if mode == "refine" else "REFINED"
         self.max = max_sessions or (3 if mode == "refine" else 5)
         self.include = set(include)
+        self.include_all = include_all
         self.clock = clock
+        self.peek = peek  # peek(host, sid) -> raw screen; may raise PeekUnavailable
         self.state_dir = state_dir
         self.state_path = os.path.join(state_dir, "state.json")
         self._log = log or self._file_log
         self.auth_logged = False
+        self._once = set()
+        self._peeks = 0
         self.s = {"seen": [], "queue": [], "tracked": {}, "launches": {},
                   "baselined": False}
         self.load()
@@ -196,6 +325,11 @@ class Watcher:
     def log(self, msg):
         self._log(msg)
 
+    def log_once(self, key, msg):
+        if key not in self._once:
+            self._once.add(key)
+            self.log(msg)
+
     def load(self):
         try:
             with open(self.state_path) as f:
@@ -204,7 +338,9 @@ class Watcher:
             pass
 
     def save(self):
-        os.makedirs(self.state_dir, exist_ok=True)
+        if not os.path.isdir(self.state_dir):
+            os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+            os.chmod(self.state_dir, 0o700)
         tmp = self.state_path + ".tmp"
         with open(tmp, "w") as f:
             json.dump(self.s, f)
@@ -215,12 +351,13 @@ class Watcher:
 
     # -- tick
     def tick(self):
+        self._peeks = 0
         try:
             self._tick()
         except AuthExpired:
             if not self.auth_logged:
                 self.auth_logged = True
-                self.log('AUTH EXPIRED: run "issues auth login"')
+                self.log(AUTH_MSG)
         except Exception as e:  # never die
             self.log("tick error: %r" % (e,))
         else:
@@ -235,12 +372,18 @@ class Watcher:
         src = self.issues.list_state(self.source)
         nums = sorted(t["number"] for t in src)
         seen = set(self.s["seen"])
+        inc = set(nums) if self.include_all else self.include
         if not self.s["baselined"]:
             self.s["baselined"] = True
             self.s["seen"] = sorted(nums)
             self.log("baseline (not launched): %s" % nums)
-            seen = set(nums)
-            for n in sorted(self.include & set(nums)):
+            skipped = [n for n in nums if n not in inc]
+            if skipped:
+                self.log("%d existing %s tickets NOT launched; restart with "
+                         "--include %s (or --include all)"
+                         % (len(skipped), self.source,
+                            ",".join(str(n) for n in skipped)))
+            for n in sorted(inc & set(nums)):
                 self._enqueue(n)
         else:
             for n in nums:
@@ -248,12 +391,16 @@ class Watcher:
                     seen.add(n)
                     self._enqueue(n)
             self.s["seen"] = sorted(seen)
-            for n in sorted(self.include & set(nums)):
-                if n not in self.s["launches"] and n not in self.s["queue"] \
+            for n in sorted(inc & set(nums)):
+                if str(n) not in self.s["launches"] and n not in self.s["queue"] \
                         and str(n) not in self.s["tracked"]:
                     self._enqueue(n)
-        self.s["src_nums"] = nums
-        self._launch_queue(src)
+        try:
+            self._launch_queue(src)
+        except AuthExpired:
+            raise
+        except Exception as e:
+            self.log_once(("launchq", repr(e)), "launch error: %r" % (e,))
         self._service_tracked()
 
     def _enqueue(self, n):
@@ -276,125 +423,221 @@ class Watcher:
         by_num = {t["number"]: t for t in src}
         existing = None
         for n in list(sorted(self.s["queue"])):
-            if self._counted() >= self.max:
-                break
-            name = self.name(n)
-            if existing is None:
-                existing = {x["name"] for x in self.hub.sessions(self.host)}
-            if name in existing:
-                self.log("#%d: session %s already exists, dropping" % (n, name))
-                self.s["queue"].remove(n)
-                continue
-            if self.mode == "lead":
-                t = by_num.get(n)
-                if t is None:  # left REFINED
-                    self.log("#%d left REFINED, dropping" % n)
-                    self.s["queue"].remove(n)
-                    continue
-                if any(b["state"] != "CLOSED" for b in t["blockers"]):
-                    continue
-                if self.s["launches"].get(str(n), 0) >= 3:
-                    self.log("#%d: 3 launches used, giving up" % n)
-                    self.s["queue"].remove(n)
-                    continue
-            r = self.hub.create(self.host, self.profile, name,
-                                "/%s %d" % (self.mode, n))
-            sid = (r or {}).get("id") or ((r or {}).get("session") or {}).get("id")
-            if not sid:
-                self.log("#%d: launch returned no id: %r" % (n, r))
-                continue
+            try:
+                if existing is None:
+                    existing = {x["name"] for x in self.hub.sessions(self.host)}
+                self._launch_one(n, by_num, existing)
+            except AuthExpired:
+                raise
+            except Exception as e:
+                self.log_once(("launcherr", n, repr(e)),
+                              "#%d launch error: %r" % (n, e))
+
+    def _launch_one(self, n, by_num, existing):
+        if self._counted() >= self.max:
+            self.log_once(("cap", n), "#%d queued: cap of %d sessions reached"
+                          % (n, self.max))
+            return
+        name = self.name(n)
+        if name in existing:
+            self.log("#%d: session %s already exists, dropping" % (n, name))
             self.s["queue"].remove(n)
-            self.s["launches"][str(n)] = self.s["launches"].get(str(n), 0) + 1
-            self.s["tracked"][str(n)] = {
-                "sid": sid, "name": name, "launched": self.clock(),
-                "last_approve": 0, "human_since": None, "human_logged": False,
-                "done_since": None}
-            existing.add(name)
-            self.log("launched #%d as %s (%s)" % (n, name, sid))
+            return
+        if self.mode == "lead":
+            t = by_num.get(n)
+            if t is None:  # left REFINED
+                self.log("#%d left REFINED, dropping" % n)
+                self.s["queue"].remove(n)
+                return
+            open_b = [blocker_label(b) for b in t["blockers"]
+                      if b["state"] != "CLOSED"]
+            if open_b:
+                self.log_once(("blk", n, tuple(sorted(open_b))),
+                              "#%d waiting on blockers: %s" % (n, open_b))
+                return
+            if self.s["launches"].get(str(n), 0) >= 3:
+                self.log("#%d: 3 launches used, giving up" % n)
+                self.s["queue"].remove(n)
+                return
+        r = self.hub.create(self.host, self.profile, name,
+                            "/%s %d" % (self.mode, n))
+        sid = (r or {}).get("id") or ((r or {}).get("session") or {}).get("id")
+        if not sid:
+            self.log_once(("noid", n), "#%d: launch returned no id: %r" % (n, r))
+            return
+        self.s["queue"].remove(n)
+        self.s["launches"][str(n)] = self.s["launches"].get(str(n), 0) + 1
+        self.s["tracked"][str(n)] = {
+            "sid": sid, "name": name, "launched": self.clock(),
+            "last_approve": 0, "human_since": None, "human_logged": False,
+            "done_since": None, "misses": 0}
+        existing.add(name)
+        self.log("launched #%d as %s (%s)" % (n, name, sid))
 
     # -- tracked session servicing
-    def _is_done(self, n, ticket_state):
+    def _is_done(self, ticket_state):
         if self.mode == "refine":
             return ticket_state != "BACKLOG"
         return ticket_state == "CLOSED"
 
-    def _ticket_state(self, n):
-        if self.mode == "refine" and n not in self.s.get("src_nums", []):
-            pass
-        return self.issues.get(n)["state"]
-
-    def _classify(self, sess):
-        ctx = sess.get("prompt_context") or ""
-        if not sess.get("waiting_for_input"):
+    def _classify(self, sess, ctx, stopped):
+        waiting = bool(sess.get("waiting_for_input"))
+        if not waiting and not stopped:
             return WORKING
+        if not ctx.strip():
+            return UNKNOWN if waiting else WORKING
         if is_idle_box(ctx):
             return IDLE
         if is_permission_dialog(ctx):
             return PERMISSION
-        return HUMAN
+        # Only the hub's waiting flag justifies "needs human"; a hub-stopped
+        # session showing a spinner is just working.
+        return HUMAN if waiting else WORKING
+
+    def _peek(self, tr):
+        """Peek a session's screen. Returns cleaned text, or None when it
+        could not be read (no websockets, cap hit, error)."""
+        if self.peek is None:
+            self.log_once(("nopeek", tr["sid"]),
+                          "#%s: cannot see prompts for sessions with empty "
+                          "prompt_context (install `websockets`)" % tr["name"])
+            return None
+        if self._peeks >= MAX_PEEKS_PER_TICK:
+            return None
+        self._peeks += 1
+        try:
+            return strip_ansi(self.peek(self.host, tr["sid"]))
+        except PeekUnavailable:
+            self.log_once(("nopeek", tr["sid"]),
+                          "%s: cannot see prompts for sessions with empty "
+                          "prompt_context (install `websockets`)" % tr["name"])
+        except Exception as e:
+            self.log_once(("peekerr", tr["sid"], repr(e)),
+                          "%s: peek failed: %r" % (tr["name"], e))
+        return None
 
     def _service_tracked(self):
-        now = self.clock()
         for key in list(self.s["tracked"]):
-            tr = self.s["tracked"][key]
-            n = int(key)
-            sess = self.hub.session(self.host, tr["sid"])
-            if sess is None:
+            tr = self.s["tracked"].get(key)
+            if tr is None:
+                continue
+            try:
+                self._service_one(key, tr)
+            except AuthExpired:
+                raise
+            except Exception as e:
+                self.log_once(("svcerr", key, repr(e)),
+                              "#%s service error: %r" % (key, e))
+
+    def _service_one(self, key, tr):
+        now = self.clock()
+        n = int(key)
+        sess = self.hub.session(self.host, tr["sid"])
+        if sess is None:
+            tr["misses"] = tr.get("misses", 0) + 1
+            if tr["misses"] >= 2:
                 self.log("#%d: session gone, untracking" % n)
                 del self.s["tracked"][key]
-                continue
-            state = sess.get("state")
-            if state in ("stopped", "error"):
-                self._handle_stopped(n, key, tr, state, now)
-                continue
-            kind = self._classify(sess)
-            ctx = sess.get("prompt_context") or ""
-            if kind == PERMISSION:
-                tr["human_since"] = None
-                tr["human_logged"] = False
-                if now - tr["last_approve"] >= 20:
-                    self.hub.send(self.host, tr["sid"], "\r")
-                    tr["last_approve"] = now
-                    self.log("#%d approved: %s" % (n, snippet(ctx)))
-            elif kind == HUMAN:
-                if tr["human_since"] is None:
-                    tr["human_since"] = now
-                if not tr["human_logged"]:
-                    tr["human_logged"] = True
-                    self.log("#%d needs human: %s" % (n, snippet(ctx)))
-            else:
-                tr["human_since"] = None
-                tr["human_logged"] = False
-            # done check
-            tstate = self.issues.get(n)["state"]
-            if self._is_done(n, tstate):
-                if tr["done_since"] is None:
-                    tr["done_since"] = now
-                if kind == IDLE or now - tr["done_since"] >= 10 * 60:
-                    self.hub.delete(self.host, tr["sid"])
-                    del self.s["tracked"][key]
-                    self.log("#%d done (%s), deleted %s" % (n, tstate, tr["name"]))
-            else:
-                tr["done_since"] = None
+            return
+        tr["misses"] = 0
+        if sess.get("name") not in (None, tr["name"]):
+            self.log("#%d: session %s now named %r, untracking without touching"
+                     % (n, tr["name"], sess.get("name")))
+            del self.s["tracked"][key]
+            return
+        state = sess.get("state")
+        hub_ctx = sess.get("prompt_context") or ""
+        waiting = bool(sess.get("waiting_for_input"))
+        stopped = state == "stopped"
 
-    def _handle_stopped(self, n, key, tr, state, now):
+        screen = None
+        if stopped or (waiting and not hub_ctx.strip()):
+            screen = self._peek(tr)
+        ctx = hub_ctx
+        if screen is not None and (stopped or not hub_ctx.strip()):
+            ctx = screen if screen.strip() or not hub_ctx.strip() else hub_ctx
+        dead = screen is not None and screen_is_dead(screen)
+
+        if state == "error" and self.mode == "refine":
+            self.hub.delete(self.host, tr["sid"])
+            del self.s["tracked"][key]
+            self.log("#%d session error, deleted and untracked" % n)
+            return
+        if stopped:
+            if self._handle_stopped(n, key, tr, now, screen, dead):
+                return
+        elif state == "error":
+            self.log_once(("stop", key), "#%d hub reports error (unreliable), "
+                          "left alone" % n)
+
+        kind = self._classify(sess, ctx, stopped)
+        unsent = idle_input_text(ctx) if kind == IDLE else ""
+        if kind == PERMISSION:
+            tr["human_since"] = None
+            tr["human_logged"] = False
+            if now - tr["last_approve"] >= 20:
+                self.hub.send(self.host, tr["sid"], "\r")
+                tr["last_approve"] = now
+                self.log("#%d approved: %s" % (n, snippet(ctx)))
+        elif kind == HUMAN:
+            if tr["human_since"] is None:
+                tr["human_since"] = now
+            if not tr["human_logged"]:
+                tr["human_logged"] = True
+                self.log("#%d needs human: %s" % (n, snippet(ctx)))
+        elif kind == IDLE and unsent:
+            if tr.get("unsent") != unsent:
+                tr["unsent"] = unsent
+                self.log("#%d needs human: unsent text in input box: %s"
+                         % (n, unsent[:160]))
+        else:
+            tr["human_since"] = None
+            tr["human_logged"] = False
+        if kind != IDLE or not unsent:
+            tr["unsent"] = None
+
+        # done check
+        tstate = self.issues.get(n)["state"]
+        if self._is_done(tstate):
+            if tr["done_since"] is None:
+                tr["done_since"] = now
+            timed_out = now - tr["done_since"] >= 10 * 60
+            idle_ok = kind == IDLE and not unsent
+            # never delete a hub-stopped/error session on timeout alone
+            if idle_ok or (timed_out and state not in ("stopped", "error")) \
+                    or (timed_out and kind == IDLE):
+                self.hub.delete(self.host, tr["sid"])
+                del self.s["tracked"][key]
+                self.log("#%d done (%s), deleted %s" % (n, tstate, tr["name"]))
+        else:
+            tr["done_since"] = None
+
+    def _handle_stopped(self, n, key, tr, now, screen, dead):
+        """Hub says `stopped` (unreliable). Returns True if the session was
+        removed. Never deletes without a peek showing the session is dead."""
         if self.mode == "refine":
-            self.hub.delete(self.host, tr["sid"])
-            del self.s["tracked"][key]
-            self.log("#%d session %s, deleted and untracked" % (n, state))
-            return
-        if now - tr["launched"] <= 120 and state == "stopped":
-            self.hub.delete(self.host, tr["sid"])
-            del self.s["tracked"][key]
-            if self.s["launches"].get(key, 0) < 3:
-                self.log("#%d stopped early (agentd #704), relaunching" % n)
-                self._enqueue(n)
-            else:
-                self.log("#%d stopped early 3 times, giving up" % n)
-            return
-        if not tr.get("stopped_logged"):
-            tr["stopped_logged"] = True
-            self.log("#%d hub reports %s (unreliable), leaving session" % (n, state))
+            if dead:
+                self.hub.delete(self.host, tr["sid"])
+                del self.s["tracked"][key]
+                self.log("#%d session stopped and screen is dead, deleted and "
+                         "untracked" % n)
+                return True
+            self.log_once(("stop", key), "#%d stopped (unreliable), left alone"
+                          % n)
+            return False
+        if now - tr["launched"] <= 120:
+            if dead:
+                self.hub.delete(self.host, tr["sid"])
+                del self.s["tracked"][key]
+                if self.s["launches"].get(key, 0) < 3:
+                    self.log("#%d stopped early (agentd #704), relaunching" % n)
+                    self._enqueue(n)
+                else:
+                    self.log("#%d stopped early 3 times, giving up" % n)
+                return True
+            return False
+        self.log_once(("stop", key), "#%d stopped (unreliable), left alone" % n)
+        return False
 
 
 # ---------------------------------------------------------------- startup
@@ -421,6 +664,8 @@ def repo_name():
 
 
 def resolve_host(hub, profile, explicit):
+    """Host owning $AGENTD_SESSION_ID, else the single online agent (having
+    `profile` when one is given)."""
     if explicit:
         return explicit
     sid = os.environ.get("AGENTD_SESSION_ID")
@@ -429,34 +674,35 @@ def resolve_host(hub, profile, explicit):
             if any(s["id"] == sid for s in a.get("sessions", [])):
                 return a["agent_name"]
     cands = [a["name"] for a in hub.agents()
-             if a.get("online", True) and profile in (a.get("profiles") or {})]
+             if a.get("online", True)
+             and (not profile or profile in (a.get("profiles") or {}))]
     if len(cands) == 1:
         return cands[0]
     sys.exit("cannot determine host (%d candidates: %s); pass --host"
              % (len(cands), cands))
 
 
+def find_session_host(hub, sid):
+    for a in hub.all_sessions():
+        if any(s["id"] == sid for s in a.get("sessions", [])):
+            return a["agent_name"]
+    return None
+
+
 def cmd_peek(args):
+    api = os.environ.get("CADENCE_API_URL", "").rstrip("/")
+    hub_url = args.hub or (api + "/api/v1" if api else "")
     try:
-        import websockets.sync.client as ws
-    except ImportError:
-        sys.exit("peek needs the optional `websockets` package (pip install websockets)")
-    hub = (args.hub or os.environ.get("CADENCE_API_URL", "").rstrip("/") + "/api/v1")
-    base = hub.replace("https://", "wss://").replace("http://", "ws://")
-    base = base.rsplit("/api/v1", 1)[0]
-    host = args.host or resolve_host(Hub(hub), args.profile or "", None)
-    url = "%s/ws/terminal/%s/%s" % (base, host, args.session)
-    deadline = time.time() + 3
-    with ws.connect(url, subprotocols=["tty"]) as c:  # send nothing
-        while time.time() < deadline:
-            try:
-                m = c.recv(timeout=1)
-            except TimeoutError:
-                continue
-            if isinstance(m, bytes):
-                m = m.decode("utf-8", "replace")
-            if m.startswith("0"):
-                sys.stdout.write(m[1:])
+        hub = Hub(hub_url)
+        host = args.host or find_session_host(hub, args.session) \
+            or resolve_host(hub, None, None)
+        text = peek_screen(hub_url, host, args.session)
+    except PeekUnavailable:
+        sys.exit("peek needs the optional `websockets` package "
+                 "(use a venv, e.g. python3 -m venv V && V/bin/pip install websockets)")
+    except ValueError as e:
+        sys.exit(str(e))
+    sys.stdout.write(strip_ansi(text))
 
 
 def main(argv=None):
@@ -466,17 +712,16 @@ def main(argv=None):
     pk.add_argument("session")
     pk.add_argument("--host")
     pk.add_argument("--hub")
-    pk.add_argument("--profile")
-    for p in (ap,):
-        p.add_argument("--mode", choices=["refine", "lead"])
-        p.add_argument("--state-dir")
-        p.add_argument("--project")
-        p.add_argument("--hub")
-        p.add_argument("--host")
-        p.add_argument("--profile")
-        p.add_argument("--max", type=int)
-        p.add_argument("--poll", type=int, default=30)
-        p.add_argument("--include", default="")
+    ap.add_argument("--mode", choices=["refine", "lead"])
+    ap.add_argument("--state-dir")
+    ap.add_argument("--project")
+    ap.add_argument("--hub")
+    ap.add_argument("--host")
+    ap.add_argument("--profile")
+    ap.add_argument("--max", type=int)
+    ap.add_argument("--poll", type=int, default=30)
+    ap.add_argument("--include", default="",
+                    help="comma-separated baseline ticket numbers, or 'all'")
     args = ap.parse_args(argv)
     if args.cmd == "peek":
         return cmd_peek(args)
@@ -493,22 +738,38 @@ def main(argv=None):
     hub_url = args.hub or (api + "/api/v1" if api else "")
     if not hub_url:
         sys.exit("set CADENCE_API_URL or pass --hub")
-    hub = Hub(hub_url)
+    try:
+        hub = Hub(hub_url)
+    except ValueError as e:
+        sys.exit(str(e))
     profile = args.profile or repo_name() + "-claude"
     host = resolve_host(hub, profile, args.host)
     agent = next((a for a in hub.agents() if a["name"] == host), None)
     if not agent or profile not in (agent.get("profiles") or {}):
         sys.exit("profile %s not found on host %s" % (profile, host))
-    out = subprocess.run(["issues", "project", "list", "--json"],
-                         capture_output=True, text=True, timeout=60).stdout
-    projects = json.loads(out[out.index("["):])
+    try:
+        projects = issues_json(["project", "list", "--json"], opener="[")
+    except AuthExpired:
+        sys.exit(AUTH_MSG)
+    except IssuesError as e:
+        sys.exit("cannot list projects: %s" % e)
     prefix = next((p["id"] for p in projects
                    if p["name"] == project or p["id"] == project), None)
     if not prefix:
         sys.exit("project %s not found in `issues project list`" % project)
-    inc = [int(x) for x in args.include.split(",") if x.strip()]
+    inc_all = args.include.strip().lower() == "all"
+    try:
+        inc = [] if inc_all else [int(x) for x in args.include.split(",")
+                                  if x.strip()]
+    except ValueError:
+        sys.exit("--include takes comma-separated ticket numbers or 'all'")
+    if not os.path.isdir(args.state_dir):
+        os.makedirs(args.state_dir, mode=0o700, exist_ok=True)
+    with open(os.path.join(args.state_dir, "pid"), "w") as f:
+        f.write(str(os.getpid()))
     w = Watcher(args.mode, hub, Issues(project), host, profile, prefix,
-                args.state_dir, args.max, inc)
+                args.state_dir, args.max, inc, include_all=inc_all,
+                peek=lambda h, s: peek_screen(hub_url, h, s))
     w.log("watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds"
           % (project, args.mode, host, profile, prefix, w.max, args.poll))
     while True:
