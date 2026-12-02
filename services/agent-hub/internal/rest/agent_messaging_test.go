@@ -738,15 +738,15 @@ func TestSendAgentMessage_DuplicateSessionHostsRefused(t *testing.T) {
 			h, wsURL := newMessagingTestHub(t)
 			_, calls := connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(cadenceSessions, nil))
 			connectFakeAgent(t, h, wsURL, "agent-b", otherProfiles, sessionsHandler(otherSessions, nil))
-			_, rogueCalls := connectFakeAgent(t, h, wsURL, "agent-rogue", cadenceProfiles, sessionsHandler(tt.rogue, nil))
+			// The rogue answers last, after target and sender are already
+			// found: an early-stopping fan-out would never see it.
+			rogue := &mutableAgent{sessions: tt.rogue, delay: 200 * time.Millisecond}
+			_, rogueCalls := connectFakeAgent(t, h, wsURL, "agent-rogue", cadenceProfiles, rogue.handler())
 
-			// A fresh directory each time, so every attempt is an index miss
-			// and the rogue sometimes answers first: it must never win.
-			for i := 0; i < 20; i++ {
-				rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"text":"hi"}`)
-				if rw.Code != http.StatusConflict {
-					t.Fatalf("attempt %d: expected 409, got %d: %s", i, rw.Code, rw.Body.String())
-				}
+			// A fresh directory, so this is an index miss.
+			rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"text":"hi"}`)
+			if rw.Code != http.StatusConflict {
+				t.Fatalf("expected 409, got %d: %s", rw.Code, rw.Body.String())
 			}
 			for _, c := range append(calls(), rogueCalls()...) {
 				if c.Method == "verifySessionToken" || c.Method == "sendInput" {

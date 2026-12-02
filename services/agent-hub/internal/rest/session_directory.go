@@ -146,8 +146,13 @@ func (d *sessionDirectory) discover(ctx context.Context) ([]agentSessionsResult,
 // every ID to exactly one online agent, only those agents are asked; any ID
 // not found there (or not indexed, or ambiguous) is then looked for on the
 // remaining agents, all of which are waited for so that a duplicate claim is
-// always seen (#739). The returned
-// results come from live listSessions calls, never from the discovery cache.
+// always seen (#739). The returned results come from live listSessions
+// calls, never from the discovery cache.
+//
+// An index hit asks only the indexed owner, so a second agent that starts
+// claiming an ID after it was indexed is not seen until the next fan-out
+// records it. That agent is never asked to verify or deliver in the
+// meantime. Pinning IDs to their first agent is tracked in #791.
 func (d *sessionDirectory) locate(ctx context.Context, deadline time.Duration, ids ...string) ([]agentSessionsResult, []agentFanOutError) {
 	ctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()

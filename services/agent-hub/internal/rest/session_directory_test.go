@@ -550,13 +550,10 @@ func TestSendAgentMessage_DuplicateTargetIs409(t *testing.T) {
 		t.Fatal("expected s-dup to be ambiguous")
 	}
 
-	// No delays: the fallback must not stop at the first
-	// agent that reports s-dup.
-	for i := 0; i < 20; i++ {
-		rw := doMessage(t, mux, "s-dup", `{"text":"hi"}`)
-		if rw.Code != http.StatusConflict {
-			t.Fatalf("attempt %d: expected 409 for a duplicate target, got %d: %s", i, rw.Code, rw.Body.String())
-		}
+	// The fallback waits for every agent, so both claims are always seen
+	// (answer ordering is covered by TestSendAgentMessage_DuplicateSessionHostsRefused).
+	if rw := doMessage(t, mux, "s-dup", `{"text":"hi"}`); rw.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for a duplicate target, got %d: %s", rw.Code, rw.Body.String())
 	}
 	if len(sendInputs(aCalls))+len(sendInputs(bCalls)) != 0 {
 		t.Error("nothing may be delivered for an ambiguous target")
