@@ -358,22 +358,23 @@ func (hc *holderConn) close() {
 // a full ring buffer snapshot (~1 MiB), and at startup every restored session
 // reconnects and every unclaimed socket is swept at about the same time.
 func dialHolder(socket string) (*holderConn, error) {
-	c, err := net.DialTimeout("unix", socket, holderDialTimeout)
-	if err != nil {
-		return nil, fmt.Errorf("pty holder: dial %s: %w", socket, err)
-	}
-	// Take a slot only for the handshake, which is what allocates. Wait for
-	// one at most holderDialTimeout, so callers (redial, Destroy, the sweep)
-	// stay bounded even while unresponsive holders hold every slot.
+	// Take the slot before connecting: a holder registers a client as soon
+	// as it connects (displacing the previous one) and starts writing its
+	// snapshot, so the connection must not sit idle waiting for a slot. Wait
+	// at most holderDialTimeout, so callers (redial, Destroy, the sweep) stay
+	// bounded even while unresponsive holders hold every slot.
 	slot := time.NewTimer(holderDialTimeout)
 	select {
 	case holderDialSem <- struct{}{}:
 		slot.Stop()
 	case <-slot.C:
-		_ = c.Close()
 		return nil, fmt.Errorf("pty holder: dial %s: too many holder handshakes in progress", socket)
 	}
 	defer func() { <-holderDialSem }()
+	c, err := net.DialTimeout("unix", socket, holderDialTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("pty holder: dial %s: %w", socket, err)
+	}
 	conn := c.(*net.UnixConn)
 	hc := &holderConn{conn: conn}
 	fail := func(err error) (*holderConn, error) {

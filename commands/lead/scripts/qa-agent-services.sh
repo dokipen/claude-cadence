@@ -174,6 +174,17 @@ EOF
 }
 
 # On a failed start, stop whatever did start rather than leaving it running.
+# remove_tmp_holder_dir: removes the /tmp holder dir an earlier `up` made
+# (only that exact shape), so neither `down` nor a re-run of `up` after a
+# failed start leaks it.
+remove_tmp_holder_dir() {
+    local holder_dir=""
+    [[ -f "$QA/holder_dir" ]] && holder_dir="$(cat "$QA/holder_dir")"
+    if [[ "$holder_dir" =~ ^/tmp/qah\.[A-Za-z0-9]+$ && -d "$holder_dir" ]]; then
+        rm -rf "$holder_dir"
+    fi
+}
+
 on_start_error() {
     echo "Start failed; stopping any QA processes that came up." >&2
     stop_processes >&2 || true
@@ -184,6 +195,7 @@ cmd_up() {
         echo "ERROR: a QA pair is already running for this worktree; use 'restart', or 'down' first" >&2
         exit 1
     fi
+    remove_tmp_holder_dir
     rm -rf "$QA"
     mkdir -p "$QA/bin" "$QA/root" "$QA/sessions" "$QA/logs"
     chmod 700 "$QA"
@@ -313,13 +325,7 @@ cmd_down() {
         fi
     done
 
-    # A /tmp holder dir made by `up` (only that exact shape is removed).
-    local holder_dir=""
-    [[ -f "$QA/holder_dir" ]] && holder_dir="$(cat "$QA/holder_dir")"
-    if [[ "$holder_dir" =~ ^/tmp/qah\.[A-Za-z0-9]+$ && -d "$holder_dir" ]]; then
-        rm -rf "$holder_dir"
-    fi
-
+    remove_tmp_holder_dir
     rm -rf "$QA"
     echo "QA pair torn down; removed $QA"
 }
