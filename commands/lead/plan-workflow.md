@@ -39,7 +39,7 @@ Using the outline from Plan Phase 1, delegate to a `general-purpose` agent to wr
    ```bash
    bash "$CADENCE_ROOT/commands/lead/scripts/wait-for-checks-and-merge.sh"
    ```
-   The script auto-selects `gtimeout` (macOS with GNU coreutils) or `timeout` (Linux) internally. (`--watch` returns immediately if checks are already green.) It first waits up to 60s for checks to register, and merges without `--delete-branch` (which fails inside a worktree), deleting the remote branch with `git push origin --delete` instead.
+   The script auto-selects `gtimeout` (macOS with GNU coreutils) or `timeout` (Linux) internally. It first waits up to 60s for checks to register, then polls them for up to 600s, returning at once if they are already green and judging a check that GitHub leaves pending after its Actions job concluded by that conclusion. It merges without `--delete-branch` (which fails inside a worktree), deleting the remote branch with `git push origin --delete` instead.
 
    - If checks pass: the merge proceeds automatically; continue to Plan Phase 3
    - Exit code 1 covers several causes (no checks registered, failed checks, a failed merge); read the script's stderr to tell them apart

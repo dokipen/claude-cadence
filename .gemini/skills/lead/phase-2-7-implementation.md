@@ -167,11 +167,11 @@ docker compose -p <PROJECT_NAME> down
 
 ### Phase 7: Merge and Cleanup
 
-1. Wait for PR checks to pass, then merge. Use a 10-minute timeout to avoid blocking on stuck checks (`--watch` returns immediately if checks are already green):
+1. Wait for PR checks to pass, then merge. The script waits at most 10 minutes so stuck checks cannot block it, and returns at once if the checks are already green:
    ```bash
    bash "$CADENCE_ROOT/commands/lead/scripts/wait-for-checks-and-merge.sh"
    ```
-   The script auto-selects `gtimeout` (macOS with GNU coreutils) or `timeout` (Linux) internally. It first waits up to 60s (`CHECKS_REGISTER_TIMEOUT`) for checks to register, so it is safe to run right after a push. It merges without `--delete-branch` (which fails inside a worktree) and deletes the remote branch with `git push origin --delete` instead.
+   The script auto-selects `gtimeout` (macOS with GNU coreutils) or `timeout` (Linux) internally. It first waits up to 60s (`CHECKS_REGISTER_TIMEOUT`) for checks to register, so it is safe to run right after a push. It then polls the checks for up to 600s (`CHECKS_WAIT_TIMEOUT`), failing fast on a failed check. When GitHub keeps reporting a check as pending after its Actions job has concluded (or its workflow run has completed), the script logs the stale check and judges it by that conclusion instead of waiting out the timeout. It merges without `--delete-branch` (which fails inside a worktree) and deletes the remote branch with `git push origin --delete` instead.
 
    - If checks pass: the merge proceeds automatically
    - Exit code 1 covers several causes (no checks registered, failed checks, a failed merge); read the script's stderr to tell them apart
