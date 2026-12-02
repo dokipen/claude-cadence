@@ -91,7 +91,13 @@ export function AgentdInstances({ sessions }: AgentdInstancesProps) {
 
   return (
     <div className={styles.page} data-testid="agentd-instances">
-      <h1 className={styles.title}>Agentd instances</h1>
+      <div className={styles.header}>
+        <h1 className={styles.title}>Agentd instances</h1>
+        {/* install.html is a static page outside the SPA, so a router Link cannot reach it. */}
+        <a className={styles.installLink} href="/install.html" data-testid="agentd-install-link">
+          Install agentd
+        </a>
+      </div>
       {error && <p className={styles.error}>{error}</p>}
       {loading && agents.length === 0 ? (
         <p>Loading agents…</p>

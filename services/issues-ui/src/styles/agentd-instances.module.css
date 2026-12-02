@@ -5,9 +5,24 @@
   color: var(--text);
 }
 
+.header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  margin: 0 0 1rem;
+}
+
 .title {
   font-size: 1.25rem;
-  margin: 0 0 1rem;
+  margin: 0;
+}
+
+.installLink {
+  color: var(--primary-light);
+  font-size: 0.875rem;
+  text-decoration: underline;
 }
 
 .table {

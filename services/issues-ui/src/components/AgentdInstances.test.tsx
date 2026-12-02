@@ -100,6 +100,20 @@ describe("AgentdInstances", () => {
     await waitFor(() => expect(mockFetchConfig).toHaveBeenCalledTimes(2));
   });
 
+  it("links to the install instructions page when instances exist", () => {
+    render(<AgentdInstances sessions={sessions} />);
+    expect(screen.getByTestId("agentd-row-a1")).toBeTruthy();
+    const link = screen.getByRole("link", { name: "Install agentd" });
+    expect(link.getAttribute("href")).toBe("/install.html");
+  });
+
+  it("links to the install instructions page in the empty state", () => {
+    mockAgents.value = [];
+    render(<AgentdInstances sessions={[]} />);
+    expect(screen.getByText("No agentd instances registered.")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Install agentd" }).getAttribute("href")).toBe("/install.html");
+  });
+
   it("has no edit controls", async () => {
     mockFetchConfig.mockResolvedValue(report());
     render(<AgentdInstances sessions={sessions} />);
