@@ -185,6 +185,17 @@ Profile `command` strings are Go templates evaluated at session start:
 
 Use `{{if .PluginDir}}` conditionals to omit flags when the variable is unset.
 
+### Plugin directory
+
+`plugin_dir` must be a checkout used **only** as the plugin. Never point it at a repo that agents edit, or at anything under `<root_dir>/repos`. Auto mode blocks edits inside the loaded plugin, so leads working in that repo could not edit it, and agentd warns about such a `plugin_dir` at startup. Use a separate clone, for example `<root_dir>/plugins/claude-cadence` on `main`.
+
+When `plugin_dir` is a git checkout, agentd fast-forwards it to its upstream at startup and then every `plugin_sync.interval` (default `5m`, `"0"` disables). It never discards local changes. A dirty, ahead or diverged checkout, or one with no upstream, is left alone and logged as `plugin checkout NOT updated`, with a hint for fixing it by hand.
+
+```yaml
+plugin_sync:
+  interval: "5m"
+```
+
 ### Examples
 
 ```yaml

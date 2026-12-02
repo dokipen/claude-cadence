@@ -182,6 +182,23 @@ type Config struct {
 	Cleanup  CleanupConfig      `yaml:"cleanup,omitempty"`
 	Hub      *HubConfig         `yaml:"hub,omitempty"`
 	Session  SessionConfig      `yaml:"session,omitempty"`
+	// PluginSync controls how often agentd fast-forwards the git checkouts
+	// that profiles load as plugins (plugin_dir).
+	PluginSync PluginSyncConfig `yaml:"plugin_sync,omitempty"`
+}
+
+// DefaultPluginSyncInterval is how often plugin_dir checkouts are
+// fast-forwarded when plugin_sync.interval is not set.
+const DefaultPluginSyncInterval = 5 * time.Minute
+
+// PluginSyncConfig holds plugin checkout update settings. Each profile's
+// plugin_dir that is a git checkout is fast-forwarded to its upstream at
+// startup and then every Interval; a dirty, ahead or diverged checkout is
+// reported and left alone. plugin_dir must be a checkout used only as the
+// plugin, never a repo agents edit (see the agent-service skill).
+type PluginSyncConfig struct {
+	Interval    time.Duration `yaml:"-"`                  // 0 disables updates
+	RawInterval string        `yaml:"interval,omitempty"` // default 5m; "0" disables
 }
 
 // CleanupConfig holds stale session cleanup settings.
@@ -479,6 +496,20 @@ func parseDurations(cfg *Config) error {
 		return fmt.Errorf("cleanup.no_pty_hold: %w", err)
 	}
 	cfg.Cleanup.NoPTYHold = hold
+
+	// The default is applied here rather than to RawInterval, so Write does
+	// not add plugin_sync to configs that never set it.
+	cfg.PluginSync.Interval = DefaultPluginSyncInterval
+	if cfg.PluginSync.RawInterval != "" {
+		interval, err := time.ParseDuration(cfg.PluginSync.RawInterval)
+		if err != nil {
+			return fmt.Errorf("plugin_sync.interval: %w", err)
+		}
+		if interval < 0 {
+			return fmt.Errorf("plugin_sync.interval must not be negative")
+		}
+		cfg.PluginSync.Interval = interval
+	}
 
 	return nil
 }

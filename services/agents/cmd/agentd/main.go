@@ -17,6 +17,7 @@ import (
 	"github.com/dokipen/claude-cadence/services/agents/internal/config"
 	"github.com/dokipen/claude-cadence/services/agents/internal/git"
 	"github.com/dokipen/claude-cadence/services/agents/internal/hub"
+	"github.com/dokipen/claude-cadence/services/agents/internal/pluginsync"
 	"github.com/dokipen/claude-cadence/services/agents/internal/pty"
 	"github.com/dokipen/claude-cadence/services/agents/internal/session"
 	"github.com/dokipen/claude-cadence/services/agents/internal/vault"
@@ -172,6 +173,9 @@ func main() {
 	monitor := session.NewMonitor(manager, ptyManager, 5*time.Second)
 	monitor.Start()
 
+	// Keep plugin_dir checkouts current with their upstream.
+	pluginSyncer := startPluginSync(cfg)
+
 	// Bind the legacy direct-terminal listener (if configured) before the hub
 	// client starts, so a failed bind falls back to relay mode instead of
 	// advertising an endpoint nothing serves.
@@ -261,6 +265,9 @@ func main() {
 	}
 	monitor.Stop()
 	cleaner.Stop()
+	if pluginSyncer != nil {
+		pluginSyncer.Stop()
+	}
 	// Let go of holder-backed sessions; they keep running for the next start.
 	ptyManager.Detach()
 	if persister != nil {
@@ -273,6 +280,29 @@ func main() {
 // It returns the listener and the address that should be advertised to the
 // hub. If addr is empty, or the bind fails, it returns (nil, "") so the
 // caller uses relay mode; a failed bind is logged at ERROR.
+// startPluginSync warns about profiles whose plugin_dir is inside
+// root_dir/repos (a repo agents edit: auto mode then blocks their edits as
+// edits to their own plugin) and starts fast-forwarding the other plugin
+// checkouts. Returns nil when there is nothing to update or updates are off.
+func startPluginSync(cfg *config.Config) *pluginsync.Syncer {
+	dirs, inRepos := pluginsync.Dirs(cfg.Profiles, cfg.RootDir)
+	for dir, profiles := range inRepos {
+		slog.Warn("plugin_dir is inside root_dir/repos, a repo agents edit: auto mode will block their edits there as edits to their own plugin. Point plugin_dir at a separate clone used only as the plugin; agentd does not update this one",
+			"plugin_dir", dir, "profiles", profiles)
+	}
+	if len(dirs) == 0 {
+		return nil
+	}
+	if cfg.PluginSync.Interval == 0 {
+		slog.Info("plugin checkout updates disabled (plugin_sync.interval is 0)", "plugin_dirs", dirs)
+		return nil
+	}
+	slog.Info("plugin checkout updates enabled", "plugin_dirs", dirs, "interval", cfg.PluginSync.Interval)
+	s := pluginsync.New(dirs, cfg.PluginSync.Interval, cfg.CredentialEnvVars())
+	s.Start()
+	return s
+}
+
 func bindTerminalListener(addr string) (net.Listener, string) {
 	if addr == "" {
 		return nil, ""

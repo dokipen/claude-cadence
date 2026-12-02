@@ -20,6 +20,15 @@ cleanup:
   no_pty_hold: "1h"          # Stop Running sessions whose agent PID is alive but have no PTY handle for this long (0 = unlimited)
   check_interval: "5m"       # How often to check for stale sessions
 
+# Plugin checkouts: agentd fast-forwards each profile's plugin_dir that is a
+# git checkout to its upstream, at startup and then every interval. Local
+# changes and diverged history are never discarded; they are logged as
+# warnings. plugin_dir must be a clone used only as the plugin, never a repo
+# agents edit or anything under root_dir/repos (auto mode blocks edits to the
+# loaded plugin).
+plugin_sync:
+  interval: "5m"             # "0" disables updates
+
 # Agent profiles
 profiles:
   claude-reviewer:

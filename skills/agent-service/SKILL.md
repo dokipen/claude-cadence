@@ -111,6 +111,22 @@ hub:
   reconnect_interval: "5s"
 ```
 
+### Plugin checkout (`plugin_dir`)
+
+A profile's `plugin_dir` is the folder Claude Code loads as the cadence plugin (`--plugin-dir`). **It must never point at a repo that agents edit**, at a worktree under one, or anywhere else under `<root_dir>/repos`, where agentd clones the repos sessions work in. Auto mode treats edits inside the loaded plugin as edits to the agent's own plugin and blocks them, or gives no verdict. Every lead working in that repo then stalls at its first edit (see #746, #827).
+
+Point `plugin_dir` at a **separate clone used only as the plugin**, for example `<root_dir>/plugins/claude-cadence`, checked out on `main` with an upstream. agentd keeps it current:
+
+- At startup and then every `plugin_sync.interval` (default `5m`; `"0"` turns it off), agentd fetches each profile's `plugin_dir` checkout and fast-forwards it to its upstream (`merge --ff-only @{u}`). New merges reach new sessions within one interval, with no manual `git pull`. Each update is logged at info (`plugin checkout fast-forwarded`, with `from` and `to`).
+- agentd never discards anything. If tracked files have local changes, the checkout has commits its upstream lacks, it has diverged from its upstream, HEAD is detached or the branch has no upstream, the checkout is left alone and agentd logs a warning: `plugin checkout NOT updated` with `status` (`dirty`, `ahead`, `diverged`, `no-upstream` or `error`), `detail` and `hint`. The warning appears once each time the problem changes, and agentd retries every interval. Fix the checkout by hand. Untracked files do not block updates.
+- At startup agentd warns about any `plugin_dir` inside `<root_dir>/repos` (`plugin_dir is inside root_dir/repos`), and never updates it.
+- A `plugin_dir` that is not a git checkout (for example an installed copy) is not touched.
+
+```yaml
+plugin_sync:
+  interval: "5m"   # how often to fast-forward plugin_dir checkouts; "0" disables
+```
+
 ## Interacting with Agent Sessions
 
 Session operations go through the agent-hub REST API, not directly to agentd.
