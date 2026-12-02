@@ -185,6 +185,38 @@ def dialog_at_tail(ctx):
     return bool(lines) and bool(re.match(r"^[\s❯>]*\d+\.", lines[-1]))
 
 
+# `/lead` ends its turn with this marker when Claude Code's auto-mode safety
+# check denied (or gave no verdict on) a Write/Edit (#736).
+_BLOCKED = re.compile(r"^[ \t\xa0⏺●]*BLOCKED-BY-PERMISSION:[ \t\xa0]*(.*)$")
+_BLOCKED_TAIL = 40  # lines; an earlier mention scrolled up does not count
+_BLOCKED_MAX = 300  # chars of the file list kept/logged
+_WRAP_STOP = ("❯", ">", "─", "│", "╭", "╰", "⏺", "●", "✻")
+
+
+def blocked_files(ctx):
+    """The file list of the last `BLOCKED-BY-PERMISSION: <files>` line in
+    the last 40 screen lines (whitespace collapsed, wrapped continuation
+    lines joined, max 300 chars), or None. Empty or placeholder values
+    (`<files>`) do not count."""
+    t = _clean_tail(ctx or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = t.split("\n")[-_BLOCKED_TAIL:]
+    for i in range(len(lines) - 1, -1, -1):
+        m = _BLOCKED.match(lines[i])
+        if not m:
+            continue
+        parts = [m.group(1)]
+        for nxt in lines[i + 1:]:  # a long list wraps onto indented lines
+            s = nxt.strip(" \t\xa0")
+            if not s or s.startswith(_WRAP_STOP) or _FOOTER.search(s):
+                break
+            parts.append(s)
+        files = " ".join(" ".join(parts).split())[:_BLOCKED_MAX]
+        if not files or re.fullmatch(r"<[^>]*>", files):
+            return None
+        return files
+    return None
+
+
 def snippet(ctx, n=160):
     flat = re.sub(r"\s+", " ", _clean_tail(ctx or "")).strip()
     return flat[-n:]
@@ -474,6 +506,7 @@ class Watcher:
         self.net_logged = False
         self._once = set()
         self._peeks = 0
+        self._hold = False  # launches held: a session is BLOCKED (#736)
         self.s = {"seen": [], "queue": [], "tracked": {}, "launches": {},
                   "baselined": False, "orphans": [],
                   "orphan_candidates": {}, "adopted": [],
@@ -836,7 +869,25 @@ class Watcher:
             c += 1
         return c
 
+    def _launch_hold(self):
+        """Lead mode: while any tracked session is BLOCKED by the permission
+        check (a broad auto-mode outage stalls every new lead at its first
+        edit), launch nothing. Logged once when the hold starts and ends."""
+        blocked = [k for k, t in self.s["tracked"].items() if t.get("blocked")]
+        if self.mode == "lead" and blocked:
+            if not self._hold:
+                self._hold = True
+                self.log("launches on hold: %d session(s) BLOCKED (permission)"
+                         % len(blocked))
+            return True
+        if self._hold:
+            self._hold = False
+            self.log("launches resumed")
+        return False
+
     def _launch_queue(self, src, extra=None):
+        if self._launch_hold():
+            return  # everything stays queued
         by_num = dict(extra or {})
         by_num.update({t["number"]: t for t in src})
         existing = None
@@ -1085,6 +1136,14 @@ class Watcher:
                 tr["idle_since"] = now
         else:
             tr["idle_since"] = None
+        files = blocked_files(ctx) if kind == IDLE else None
+        if files:
+            if tr.get("blocked") != files:
+                tr["blocked"] = files
+                self.log("#%d BLOCKED (permission): %s" % (n, files))
+        elif tr.get("blocked") and ctx.strip() and kind != UNKNOWN:
+            tr["blocked"] = None
+            self.log("#%d unblocked" % n)
         if kind == PERMISSION:
             tr["human_since"] = None
             tr["human_logged"] = False
@@ -1092,6 +1151,10 @@ class Watcher:
                 self.hub.send(self.host, tr["sid"], "\r")
                 tr["last_approve"] = now
                 self.log("#%d approved: %s" % (n, snippet(ctx)))
+        elif files:
+            # BLOCKED replaces "needs human"; send nothing to the session.
+            tr["human_since"] = None
+            tr["human_logged"] = False
         elif kind == HUMAN:
             if tr["human_since"] is None:
                 tr["human_since"] = now
@@ -1134,7 +1197,9 @@ class Watcher:
             timed_out = now - tr["done_since"] >= 10 * 60
             idle_ok = kind == IDLE and not unsent
             # never delete a hub-stopped/error session on timeout alone
-            if idle_ok or (timed_out and state not in ("stopped", "error")) \
+            if files:
+                pass  # never delete a BLOCKED session
+            elif idle_ok or (timed_out and state not in ("stopped", "error")) \
                     or (timed_out and kind == IDLE):
                 self.hub.delete(self.host, tr["sid"])
                 del self.s["tracked"][key]
@@ -1149,6 +1214,8 @@ class Watcher:
         else:
             tr["done_since"] = None
             tr["stuck_since"] = None
+            if files:
+                return  # BLOCKED: never reaped for idleness, never nudged
             # nudge_ok: the input box is readable (empty or not is `unsent`)
             if nudge_ok and not down and self._maybe_reap_idle_refine(
                     n, key, tr, now, kind, unsent, tstate, ctx):

@@ -58,7 +58,7 @@ Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project
 Starting the watcher is not the end of the command. Immediately arm a `Monitor` on the log so you see events as they happen (re-arm each time it expires, until the user stops the watcher):
 
 ```bash
-tail -n 0 -F "$STATE/watcher.log" | awk '/launched|approved|needs human|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored|orphan|nudged|being worked/ { gsub(/[[:cntrl:]]/, " "); print substr($0, 1, 300); fflush() }'
+tail -n 0 -F "$STATE/watcher.log" | awk '/launched|approved|needs human|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored|orphan|nudged|being worked|BLOCKED|unblocked|on hold|launches resumed/ { gsub(/[[:cntrl:]]/, " "); print substr($0, 1, 300); fflush() }'
 ```
 
 Every stage must flush per line: do not add `cut`, `head`, or `sed` without `-u` to this pipeline, since they buffer when writing to a pipe and the Monitor then receives nothing. `awk` qualifies because it calls `fflush()` after each match (it also strips control characters and truncates to 300 chars). This works as-is with BSD awk (macOS) and gawk. **mawk** (the default `awk` on Debian/Ubuntu) also buffers its *input*, so there use `mawk -W interactive` or install gawk.
@@ -66,6 +66,8 @@ Every stage must flush per line: do not add `cut`, `head`, or `sed` without `-u`
 React to events:
 
 - `needs human: ...` — the session is waiting on something that is not a permission prompt (question menu, free text). Tell the user what it asks and, if they answer, send it with the agent-hub input API. Never answer on their behalf.
+- `#N BLOCKED (permission): <files>` — auto mode's safety check denied, or gave no verdict on, an edit in that lead. The lead has posted the files and prepared diff on the ticket, added `waiting-on-human`, and stopped. Tell the user right away which sessions need an approval by hand (session `<prefix>-lead-N`, the files), and give them the unblock recipe: attach to the session, press Shift+Tab until it leaves auto mode, send `continue`, approve the edits (see `commands/lead/permission-blocks.md`). **Never make the edit yourself**, never write the files by any other route, never nudge a blocked session, and never switch its mode for the user. Granting the permission is their decision. `#N unblocked` means the lead is moving again.
+- `launches on hold: N session(s) BLOCKED (permission)` / `launches resumed` — while any lead is blocked the watcher launches nothing (every new lead would stall at its first edit during an auto-mode outage). Queued tickets launch once all blocks clear. Mention the hold when you report blocked sessions.
 - `AUTH EXPIRED` — tell the user to run `gh auth token | issues auth login --pat -`; the watcher keeps polling.
 - `NETWORK DOWN` — the watcher has failed 3 ticks in a row on connection errors (`fetch failed`, connection refused, …), almost always because the session that launched it is gone. Restart it from this live session: kill the saved PID and relaunch with the same `--state-dir` (see Warnings). Tell the user if a restart does not log `network restored` or new events. `network restored` on its own means the outage cleared; no action needed.
 - `error` / `Traceback` — read the log, diagnose, and report. If the watcher died, restart it with the same `--state-dir` (state persists, so nothing is relaunched).

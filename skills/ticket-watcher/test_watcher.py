@@ -2652,3 +2652,88 @@ def test_worked_check_error_is_not_network_loss(tmp_path):
     for _ in range(5):
         wt.tick()
     assert not any(m.startswith("NETWORK DOWN") for m in logs)
+
+
+# ------------------------------------------------------------- #736 blocks
+
+BLOCKED_CTX = ("⏺ Edit denied by auto mode.\n\n"
+               "⏺ BLOCKED-BY-PERMISSION: agents/ticket-refiner.md, "
+               "skills/ticket-watcher/watcher.py\n\n" + IDLE_BOX)
+
+
+def test_blocked_files_detects_marker():
+    assert w.blocked_files(BLOCKED_CTX) == \
+        "agents/ticket-refiner.md, skills/ticket-watcher/watcher.py"
+
+
+def test_blocked_files_ignores_placeholder_empty_and_scrolled():
+    assert w.blocked_files("BLOCKED-BY-PERMISSION: <files>\n" + IDLE_BOX) is None
+    assert w.blocked_files("⏺ BLOCKED-BY-PERMISSION:\n" + IDLE_BOX) is None
+    old = "⏺ BLOCKED-BY-PERMISSION: a.py\n" + "line\n" * 60 + IDLE_BOX
+    assert w.blocked_files(old) is None
+    assert w.blocked_files("") is None and w.blocked_files(None) is None
+    # mid-line mention (e.g. quoted in prose) does not count
+    assert w.blocked_files("⏺ ends with `BLOCKED-BY-PERMISSION: a.py`\n"
+                           + IDLE_BOX) is None
+
+
+def test_blocked_files_wrapped_with_ansi():
+    raw = ("\x1b[1m⏺\x1b[0m BLOCKED-BY-PERMISSION: agents/ticket-refiner.md,\r\n"
+           "  skills/ticket-watcher/watcher.py\r\n\r\n"
+           "\x1b[2m────\x1b[0m\r\n❯ \r\n" + IDLE_BOX)
+    assert w.blocked_files(w.strip_ansi(raw)) == \
+        "agents/ticket-refiner.md, skills/ticket-watcher/watcher.py"
+
+
+def test_blocked_session_logged_once_never_nudged(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    wt.sleep = lambda s: None
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    for _ in range(4):
+        wt.tick()
+        clk.t += 15 * 60
+    assert [m for m in logs if "BLOCKED (permission):" in m] == [
+        "#1 BLOCKED (permission): agents/ticket-refiner.md, "
+        "skills/ticket-watcher/watcher.py"]
+    assert hub.sent == [] and hub.deleted == []
+    assert not any("needs human" in m for m in logs)
+    assert "1" in wt.s["tracked"]
+
+
+def test_blocked_done_ticket_not_deleted(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    iss.set(1, "CLOSED")
+    for _ in range(3):
+        wt.tick()
+        clk.t += 11 * 60
+    assert hub.deleted == [] and "1" in wt.s["tracked"]
+
+
+def test_blocked_then_unblocked(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()
+    hub.sess[sid].update(waiting_for_input=False, prompt_context="working")
+    wt.tick()
+    wt.tick()
+    assert logs.count("#1 unblocked") == 1
+    assert not wt.s["tracked"]["1"].get("blocked")
+
+
+def test_launches_held_while_blocked(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()                      # block detected
+    iss.set(2, "REFINED")
+    wt.tick()
+    wt.tick()
+    assert [c for c in hub.created if c[0] == "PID-lead-2"] == []
+    assert 2 in wt.s["queue"]
+    assert logs.count(
+        "launches on hold: 1 session(s) BLOCKED (permission)") == 1
+    hub.sess[sid].update(waiting_for_input=False, prompt_context="working")
+    wt.tick()                      # unblocks (service runs after launch)
+    wt.tick()
+    assert ("PID-lead-2", "/lead 2") in hub.created
+    assert logs.count("launches resumed") == 1
