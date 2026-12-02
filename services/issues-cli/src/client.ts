@@ -1,6 +1,13 @@
 import { GraphQLClient } from "graphql-request";
 import { gql } from "graphql-request";
-import { getApiUrl, getAuthToken, getRefreshToken, setAuthTokens } from "./config.js";
+import {
+  getApiUrl,
+  getAuthToken,
+  getStoredAuthToken,
+  getRefreshToken,
+  setAuthTokens,
+  withAuthLock,
+} from "./config.js";
 
 const REFRESH_TOKEN_MUTATION = gql`
   mutation RefreshToken($refreshToken: String!) {
@@ -39,27 +46,59 @@ function createRawClient(url: string, token?: string): GraphQLClient {
   return new GraphQLClient(url, { headers });
 }
 
-async function tryRefresh(url: string): Promise<string | null> {
-  const refreshTokenValue = getRefreshToken();
-  if (!refreshTokenValue) {
-    return null;
-  }
+/**
+ * Get a usable access token after `rejectedToken` was refused.
+ *
+ * Every `issues` process shares auth.json, and refresh tokens are single-use
+ * (the server revokes one as it rotates it). Without coordination, two processes
+ * whose access token expired at the same time both refresh: one wins, and the
+ * other's refresh token is already revoked, so it reports an expired session (#766).
+ * So: refresh under a cross-process lock, and before and after refreshing, use
+ * the stored token if another process has already rotated it.
+ */
+async function tryRefresh(url: string, rejectedToken: string | undefined): Promise<string | null> {
+  // Not getAuthToken(): with ISSUES_AUTH_TOKEN set it keeps returning the env
+  // token that was just rejected. getStoredAuthToken() is undefined then.
+  const rotatedByOther = (): string | null => {
+    const stored = getStoredAuthToken();
+    return stored && stored !== rejectedToken ? stored : null;
+  };
 
-  try {
-    const refreshClient = createRawClient(url);
-    const result = await refreshClient.request<RefreshResult>(
-      REFRESH_TOKEN_MUTATION,
-      { refreshToken: refreshTokenValue }
-    );
+  return withAuthLock(async () => {
+    const already = rotatedByOther();
+    if (already) {
+      return already;
+    }
 
-    const newToken = result.refreshToken.token;
-    const newRefreshToken = result.refreshToken.refreshToken;
-    setAuthTokens(newToken, newRefreshToken);
-    return newToken;
-  } catch {
-    return null;
-  }
+    const refreshTokenValue = getRefreshToken();
+    if (!refreshTokenValue) {
+      return null;
+    }
+
+    try {
+      const refreshClient = createRawClient(url);
+      const result = await refreshClient.request<RefreshResult>(
+        REFRESH_TOKEN_MUTATION,
+        { refreshToken: refreshTokenValue }
+      );
+
+      const newToken = result.refreshToken.token;
+      const newRefreshToken = result.refreshToken.refreshToken;
+      setAuthTokens(newToken, newRefreshToken);
+      return newToken;
+    } catch {
+      // Lost a race with a process that did not take the lock (e.g. an older CLI).
+      return rotatedByOther();
+    }
+  });
 }
+
+/**
+ * Auth recoveries allowed per request: one for the expected expiry, one more in
+ * case the token another process stored was itself stale. Stops a request from
+ * refreshing forever when the server keeps refusing (e.g. allowlist removal).
+ */
+const MAX_AUTH_RECOVERIES = 2;
 
 export function isAuthError(error: unknown): boolean {
   const err = error as { response?: { errors?: Array<{ extensions?: { code?: string } }> } };
@@ -112,8 +151,8 @@ export function getRetryAfterMs(error: unknown): number | null {
  */
 export function getClient(): GraphQLClient {
   const url = getApiUrl();
-  const token = getAuthToken();
-  const client = createRawClient(url, token);
+  let currentToken = getAuthToken();
+  const client = createRawClient(url, currentToken);
 
   // Wrap the request method to intercept auth errors and rate limit errors
   let originalRequest = client.request.bind(client) as typeof client.request;
@@ -121,6 +160,7 @@ export function getClient(): GraphQLClient {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (client as any).request = async (documentOrOptions: any, variables?: any, requestHeaders?: any) => {
     let attempt = 0;
+    let authRecoveries = 0;
 
     while (true) {
       try {
@@ -139,14 +179,16 @@ export function getClient(): GraphQLClient {
           continue;
         }
 
-        if (!isAuthError(error)) {
+        if (!isAuthError(error) || authRecoveries >= MAX_AUTH_RECOVERIES) {
           throw error;
         }
+        authRecoveries++;
 
-        const newToken = await tryRefresh(url);
+        const newToken = await tryRefresh(url, currentToken);
         if (!newToken) {
           throw error;
         }
+        currentToken = newToken;
 
         // Switch to refreshed-token client and retry (stays in the loop for 429 protection)
         const retryClient = createRawClient(url, newToken);

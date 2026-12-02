@@ -34,6 +34,13 @@ type Config struct {
 	Audit AuditConfig `yaml:"audit"`
 	// AgentIdentity configures per-agent identity pinning (issue #798).
 	AgentIdentity AgentIdentityConfig `yaml:"agent_identity"`
+	// TrustedProxies lists reverse proxy addresses (bare IPs or CIDRs) whose
+	// X-Forwarded-For / X-Real-IP headers are honoured when resolving the
+	// client IP for rate limiting and audit records. Empty: headers are
+	// ignored and the TCP peer address is the client IP.
+	TrustedProxies []string `yaml:"trusted_proxies"`
+	// TrustedProxyNets is TrustedProxies parsed by Load.
+	TrustedProxyNets []*net.IPNet `yaml:"-"`
 }
 
 // Agent identity modes.
@@ -52,6 +59,37 @@ type AgentIdentityConfig struct {
 	// PinFile is the JSON file holding agent name -> public key pins. Empty
 	// keeps pins in memory only (lost on restart). Required in required mode.
 	PinFile string `yaml:"pin_file"`
+}
+
+// ParseTrustedProxies parses bare IPs and CIDRs into networks. A bare IP
+// becomes a single-address network (/32 or /128). A /0 prefix is refused:
+// it would trust every peer, letting any caller spoof its client IP.
+func ParseTrustedProxies(entries []string) ([]*net.IPNet, error) {
+	nets := make([]*net.IPNet, 0, len(entries))
+	for i, e := range entries {
+		e = strings.TrimSpace(e)
+		if strings.Contains(e, "/") {
+			_, n, err := net.ParseCIDR(e)
+			if err != nil {
+				return nil, fmt.Errorf("trusted_proxies[%d]: invalid CIDR %q", i, e)
+			}
+			if ones, _ := n.Mask.Size(); ones == 0 {
+				return nil, fmt.Errorf("trusted_proxies[%d]: %q trusts every address", i, e)
+			}
+			nets = append(nets, n)
+			continue
+		}
+		ip := net.ParseIP(e)
+		if ip == nil {
+			return nil, fmt.Errorf("trusted_proxies[%d]: invalid IP %q", i, e)
+		}
+		if v4 := ip.To4(); v4 != nil {
+			nets = append(nets, &net.IPNet{IP: v4, Mask: net.CIDRMask(32, 32)})
+		} else {
+			nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)})
+		}
+	}
+	return nets, nil
 }
 
 // ConfigWriteConfig is the allow-list for agentd config writes.
@@ -375,6 +413,12 @@ func validate(cfg *Config) error {
 		return fmt.Errorf("invalid agent_identity.mode %q: must be %q or %q",
 			cfg.AgentIdentity.Mode, AgentIdentityModeTransitional, AgentIdentityModeRequired)
 	}
+
+	nets, err := ParseTrustedProxies(cfg.TrustedProxies)
+	if err != nil {
+		return err
+	}
+	cfg.TrustedProxyNets = nets
 
 	return nil
 }

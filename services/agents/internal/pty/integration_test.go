@@ -2,10 +2,10 @@ package pty_test
 
 import (
 	"bytes"
-	"os/exec"
 	"context"
 	"net"
 	"net/http"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -797,7 +797,7 @@ func TestServeTerminal_VimNocompatible_OutputDelivery(t *testing.T) {
 	// "hello" text, mode change). THIS IS THE ASSERTION EXPECTED TO FAIL.
 	insertOutput := tc.collectFor(4 * time.Second)
 	if len(insertOutput) == 0 {
-		t.Errorf("step 8 FAIL (bug #527): no output received after typing in vim nocompatible mode; "+
+		t.Errorf("step 8 FAIL (bug #527): no output received after typing in vim nocompatible mode; " +
 			"input reached vim but WebSocket writer stopped delivering output after terminal capability queries")
 	} else {
 		t.Logf("step 8: insert output received (%d bytes)", len(insertOutput))
@@ -1018,18 +1018,23 @@ func TestServeTerminal_WriterNeverNilDuringHandoff(t *testing.T) {
 // is applied: the process must see rows+1 then the restored rows, both at the
 // client's dimensions (30x100), not the initial 24x80.
 func TestServeTerminal_SkipReplay_RepaintAfterClientResize(t *testing.T) {
-	// A wide gap keeps the shell's trap from coalescing the two SIGWINCHs under load.
-	t.Cleanup(internalpty.SetRepaintGapForTest(300 * time.Millisecond))
+	// A wide gap keeps the shell's trap from coalescing the two SIGWINCHs under
+	// load: if the trap runs late it reads the size only after the restore.
+	t.Cleanup(internalpty.SetRepaintGapForTest(time.Second))
+	// The repaint must be triggered by the client's resize, not the fallback
+	// timer: under load the resize frame can arrive after the default 500ms,
+	// which would bump at 24x80 instead of 30x100.
+	t.Cleanup(internalpty.SetRepaintResizeWaitForTest(4 * time.Second))
 	m := internalpty.NewPTYManager(internalpty.PTYConfig{})
 
 	err := m.Create("repaint-order-test", t.TempDir(),
-		[]string{"sh", "-c", "trap 'printf \"[%s]\" \"$(stty size)\"' WINCH; while true; do sleep 0.01; done"},
+		[]string{"sh", "-c", trapWinchScript},
 		nil, 80, 24)
 	if err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
 	t.Cleanup(func() { m.Destroy("repaint-order-test") })
-	time.Sleep(100 * time.Millisecond)
+	waitForTrapReady(t, m, "repaint-order-test")
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1078,6 +1083,38 @@ func TestServeTerminal_SkipReplay_RepaintAfterClientResize(t *testing.T) {
 	t.Errorf("repaint not sequenced after client resize; want %q in output, got: %q", want, received.String())
 }
 
+// trapWinchScript prints "[rows cols]" on every SIGWINCH. TRAP_READY is printed
+// only after the trap is installed; before that SIGWINCH is ignored by default
+// and a resize would be silently lost.
+const trapWinchScript = `trap 'printf "[%s]" "$(stty size)"' WINCH; echo TRAP_READY; while true; do sleep 0.01; done`
+
+// waitForTrapReady blocks until the session's shell has installed its WINCH
+// trap. A fixed sleep is not enough: under load (full `go test ./...`) sh can
+// take longer to start than the sleep, and the SIGWINCHs sent before the trap
+// exists are dropped.
+func waitForTrapReady(t *testing.T, m *internalpty.PTYManager, id string) {
+	t.Helper()
+	waitForBufferMarker(t, m, id, "TRAP_READY")
+}
+
+// waitForBufferMarker polls the session's ring buffer until it contains marker,
+// failing the test after 10s. Use it instead of a fixed sleep to wait for a
+// shell script to reach a known point (e.g. after installing a trap).
+func waitForBufferMarker(t *testing.T, m *internalpty.PTYManager, id, marker string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if b, _ := m.ReadBuffer(id); strings.Contains(string(b), marker) {
+			return
+		}
+		if time.Now().After(deadline) {
+			b, _ := m.ReadBuffer(id)
+			t.Fatalf("timed out waiting for %s; buffer: %q", marker, b)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // startRepaintTestServer serves ServeTerminal for session id and returns a dialed client conn.
 func startRepaintTestServer(t *testing.T, m *internalpty.PTYManager, id string, skipReplay bool) (*websocket.Conn, context.Context) {
 	t.Helper()
@@ -1112,18 +1149,19 @@ func startRepaintTestServer(t *testing.T, m *internalpty.PTYManager, id string, 
 // client never sends a resize, the repaint still fires after the timeout at
 // the PTY's original size (25 then 24 rows at 80 cols).
 func TestServeTerminal_SkipReplay_RepaintOnResizeTimeout(t *testing.T) {
-	t.Cleanup(internalpty.SetRepaintGapForTest(300 * time.Millisecond))
+	// Wide gap for the same reason as RepaintAfterClientResize.
+	t.Cleanup(internalpty.SetRepaintGapForTest(time.Second))
 	t.Cleanup(internalpty.SetRepaintResizeWaitForTest(50 * time.Millisecond))
 	m := internalpty.NewPTYManager(internalpty.PTYConfig{})
 
 	err := m.Create("repaint-timeout-test", t.TempDir(),
-		[]string{"sh", "-c", "trap 'printf \"[%s]\" \"$(stty size)\"' WINCH; while true; do sleep 0.01; done"},
+		[]string{"sh", "-c", trapWinchScript},
 		nil, 80, 24)
 	if err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
 	t.Cleanup(func() { m.Destroy("repaint-timeout-test") })
-	time.Sleep(100 * time.Millisecond)
+	waitForTrapReady(t, m, "repaint-timeout-test")
 
 	conn, ctx := startRepaintTestServer(t, m, "repaint-timeout-test", true)
 
@@ -1158,7 +1196,9 @@ func TestServeTerminal_ShellSession_NoRepaint(t *testing.T) {
 		t.Fatalf("Create failed: %v", err)
 	}
 	t.Cleanup(func() { m.Destroy("repaint-shell-test") })
-	time.Sleep(200 * time.Millisecond)
+	// SNAPSHOT_MARK is printed after the trap is installed; wait for it so the
+	// snapshot holds it and a stray WINCH can't be missed (no fixed sleep).
+	waitForBufferMarker(t, m, "repaint-shell-test", "SNAPSHOT_MARK")
 
 	conn, ctx := startRepaintTestServer(t, m, "repaint-shell-test", false)
 

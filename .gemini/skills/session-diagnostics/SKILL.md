@@ -23,7 +23,9 @@ curl -sf \
   "https://<HUB_URL>/api/v1/diagnostics?since_minutes=10080"
 ```
 
-If `$HUB_API_TOKEN` is not set, check the environment or `.env.dev`.
+If `$HUB_API_TOKEN` is not set, stop and ask the user to provide it or set it in their
+environment before proceeding. Do not attempt to read `.env.dev` or any file outside the
+project repository.
 Default window is 7 days (10080 minutes). Pass `?since_minutes=N` to narrow the window.
 
 The response shape:
@@ -77,7 +79,17 @@ types indicate unexpected failures.
 | Error sessions | `error_session_count > 0` — inspect `error_message` field | HIGH |
 | Fast exits (bad config/env) | `fast_exit_count >= 2` | MEDIUM–HIGH |
 | Stuck creating | `stuck_creating_count >= 2` | MEDIUM |
-| Repeated hub disconnects | `hub_disconnect_count > 5` | MEDIUM |
+| Repeated hub disconnects | more than 5 `hub_disconnect` events **without** `stable_period: true` | MEDIUM |
+
+For hub disconnects: `hub_disconnect_count` counts every `hub_disconnect` event. Events with
+`stable_period: true` came from a connection that had been up for a while and then dropped:
+laptop sleep/wake, a hub restart, a network blip. They are expected, so don't count them
+toward the heuristic; count only the agent's other `hub_disconnect` events (dial failures and
+connections that dropped before stabilizing). There is no summary field for that count:
+take the agent's `diagnostics.events` (agentd-side events, not the hub's `hub_events`) and
+count those with `type == "hub_disconnect"` and no `stable_period` field. Per agent:
+`jq '.agents | map_values([.diagnostics.events[]? | select(.type=="hub_disconnect" and (.stable_period|not))] | length)'` Many `stable_period` events close together
+can still point to a hub that keeps restarting, so check `hub_events` around them.
 
 For hard crashes: agentd was OOM-killed or SIGKILL'd. Look for `hub_timeout` events in
 `hub_events` naming the affected agent. The agent itself cannot log its own death.
@@ -111,7 +123,7 @@ Skip ticket creation if a matching open ticket already exists; comment on it ins
 
 For each actionable pattern without an existing ticket:
 
-**Shell safety:** The `--title` argument is inline — avoid backticks in the title. write_file titles as plain text (e.g., "OOM in session restore" not "OOM in `restoreSession`"). The `--description` heredoc below is already backtick-safe via `<<'EOF'`.
+**Shell safety:** The `--title` argument is inline — avoid backticks in the title. write_file titles as plain text (e.g., "OOM in session restore" not "OOM in `restoreSession`"). The `--description` and `--acceptance-criteria` heredocs below are already backtick-safe via `<<'EOF'`.
 
 **MCP preferred:**
 ```
@@ -140,9 +152,9 @@ issues ticket create \
 ## Hypothesis
 
 <likely root cause based on the pattern>
-
-## Acceptance Criteria
-
+EOF
+)" \
+  --acceptance-criteria "$(cat <<'EOF'
 - [ ] Root cause identified and fixed
 - [ ] Recurrence rate drops to zero in next 7-day diagnostic window
 EOF

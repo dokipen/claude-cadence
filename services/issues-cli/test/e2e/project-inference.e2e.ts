@@ -3,10 +3,17 @@ import { execSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type TestSuite, setupTestSuite } from "./helpers.js";
+import { type TestSuite, isolatedEnv, setupTestSuite } from "./helpers.js";
 
 describe("Project inference from git origin", () => {
   let suite: TestSuite;
+
+  /** git init `dir` with an origin remote; git gets the allowlisted env and the suite's temp HOME. */
+  function initRepo(dir: string, origin: string): void {
+    const env = isolatedEnv(suite.home, {});
+    execSync("git init", { cwd: dir, env, stdio: "pipe" });
+    execSync(`git remote add origin ${origin}`, { cwd: dir, env, stdio: "pipe" });
+  }
   let projectId: string;
   let gitDir: string;
   let nonGitDir: string;
@@ -25,11 +32,7 @@ describe("Project inference from git origin", () => {
 
     // Create a temp directory with a git repo that has a matching origin
     gitDir = mkdtempSync(join(tmpdir(), "git-inference-"));
-    execSync("git init", { cwd: gitDir, stdio: "pipe" });
-    execSync("git remote add origin https://github.com/test-org/test-repo.git", {
-      cwd: gitDir,
-      stdio: "pipe",
-    });
+    initRepo(gitDir, "https://github.com/test-org/test-repo.git");
 
     // Create a temp directory without git
     nonGitDir = mkdtempSync(join(tmpdir(), "no-git-inference-"));
@@ -104,11 +107,7 @@ describe("Project inference from git origin", () => {
   it("should work with SSH-style remote URLs", async () => {
     const sshDir = mkdtempSync(join(tmpdir(), "git-ssh-inference-"));
     try {
-      execSync("git init", { cwd: sshDir, stdio: "pipe" });
-      execSync("git remote add origin git@github.com:test-org/test-repo.git", {
-        cwd: sshDir,
-        stdio: "pipe",
-      });
+      initRepo(sshDir, "git@github.com:test-org/test-repo.git");
 
       const result = await suite.cliInDir(
         sshDir,
@@ -125,11 +124,7 @@ describe("Project inference from git origin", () => {
   it("should error when repo doesn't match any project", async () => {
     const unmatchedDir = mkdtempSync(join(tmpdir(), "git-unmatched-"));
     try {
-      execSync("git init", { cwd: unmatchedDir, stdio: "pipe" });
-      execSync("git remote add origin https://github.com/unknown-org/unknown-repo.git", {
-        cwd: unmatchedDir,
-        stdio: "pipe",
-      });
+      initRepo(unmatchedDir, "https://github.com/unknown-org/unknown-repo.git");
 
       const result = await suite.cliInDir(
         unmatchedDir,

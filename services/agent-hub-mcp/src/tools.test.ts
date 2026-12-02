@@ -1,7 +1,15 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { callTool, listTools } from "./tools.js";
+import { startFakeTokenSocket, tokenReply, type FakeTokenSocket, type Handler } from "./test-token-server.js";
 
-const VARS = ["AGENT_HUB_URL", "CADENCE_API_URL", "HUB_API_TOKEN", "AGENTD_SESSION_ID", "AGENTD_SESSION_TOKEN"];
+const VARS = [
+  "AGENT_HUB_URL",
+  "CADENCE_API_URL",
+  "HUB_API_TOKEN",
+  "AGENTD_SESSION_ID",
+  "AGENTD_SESSION_TOKEN",
+  "AGENTD_TOKEN_SOCKET",
+];
 const BASE = "https://hub.example.com/api/v1";
 // agentd's format: "<session-id>.<base64url(agent-name)>.<secret>" ("agent-1").
 const TOKEN = "me-123.YWdlbnQtMQ.s3cret";
@@ -28,18 +36,24 @@ function headersOf(init: RequestInit): Record<string, string> {
   return init.headers as Record<string, string>;
 }
 
-beforeEach(() => {
+// agent_session_send fetches its token from agentd's token socket; this fake
+// serves TOKEN unless a test swaps tokenHandler.
+let tokenSocket: FakeTokenSocket;
+let tokenHandler: Handler;
+
+beforeEach(async () => {
   for (const v of VARS) delete process.env[v];
   process.env.AGENT_HUB_URL = BASE;
-  // agent_session_send needs a session token; tests that check its absence
-  // delete it.
-  process.env.AGENTD_SESSION_TOKEN = TOKEN;
+  tokenHandler = tokenReply("me-123", TOKEN);
+  tokenSocket = await startFakeTokenSocket((req, res) => tokenHandler(req, res));
+  process.env.AGENTD_TOKEN_SOCKET = tokenSocket.path;
   fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
 });
 
-afterEach(() => {
+afterEach(async () => {
   vi.unstubAllGlobals();
+  await tokenSocket.close();
 });
 
 describe("listTools", () => {
@@ -139,19 +153,19 @@ describe("agent_session_send", () => {
     expect(JSON.parse(lastCall().init.body as string)).toEqual({ from: "me-123", text: "hi" });
   });
 
-  it("parses the session id from the right, so it may contain dots", async () => {
-    process.env.AGENTD_SESSION_TOKEN = "a.b.YWdlbnQtMQ.s3cret";
+  it("accepts session ids that contain dots", async () => {
+    tokenHandler = tokenReply("a.b", "a.b.YWdlbnQtMQ.s3cret");
     fetchMock.mockResolvedValue(jsonResponse(202, { status: "delivered" }));
     await callTool("agent_session_send", { session_id: "s1", text: "hi" });
     expect(JSON.parse(lastCall().init.body as string)).toEqual({ from: "a.b", text: "hi" });
+    expect(headersOf(lastCall().init)["X-Agent-Session-Token"]).toBe("a.b.YWdlbnQtMQ.s3cret");
   });
 
-  it("falls back to AGENTD_SESSION_ID for a token without an agent part", async () => {
-    process.env.AGENTD_SESSION_TOKEN = "me-123.s3cret";
-    process.env.AGENTD_SESSION_ID = "env-9";
-    fetchMock.mockResolvedValue(jsonResponse(202, { status: "delivered" }));
-    await callTool("agent_session_send", { session_id: "s1", text: "hi" });
-    expect(JSON.parse(lastCall().init.body as string)).toEqual({ from: "env-9", text: "hi" });
+  it("asks agentd for the token on every send", async () => {
+    fetchMock.mockImplementation(async () => jsonResponse(202, { status: "delivered" }));
+    await callTool("agent_session_send", { session_id: "s1", text: "one" });
+    await callTool("agent_session_send", { session_id: "s1", text: "two" });
+    expect(tokenSocket.requests).toBe(2);
   });
 
   it("trusts the token over a mismatched AGENTD_SESSION_ID", async () => {
@@ -211,12 +225,24 @@ describe("agent_session_send", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("refuses locally when AGENTD_SESSION_TOKEN is unset", async () => {
-    delete process.env.AGENTD_SESSION_TOKEN;
+  it("refuses locally outside an agentd session, ignoring a token in the environment", async () => {
+    delete process.env.AGENTD_TOKEN_SOCKET;
+    process.env.AGENTD_SESSION_TOKEN = TOKEN; // a pre-#788 session's env token is not used
     process.env.AGENTD_SESSION_ID = "me-123";
     const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
     expect(result.isError).toBe(true);
-    expect(text(result)).toMatch(/AGENTD_SESSION_TOKEN is not set/);
+    expect(text(result)).toMatch(/AGENTD_TOKEN_SOCKET is not set/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses locally when agentd will not hand out a token", async () => {
+    tokenHandler = (_req, res) => {
+      res.writeHead(403);
+      res.end("caller is not running inside an agentd session\n");
+    };
+    const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(/agentd answered 403: caller is not running inside an agentd session/);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

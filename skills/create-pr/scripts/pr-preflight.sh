@@ -73,6 +73,10 @@ if [ -n "$VERIFY_CMD" ]; then
   echo "   Verification passed"
 else
   echo "   No verification command found in CLAUDE.md — skipping"
+  if [ -f "CLAUDE.md" ] && grep -q '^## Verification[[:space:]]*$' CLAUDE.md; then
+    echo "   Notice: CLAUDE.md has a ## Verification heading but no command was parsed from it"
+    echo "   (check for an unclosed code fence before it, or a section that holds only prose)"
+  fi
 fi
 echo ""
 

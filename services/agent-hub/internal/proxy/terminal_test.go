@@ -654,8 +654,9 @@ func TestHandleTerminalProxy_KeepalivePreventsDrop(t *testing.T) {
 // OS/NAT firewalls do not drop the browser→hub TCP connection.
 //
 // The proxy server's listener is wrapped in an idleClosingListener that closes
-// any connection idle for 80ms. With pingInterval = 30ms the pings must keep
-// the browser connection alive through a 200ms idle period.
+// any connection idle for 600ms. With pingInterval = 150ms the pings must keep
+// the browser connection alive through a 1.5s idle period. (At 80ms/30ms the
+// 30ms pong deadline flaked under a loaded -race run, #784.)
 //
 // Before the fix: the relay path in handleTerminalProxy has no pingKeepalive
 // for browserConn, so the idle timer fires, the TCP connection is closed, and
@@ -663,9 +664,9 @@ func TestHandleTerminalProxy_KeepalivePreventsDrop(t *testing.T) {
 // After the fix: pings reset the idle timer and the round-trip succeeds.
 func TestHandleTerminalProxy_RelayKeepalivePreventsBrowserDrop(t *testing.T) {
 	const (
-		idleTimeout  = 80 * time.Millisecond
-		pingInterval = 30 * time.Millisecond
-		sleepTime    = 200 * time.Millisecond // 2.5x the idle timeout
+		idleTimeout  = 600 * time.Millisecond
+		pingInterval = 150 * time.Millisecond
+		sleepTime    = 1500 * time.Millisecond // 2.5x the idle timeout
 	)
 
 	// Start hub and connect a relay-mode agent.
@@ -721,9 +722,9 @@ func TestHandleTerminalProxy_RelayKeepalivePreventsBrowserDrop(t *testing.T) {
 
 	// Sleep for 2.5× the idle timeout without sending any data.
 	// WITHOUT keepalive on browserConn: the idleClosingListener fires at
-	// 80ms, drops the TCP connection, and the subsequent Write/Read fail.
-	// WITH keepalive: pings every 30ms reset the idle timer so the browser
-	// connection survives the full 200ms idle period.
+	// idleTimeout, drops the TCP connection, and the subsequent Write/Read fail.
+	// WITH keepalive: pings every pingInterval reset the idle timer so the
+	// browser connection survives the full sleepTime idle period.
 	time.Sleep(sleepTime)
 
 	// Try to send a message through the (hopefully still-alive) browser conn.

@@ -1,15 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import {
-  ConfigError,
-  getBaseUrl,
-  getHubConfig,
-  getOwnSessionId,
-  getSessionToken,
-  getToken,
-  sessionIdFromToken,
-} from "./config.js";
+import { ConfigError, getBaseUrl, getHubConfig, getToken, sessionIdFromToken } from "./config.js";
 
-const VARS = ["AGENT_HUB_URL", "CADENCE_API_URL", "HUB_API_TOKEN", "AGENTD_SESSION_ID", "AGENTD_SESSION_TOKEN"];
+const VARS = ["AGENT_HUB_URL", "CADENCE_API_URL", "HUB_API_TOKEN"];
 
 describe("config", () => {
   beforeEach(() => {
@@ -61,25 +53,12 @@ describe("config", () => {
     }
   });
 
-  it("returns token and own session id only when non-blank", () => {
+  it("returns the hub token only when non-blank", () => {
     expect(getToken()).toBeUndefined();
-    expect(getOwnSessionId()).toBeUndefined();
     process.env.HUB_API_TOKEN = " ";
-    process.env.AGENTD_SESSION_ID = "";
     expect(getToken()).toBeUndefined();
-    expect(getOwnSessionId()).toBeUndefined();
     process.env.HUB_API_TOKEN = "tok";
-    process.env.AGENTD_SESSION_ID = "sess-1";
     expect(getToken()).toBe("tok");
-    expect(getOwnSessionId()).toBe("sess-1");
-  });
-
-  it("returns the session token only when non-blank", () => {
-    expect(getSessionToken()).toBeUndefined();
-    process.env.AGENTD_SESSION_TOKEN = "  ";
-    expect(getSessionToken()).toBeUndefined();
-    process.env.AGENTD_SESSION_TOKEN = "sess-1.abc";
-    expect(getSessionToken()).toBe("sess-1.abc");
   });
 
   it("sessionIdFromToken extracts the session id", () => {

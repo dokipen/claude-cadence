@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"text/template"
 	"time"
@@ -33,10 +34,15 @@ type Manager struct {
 	vault         *vault.Client
 	profiles      map[string]config.Profile
 	maxSessions   int
-	hubAPIURL     string               // injected into sessions as AGENT_HUB_URL when non-empty
-	hubAgentName  string               // this agentd's hub name, bound into messaging tokens (#739)
-	credentialEnv map[string]bool      // agentd's own credential env vars, stripped from inherited session env
-	ptyHasSession func(id string) bool // injectable for tests; defaults to checking pty.PID
+	hubAPIURL     string // injected into sessions as AGENT_HUB_URL when non-empty
+	hubAgentName  string // this agentd's hub name, bound into messaging tokens (#739)
+	tokenSocket   string // token socket path, injected into sessions as AGENTD_TOKEN_SOCKET (#788)
+	tokenMu       sync.Mutex
+	msgTokens     map[string]string          // session ID -> messaging token, in memory only (#788)
+	procParent    func(pid int) (int, ProcIdentity, error) // parent pid + identity; injectable; nil makes the token socket refuse every caller
+	tokenSem      chan struct{}                            // bounds concurrent token socket lookups
+	credentialEnv map[string]bool            // agentd's own credential env vars, stripped from inherited session env
+	ptyHasSession func(id string) bool       // injectable for tests; defaults to checking pty.PID
 	processAlive  func(pid int) bool
 	procIdentity  func(pid int) (ProcIdentity, error) // injectable; nil disables identity/zombie checks
 	// bootID identifies the current boot (read once by NewManager; it cannot
@@ -61,7 +67,17 @@ type Manager struct {
 	listSessionMembers func(leader int) ([]sessionMember, error)
 	sessionMarker      func(pid int, sessionID string) (bool, error)
 	killVerified       func(pid int, verify func() bool) error
-	ptyReconnect       func(id, holderSocket string, pid, holderPID int) error // injectable for tests; defaults to m.pty.Reconnect
+	// Job anchors identify session jobs where their environment cannot be
+	// read (macOS, see jobanchors_unix.go). anchorMu guards jobAnchors and
+	// anchorsRefreshed. jobAnchors maps session ID to its anchor snapshot;
+	// nil disables anchors. listMembersOf lists the members of several
+	// sessions in one scan; nil falls back to listSessionMembers per leader.
+	anchorMu         sync.Mutex
+	jobAnchors       map[string]*jobAnchorSet
+	anchorsRefreshed time.Time
+	anchorRefreshing atomic.Bool // a refreshJobAnchorsAsync goroutine is running
+	listMembersOf    func(leaders []int) (map[int][]sessionMember, error)
+	ptyReconnect     func(id, holderSocket string, pid, holderPID int) error // injectable for tests; defaults to m.pty.Reconnect
 	// reconnectTried rate-limits holder reconnect retries from reconcile for
 	// restored sessions whose first reconnect failed.
 	reconnectMu       sync.Mutex
@@ -85,7 +101,27 @@ var reservedEnvKeys = map[string]bool{
 	"AGENTD_SESSION_ID":    true,
 	"AGENT_HUB_URL":        true,
 	"CADENCE_API_URL":      true,
-	"AGENTD_SESSION_TOKEN": true, // SessionTokenEnv (#739)
+	"AGENTD_SESSION_TOKEN": true, // SessionTokenEnv (#739); no longer set, still reserved and stripped (#788)
+	"AGENTD_TOKEN_SOCKET":  true, // TokenSocketEnv (#788)
+}
+
+// dropEnvKeys returns env without entries whose key is one of keys.
+func dropEnvKeys(env []string, keys ...string) []string {
+	out := env[:0:0]
+	for _, e := range env {
+		k, _, _ := strings.Cut(e, "=")
+		drop := false
+		for _, d := range keys {
+			if k == d {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // SetHubAPIURL sets the hub REST base URL injected into new sessions as
@@ -95,9 +131,9 @@ func (m *Manager) SetHubAPIURL(u string) {
 }
 
 // SetHubAgentName sets the name this agentd registers with the hub under.
-// It is bound into each new session's messaging token so the hub asks only
-// this agent to verify it (#739). A session created under a previous name
-// cannot send messages until it is recreated.
+// It is bound into each messaging token minted from now on so the hub asks
+// only this agent to verify it (#739). Tokens are minted in memory, so after
+// a restart under a new name sessions get tokens naming the new one (#788).
 func (m *Manager) SetHubAgentName(name string) {
 	m.hubAgentName = name
 }
@@ -162,6 +198,7 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 	}
 	m.processAlive = isProcessAlive
 	m.procIdentity = readProcIdentity
+	m.procParent = readProcParent
 	m.bootID = currentBootID()
 	m.noPTYSince = make(map[string]time.Time)
 	m.identCacheTTL = defaultIdentCacheTTL
@@ -169,6 +206,11 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 	m.listSessionMembers = listSessionMembersDefault
 	m.sessionMarker = hasSessionMarkerDefault
 	m.killVerified = killVerifiedDefault
+	if useJobAnchors {
+		m.jobAnchors = make(map[string]*jobAnchorSet)
+		m.sessionMarker = m.anchoredSessionJob
+		m.listMembersOf = listMembersOfDefault
+	}
 	if ptyManager != nil {
 		m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
 			return m.pty.Reconnect(id, holderSocket, pid, holderPID)
@@ -263,20 +305,15 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	if profileType == "" {
 		profileType = "agent"
 	}
-	// Mint the session's messaging token (#739). Only its hash is stored;
-	// the token itself goes into the session's environment below.
-	messageToken, messageTokenHash, err := newMessageToken(sessionID, m.hubAgentName)
-	if err != nil {
-		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("failed to generate session token: %v", err)}
-	}
+	// The session's messaging token (#739) is minted later, when a process
+	// in the session first asks the token socket for it (#788).
 	sess := &Session{
-		ID:               sessionID,
-		Name:             sessionName,
-		AgentProfile:     req.AgentProfile,
-		ProfileType:      profileType,
-		State:            StateCreating,
-		CreatedAt:        time.Now(),
-		MessageTokenHash: messageTokenHash,
+		ID:           sessionID,
+		Name:         sessionName,
+		AgentProfile: req.AgentProfile,
+		ProfileType:  profileType,
+		State:        StateCreating,
+		CreatedAt:    time.Now(),
 	}
 	if err := m.store.TryAdd(sess, m.maxSessions); err != nil {
 		return nil, err
@@ -469,10 +506,14 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	// session's jobs once its leader has exited.
 	envSlice = append(envSlice, sessionMarkerEnv+"="+sessionID)
 
-	// Inject the session's messaging token (#739). agent-hub verifies it to
-	// bind agent-to-agent messages to this session. Appended last, like
-	// AGENTD_SESSION_ID, so an inherited or vault value cannot override it.
-	envSlice = append(envSlice, fmt.Sprintf("%s=%s", SessionTokenEnv, messageToken))
+	// The messaging token is never put in the env, where other sessions of
+	// the same uid could read it (#788). Drop any inherited or vault value
+	// of it, and point the session at the token socket instead. Appended
+	// last, like AGENTD_SESSION_ID, so nothing can override it.
+	envSlice = dropEnvKeys(envSlice, SessionTokenEnv, TokenSocketEnv)
+	if m.tokenSocket != "" {
+		envSlice = append(envSlice, TokenSocketEnv+"="+m.tokenSocket)
+	}
 
 	// Inject AGENT_HUB_URL (hub REST base) so agent-hub-mcp can reach the hub
 	// without per-profile config. Appended last so it overrides inherited and
@@ -640,6 +681,11 @@ func (m *Manager) Destroy(id string, force bool) error {
 	//
 	// This also applies to forced destroys of Error/Stopped records whose
 	// process lingers: once the record is gone the process must not outlive it.
+	//
+	// Where jobs are identified by anchors (macOS), take a fresh snapshot
+	// first, while the leader may still be alive: jobs started since the last
+	// periodic snapshot are then covered too.
+	m.recordJobAnchors(sess)
 	ownsProcess := m.ptyOwnsProcess != nil && m.ptyOwnsProcess(sess.ID)
 	if !ownsProcess {
 		m.reapAgentGroup(sess, "destroy")
@@ -980,6 +1026,10 @@ func (m *Manager) reapAgentGroup(sess *Session, reason string) {
 		return
 	}
 	if m.agentIdentityConfirmed(sess) {
+		// Snapshot anchors before the group kill: afterwards the leader is
+		// gone and can no longer vouch for the session. Destroy has usually
+		// just taken one, but the restore paths reach here without one.
+		m.recordJobAnchors(sess)
 		if err := m.killProcessGroup(sess.AgentPID); err != nil {
 			slog.Warn("failed to kill agent process group",
 				"id", sess.ID, "pid", sess.AgentPID, "reason", reason, "error", err)
@@ -1094,6 +1144,14 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 		m.clearNoPTY(sess.ID)
 		needsPersist := false
 		reattached := false
+		// Tokens live only in agentd's memory (#788), so none issued before
+		// this start can be served again. Drop the old hash so a token that
+		// may sit in a pre-#788 session's environment stops verifying; the
+		// session's next token request mints a new one.
+		if sess.MessageTokenHash != "" {
+			sess.MessageTokenHash = ""
+			needsPersist = true
+		}
 		switch sess.State {
 		case StateDestroying:
 			// Daemon died mid-destroy. Clean up the file directly (not via the

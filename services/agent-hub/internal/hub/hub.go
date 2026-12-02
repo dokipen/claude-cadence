@@ -473,7 +473,10 @@ func (h *Hub) HandleAgentConnection(ctx context.Context, agent *ConnectedAgent) 
 			return
 		}
 
-		agent.Touch()
+		// Frames can still arrive after markOfflineIfCurrent sets the status
+		// but before the close lands. They are still dispatched (so in-flight
+		// RPC replies are delivered), but must not refresh LastSeen.
+		agent.TouchIfOnline()
 
 		switch msgType {
 		case websocket.MessageBinary:

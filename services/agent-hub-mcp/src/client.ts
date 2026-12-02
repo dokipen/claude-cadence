@@ -15,10 +15,10 @@ const STATUS_HINTS: Record<number, string> = {
   400: "bad request",
   401:
     "unauthenticated — set HUB_API_TOKEN to a valid hub token, and send from an agentd session " +
-    "(AGENTD_SESSION_TOKEN)",
+    "(its session token is missing or malformed)",
   403:
     "forbidden — the target is not an agent session (e.g. a shell), or the hub could not verify " +
-    "AGENTD_SESSION_TOKEN for your session",
+    "your session token (if agentd restarted meanwhile, just send again)",
   404: "not found",
   409: "conflict — the target session is not running",
   413: "payload too large — text exceeds the hub's 4 KiB limit",

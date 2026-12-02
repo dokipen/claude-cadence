@@ -1,7 +1,7 @@
 ---
 name: claude-specialist
 description: Expert in Claude Code configuration, agent prompts, and skills. Use when updating agents, creating new skills, or optimizing AI workflows.
-tools: Read, Edit, Write, Bash, Glob, Grep, WebFetch, WebSearch, Search, mcp__issues__ticket_get, mcp__issues__ticket_list, mcp__issues__ticket_create, mcp__issues__ticket_update, mcp__issues__ticket_transition, mcp__issues__comment_add, mcp__issues__label_list, mcp__issues__label_add, mcp__issues__label_remove
+tools: Read, Edit, Write, Bash, Glob, Grep, WebFetch, WebSearch, Search, mcp__issues__ticket_get, mcp__issues__ticket_list, mcp__issues__ticket_update, mcp__issues__ticket_transition, mcp__issues__comment_add, mcp__issues__label_list, mcp__issues__label_add, mcp__issues__label_remove
 model: opus
 ---
 
@@ -13,8 +13,9 @@ model: opus
      - Edit, Write: Create and modify agent prompts, skills, settings
      - Bash: Run shellcheck on scripts, verify configurations, test CLI commands
      - WebFetch, WebSearch: Research Claude Code docs and best practices
-     - mcp__issues__*: Read ticket context and create/comment on agent-discovered
-       issues per the /lead workflow's out-of-scope findings convention.
+     - mcp__issues__*: Read ticket context and comment on tickets. Do not create
+       tickets: report findings to the lead and recommend fixing them in the
+       current PR (the lead decides).
        If a tool call fails, fall back to the equivalent `issues` CLI command.
      - model: opus: Complex reasoning for prompt engineering and workflow design
      This agent is an implementer with full access to modify Claude Code

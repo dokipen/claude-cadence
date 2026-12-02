@@ -4,7 +4,7 @@ package rest
 //
 //   GET  /api/v1/agent-sessions?project=&ticket=&state=
 //   POST /api/v1/sessions/{id}/messages   {"text": "...", "from"?: "..."}
-//        X-Agent-Session-Token: <the sender's AGENTD_SESSION_TOKEN>
+//        X-Agent-Session-Token: <the sender's session token>
 //
 // Discovery fans out listSessions to every online agent (shared and briefly
 // cached, see sessionDirectory) and flattens the result into one list
@@ -14,8 +14,8 @@ package rest
 // its PTY via sendInput, followed by a separate "\r" to submit it.
 //
 // The sender is not self-reported (issue #739). agentd gives every session a
-// token ("<session-id>.<base64url(agent-name)>.<secret>") in
-// AGENTD_SESSION_TOKEN. The hub takes the sender's session id and issuing
+// token ("<session-id>.<base64url(agent-name)>.<secret>") through its token
+// socket, only to processes inside that session (#788). The hub takes the sender's session id and issuing
 // agent from the token and asks that agent, by name, to verify the token's
 // hash (verifySessionToken RPC) before delivering. No other agent is ever
 // asked, so an agent that merely claims to host the sender cannot vouch for
@@ -31,7 +31,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"regexp"
 	"slices"
@@ -56,7 +55,7 @@ const (
 	// while staying far below the generic REST body limit.
 	maxAgentMessageBodySize = 32 << 10
 
-	// sessionTokenHeader carries the sender's AGENTD_SESSION_TOKEN.
+	// sessionTokenHeader carries the sender's session token.
 	sessionTokenHeader = "X-Agent-Session-Token"
 
 	// maxSessionTokenLen bounds the token header: a 128-byte session id, a
@@ -572,10 +571,11 @@ type messageLimiter struct {
 // client IP, 10/min burst 5 per verified sender, 20/min burst 10 per target
 // session.
 //
-// The IP limit is a coarse flood cap, not a per-caller limit: it keys on
-// RemoteAddr, so behind a reverse proxy every caller shares one bucket. It is
-// sized so normal multi-agent traffic stays well under it while a caller
-// rotating "from" values is still bounded.
+// The IP limit is a coarse flood cap, not a per-caller limit: it keys on the
+// resolved client IP (see clientIP), so behind a reverse proxy not listed in
+// trusted_proxies every caller shares one bucket. It is sized so normal
+// multi-agent traffic stays well under it while a caller rotating "from"
+// values is still bounded.
 func newMessageLimiter() *messageLimiter {
 	return &messageLimiter{
 		ip:     newKeyedLimiter(rate.Every(time.Minute/300), 60, messageLimiterMaxEntries),
@@ -588,16 +588,6 @@ func newMessageLimiter() *messageLimiter {
 func (m *messageLimiter) allowIP(ip string) bool      { return m.ip.allow(ip, m.now()) }
 func (m *messageLimiter) allowSender(key string) bool { return m.sender.allow(key, m.now()) }
 func (m *messageLimiter) allowTarget(key string) bool { return m.target.allow(key, m.now()) }
-
-// clientIP is the request's peer address. X-Forwarded-For is not trusted,
-// matching the generic per-IP limiter.
-func clientIP(r *http.Request) string {
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return ip
-}
 
 // parseSessionToken returns the session id and issuing agent name a messaging
 // token claims, or ok=false when the token is not
@@ -763,7 +753,7 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 		// The sender is the session named in the token (verified below).
 		token := strings.TrimSpace(r.Header.Get(sessionTokenHeader))
 		if token == "" {
-			writeJSONError(w, http.StatusUnauthorized, "missing "+sessionTokenHeader+": messages must be sent from an agentd session with its AGENTD_SESSION_TOKEN")
+			writeJSONError(w, http.StatusUnauthorized, "missing "+sessionTokenHeader+": messages must be sent from an agentd session with its session token")
 			return
 		}
 		var from, senderAgent string

@@ -32,6 +32,20 @@ rate_limit:
   requests_per_second: 100  # token replenishment rate (default: 100)
   burst: 200                 # maximum burst size (default: 200)
 
+# Reverse proxies (bare IPs or CIDRs) whose X-Forwarded-For / X-Real-IP headers
+# are trusted. When the TCP peer is listed, the client IP used for rate
+# limiting and the config write audit remote_addr is the rightmost
+# X-Forwarded-For hop that is not itself a trusted proxy. Headers from any
+# other peer are ignored. Default: empty (the TCP peer is the client).
+# Only list proxies that set X-Forwarded-For themselves (append the peer, or
+# overwrite the header) on every request: X-Forwarded-For is preferred over
+# X-Real-IP, so a proxy that only sets X-Real-IP would pass a client-written
+# X-Forwarded-For through. Caddy's reverse_proxy does this by default. /0
+# entries are refused.
+# trusted_proxies:
+#   - 127.0.0.1        # Caddy on the same host
+#   - 172.18.0.0/16    # proxy on a container network
+
 log:
   level: "info"
   format: "json"

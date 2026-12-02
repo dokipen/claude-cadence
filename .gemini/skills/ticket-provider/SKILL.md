@@ -27,6 +27,8 @@ If no `Ticket Provider` section exists, or if it specifies `provider: github`, u
 
 ### Detection Logic
 
+First, check if `$CADENCE_ROOT` is already set:
+
 ```bash
 # Check if $CADENCE_ROOT is already set
 echo "${CADENCE_ROOT:-}"
@@ -52,7 +54,7 @@ case "$CADENCE_ROOT" in
     exit 1
     ;;
 esac
-PROVIDER_CONFIG=$(run_shell_command "$CADENCE_ROOT/skills/ticket-provider/scripts/detect-provider.sh")
+PROVIDER_CONFIG=$(bash "$CADENCE_ROOT/skills/ticket-provider/scripts/detect-provider.sh")
 PROVIDER=$(echo "$PROVIDER_CONFIG" | jq -r '.provider')
 PROJECT=$(echo "$PROVIDER_CONFIG" | jq -r '.project')
 ```
@@ -75,30 +77,37 @@ When `provider: github` (or no config), use `gh` CLI commands.
 | Close ticket | `gh issue close N` |
 | Check blockers | `gh api repos/{owner}/{repo}/issues/N/dependencies/blocked_by` |
 | Check labels | `gh issue view N --json labels --jq '.labels[].name'` |
+| Assign to self | `gh issue edit N --add-assignee @me` |
 | Check assignee | `gh issue view N --json assignees --jq '.assignees[].login'` |
 | Check estimate | `gh issue view N --json labels --jq '.labels[].name \| select(startswith("estimate:"))'` |
 | Check state | `gh issue view N --json state --jq '.state'` |
 
 ### Issues API
 
-When `provider: issues-api`, use the `issues` CLI. Refer to the `issues-api` skill for full command reference.
+When `provider: issues-api`, prefer `mcp__issues__*` MCP tools — they require no shell escaping and no CLI install. Fall back to the `issues` CLI when MCP tools are absent. Refer to the `issues-api` skill for the full command reference for both paths.
+
+**Important:** MCP tools are deferred and will not appear in your tool list until probed. Before assuming they are absent and falling back to CLI, call `ToolSearch` with query `select:mcp__issues__ticket_get,mcp__issues__ticket_list,mcp__issues__ticket_create,mcp__issues__ticket_update,mcp__issues__ticket_transition,mcp__issues__ticket_assign,mcp__issues__ticket_unassign,mcp__issues__comment_add,mcp__issues__label_add,mcp__issues__label_remove,mcp__issues__label_list` to load all MCP tool schemas. If `ToolSearch` returns tool definitions, use MCP tools. Only use the CLI fallback if `ToolSearch` returns no results.
+
+The table below shows the CLI fallback commands. When `mcp__issues__*` tools are available, use them instead — see the `issues-api` skill for MCP tool signatures.
 
 **N** = ticket number (requires `--project`), **TICKET_ID** = CUID (no `--project` needed). Use `ticket view` to look up a ticket's CUID from its number.
 
-| Operation | Command |
-|-----------|---------|
-| List tickets | `issues ticket list --project $PROJECT [filters] --json` |
-| View ticket | `issues ticket view N --project $PROJECT --json` |
-| Create ticket | `issues ticket create --project $PROJECT --title "..." [options] --json` |
-| Update ticket | `issues ticket update TICKET_ID [options] --json` |
-| Add label | `issues label add TICKET_ID --label LABEL_ID --json` |
-| Remove label | `issues label remove TICKET_ID --label LABEL_ID --json` |
-| Comment | `issues comment add TICKET_ID --body "$(cat <<'EOF' ... EOF)" --json` |
-| Close ticket | `issues ticket transition TICKET_ID --to CLOSED --json` |
-| Check blockers | `issues ticket view N --project $PROJECT --json` (read `blockedBy` array) |
-| Check state | `issues ticket view N --project $PROJECT --json` (read `state` field) |
-| Check assignee | `issues ticket view N --project $PROJECT --json` (read `assignee` field) |
-| Check estimate | `issues ticket view N --project $PROJECT --json` (read `storyPoints` field) |
+| Operation | MCP tool (preferred) | CLI fallback |
+|-----------|----------------------|-------------|
+| List tickets | `mcp__issues__ticket_list` | `issues ticket list --project "$PROJECT" [filters] --json` |
+| View ticket | `mcp__issues__ticket_get` | `issues ticket view N --project "$PROJECT" --json` |
+| Create ticket | `mcp__issues__ticket_create` | `issues ticket create --project "$PROJECT" --title "..." [options] --json` |
+| Update ticket | `mcp__issues__ticket_update` | `issues ticket update TICKET_ID [options] --json` |
+| Add label | `mcp__issues__label_add` | `issues label add TICKET_ID --label LABEL_ID --json` |
+| Remove label | `mcp__issues__label_remove` | `issues label remove TICKET_ID --label LABEL_ID --json` |
+| Comment | `mcp__issues__comment_add` | `issues comment add TICKET_ID --body "$(cat <<'EOF' ... EOF)" --json` |
+| Close ticket | `mcp__issues__ticket_transition` | `issues ticket transition TICKET_ID --to CLOSED --json` |
+| Check blockers | `mcp__issues__ticket_get` (read `blockedBy`) | `issues ticket view N --project "$PROJECT" --json` (read `blockedBy` array) |
+| Check state | `mcp__issues__ticket_get` (read `state`) | `issues ticket view N --project "$PROJECT" --json` (read `state` field) |
+| Assign to self | `mcp__issues__ticket_assign` (`userId` from `issues auth whoami --json`) | `issues assign N --project "$PROJECT" --user me --json` |
+| Who am I | — | `issues auth whoami --json` (read `id`, `login`) |
+| Check assignee | `mcp__issues__ticket_get` (read `assignee`) | `issues ticket view N --project "$PROJECT" --json` (read `assignee` field) |
+| Check estimate | `mcp__issues__ticket_get` (read `storyPoints`) | `issues ticket view N --project "$PROJECT" --json` (read `storyPoints` field) |
 
 **Important:** Always use `--json` on `issues` CLI commands. This outputs structured JSON instead of chalk-formatted text, making output reliable for programmatic parsing. See the `issues-api` skill for details.
 
@@ -108,12 +117,12 @@ The two providers use different terminology in some areas:
 
 | Concept | GitHub Issues | Issues API |
 |---------|--------------|------------|
-| Ticket identifier | Issue number (`#42`) | Ticket ID (`#42`) |
+| Ticket identifier | Issue number (`#42`) | Display number (`#42`) for lookups; CUID (e.g. `cmn…`) required for mutations |
 | State | `open` / `closed` | `BACKLOG` / `REFINED` / `IN_PROGRESS` / `CLOSED` |
 | Estimate | Label (`estimate:5`) | Story points field (`--points 5`) |
 | Priority | Not native (use labels) | Native field (`--priority HIGH`) |
 | Labels | By name | By ID (use `issues label list --json` to resolve) |
-| Claim/start work | Add `in-progress` label | Transition to `IN_PROGRESS` |
+| Claim/start work | Assign `@me` + add `in-progress` label | Assign self + transition to `IN_PROGRESS` |
 | Mark refined | Add `refined` label | Transition to `REFINED` |
 | Blocking | GitHub dependencies API | `issues block add/remove --blocker X --blocked Y --json` |
 
@@ -123,8 +132,234 @@ The two providers use different terminology in some areas:
 - **Default is `github`** — existing projects work without any configuration changes
 - When using `issues-api`, the API URL from `CLAUDE.md` must be reachable
 - When using `issues-api`, `project_id` is required for `ticket list`, `ticket create`, and `ticket view` (when using ticket numbers). Other commands take a CUID ticket ID and don't need `--project`.
+- **Issues API identifier two-step**: The display number (`#42`) can only be used with lookup operations (`ticket view N --project "$PROJECT"` or `mcp__issues__ticket_get` with `number`). Mutation operations — update, transition, label add/remove, comment — require the CUID from the response. Always call `ticket view` (or `mcp__issues__ticket_get`) first to obtain the CUID, then pass it to subsequent mutations.
 - The `issues` CLI must be installed and authenticated (`gh auth token | issues auth login --pat -`)
+- **Global default via `~/.claude/cadence.json`**: Set top-level `provider`, `project_id`, and/or `api_url` fields in `~/.claude/cadence.json` to define a machine-wide default. These apply when the project's `CLAUDE.md` has no `## Ticket Provider` section. This is useful for users who work across many repos all using the same provider. CLAUDE.md always takes precedence over global defaults.
+- **Per-repo machine-local overrides**: Set `provider` and/or `project_id` for a specific repo in `~/.claude/cadence.json` (keyed by `owner/repo`). Values there take precedence over `CLAUDE.md` and apply across all clones and worktrees of that repo on the machine. See `README.md` for the file format.
 - **QA/local override** (`issues-api` only): Set `ISSUES_API_URL` to target a local or QA instance without modifying `CLAUDE.md`. This takes precedence over the `api_url` in `CLAUDE.md`. Has no effect when provider is `github`.
   ```bash
   ISSUES_API_URL=http://192.168.1.100:5173/graphql /lead 123
   ```
+
+## Operation Reference
+
+Full command examples for each supported operation, organized by type. Workflow files reference these by name rather than repeating the three-variant syntax inline.
+
+### grep_search / List Tickets
+
+**GitHub (default):**
+```bash
+gh issue list --search "[relevant keywords]" --state open
+```
+
+**Issues API (MCP preferred):**
+```
+mcp__issues__ticket_list
+  projectName: "$PROJECT"
+  labelNames: ["[relevant label]"]
+```
+
+**Issues API (CLI fallback):**
+```bash
+issues ticket list --project "$PROJECT" --label "[relevant label]" --json
+```
+
+### View Ticket
+
+Retrieve full ticket details. Save the output as `$TICKET_JSON` to reuse for label/state inspection without additional API calls.
+
+**GitHub (default):**
+```bash
+gh issue view [NUMBER]
+```
+
+**Issues API (MCP preferred):**
+```
+mcp__issues__ticket_get
+  number: [NUMBER]
+  projectName: "$PROJECT"
+```
+
+**Issues API (CLI fallback):**
+```bash
+TICKET_JSON=$(issues ticket view [NUMBER] --project "$PROJECT" --json)
+echo "$TICKET_JSON"
+```
+
+### Create Ticket
+
+**Shell safety:** The `--title` argument is inline — avoid backticks in the title.
+
+**GitHub (default):**
+```bash
+gh issue create \
+  --title "Descriptive title" \
+  --label "enhancement" \
+  --body "$(cat <<'EOF'
+## Description
+[Clear explanation of the work]
+
+## Notes
+[Any additional context]
+EOF
+)"
+```
+
+**Issues API (MCP preferred):**
+Use `mcp__issues__label_list` to resolve label names to IDs first, then:
+```
+mcp__issues__ticket_create
+  title: "Descriptive title"
+  projectName: "$PROJECT"
+  description: "## Description\n[Clear explanation of the work]\n\n## Notes\n[Any additional context]"
+  labelIds: ["<LABEL_CUID>"]
+```
+
+**Issues API (CLI fallback):**
+```bash
+issues ticket create \
+  --project "$PROJECT" \
+  --title "Descriptive title" \
+  --labels "LABEL_ID" \
+  --description "$(cat <<'EOF'
+## Description
+[Clear explanation of the work]
+
+## Notes
+[Any additional context]
+EOF
+)" \
+  --json
+```
+
+### Claim Ticket (assign + transition to IN_PROGRESS)
+
+Claiming a ticket takes **both** steps: assign it to yourself, then move it to `IN_PROGRESS`. Do not skip the assign step: `/lead-watch` only skips tickets assigned to someone other than its own user, so an unassigned ticket looks free and can get a second session launched on the same ticket and branch.
+
+1. **Assign** the ticket to the current user (always, even if it is already `IN_PROGRESS`). Check the assignee in the ticket view first: if it is already assigned to someone else, **stop and escalate** instead of reassigning it.
+2. **Transition** to `IN_PROGRESS`. Check the ticket's current state first, then go through the required intermediate states:
+   - If `BACKLOG`: transition BACKLOG → REFINED → IN_PROGRESS
+   - If `REFINED`: transition → IN_PROGRESS
+   - If already `IN_PROGRESS`: skip
+   - If `CLOSED`: transition CLOSED → BACKLOG → REFINED → IN_PROGRESS
+
+**GitHub (default):**
+```bash
+gh issue edit [NUMBER] --add-assignee @me --add-label "in-progress"
+```
+
+**Issues API (MCP preferred):**
+Assign first, then chain `mcp__issues__ticket_transition` calls as needed. `ticket_assign` needs your user CUID, which the `issues` CLI prints:
+```bash
+issues auth whoami --json | jq -r '.id'
+```
+If this prints nothing or `null` (CLI not authenticated, or `jq` missing), stop and report it rather than calling `ticket_assign` with an empty `userId`.
+```
+# Step 1 — assign to yourself:
+mcp__issues__ticket_assign
+  ticketId: "<TICKET_CUID>"   # Required: CUID from ticket view (e.g. "cmn…")
+  userId: "<USER_CUID>"       # Required: from `issues auth whoami --json | jq -r '.id'`
+
+# Step 2 — only if currently BACKLOG (skip if already REFINED):
+mcp__issues__ticket_transition
+  id: "<TICKET_CUID>"   # Required: CUID from ticket view (e.g. "cmn…")
+  to: "REFINED"         # Required: BACKLOG | REFINED | IN_PROGRESS | CLOSED
+
+# Step 3:
+mcp__issues__ticket_transition
+  id: "<TICKET_CUID>"   # Required: CUID from ticket view (e.g. "cmn…")
+  to: "IN_PROGRESS"     # Required: BACKLOG | REFINED | IN_PROGRESS | CLOSED
+```
+
+**Issues API (CLI fallback):**
+```bash
+issues assign TICKET_ID --project "$PROJECT" --user me --json
+issues ticket transition TICKET_ID --to REFINED --json          # if currently BACKLOG
+issues ticket transition TICKET_ID --to IN_PROGRESS --json
+```
+
+### Comment
+
+Add a comment to a ticket.
+
+**GitHub (default):**
+```bash
+gh issue comment [N] --body "$(cat <<'EOF'
+[message body]
+EOF
+)"
+```
+
+**Issues API (MCP preferred):**
+```
+mcp__issues__comment_add
+  ticketId: "<TICKET_CUID>"
+  body: "[message body]"
+```
+
+**Issues API (CLI fallback):**
+```bash
+issues comment add TICKET_ID --body "$(cat <<'EOF'
+[message body]
+EOF
+)" --json
+```
+
+### Close Ticket
+
+**GitHub (default):**
+```bash
+gh issue close [NUMBER]
+```
+> **Note:** When closing after a PR merge (Phase 7), the PR's `Fixes #N` auto-closes the issue. Also remove the `in-progress` label if present: `gh issue edit [NUMBER] --remove-label "in-progress"`
+
+**Issues API (MCP preferred):**
+```
+mcp__issues__ticket_transition
+  id: "<TICKET_CUID>"   # Required: CUID from ticket view (e.g. "cmn…")
+  to: "CLOSED"          # Required: BACKLOG | REFINED | IN_PROGRESS | CLOSED
+```
+
+**Issues API (CLI fallback):**
+```bash
+issues ticket transition TICKET_ID --to CLOSED --json
+```
+
+### Add Label
+
+**GitHub (default):**
+```bash
+gh issue edit [NUMBER] --add-label "label-name"
+```
+
+**Issues API (MCP preferred):**
+Use `mcp__issues__label_list` to resolve label name to CUID first, then:
+```
+mcp__issues__label_add
+  ticketId: "<TICKET_CUID>"   # Required: CUID from ticket view (e.g. "cmn…")
+  labelId: "<LABEL_CUID>"     # Required: CUID from mcp__issues__label_list
+```
+
+**Issues API (CLI fallback):**
+```bash
+issues label add TICKET_ID --label LABEL_ID --json
+```
+
+### Wire Blocker
+
+Wire a blocking relationship between two tickets.
+
+**GitHub (default):**
+GitHub has no native blocker API via `gh`. Fetch the existing body first to avoid double-expansion, then add a Dependencies section:
+```bash
+CURRENT_BODY=$(gh issue view [BLOCKED-NUMBER] --json body --jq '.body')
+gh issue edit [BLOCKED-NUMBER] --body "$CURRENT_BODY
+
+## Dependencies
+Blocked by: #[BLOCKER-NUMBER]"
+```
+
+**Issues API (CLI only — no MCP tool for block relationships):**
+```bash
+issues block add --blocker [BLOCKER-NUMBER] --blocked [BLOCKED-NUMBER] --project "$PROJECT" --json
+```

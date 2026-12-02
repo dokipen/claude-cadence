@@ -12,10 +12,14 @@
 #   - If it contains a fenced block, the command is the first non-empty line
 #     inside the first such block (so a lead-in like "Run this:" is skipped).
 #   - Otherwise the command is the first non-empty bare line, skipping HTML
-#     comment lines, "<placeholder>" lines, and prose or list lines (those
-#     starting with -, *, +, > or "N.", or ending in ":" or "."). Skipped
-#     lines do not stop the scan, so "Run these:" followed by "make test"
-#     gives "make test", and a prose-only section gives no command.
+#     comments (single- or multi-line), "<placeholder>" lines, list/quote
+#     lines (starting with -, *, +, > or "N."), lead-ins ending in ":", and
+#     prose sentences (a capitalised word and a space, ending in "."). Lines
+#     merely ending in "." are kept, so commands like "pytest ." and
+#     "GOFLAGS=x go test ./..." work. Skipped lines do not stop the scan, so
+#     "Run these:" followed by "make test" gives "make test", and a
+#     prose-only section gives no command.
+#   - A trailing "<!-- ... -->" comment is stripped from the command.
 # Only one line is returned; multi-line commands are not supported. Fence
 # detection accepts any indentation (it does not model CommonMark's
 # 4-space indented code). Prints nothing if there is no such section or no
@@ -45,7 +49,11 @@ awk '
     sub(/[[:space:]]+$/, "", s)
     return s
   }
-  BEGIN { in_code = 0; open_fence = ""; in_verify = 0; bare = ""; result = ""; done = 0 }
+  function strip_comment(s) {
+    sub(/[[:space:]]*<!--.*-->[[:space:]]*$/, "", s)
+    return s
+  }
+  BEGIN { in_code = 0; open_fence = ""; in_verify = 0; in_comment = 0; bare = ""; result = ""; done = 0 }
   {
     marker = fence_marker($0)
 
@@ -64,7 +72,7 @@ awk '
         if (in_verify) { result = bare; done = 1; exit }
         next
       }
-      if (in_verify && $0 ~ /[^[:space:]]/) { result = trim($0); done = 1; exit }
+      if (in_verify && $0 ~ /[^[:space:]]/) { result = strip_comment(trim($0)); done = 1; exit }
       next
     }
 
@@ -82,12 +90,15 @@ awk '
     # Inside the real section, outside any fence. Any heading ends it.
     if ($0 ~ /^#+[[:space:]]/) { result = bare; done = 1; exit }
     line = trim($0)
+    if (in_comment) { if (line ~ /-->/) in_comment = 0; next }
     if (bare != "" || line == "") next
-    if (line ~ /^<!--/) next                       # HTML comment
-    if (line ~ /^<[^>]*>$/) next                   # <placeholder>
-    if (line ~ /^([-*+>]|[0-9]+\.)/) next          # list item / quote
-    if (line ~ /[:.]$/) next                       # prose sentence / lead-in
-    bare = line
+    if (line ~ /^<!--/) { if (line !~ /-->/) in_comment = 1; next }  # HTML comment
+    if (line ~ /^<[^>]*>$/) next                                      # <placeholder>
+    if (line ~ /^([-*+>]|[0-9]+\.)/) next                             # list item / quote
+    if (line ~ /:$/) next                                             # lead-in
+    if (line ~ /^[A-Z][a-z]+[[:space:]].*\.$/) next                   # prose sentence
+    line = strip_comment(line)
+    if (line != "") bare = line
   }
   END {
     if (!done && in_verify) result = bare

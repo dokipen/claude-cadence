@@ -694,6 +694,47 @@ func TestValidateConfigWrite(t *testing.T) {
 	}
 }
 
+func TestLoad_TrustedProxies(t *testing.T) {
+	path := writeConfig(t, validYAML()+`
+trusted_proxies:
+  - 127.0.0.1
+  - " 10.0.0.0/8 "
+  - "::1"
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []string{"127.0.0.1/32", "10.0.0.0/8", "::1/128"}
+	if len(cfg.TrustedProxyNets) != len(want) {
+		t.Fatalf("TrustedProxyNets = %v, want %v", cfg.TrustedProxyNets, want)
+	}
+	for i, n := range cfg.TrustedProxyNets {
+		if n.String() != want[i] {
+			t.Errorf("TrustedProxyNets[%d] = %s, want %s", i, n, want[i])
+		}
+	}
+}
+
+func TestLoad_TrustedProxiesDefaultEmpty(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML()))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.TrustedProxyNets) != 0 {
+		t.Errorf("TrustedProxyNets = %v, want empty", cfg.TrustedProxyNets)
+	}
+}
+
+func TestLoad_TrustedProxiesInvalid(t *testing.T) {
+	for _, entry := range []string{"not-an-ip", "10.0.0.0/33", "caddy", `""`, "0.0.0.0/0", `"::/0"`} {
+		_, err := Load(writeConfig(t, validYAML()+"trusted_proxies:\n  - "+entry+"\n"))
+		if err == nil || !strings.Contains(err.Error(), "trusted_proxies[0]") {
+			t.Errorf("entry %s: err = %v, want trusted_proxies[0] error", entry, err)
+		}
+	}
+}
+
 func TestLoad_AuditRotation(t *testing.T) {
 	cfg, err := Load(writeConfig(t, validYAML()+"audit:\n  path: /x/audit.jsonl\n  max_bytes: 1048576\n  max_files: 2\n"))
 	if err != nil {

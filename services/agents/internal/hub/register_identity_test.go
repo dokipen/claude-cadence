@@ -224,7 +224,10 @@ func TestRegister_ProofRejected(t *testing.T) {
 	c.cfg.ReconnectInterval = 50 * time.Millisecond
 
 	errCh := make(chan error, 1)
-	go func() { errCh <- c.connect(context.Background()) }()
+	go func() {
+		_, err := c.connect(context.Background())
+		errCh <- err
+	}()
 	select {
 	case err := <-errCh:
 		if err == nil || !strings.Contains(err.Error(), hubMsg) {
