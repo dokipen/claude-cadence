@@ -124,7 +124,8 @@ func main() {
 	// tracked: their sessions are not restored either. Stop them by hand.)
 	var previousHolderDirs []string
 	if holderDir != "" && cfg.Session.Dir != "" {
-		prev, err := pty.RecordHolderDir(filepath.Join(cfg.Session.Dir, "holder-dirs.json"), holderDir)
+		// Not .json: the persister loads every *.json in session.dir as a session.
+		prev, err := pty.RecordHolderDir(filepath.Join(cfg.Session.Dir, "holder-dirs.state"), holderDir)
 		if err != nil {
 			slog.Warn("could not update the PTY holder dir record", "error", err)
 		}

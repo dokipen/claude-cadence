@@ -168,6 +168,24 @@ func holderSocketPath(dir, id string) string {
 	return filepath.Join(dir, hex.EncodeToString(sum[:8])+".sock")
 }
 
+// isHolderFileName reports whether name is what holderSocketPath (ext
+// ".sock") or holderLogPath (ext ".log") produce: 16 lowercase hex digits
+// and ext. agentd dials, kills or removes only files named like this, so a
+// holder dir that also holds other files (a misconfigured pty.holder_dir)
+// does not lose them.
+func isHolderFileName(name, ext string) bool {
+	stem, ok := strings.CutSuffix(name, ext)
+	if !ok || len(stem) != 16 {
+		return false
+	}
+	for _, c := range stem {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // holderLogPath returns the log file of the holder listening on socket. The
 // holder's stderr goes there, so its own errors and Go runtime crash reports
 // are not lost.

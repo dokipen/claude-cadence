@@ -78,6 +78,7 @@ type session struct {
 	closed    bool         // set under ioctlMu when master is closed; guards ioctls against fd teardown
 	slavePath string       // /dev/pts/N path of the slave side of the PTY
 	sizeMu    sync.Mutex   // serialises PTY resizes (client resizes and repaint) across connections
+	repaintMu sync.Mutex   // held for the whole of a forceRepaint (bump, gap, restore)
 	// holder is set for a session whose master is owned by a PTY holder
 	// process. master is then a dup of the holder's fd, used for input and
 	// size ioctls only; output arrives over the holder connection.
@@ -106,8 +107,15 @@ func (s *session) hasWriters() bool {
 // row count by one (SIGWINCH) and, after gap, restores it (a second SIGWINCH
 // at the real size). The restore happens only if the size is still the bump,
 // so a client resize in between wins. A close of stop cuts the gap short;
-// the restore still runs so the PTY is never left bumped.
+// the restore still runs so the PTY is never left bumped. Only one repaint
+// runs per session at a time: one started meanwhile (a redial during an
+// attach repaint, say) is dropped, since the running one already makes the
+// program redraw; overlapping bumps would restore to a bumped size.
 func (s *session) forceRepaint(stop <-chan struct{}, gap time.Duration) {
+	if !s.repaintMu.TryLock() {
+		return
+	}
+	defer s.repaintMu.Unlock()
 	s.sizeMu.Lock()
 	size, err := s.getsize()
 	if err != nil {

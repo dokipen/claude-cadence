@@ -260,6 +260,10 @@ func TestHolderSession_SweepsHoldersOfStoppedAndErroredSessions(t *testing.T) {
 		if _, err := os.Lstat(s.HolderSocket); err == nil {
 			t.Errorf("%s holder socket %s survived the sweep", name, s.HolderSocket)
 		}
+		logPath := strings.TrimSuffix(s.HolderSocket, ".sock") + ".log"
+		if _, err := os.Lstat(logPath); err == nil {
+			t.Errorf("%s holder log %s survived the sweep", name, logPath)
+		}
 	}
 	run := created["running"]
 	if syscall.Kill(run.HolderPID, 0) != nil || syscall.Kill(run.AgentPID, 0) != nil {

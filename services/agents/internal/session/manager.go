@@ -715,9 +715,10 @@ func (m *Manager) retryHolderReconnect(sess *Session, now time.Time) {
 		delete(m.reconnectInFlight, id)
 		if err == nil {
 			delete(m.reconnectTried, id)
-		} else {
+		} else if _, ok := m.store.Get(id); ok {
 			// Measure the gap from the end of a failed attempt, so a slow
-			// dial is not followed straight away by the next one.
+			// dial is not followed straight away by the next one. (Not for a
+			// session removed meanwhile: nothing would delete the entry.)
 			m.reconnectTried[id] = time.Now()
 		}
 		m.reconnectMu.Unlock()

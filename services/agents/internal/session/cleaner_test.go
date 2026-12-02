@@ -579,6 +579,15 @@ func (f *fakeHolderReconnect) expectNoStart() {
 	}
 }
 
+func (f *fakeHolderReconnect) expectCalls(n int) {
+	f.t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.calls != n {
+		f.t.Fatalf("reconnect attempts = %d, want %d", f.calls, n)
+	}
+}
+
 func waitNotInFlight(t *testing.T, m *Manager, id string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -625,8 +634,15 @@ func TestReconcile_RetriesHolderReconnect(t *testing.T) {
 	f.expectNoStart()
 	f.release <- errors.New("holder busy")
 	waitNotInFlight(t, m, sess.ID)
+	f.expectCalls(1)
 
 	m.reconcile(sess) // within the retry gap: no attempt
+	m.reconnectMu.Lock()
+	launched := m.reconnectInFlight[sess.ID] // set synchronously by reconcile when it launches one
+	m.reconnectMu.Unlock()
+	if launched {
+		t.Fatal("reconcile launched an attempt within the retry gap")
+	}
 	f.expectNoStart()
 
 	expireRetryGap(m, sess.ID)

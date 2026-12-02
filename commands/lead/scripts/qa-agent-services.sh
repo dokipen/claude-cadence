@@ -21,6 +21,9 @@
 #                         `curl -K .qa-agents/curl.cfg ...` so the token never
 #                         appears on a command line
 #   agentd.yaml, hub.yaml configs; edit them, then `restart`
+#   holder_dir            agentd's PTY holder dir: $QA/holders, or a short
+#                         /tmp/qah.* dir when that path is too long for unix
+#                         sockets (removed by `down`)
 #   logs/                 hub and agentd logs
 #
 # Env overrides:
@@ -203,6 +206,17 @@ cmd_up() {
     printf 'http://127.0.0.1:%s\n' "$port" > "$QA/hub_url"
     printf '%s\n' "$name" > "$QA/agent_name"
 
+    # PTY holder sockets (<holder_dir>/<16 hex>.sock) must fit in a unix
+    # socket path (104 bytes on macOS). Worktree paths are usually too long
+    # for $QA/holders, and agentd then silently runs without holders, so
+    # sessions would not survive a QA restart. Fall back to a private short
+    # dir under /tmp, removed by `down`.
+    local holder_dir="$QA/holders"
+    if [[ $(( ${#holder_dir} + 22 )) -ge 104 ]]; then
+        holder_dir="$(mktemp -d /tmp/qah.XXXXXX)"
+    fi
+    printf '%s\n' "$holder_dir" > "$QA/holder_dir"
+
     cat > "$QA/hub.yaml" <<EOF
 host: "127.0.0.1"
 port: $port
@@ -225,6 +239,8 @@ EOF
 root_dir: "$QA/root"
 session:
   dir: "$QA/sessions"
+pty:
+  holder_dir: "$holder_dir"
 log:
   level: "debug"
   format: "text"
@@ -296,6 +312,13 @@ cmd_down() {
             kill "$spid" 2>/dev/null || true
         fi
     done
+
+    # A /tmp holder dir made by `up` (only that exact shape is removed).
+    local holder_dir=""
+    [[ -f "$QA/holder_dir" ]] && holder_dir="$(cat "$QA/holder_dir")"
+    if [[ "$holder_dir" =~ ^/tmp/qah\.[A-Za-z0-9]+$ && -d "$holder_dir" ]]; then
+        rm -rf "$holder_dir"
+    fi
 
     rm -rf "$QA"
     echo "QA pair torn down; removed $QA"

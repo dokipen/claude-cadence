@@ -483,7 +483,7 @@ file next to its `<hash>.sock` in the holder dir (mode 0600). When agentd loses
 a holder it quotes the end of that log in its own warning. The log is removed
 when the session is destroyed or the holder is swept.
 
-agentd records every holder dir it has used in `<session.dir>/holder-dirs.json`.
+agentd records every holder dir it has used in `<session.dir>/holder-dirs.state`.
 If you change `pty.holder_dir`, sessions whose holders sit in the old dir are
 still reconnected, and unclaimed holders there are still stopped at startup.
 New sessions use the new dir. If you change `session.dir` itself, the old
