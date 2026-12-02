@@ -342,6 +342,40 @@ check "Test15: trailing HTML comment is stripped" "make" \
 '## Verification
 make <!-- runs everything -->'
 
+check "Test16: env-prefixed command ending in ./... is kept" "GOFLAGS=-mod=vendor go test ./..." \
+'## Verification
+GOFLAGS=-mod=vendor go test ./...'
+
+check "Test17: env-prefixed command ending in . is kept" "PYTHONPATH=. pytest ." \
+'## Verification
+PYTHONPATH=. pytest .'
+
+# shellcheck disable=SC2016  # backticks are literal markdown, not substitution
+check "Test18: prose with backticks is skipped" "make test" \
+'## Verification
+Run `make test` before a PR.
+make test'
+
+check "Test19: trailing comment stripped on fenced line" "make ci" \
+'## Verification
+```
+make ci <!-- full suite -->
+```'
+
+check "Test20: fence closes only on matching marker" "inner" \
+'# Project
+
+```markdown
+~~~
+## Verification
+fake
+```
+
+## Verification
+~~~
+inner
+~~~'
+
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
