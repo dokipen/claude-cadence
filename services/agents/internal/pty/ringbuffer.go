@@ -23,14 +23,22 @@ func NewRingBuffer(capacity int) *RingBuffer {
 func (r *RingBuffer) Write(p []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, b := range p {
-		r.buf[r.head] = b
-		r.head = (r.head + 1) % len(r.buf)
-		if r.size < len(r.buf) {
-			r.size++
-		}
+	n := len(p)
+	if n >= len(r.buf) {
+		// Only the newest len(buf) bytes survive.
+		copy(r.buf, p[n-len(r.buf):])
+		r.head = 0
+		r.size = len(r.buf)
+		return n, nil
 	}
-	return len(p), nil
+	c := copy(r.buf[r.head:], p)
+	copy(r.buf, p[c:])
+	r.head = (r.head + n) % len(r.buf)
+	r.size += n
+	if r.size > len(r.buf) {
+		r.size = len(r.buf)
+	}
+	return n, nil
 }
 
 // Snapshot returns a copy of the current contents in chronological order.
@@ -50,4 +58,14 @@ func (r *RingBuffer) Snapshot() []byte {
 		copy(out[n:], r.buf[:r.head])
 	}
 	return out
+}
+
+// Reset replaces the buffer contents with p (keeping only the newest bytes
+// if p exceeds the capacity).
+func (r *RingBuffer) Reset(p []byte) {
+	r.mu.Lock()
+	r.head = 0
+	r.size = 0
+	r.mu.Unlock()
+	_, _ = r.Write(p)
 }

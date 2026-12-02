@@ -132,6 +132,9 @@ func (m *Manager) warnLookupFailure(sess *Session, err error) {
 // timer and rate-limited warning markers) once a session is removed.
 func (m *Manager) forgetSession(sess *Session) {
 	m.clearNoPTY(sess.ID)
+	m.reconnectMu.Lock()
+	delete(m.reconnectTried, sess.ID)
+	m.reconnectMu.Unlock()
 	m.identMu.Lock()
 	for _, r := range warnReasons {
 		delete(m.identWarned, identWarnKey(r, sess))

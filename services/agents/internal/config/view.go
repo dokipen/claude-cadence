@@ -44,6 +44,7 @@ func (c *Config) Redacted() map[string]any {
 			"buffer_size":      c.PTY.BufferSize,
 			"websocket_scheme": c.PTY.WebSocketScheme,
 			"max_sessions":     c.PTY.MaxSessions,
+			"holder_dir":       c.PTY.HolderDir,
 		},
 		"log": map[string]any{
 			"level":  c.Log.Level,

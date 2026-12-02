@@ -230,7 +230,7 @@ func TestRestore_SkippedAliasOfLiveSessionIsNotReaped(t *testing.T) {
 			live.Name = "keeper"
 			live.AgentPID = 4242
 			live.AgentStartToken = "100"
-			live.PTYSlavePath = "/dev/pts/7"
+			live.HolderSocket = "/h/live.sock"
 			writeSessionFile(t, dir, live)
 
 			alias := *live
@@ -254,7 +254,7 @@ func TestRestore_SkippedAliasOfLiveSessionIsNotReaped(t *testing.T) {
 			var killed []int
 			m.killProcessGroup = func(pid int) error { killed = append(killed, pid); return nil }
 			handles := map[string]bool{}
-			m.ptyReconnect = func(id, _ string) error {
+			m.ptyReconnect = func(id, _ string, _, _ int) error {
 				if handles[id] {
 					return errors.New("already exists")
 				}
@@ -262,7 +262,7 @@ func TestRestore_SkippedAliasOfLiveSessionIsNotReaped(t *testing.T) {
 				return nil
 			}
 			var destroyed []string
-			m.ptyDestroy = func(id string) error {
+			m.ptyRelease = func(id string) error {
 				destroyed = append(destroyed, id)
 				if !handles[id] {
 					return errors.New("not found")
@@ -284,11 +284,11 @@ func TestRestore_SkippedAliasOfLiveSessionIsNotReaped(t *testing.T) {
 				t.Error("live session's PTY handle must survive")
 			}
 			if len(destroyed) != len(tt.wantDestroyed) {
-				t.Fatalf("ptyDestroy calls = %v, want %v", destroyed, tt.wantDestroyed)
+				t.Fatalf("ptyRelease calls = %v, want %v", destroyed, tt.wantDestroyed)
 			}
 			for i := range destroyed {
 				if destroyed[i] != tt.wantDestroyed[i] {
-					t.Fatalf("ptyDestroy calls = %v, want %v", destroyed, tt.wantDestroyed)
+					t.Fatalf("ptyRelease calls = %v, want %v", destroyed, tt.wantDestroyed)
 				}
 			}
 		})

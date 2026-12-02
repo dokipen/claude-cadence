@@ -123,87 +123,32 @@ const listAllSessionsDeadline = 28 * time.Second
 // deadline must be larger than the per-agent diagnosticsTimeout to be meaningful.
 const diagnosticsDeadline = 90 * time.Second
 
-// handleListAllSessions returns sessions across all online agents.
+// handleListAllSessions returns sessions across all online agents. It uses
+// the shared fan-out (fanOutListSessions); agents that fail are omitted, and
+// an expired overall deadline is a 504.
 func handleListAllSessions(h *hub.Hub, overallDeadline time.Duration) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		agents := h.List()
-
 		params := map[string]any{}
 		if wfi := r.URL.Query().Get("waiting_for_input"); wfi == "true" {
 			params["waiting_for_input"] = true
+		}
+
+		// The overall deadline keeps worst-case latency, ceil(N/16) *
+		// listAllSessionsTimeout (e.g. 160 agents -> 50s), under the HTTP
+		// server's WriteTimeout.
+		fo := fanOutListSessions(r.Context(), h, fanOutOptions{deadline: overallDeadline, params: params, rawOnly: true})
+		if fo.timedOut {
+			writeJSONError(w, http.StatusGatewayTimeout, "fan-out deadline exceeded")
+			return
 		}
 
 		type agentSessions struct {
 			AgentName string          `json:"agent_name"`
 			Sessions  json.RawMessage `json:"sessions"`
 		}
-
-		// sem is per-request so concurrent callers each get their own pool of 16 slots.
-		sem := make(chan struct{}, MaxAgentFanOut)
-
-		var (
-			mu      sync.Mutex
-			results = make([]agentSessions, 0, len(agents))
-		)
-
-		// Apply an overall deadline across the entire fan-out. Without this,
-		// worst-case latency is ceil(N/16)*listAllSessionsTimeout (e.g. 160
-		// agents → 50s), which would exceed the HTTP server's WriteTimeout.
-		fanOutCtx, cancel := context.WithTimeout(r.Context(), overallDeadline)
-		defer cancel()
-
-		eg, egCtx := errgroup.WithContext(fanOutCtx)
-	loop:
-		for _, info := range agents {
-			if info.Status != hub.StatusOnline {
-				continue
-			}
-			agent, ok := h.Get(info.Name)
-			if !ok {
-				continue
-			}
-			// Acquire semaphore before spawning goroutine to bound both
-			// goroutine count and concurrent RPCs.
-			select {
-			case sem <- struct{}{}:
-			case <-egCtx.Done():
-				break loop
-			}
-			eg.Go(func() error {
-				defer func() { <-sem }()
-				callCtx, cancel := context.WithTimeout(egCtx, listAllSessionsTimeout)
-				defer cancel()
-
-				result, err := h.Call(callCtx, agent, "listSessions", params)
-				if err != nil {
-					slog.Debug("failed to list sessions from agent", "agent", info.Name, "error", err)
-					return nil
-				}
-
-				var parsed struct {
-					Sessions json.RawMessage `json:"sessions"`
-				}
-				if err := json.Unmarshal(result, &parsed); err != nil {
-					slog.Debug("failed to parse sessions response", "agent", info.Name, "error", err)
-					return nil
-				}
-
-				mu.Lock()
-				results = append(results, agentSessions{
-					AgentName: info.Name,
-					Sessions:  parsed.Sessions,
-				})
-				mu.Unlock()
-				return nil
-			})
-		}
-		eg.Wait() //nolint:errcheck // goroutines only return nil
-
-		// egCtx is cancelled when fanOutCtx's deadline is exceeded, which is
-		// the only non-nil error source since goroutines always return nil.
-		if errors.Is(egCtx.Err(), context.DeadlineExceeded) {
-			writeJSONError(w, http.StatusGatewayTimeout, "fan-out deadline exceeded")
-			return
+		results := make([]agentSessions, 0, len(fo.results))
+		for _, res := range fo.results {
+			results = append(results, agentSessions{AgentName: res.agentName, Sessions: res.raw})
 		}
 
 		w.Header().Set("Content-Type", "application/json")
@@ -313,7 +258,7 @@ const listAllSessionsTimeout = 5 * time.Second
 // so a longer budget is needed compared to the lightweight listSessions RPC.
 const diagnosticsTimeout = 60 * time.Second
 
-// MaxAgentFanOut bounds the number of concurrent RPCs in handleListAllSessions
+// MaxAgentFanOut bounds the number of concurrent RPCs per fan-out request
 // to limit goroutine pressure when many agents are online.
 const MaxAgentFanOut = 16
 

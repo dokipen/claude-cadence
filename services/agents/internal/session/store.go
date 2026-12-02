@@ -97,6 +97,11 @@ type Session struct {
 	// captured at session creation time and persisted so that on daemon
 	// restart the PTY can be reconnected by re-opening the slave device.
 	PTYSlavePath string
+	// HolderSocket and HolderPID identify the PTY holder process that owns
+	// this session's terminal (empty/0 for an in-process PTY). They are
+	// persisted so a restarted agentd can reconnect to a live session.
+	HolderSocket string
+	HolderPID    int
 	// ProfileType is the type of the agent profile ("agent" or "shell").
 	// "agent" (default) means a TUI session; ring buffer replay is skipped on
 	// reconnect and SIGWINCH is sent instead. "shell" sessions replay the ring

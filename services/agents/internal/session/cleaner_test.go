@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"testing"
 	"time"
 )
@@ -26,12 +27,12 @@ func TestCleaner_ImmediateDestroyOnProcessExit(t *testing.T) {
 
 	m := newTestManager(ptySessions, alivePIDs)
 	sess := &Session{
-		ID:       "sess-1",
-		Name:     "test-1",
-		State:    StateRunning,
-		AgentPID: 42,
-		CreatedAt:   time.Now().Add(-5 * time.Minute),
-		StoppedAt:   time.Time{}, // not stopped yet
+		ID:        "sess-1",
+		Name:      "test-1",
+		State:     StateRunning,
+		AgentPID:  42,
+		CreatedAt: time.Now().Add(-5 * time.Minute),
+		StoppedAt: time.Time{}, // not stopped yet
 	}
 	m.store.Add(sess)
 
@@ -80,7 +81,7 @@ func TestCleaner_ImmediateDestroyOnCreatingProcessExit(t *testing.T) {
 		Name:      "test-3",
 		State:     StateCreating,
 		AgentPID:  99,
-		CreatedAt:   time.Now().Add(-1 * time.Minute),
+		CreatedAt: time.Now().Add(-1 * time.Minute),
 	}
 	m.store.Add(sess)
 
@@ -99,11 +100,11 @@ func TestCleaner_SkipsRunningSessionWithAliveProcess(t *testing.T) {
 
 	m := newTestManager(ptySessions, alivePIDs)
 	sess := &Session{
-		ID:       "sess-4",
-		Name:     "test-4",
-		State:    StateRunning,
-		AgentPID: 100,
-		CreatedAt:   time.Now().Add(-5 * time.Minute),
+		ID:        "sess-4",
+		Name:      "test-4",
+		State:     StateRunning,
+		AgentPID:  100,
+		CreatedAt: time.Now().Add(-5 * time.Minute),
 	}
 	m.store.Add(sess)
 
@@ -490,13 +491,14 @@ func TestCleaner_StoppedSessionWithDeadOrNoPIDIsDestroyed(t *testing.T) {
 	}
 }
 
-// A recovered session with a saved slave path and no PTY handle triggers a
-// PTY reconnect attempt.
+// A recovered session with a saved holder socket and no PTY handle triggers a
+// PTY holder reconnect attempt.
 func TestRecoverIfAlive_ReconnectsPTY(t *testing.T) {
 	m := newTestManager(map[string]bool{}, map[int]bool{42: true})
 	var gotID, gotPath string
-	m.ptyReconnect = func(id, slavePath string) error {
-		gotID, gotPath = id, slavePath
+	var gotPID int
+	m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
+		gotID, gotPath, gotPID = id, holderSocket, pid
 		return nil
 	}
 	sess := &Session{
@@ -504,7 +506,7 @@ func TestRecoverIfAlive_ReconnectsPTY(t *testing.T) {
 		Name:         "test-704r",
 		State:        StateStopped,
 		AgentPID:     42,
-		PTYSlavePath: "/dev/pts/9",
+		HolderSocket: "/h/9.sock",
 		CreatedAt:    time.Now().Add(-3 * time.Hour),
 		StoppedAt:    time.Now().Add(-2 * time.Hour),
 	}
@@ -513,8 +515,55 @@ func TestRecoverIfAlive_ReconnectsPTY(t *testing.T) {
 	if !m.recoverIfAlive(sess) {
 		t.Fatal("recoverIfAlive = false, want true")
 	}
-	if gotID != "sess-704r" || gotPath != "/dev/pts/9" {
-		t.Errorf("ptyReconnect called with (%q, %q)", gotID, gotPath)
+	if gotID != "sess-704r" || gotPath != "/h/9.sock" || gotPID != 42 {
+		t.Errorf("ptyReconnect called with (%q, %q, %d)", gotID, gotPath, gotPID)
+	}
+	if sess.State != StateRunning {
+		t.Errorf("state = %s, want running", sess.State)
+	}
+}
+
+// A restored live session whose holder reconnect failed is retried from
+// reconcile, at most once per holderReconnectRetry, and is attached (not held
+// without a PTY or stopped) once the retry succeeds.
+func TestReconcile_RetriesHolderReconnect(t *testing.T) {
+	ptySessions := map[string]bool{}
+	m := newTestManager(ptySessions, map[int]bool{42: true})
+	calls := 0
+	fail := true
+	m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
+		calls++
+		if pid != 42 || holderPID != 43 || holderSocket != "/h/r.sock" {
+			t.Errorf("ptyReconnect(%q, %q, %d, %d)", id, holderSocket, pid, holderPID)
+		}
+		if fail {
+			return errors.New("holder busy")
+		}
+		ptySessions[id] = true
+		return nil
+	}
+	sess := &Session{
+		ID: "sess-retry", Name: "retry", State: StateRunning, AgentPID: 42,
+		HolderSocket: "/h/r.sock", HolderPID: 43, CreatedAt: time.Now(),
+	}
+	m.store.Add(sess)
+
+	m.reconcile(sess)
+	m.reconcile(sess) // within the retry gap: no second attempt
+	if calls != 1 {
+		t.Fatalf("reconnect attempts = %d, want 1", calls)
+	}
+	if sess.State != StateRunning {
+		t.Fatalf("state = %s, want running while the agent is alive", sess.State)
+	}
+
+	fail = false
+	m.reconnectMu.Lock()
+	m.reconnectTried[sess.ID] = time.Now().Add(-holderReconnectRetry)
+	m.reconnectMu.Unlock()
+	m.reconcile(sess)
+	if calls != 2 || !ptySessions[sess.ID] {
+		t.Fatalf("after retry: attempts %d, attached %v; want 2, true", calls, ptySessions[sess.ID])
 	}
 	if sess.State != StateRunning {
 		t.Errorf("state = %s, want running", sess.State)

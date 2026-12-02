@@ -66,8 +66,10 @@ func New(h *hub.Hub, cfg *config.Config, opts ...Option) *Server {
 	apiMux.HandleFunc("DELETE /api/v1/agents/{name}/sessions/{id}", handleDestroySession(h))
 	apiMux.HandleFunc("POST /api/v1/agents/{name}/sessions/{id}/input", handleSendInput(h))
 	// Agent-to-agent discovery and messaging (#723).
-	apiMux.HandleFunc("GET /api/v1/agent-sessions", handleListAgentSessions(h))
-	apiMux.HandleFunc("POST /api/v1/sessions/{id}/messages", handleSendAgentMessage(h, newMessageLimiter()))
+	// sessionDir caches discovery and indexes session -> agent (#741).
+	sessionDir := newSessionDirectory(h)
+	apiMux.HandleFunc("GET /api/v1/agent-sessions", handleListAgentSessions(sessionDir))
+	apiMux.HandleFunc("POST /api/v1/sessions/{id}/messages", handleSendAgentMessage(h, sessionDir, newMessageLimiter()))
 
 	var apiHandler http.Handler = apiMux
 	if cfg.Auth.Mode == "token" {

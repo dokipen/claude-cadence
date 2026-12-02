@@ -1,0 +1,300 @@
+package rest
+
+// sessionDirectory keeps agent-to-agent discovery and messaging from fanning
+// listSessions out to every online agent on every request (issue #741):
+//
+//   - Discovery (GET /api/v1/agent-sessions) shares one fan-out between
+//     concurrent callers (singleflight) and reuses its result for
+//     agentSessionsCacheTTL.
+//   - Messaging (POST /api/v1/sessions/{id}/messages) resolves the target and
+//     sender through a session-to-agent index and lists sessions only on the
+//     agents that index names. A miss or a stale entry falls back to the full
+//     fan-out, which refreshes the index.
+//
+// Both are invalidated by agent identity: the cache records which connection
+// (*hub.ConnectedAgent) was online under each name when it was filled, and
+// the index records the connection each session was seen on. A disconnect,
+// reconnect or reap changes that identity, so neither ever answers for an
+// agent connection that is gone. Delivery itself always acts on a fresh
+// listSessions answer, never on cached state.
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/dokipen/claude-cadence/services/agent-hub/internal/hub"
+	"golang.org/x/sync/singleflight"
+)
+
+// agentSessionsCacheTTL is how long a discovery fan-out result is reused.
+// Short enough that state and waiting_for_input stay current for polling
+// callers; long enough to collapse bursts of discovery calls.
+const agentSessionsCacheTTL = 2 * time.Second
+
+// agentStamp identifies the agent connections a result was gathered from.
+// It maps agent name to the connection registered under that name, or nil
+// when that agent is not online.
+type agentStamp map[string]*hub.ConnectedAgent
+
+func (a agentStamp) equal(b agentStamp) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for name, conn := range a {
+		if other, ok := b[name]; !ok || other != conn {
+			return false
+		}
+	}
+	return true
+}
+
+// cachedDiscovery is one discovery fan-out result.
+type cachedDiscovery struct {
+	at      time.Time
+	stamp   agentStamp
+	results []agentSessionsResult
+	errs    []agentFanOutError
+}
+
+type sessionDirectory struct {
+	h   *hub.Hub
+	ttl time.Duration
+	// deadline bounds a discovery fan-out.
+	deadline time.Duration
+	now      func() time.Time
+	sf       singleflight.Group
+
+	mu     sync.Mutex
+	cached *cachedDiscovery
+	// bySession maps session ID to every agent connection that last reported
+	// it. An ID held by more than one agent is ambiguous and never resolved
+	// from the index. byAgent is the reverse (agent name -> its session IDs),
+	// so an agent's entries can be replaced or dropped.
+	bySession map[string]map[string]*hub.ConnectedAgent
+	byAgent   map[string]map[string]struct{}
+}
+
+func newSessionDirectory(h *hub.Hub) *sessionDirectory {
+	return &sessionDirectory{
+		h:         h,
+		ttl:       agentSessionsCacheTTL,
+		deadline:  listAllSessionsDeadline,
+		now:       time.Now,
+		bySession: make(map[string]map[string]*hub.ConnectedAgent),
+		byAgent:   make(map[string]map[string]struct{}),
+	}
+}
+
+// stamp snapshots the current agent connections: name -> the online
+// connection, or nil when that agent is registered but offline.
+func (d *sessionDirectory) stamp() agentStamp {
+	agents := d.h.List()
+	s := make(agentStamp, len(agents))
+	for _, info := range agents {
+		var conn *hub.ConnectedAgent
+		if a, ok := d.h.Get(info.Name); ok && a.Status() == hub.StatusOnline {
+			conn = a
+		}
+		s[info.Name] = conn
+	}
+	return s
+}
+
+// discover returns every online agent's sessions, from the cache when it is
+// fresh and the agent set is unchanged, otherwise from one fan-out shared by
+// all concurrent callers. Callers must not modify the returned slices.
+//
+// A caller that joins an in-flight fan-out gets its result even if an agent
+// connected after it started; the next call sees the changed stamp.
+func (d *sessionDirectory) discover(ctx context.Context) ([]agentSessionsResult, []agentFanOutError) {
+	stamp := d.stamp()
+	d.mu.Lock()
+	if c := d.cached; c != nil && d.now().Sub(c.at) < d.ttl && c.stamp.equal(stamp) {
+		d.mu.Unlock()
+		return c.results, c.errs
+	}
+	d.mu.Unlock()
+
+	ch := d.sf.DoChan("discover", func() (any, error) {
+		// Detached from the leading caller: a caller that goes away must not
+		// fail the fan-out for everyone sharing it. It is still bounded by
+		// d.deadline (listAllSessionsDeadline).
+		start := d.now()
+		fo := fanOutListSessions(context.WithoutCancel(ctx), d.h, fanOutOptions{deadline: d.deadline})
+		d.record(fo.results)
+		c := &cachedDiscovery{at: start, stamp: stamp, results: fo.results, errs: fo.errs}
+		d.mu.Lock()
+		if fo.timedOut {
+			d.cached = nil // a partial result is not worth reusing
+		} else {
+			d.cached = c
+		}
+		d.mu.Unlock()
+		return c, nil
+	})
+	select {
+	case r := <-ch:
+		c := r.Val.(*cachedDiscovery)
+		return c.results, c.errs
+	case <-ctx.Done():
+		return nil, []agentFanOutError{}
+	}
+}
+
+// locate finds the sessions with the given IDs. When the index resolves
+// every ID to exactly one online agent, only those agents are asked; any ID
+// not found there (or not indexed, or ambiguous) is then looked for on the
+// remaining agents, stopping once every ID has been seen. The returned
+// results come from live listSessions calls, never from the discovery cache.
+func (d *sessionDirectory) locate(ctx context.Context, deadline time.Duration, ids ...string) ([]agentSessionsResult, []agentFanOutError) {
+	ctx, cancel := context.WithTimeout(ctx, deadline)
+	defer cancel()
+
+	var (
+		results []agentSessionsResult
+		errs    []agentFanOutError
+		asked   []string
+	)
+	agents, ok, ambiguous := d.lookup(ids)
+	if ok {
+		fo := fanOutListSessions(ctx, d.h, fanOutOptions{deadline: deadline, agents: agents})
+		d.record(fo.results)
+		if allFound(fo.results, ids) {
+			return fo.results, nil
+		}
+		// Stale entry: the session moved or ended, or the agent failed. Keep
+		// what was learned and ask only the agents not asked yet.
+		results, errs, asked = fo.results, fo.errs, agents
+		if ctx.Err() != nil {
+			return results, errs
+		}
+	}
+
+	var missing []string
+	for _, id := range ids {
+		if _, s := findSession(results, id); s == nil {
+			missing = append(missing, id)
+		}
+	}
+	// An ID the index knows to be on several agents must be seen on all of
+	// them so the caller can refuse it, so that fan-out never stops early.
+	// (An ID never indexed as ambiguous is first-answer-wins, best effort.)
+	stopOn := missing
+	if ambiguous {
+		stopOn = nil
+	}
+	fo := fanOutListSessions(ctx, d.h, fanOutOptions{deadline: deadline, exclude: asked, stopOnIDs: stopOn})
+	d.record(fo.results)
+	return append(results, fo.results...), append(errs, fo.errs...)
+}
+
+// lookup returns the distinct agents the index holds for ids, or ok=false if
+// any ID is unindexed, ambiguous, or indexed on a connection that is no
+// longer the online one for that name. ambiguous reports an ID indexed on
+// more than one agent. The hub is consulted outside d.mu.
+func (d *sessionDirectory) lookup(ids []string) (agents []string, ok, ambiguous bool) {
+	type hit struct {
+		name string
+		conn *hub.ConnectedAgent
+	}
+	hits := make([]hit, 0, len(ids))
+	d.mu.Lock()
+	for _, id := range ids {
+		owners := d.bySession[id]
+		if len(owners) != 1 {
+			d.mu.Unlock()
+			return nil, false, len(owners) > 1
+		}
+		for name, conn := range owners {
+			hits = append(hits, hit{name, conn})
+		}
+	}
+	d.mu.Unlock()
+
+	live := d.stamp()
+	seen := make(map[string]bool, len(hits))
+	for _, e := range hits {
+		if conn := live[e.name]; conn == nil || conn != e.conn {
+			d.prune(live)
+			return nil, false, false
+		}
+		if !seen[e.name] {
+			seen[e.name] = true
+			agents = append(agents, e.name)
+		}
+	}
+	return agents, true, false
+}
+
+// record replaces each answering agent's index entries with the sessions it
+// just reported, and drops entries for agents no longer online. Results
+// from a connection that has since gone away are ignored.
+func (d *sessionDirectory) record(results []agentSessionsResult) {
+	live := d.stamp()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, res := range results {
+		d.dropAgentLocked(res.agentName)
+		if conn := live[res.agentName]; conn == nil || conn != res.agent {
+			continue // disconnected or replaced while answering
+		}
+		ids := make(map[string]struct{}, len(res.sessions))
+		for _, s := range res.sessions {
+			owners := d.bySession[s.ID]
+			if owners == nil {
+				owners = make(map[string]*hub.ConnectedAgent, 1)
+				d.bySession[s.ID] = owners
+			}
+			owners[res.agentName] = res.agent
+			ids[s.ID] = struct{}{}
+		}
+		d.byAgent[res.agentName] = ids
+	}
+	d.pruneLocked(live)
+}
+
+// prune drops entries for agents that are not online in live.
+func (d *sessionDirectory) prune(live agentStamp) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.pruneLocked(live)
+}
+
+func (d *sessionDirectory) pruneLocked(live agentStamp) {
+	for name := range d.byAgent {
+		if live[name] == nil {
+			d.dropAgentLocked(name)
+		}
+	}
+}
+
+// dropAgentLocked removes every index entry for the named agent.
+func (d *sessionDirectory) dropAgentLocked(name string) {
+	for id := range d.byAgent[name] {
+		if owners, ok := d.bySession[id]; ok {
+			delete(owners, name)
+			if len(owners) == 0 {
+				delete(d.bySession, id)
+			}
+		}
+	}
+	delete(d.byAgent, name)
+}
+
+// indexLen is the number of indexed session IDs (for tests).
+func (d *sessionDirectory) indexLen() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.bySession)
+}
+
+// allFound reports whether every id appears in results.
+func allFound(results []agentSessionsResult, ids []string) bool {
+	for _, id := range ids {
+		if _, s := findSession(results, id); s == nil {
+			return false
+		}
+	}
+	return true
+}

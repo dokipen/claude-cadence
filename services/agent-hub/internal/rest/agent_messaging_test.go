@@ -293,8 +293,9 @@ func sendInputs(calls func() []rpcCall) []rpcCall {
 
 func messagingMux(h *hub.Hub, limits *messageLimiter) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/v1/agent-sessions", handleListAgentSessions(h))
-	mux.HandleFunc("POST /api/v1/sessions/{id}/messages", handleSendAgentMessage(h, limits))
+	dir := newSessionDirectory(h)
+	mux.HandleFunc("GET /api/v1/agent-sessions", handleListAgentSessions(dir))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/messages", handleSendAgentMessage(h, dir, limits))
 	return mux
 }
 
