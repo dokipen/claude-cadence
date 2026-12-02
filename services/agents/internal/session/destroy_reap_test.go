@@ -193,3 +193,26 @@ func TestRestore_DestroyingRecordMismatchedTokenDoesNotKill(t *testing.T) {
 		t.Error("process with mismatched start token must not be killed on restore")
 	}
 }
+
+// TestDestroy_ReattachedHandleKillsGroupBeforeHangup uses real processes to
+// check the reattached/no-handle path: the PTY teardown is simulated by a
+// ptyDestroy that hangs up the group leader and waits for it to exit (as a
+// closing terminal would). If the group kill ran after it, the identity check
+// would fail on the dead leader and the background child would survive.
+func TestDestroy_ReattachedHandleKillsGroupBeforeHangup(t *testing.T) {
+	leader, sleepPID, token := spawnGroup(t)
+	m, sess := restoreWith(t, StateRunning, leader, token)
+	m.ptyOwnsProcess = func(string) bool { return false }
+	m.ptyDestroy = func(string) error {
+		_ = syscall.Kill(leader, syscall.SIGHUP)
+		waitDead(leader, 2*time.Second)
+		return nil
+	}
+
+	if err := m.Destroy(sess.ID, true); err != nil {
+		t.Fatalf("Destroy(force=true): %v", err)
+	}
+	if !waitDead(sleepPID, 2*time.Second) {
+		t.Errorf("group member pid %d survived forced Destroy of a reattached session", sleepPID)
+	}
+}

@@ -294,3 +294,40 @@ func TestRestore_SkippedAliasOfLiveSessionIsNotReaped(t *testing.T) {
 		})
 	}
 }
+
+// TestDestroy_GroupKillOrderDependsOnHandleOwnership pins the order of the
+// group kill and the PTY teardown in Destroy. A handle that spawned its
+// process is torn down first (its killGroup is race-safe); for a reattached
+// handle or no handle, the group is killed first, while the leader is still
+// alive and its identity confirmable.
+func TestDestroy_GroupKillOrderDependsOnHandleOwnership(t *testing.T) {
+	tests := []struct {
+		name        string
+		ownsProcess bool
+		want        []string
+	}{
+		{"reattached or no handle", false, []string{"kill", "ptyDestroy"}},
+		{"spawned handle", true, []string{"ptyDestroy", "kill"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m, _ := groupKillMgr(t, ProcIdentity{StartToken: "100"})
+			var events []string
+			m.killProcessGroup = func(int) error { events = append(events, "kill"); return nil }
+			m.ptyDestroy = func(string) error { events = append(events, "ptyDestroy"); return nil }
+			m.ptyOwnsProcess = func(string) bool { return tt.ownsProcess }
+			m.store.Add(&Session{ID: "s", Name: "s", State: StateStopped, AgentPID: 4242, AgentStartToken: "100"})
+			if err := m.Destroy("s", true); err != nil {
+				t.Fatalf("Destroy: %v", err)
+			}
+			if len(events) != len(tt.want) {
+				t.Fatalf("events = %v, want %v", events, tt.want)
+			}
+			for i := range tt.want {
+				if events[i] != tt.want[i] {
+					t.Fatalf("events = %v, want %v", events, tt.want)
+				}
+			}
+		})
+	}
+}

@@ -56,8 +56,14 @@ func TestPTYManager_DestroyKillsWholeProcessGroup(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = syscall.Kill(sleepPID, syscall.SIGKILL) })
 
+	if !m.OwnsProcess("grp") {
+		t.Error("OwnsProcess should be true for a spawned session")
+	}
 	if err := m.Destroy("grp"); err != nil {
 		t.Fatalf("Destroy: %v", err)
+	}
+	if m.OwnsProcess("grp") {
+		t.Error("OwnsProcess should be false once the session is destroyed")
 	}
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) && alive(sleepPID) {

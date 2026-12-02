@@ -51,6 +51,10 @@ type Manager struct {
 	killProcessGroup func(pid int) error
 	ptyReconnect     func(id, slavePath string) error // injectable for tests; defaults to m.pty.Reattach
 	ptyDestroy       func(id string) error            // injectable for tests; defaults to m.pty.Destroy
+	// ptyOwnsProcess reports whether the PTY handle for id spawned its process
+	// in this agentd run (injectable for tests; defaults to
+	// m.pty.OwnsProcess, or false without a PTY manager or when nil).
+	ptyOwnsProcess func(id string) bool
 }
 
 // NewManager creates a new session Manager.
@@ -71,8 +75,10 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 			_, err := ptyManager.PID(id)
 			return err == nil
 		}
+		m.ptyOwnsProcess = ptyManager.OwnsProcess
 	} else {
 		m.ptyHasSession = func(id string) bool { return false }
+		m.ptyOwnsProcess = func(id string) bool { return false }
 	}
 	m.processAlive = isProcessAlive
 	m.procIdentity = readProcIdentity
@@ -495,24 +501,34 @@ func (m *Manager) Destroy(id string, force bool) error {
 		return err
 	}
 
-	// Tear down the PTY first. For sessions this agentd run spawned, the PTY
-	// manager's group kill is race-safe (guarded by reapMu/reaping, so it never
-	// signals a PID that has already been reaped); it also reaps the leader,
-	// after which reapAgentGroup's identity check finds no matching process
-	// and sends nothing.
+	// Kill the agent's whole process group and tear down the PTY. The order
+	// depends on who owns the process:
+	//
+	//   - Handle spawned by this agentd run (ptyOwnsProcess): ptyDestroy first.
+	//     The PTY manager's killGroup is race-safe (guarded by reapMu/reaping,
+	//     it never signals a PID that has already been reaped) and it reaps
+	//     the leader, so the reapAgentGroup that follows is a no-op backstop:
+	//     its identity check finds no matching process.
+	//   - Reattached handle (no child process, after a restart) or no handle
+	//     at all: reapAgentGroup first, while the leader is still alive and its
+	//     identity can be confirmed. Closing the PTY master first would SIGHUP
+	//     the leader; it could exit and be reaped by init, the identity check
+	//     would then fail, and children ignoring SIGHUP would survive.
+	//
+	// This also applies to forced destroys of Error/Stopped records whose
+	// process lingers: once the record is gone the process must not outlive it.
+	ownsProcess := m.ptyOwnsProcess != nil && m.ptyOwnsProcess(sess.ID)
+	if !ownsProcess {
+		m.reapAgentGroup(sess, "destroy")
+	}
 	if m.ptyDestroy != nil {
 		if err := m.ptyDestroy(sess.ID); err != nil {
 			slog.Warn("failed to destroy PTY session", "session", sess.ID, "error", err)
 		}
 	}
-
-	// Then kill the agent's whole process group for sessions the PTY manager
-	// had no spawned handle for: after a restart (failed reattach,
-	// restoredFromDisk, or a reattached handle, which has no child process)
-	// nothing else would signal the process. This also applies to forced
-	// destroys of Error/Stopped records whose process lingers: once the
-	// record is gone the process must not outlive it.
-	m.reapAgentGroup(sess, "destroy")
+	if ownsProcess {
+		m.reapAgentGroup(sess, "destroy")
+	}
 
 	if sess.WorktreePath != "" && m.git != nil {
 		if err := m.git.RemoveWorktree(sess.WorktreePath); err != nil {
@@ -944,6 +960,7 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 				skipped = append(skipped, skippedRestore{sess, reattached})
 				continue
 			}
+			// Startup is fatal on this error, so skipping the deferred reap below is fine.
 			return fmt.Errorf("restore session %s: %w", sess.ID, err)
 		}
 		// If reconciliation changed the state (StateCreating→StateError or

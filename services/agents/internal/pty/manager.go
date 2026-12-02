@@ -297,6 +297,18 @@ func (m *PTYManager) PID(id string) (int, error) {
 	return sess.cmd.Process.Pid, nil
 }
 
+// OwnsProcess reports whether the session id has a handle that spawned its
+// child process in this agentd run (cmd/Process set). Handles created by
+// Reattach after a restart have no child process and report false, as do
+// unknown IDs.
+func (m *PTYManager) OwnsProcess(id string) bool {
+	sess, err := m.Get(id)
+	if err != nil {
+		return false
+	}
+	return sess.cmd != nil && sess.cmd.Process != nil
+}
+
 // Destroy terminates the PTY session and cleans up its resources.
 func (m *PTYManager) Destroy(id string) error {
 	m.mu.Lock()
