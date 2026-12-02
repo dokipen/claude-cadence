@@ -33,6 +33,7 @@ func New(h *hub.Hub, cfg *config.Config) *Server {
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /api/v1/agents", handleListAgents(h))
 	apiMux.HandleFunc("GET /api/v1/agents/{name}", handleGetAgent(h))
+	apiMux.HandleFunc("GET /api/v1/agents/{name}/config", handleGetAgentConfig(h))
 	apiMux.HandleFunc("GET /api/v1/sessions", handleListAllSessions(h, listAllSessionsDeadline))
 	apiMux.HandleFunc("GET /api/v1/diagnostics", handleGetDiagnostics(h, cfg.Log.Path, diagnosticsDeadline))
 	apiMux.HandleFunc("POST /api/v1/agents/{name}/sessions", handleCreateSession(h))

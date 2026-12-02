@@ -1,0 +1,87 @@
+.page {
+  padding: 1rem 1.5rem;
+  overflow: auto;
+  height: 100%;
+  color: var(--text);
+}
+
+.title {
+  font-size: 1.25rem;
+  margin: 0 0 1rem;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+}
+
+.table th,
+.table td {
+  text-align: left;
+  padding: 0.4rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.table th {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.rowSelected {
+  background: rgba(128, 128, 128, 0.12);
+}
+
+.nameButton {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: var(--primary-light);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.pane {
+  margin-top: 1.5rem;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.paneTitle {
+  font-size: 1rem;
+  margin: 0 0 0.5rem;
+}
+
+.path {
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+}
+
+.configJson {
+  margin: 0.5rem 0 0;
+  padding: 0.75rem;
+  overflow: auto;
+  font-size: 0.8rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.redacted {
+  background: var(--priority-medium-bg);
+  color: var(--priority-medium-text);
+  border-radius: 3px;
+  padding: 0 0.25rem;
+  font-weight: 600;
+}
+
+.notice {
+  color: var(--priority-medium-text);
+}
+
+.error {
+  color: var(--error);
+}

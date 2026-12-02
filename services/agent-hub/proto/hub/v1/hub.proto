@@ -53,6 +53,14 @@ message Agent {
   string status = 3;
   // last_seen is an RFC3339 timestamp string.
   string last_seen = 4;
+  // version is the agentd build version (empty if not reported).
+  string version = 5;
+  // hostname is the host the agentd runs on (empty if not reported).
+  string hostname = 6;
+  // os is the agentd runtime OS, e.g. "linux" (empty if not reported).
+  string os = 7;
+  // arch is the agentd CPU architecture, e.g. "amd64" (empty if not reported).
+  string arch = 8;
 }
 
 // CreateSessionRequest is the JSON body for POST /sessions/:agentName/sessions.

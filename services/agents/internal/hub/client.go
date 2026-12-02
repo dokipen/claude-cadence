@@ -9,6 +9,8 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,6 +21,10 @@ import (
 	"github.com/dokipen/claude-cadence/services/agents/internal/config"
 	"github.com/dokipen/claude-cadence/services/agents/internal/pty"
 )
+
+// Version is the agentd build version reported to the hub. Override at build
+// time with -ldflags "-X github.com/dokipen/claude-cadence/services/agents/internal/hub.Version=...".
+var Version = "dev"
 
 // terminalRelayChannelBufSize is the buffer size for per-session relay input channels.
 // 256 entries absorbs larger PTY output bursts (e.g. cat of a large file) without
@@ -72,6 +78,11 @@ type Client struct {
 	dispatcher SessionDispatcher
 	ptyMgr     *pty.PTYManager
 
+	// configPath and configReport describe the effective config reported to
+	// the hub on every register. Set via SetConfigReport before Start.
+	configPath   string
+	configReport json.RawMessage
+
 	mu      sync.Mutex
 	conn    *websocket.Conn
 	writeMu sync.Mutex // protects concurrent WebSocket writes
@@ -109,6 +120,22 @@ func NewClient(cfg config.HubConfig, profiles map[string]config.Profile, ttyd co
 		done:       make(chan struct{}),
 		relayCh:    make(map[string]chan []byte),
 	}
+}
+
+// SetConfigReport records the config file path and the redacted effective
+// config that register sends to the hub on every (re)connect. Call before
+// Start. The raw config is never logged.
+func (c *Client) SetConfigReport(path string, cfg *config.Config) {
+	c.configPath = path
+	if cfg == nil {
+		return
+	}
+	b, err := json.Marshal(cfg.Redacted())
+	if err != nil {
+		slog.Warn("failed to build config report", "error", err)
+		return
+	}
+	c.configReport = b
 }
 
 // Start begins the connection loop in a background goroutine.
@@ -234,6 +261,14 @@ func (c *Client) register(ctx context.Context, conn *websocket.Conn) error {
 			BasePort:         c.ttyd.BasePort,
 			MaxPorts:         c.ttyd.MaxPorts,
 		},
+		Version:    Version,
+		OS:         runtime.GOOS,
+		Arch:       runtime.GOARCH,
+		ConfigPath: c.configPath,
+		Config:     c.configReport,
+	}
+	if h, err := os.Hostname(); err == nil {
+		params.Hostname = h
 	}
 
 	req, err := newRequest("reg-1", "register", params)
@@ -654,6 +689,14 @@ type registerParams struct {
 	Name     string                 `json:"name"`
 	Profiles map[string]profileInfo `json:"profiles"`
 	Ttyd     ttydInfo               `json:"ttyd"`
+
+	// Optional agent metadata and redacted effective config (issue #706).
+	Version    string          `json:"version,omitempty"`
+	Hostname   string          `json:"hostname,omitempty"`
+	OS         string          `json:"os,omitempty"`
+	Arch       string          `json:"arch,omitempty"`
+	ConfigPath string          `json:"config_path,omitempty"`
+	Config     json.RawMessage `json:"config,omitempty"`
 }
 
 type profileInfo struct {

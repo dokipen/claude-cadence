@@ -1,0 +1,137 @@
+import { useState } from "react";
+import { useAgents } from "../hooks/useAgents";
+import { useAgentConfig } from "../hooks/useAgentConfig";
+import type { AgentSession } from "../hooks/useAllSessions";
+import type { Agent } from "../types";
+import styles from "../styles/agentd-instances.module.css";
+
+interface AgentdInstancesProps {
+  sessions: AgentSession[] | null | undefined;
+}
+
+const REDACTED = "[REDACTED]";
+const NOT_ALIVE_STATES = new Set(["stopped", "error"]);
+
+export function formatLastSeen(iso: string): string {
+  if (!iso) return "never";
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return iso;
+  const seconds = Math.max(0, Math.floor((Date.now() - t) / 1000));
+  if (seconds < 60) return `${seconds}s ago`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
+function hostLabel(a: Agent): string {
+  const platform = [a.os, a.arch].filter(Boolean).join("/");
+  return [a.hostname, platform].filter(Boolean).join(" · ") || "—";
+}
+
+/** Render pretty-printed JSON, highlighting redacted string values. */
+function ConfigView({ value }: { value: unknown }) {
+  const json = JSON.stringify(value, null, 2);
+  const marker = JSON.stringify(REDACTED);
+  const parts = json.split(marker);
+  return (
+    <pre className={styles.configJson} data-testid="agentd-config-json">
+      {parts.map((part, i) => (
+        <span key={i}>
+          {part}
+          {i < parts.length - 1 && <span className={styles.redacted}>{REDACTED}</span>}
+        </span>
+      ))}
+    </pre>
+  );
+}
+
+function ConfigPane({ name }: { name: string }) {
+  const { report, loading, error, notFound } = useAgentConfig(name);
+
+  if (loading) return <p data-testid="agentd-config-loading">Loading config…</p>;
+  if (notFound) {
+    return <p className={styles.notice} data-testid="agentd-config-offline">Agent is offline and no config is available.</p>;
+  }
+  if (error || !report) {
+    return <p className={styles.error} data-testid="agentd-config-error">{error ?? "Failed to load config"}</p>;
+  }
+  return (
+    <div data-testid="agentd-config-pane">
+      <h2 className={styles.paneTitle}>{report.name}</h2>
+      {report.status === "offline" && (
+        <p className={styles.notice} data-testid="agentd-offline-notice">
+          This agent is offline. Showing last-known config.
+        </p>
+      )}
+      <p className={styles.path}>
+        Config path: <code data-testid="agentd-config-path">{report.path || "—"}</code>
+      </p>
+      {report.config === null ? (
+        <p data-testid="agentd-config-missing">This agentd has not reported its config (older version).</p>
+      ) : (
+        <ConfigView value={report.config} />
+      )}
+    </div>
+  );
+}
+
+export function AgentdInstances({ sessions }: AgentdInstancesProps) {
+  const { agents, loading, error } = useAgents();
+  const [selected, setSelected] = useState<string | null>(null);
+
+  const liveCount = (name: string) =>
+    (sessions ?? []).filter((s) => s.agentName === name && !NOT_ALIVE_STATES.has(s.session.state)).length;
+
+  return (
+    <div className={styles.page} data-testid="agentd-instances">
+      <h1 className={styles.title}>Agentd instances</h1>
+      {error && <p className={styles.error}>{error}</p>}
+      {loading && agents.length === 0 ? (
+        <p>Loading agents…</p>
+      ) : agents.length === 0 ? (
+        <p>No agentd instances registered.</p>
+      ) : (
+        <table className={styles.table}>
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Status</th>
+              <th>Version</th>
+              <th>Host / OS</th>
+              <th>Last seen</th>
+              <th>Live sessions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {agents.map((a) => (
+              <tr key={a.name} className={a.name === selected ? styles.rowSelected : undefined} data-testid={`agentd-row-${a.name}`}>
+                <td>
+                  <button
+                    type="button"
+                    className={styles.nameButton}
+                    aria-pressed={a.name === selected}
+                    onClick={() => setSelected(a.name)}
+                  >
+                    {a.name}
+                  </button>
+                </td>
+                <td data-testid={`agentd-status-${a.name}`}>{a.status}</td>
+                <td>{a.version || "—"}</td>
+                <td>{hostLabel(a)}</td>
+                <td>{formatLastSeen(a.lastSeen)}</td>
+                <td data-testid={`agentd-sessions-${a.name}`}>{liveCount(a.name)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {selected && (
+        <section className={styles.pane} aria-label="Agentd config">
+          <ConfigPane name={selected} />
+        </section>
+      )}
+    </div>
+  );
+}

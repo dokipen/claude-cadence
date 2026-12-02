@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { create } from "@bufbuild/protobuf";
-import { hubFetch, fetchAgents, createSession, fetchSession, HubError } from "./agentHubClient";
+import { hubFetch, fetchAgents, createSession, fetchSession, fetchAgentConfig, HubError } from "./agentHubClient";
 import { AgentSchema, SessionSchema } from "../gen/hub/v1/hub_pb";
 
 function mockFetch(response: {
@@ -499,5 +499,38 @@ describe("fetchSession", () => {
     const err = await fetchSession("a", "missing").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(HubError);
     expect(err).toMatchObject({ status: 404, message: "session not found" });
+  });
+});
+
+describe("fetchAgentConfig", () => {
+  it("URL-encodes the name and maps fields", async () => {
+    const fn = mockFetch({
+      json: () =>
+        Promise.resolve({
+          name: "a/b", status: "online", last_seen: "t", version: "1", hostname: "h",
+          os: "linux", arch: "amd64", path: "/p", config: { token: "[REDACTED]" },
+        }),
+    });
+    const r = await fetchAgentConfig("a/b");
+    expect(fn.mock.calls[0][0]).toBe("/api/v1/agents/a%2Fb/config");
+    expect(r).toEqual({
+      name: "a/b", status: "online", lastSeen: "t", version: "1", hostname: "h",
+      os: "linux", arch: "amd64", path: "/p", config: { token: "[REDACTED]" },
+    });
+  });
+
+  it("accepts null config", async () => {
+    mockFetch({ json: () => Promise.resolve({ name: "a", config: null }) });
+    expect((await fetchAgentConfig("a")).config).toBeNull();
+  });
+
+  it("rejects invalid payloads", async () => {
+    mockFetch({ json: () => Promise.resolve({ name: "a", config: [1] }) });
+    await expect(fetchAgentConfig("a")).rejects.toMatchObject({ status: 502 });
+  });
+
+  it("propagates 404 as HubError", async () => {
+    mockFetch({ ok: false, status: 404, statusText: "Not Found", json: () => Promise.resolve({ error: "gone" }) });
+    await expect(fetchAgentConfig("a")).rejects.toMatchObject({ status: 404, message: "gone" });
   });
 });
