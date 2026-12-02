@@ -88,6 +88,7 @@ func (c *Config) Redacted() map[string]any {
 			"reconnect_interval": dur(c.Hub.ReconnectInterval),
 			"keepalive_interval": dur(c.Hub.KeepaliveInterval),
 			"allow_config_write": c.Hub.AllowConfigWrite,
+			"api_url":            scrubString(c.Hub.APIURL),
 		}
 	}
 	return out
