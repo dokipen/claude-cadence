@@ -108,10 +108,11 @@ Access tokens expire after 15 minutes; refresh tokens last 30 days. When the CLI
 
 Refresh tokens are single-use: each refresh revokes the old one and issues a new pair. Because every `issues` process on the machine (ticket watchers, interactive shells, agent sessions) shares `auth.json`, the CLI coordinates refreshes between them:
 
-- A refresh runs under an exclusive lock, `~/.issues-cli/auth.lock`. A process that waited for the lock and finds that another process has already rotated the tokens uses the new access token instead of refreshing again. A lock older than 30 seconds is treated as left by a crashed process and taken over. After 15 seconds of waiting, the CLI refreshes without the lock.
+- A refresh runs under an exclusive lock, `~/.issues-cli/auth.lock`. A process that waited for the lock and finds that another process has already rotated the tokens uses the new access token instead of refreshing again. The holder refreshes the lock's timestamp while it works, so a lock untouched for 30 seconds is treated as left by a crashed process and taken over. After 15 seconds of waiting, the CLI refreshes without the lock.
 - If a refresh is still rejected (for example, it raced an older CLI that does not take the lock), the CLI re-reads `auth.json` and retries with the tokens that process stored.
 - `auth.json` is written to a temp file and renamed into place, so other processes never read a half-written file.
 - A single command recovers from an auth error at most twice and then stops.
+- With `ISSUES_AUTH_TOKEN` set, the CLI never adopts a token from `auth.json` that another process wrote. The env token stays pinned.
 
 So "Your session has expired" now means the refresh token itself is no longer valid: you logged out, it is more than 30 days old, or your login was removed from the server's allowlist. It does not mean the 15-minute access token ran out. Log in again with `gh auth token | issues auth login --pat -`.
 
