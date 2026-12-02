@@ -150,6 +150,50 @@ describe("AgentdInstances", () => {
     expect(screen.getByTestId("agentd-config-json")).toBeTruthy();
   });
 
+  it("renders config_yaml verbatim, including comments, and highlights every redaction", async () => {
+    const yaml = [
+      "# agentd config — edited by hand",
+      "hub:",
+      "  url: wss://hub",
+      "  token: '[REDACTED]'",
+      "repos:",
+      "  - https://[REDACTED]@github.com/o/r.git",
+      "",
+    ].join("\n");
+    mockFetchConfig.mockResolvedValue(report({ configYaml: yaml, configSource: "file" }));
+    render(<AgentdInstances sessions={sessions} />);
+    fireEvent.click(screen.getByRole("button", { name: "a1" }));
+    const pre = await screen.findByTestId("agentd-config-yaml");
+    expect(pre.textContent).toBe(yaml);
+    expect(pre.textContent).toContain("# agentd config — edited by hand");
+    const marks = pre.querySelectorAll("span > span");
+    expect(marks).toHaveLength(2);
+    marks.forEach((m) => expect(m.textContent).toBe("[REDACTED]"));
+    expect(screen.queryByTestId("agentd-config-json")).toBeNull();
+    expect(screen.queryByTestId("agentd-config-parsed-notice")).toBeNull();
+  });
+
+  it("shows a notice when the YAML was rendered from the parsed config", async () => {
+    mockFetchConfig.mockResolvedValue(report({ configYaml: "hub:\n  url: wss://hub\n", configSource: "parsed" }));
+    render(<AgentdInstances sessions={sessions} />);
+    fireEvent.click(screen.getByRole("button", { name: "a1" }));
+    expect((await screen.findByTestId("agentd-config-parsed-notice")).textContent).toBe(
+      "agentd did not report its config file (an older agentd, or the file is unreadable, too large or invalid) — showing the parsed config, which includes defaults and has no comments.",
+    );
+    expect(screen.getByTestId("agentd-config-yaml").textContent).toBe("hub:\n  url: wss://hub\n");
+  });
+
+  it("falls back to JSON when the hub sends no config_yaml", async () => {
+    mockFetchConfig.mockResolvedValue(report({ configYaml: null, configSource: null }));
+    render(<AgentdInstances sessions={sessions} />);
+    fireEvent.click(screen.getByRole("button", { name: "a1" }));
+    const json = await screen.findByTestId("agentd-config-json");
+    expect(json.textContent).toContain('"url": "wss://hub"');
+    expect(json.querySelectorAll("span > span")).toHaveLength(1);
+    expect(screen.queryByTestId("agentd-config-yaml")).toBeNull();
+    expect(screen.queryByTestId("agentd-config-parsed-notice")).toBeNull();
+  });
+
   it("explains a null config", async () => {
     mockFetchConfig.mockResolvedValue(report({ config: null }));
     render(<AgentdInstances sessions={sessions} />);

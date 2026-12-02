@@ -184,6 +184,12 @@ func (h *Hub) OnlineAgentCount() int {
 // entry is online, a changed AdvertiseAddress is rejected with
 // ErrAdvertiseAddressChanged; an offline entry is replaced regardless.
 func (h *Hub) Register(name string, conn *websocket.Conn, params *RegisterParams) (*ConnectedAgent, error) {
+	// Build the agent (which parses and redacts its config report, up to
+	// MaxConfigReportBytes of YAML) before taking the registry lock, so a
+	// large report does not stall every other register/lookup. It has no side
+	// effects and is simply dropped if the registration is rejected.
+	agent := NewConnectedAgent(name, conn, params)
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -229,7 +235,6 @@ func (h *Hub) Register(name string, conn *websocket.Conn, params *RegisterParams
 		existing.Conn().Close(websocket.StatusGoingAway, "replaced by new connection")
 	}
 
-	agent := NewConnectedAgent(name, conn, params)
 	h.agents[name] = agent
 	slog.Info("agent registered", "agent", name, "profiles", len(params.Profiles))
 	return agent, nil

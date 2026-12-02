@@ -5,6 +5,7 @@ import ora from "ora";
 import { getClient } from "../client.js";
 import { handleError } from "../errors.js";
 import { resolveTicketId } from "../resolve-ticket.js";
+import { resolveUserId } from "../resolve-user.js";
 
 // --- GraphQL Documents ---
 
@@ -44,12 +45,13 @@ export function registerAssignCommand(program: Command): void {
     .command("assign <ticket-id>")
     .description("Assign a ticket to a user")
     .option("--project <id>", "Project ID (required when using ticket number)")
-    .requiredOption("--user <id>", "User ID")
+    .requiredOption("--user <user>", 'User CUID, "me", or your own login')
     .option("--json", "Output raw JSON")
     .action(async (ticketId: string, opts: { user: string; project?: string; json?: boolean }) => {
       const spinner = ora({ text: "Assigning ticket...", isSilent: !!opts.json }).start();
       try {
         const resolvedId = await resolveTicketId(ticketId, opts.project);
+        const userId = await resolveUserId(opts.user);
         const client = getClient();
         const data = await client.request<{
           assignTicket: {
@@ -57,7 +59,7 @@ export function registerAssignCommand(program: Command): void {
             title: string;
             assignee: { id: string; login: string; displayName: string } | null;
           };
-        }>(ASSIGN_TICKET, { ticketId: resolvedId, userId: opts.user });
+        }>(ASSIGN_TICKET, { ticketId: resolvedId, userId });
 
         if (opts.json) {
           spinner.stop();

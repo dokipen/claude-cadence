@@ -1,11 +1,15 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -1036,7 +1040,9 @@ func TestClientRegisterIncludesMetadataAndConfig(t *testing.T) {
 		Profiles: map[string]config.Profile{"p": {Command: "claude"}},
 	}
 	client := NewClient(hcfg, full.Profiles, config.TtydConfig{}, &stubDispatcher{})
-	client.SetConfigReport("/etc/agentd/config.yaml", full)
+	// A path that does not exist: the YAML report is skipped, JSON still sent.
+	cfgPath := filepath.Join(t.TempDir(), "missing", "config.yaml")
+	client.SetConfigReport(cfgPath, full)
 	client.Start()
 	t.Cleanup(client.Stop)
 
@@ -1045,7 +1051,7 @@ func TestClientRegisterIncludesMetadataAndConfig(t *testing.T) {
 		if p.Version == "" || p.OS != runtime.GOOS || p.Arch != runtime.GOARCH {
 			t.Errorf("metadata missing: %+v", p)
 		}
-		if p.ConfigPath != "/etc/agentd/config.yaml" {
+		if p.ConfigPath != cfgPath {
 			t.Errorf("config_path = %q", p.ConfigPath)
 		}
 		if len(p.Config) == 0 || strings.Contains(string(p.Config), "literal-hub-token") {
@@ -1054,7 +1060,112 @@ func TestClientRegisterIncludesMetadataAndConfig(t *testing.T) {
 		if !strings.Contains(string(p.Config), "[REDACTED]") {
 			t.Errorf("config not redacted: %s", p.Config)
 		}
+		if p.ConfigYAML != "" {
+			t.Errorf("config_yaml = %q, want empty for missing file", p.ConfigYAML)
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("no register frame received")
+	}
+}
+
+// captureRegister starts a fake hub that hands the first register frame's
+// raw params to the returned channel and acknowledges it.
+func captureRegister(t *testing.T) (string, <-chan json.RawMessage) {
+	t.Helper()
+	got := make(chan json.RawMessage, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		_, data, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		var req request
+		_ = json.Unmarshal(data, &req)
+		select {
+		case got <- req.Params:
+		default:
+		}
+		ack, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"accepted": true}})
+		_ = conn.Write(r.Context(), websocket.MessageText, ack)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+	return "ws" + strings.TrimPrefix(srv.URL, "http"), got
+}
+
+func TestClientRegisterIncludesRedactedConfigYAML(t *testing.T) {
+	url, got := captureRegister(t)
+	src := `# agentd config
+hub:
+  url: ` + url + `
+  name: yaml-agent
+  # token: old-commented-token
+  token: literal-hub-token
+  token_env_var: MY_HUB_TOKEN
+profiles:
+  p:
+    command: claude --token profile-flag-token
+`
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hcfg := config.HubConfig{URL: url, Name: "yaml-agent", Token: "literal-hub-token", ReconnectInterval: 50 * time.Millisecond}
+	full := &config.Config{Hub: &hcfg, Profiles: map[string]config.Profile{"p": {Command: "claude --token profile-flag-token"}}}
+	client := NewClient(hcfg, full.Profiles, config.TtydConfig{}, &stubDispatcher{})
+	client.SetConfigReport(cfgPath, full)
+	client.Start()
+	t.Cleanup(client.Stop)
+
+	select {
+	case raw := <-got:
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		y, ok := m["config_yaml"].(string)
+		if !ok || y == "" {
+			t.Fatalf("config_yaml missing from register params: %s", raw)
+		}
+		for _, lit := range []string{"literal-hub-token", "old-commented-token", "profile-flag-token"} {
+			if strings.Contains(string(raw), lit) {
+				t.Errorf("register params leak %q: %s", lit, raw)
+			}
+		}
+		for _, keep := range []string{"# agentd config", "name: yaml-agent", "token_env_var: MY_HUB_TOKEN", "[REDACTED]"} {
+			if !strings.Contains(y, keep) {
+				t.Errorf("config_yaml missing %q:\n%s", keep, y)
+			}
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no register frame received")
+	}
+}
+
+func TestReadConfigYAMLSkipsOversizedAndInvalid(t *testing.T) {
+	dir := t.TempDir()
+	big := filepath.Join(dir, "big.yaml")
+	if err := os.WriteFile(big, []byte("a: "+strings.Repeat("x", maxConfigYAMLBytes)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(bad, []byte("token: [unterminated-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	for _, p := range []string{"", filepath.Join(dir, "missing.yaml"), big, bad} {
+		if got := readConfigYAML(p); got != "" {
+			t.Errorf("readConfigYAML(%q) = %d bytes, want empty", p, len(got))
+		}
+	}
+	if strings.Contains(logs.String(), "unterminated-secret") || strings.Contains(logs.String(), "xxxx") {
+		t.Errorf("log leaks file content: %s", logs.String())
 	}
 }
