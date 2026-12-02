@@ -40,6 +40,8 @@ type sessionRecord struct {
 	RepoURL         string       `json:"repo_url,omitempty"`
 	BaseRef         string       `json:"base_ref,omitempty"`
 	PTYSlavePath    string       `json:"pty_slave_path,omitempty"`
+	HolderSocket    string       `json:"holder_socket,omitempty"`
+	HolderPID       int          `json:"holder_pid,omitempty"`
 	ProfileType     string       `json:"profile_type,omitempty"`
 }
 
@@ -59,6 +61,8 @@ func sessionToRecord(s Session) sessionRecord {
 		RepoURL:         s.RepoURL,
 		BaseRef:         s.BaseRef,
 		PTYSlavePath:    s.PTYSlavePath,
+		HolderSocket:    s.HolderSocket,
+		HolderPID:       s.HolderPID,
 		ProfileType:     s.ProfileType,
 	}
 }
@@ -83,6 +87,8 @@ func recordToSession(r sessionRecord) *Session {
 		RepoURL:         r.RepoURL,
 		BaseRef:         r.BaseRef,
 		PTYSlavePath:    r.PTYSlavePath,
+		HolderSocket:    r.HolderSocket,
+		HolderPID:       r.HolderPID,
 		ProfileType:     profileType,
 	}
 }

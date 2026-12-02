@@ -50,8 +50,13 @@ type Manager struct {
 	// tests; defaults to killProcessGroupDefault). Callers must confirm the
 	// process identity (agentIdentityConfirmed) first. nil disables killing.
 	killProcessGroup func(pid int) error
-	ptyReconnect     func(id, slavePath string) error // injectable for tests; defaults to m.pty.Reattach
-	ptyDestroy       func(id string) error            // injectable for tests; defaults to m.pty.Destroy
+	ptyReconnect     func(id, holderSocket string, pid, holderPID int) error // injectable for tests; defaults to m.pty.Reconnect
+	// reconnectTried rate-limits holder reconnect retries from reconcile for
+	// restored sessions whose first reconnect failed.
+	reconnectMu    sync.Mutex
+	reconnectTried map[string]time.Time
+	ptyDestroy     func(id string) error // injectable for tests; defaults to m.pty.Destroy
+	ptyRelease     func(id string) error // injectable for tests; defaults to m.pty.Release
 	// ptyOwnsProcess reports whether the PTY handle for id spawned its process
 	// in this agentd run (injectable for tests; defaults to
 	// m.pty.OwnsProcess, or false without a PTY manager or when nil).
@@ -101,11 +106,11 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 	m.identCacheTTL = defaultIdentCacheTTL
 	m.killProcessGroup = killProcessGroupDefault
 	if ptyManager != nil {
-		m.ptyReconnect = func(id, slavePath string) error {
-			return m.pty.Reattach(id, slavePath)
+		m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
+			return m.pty.Reconnect(id, holderSocket, pid, holderPID)
 		}
 	} else {
-		m.ptyReconnect = func(id, slavePath string) error {
+		m.ptyReconnect = func(id, holderSocket string, pid, holderPID int) error {
 			return fmt.Errorf("pty manager not configured")
 		}
 	}
@@ -115,6 +120,11 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 		}
 	} else {
 		m.ptyDestroy = func(id string) error { return nil }
+	}
+	if ptyManager != nil {
+		m.ptyRelease = ptyManager.Release
+	} else {
+		m.ptyRelease = func(id string) error { return nil }
 	}
 	return m
 }
@@ -393,10 +403,10 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 
 	// Build PTY command: wrap the shell command string via bash -c so that
 	// the rendered cmdStr (which may include shell operators) is interpreted
-	// correctly. Prepend `trap '' HUP` so the child process and any exec'd
-	// descendants ignore SIGHUP — this lets sessions survive agentd restarts
-	// (closing the PTY master sends SIGHUP to the foreground process group;
-	// SIG_IGN is inherited across exec so grandchildren are also protected).
+	// correctly. Prepend `trap '' HUP` so the wrapper ignores SIGHUP. This does
+	// not keep Node-based agents alive when the master closes (Node resets
+	// inherited dispositions and exits on EOF/EIO from a hung-up tty); sessions
+	// survive agentd restarts because a PTY holder keeps the master open (#700).
 	command := []string{"bash", "-c", "trap '' HUP; " + cmdStr}
 
 	slog.Debug("launching session command", "session", sessionID, "name", req.SessionName, "command", cmdStr, "cwd", workdir)
@@ -415,6 +425,7 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 	// Capture the slave PTY path so it can be persisted and used to reconnect
 	// the PTY on daemon restart if the process is still alive.
 	ptySlavePath := m.pty.GetSlavePath(sessionID)
+	holderSocket, holderPID := m.pty.HolderInfo(sessionID)
 
 	// Get PID of the child process.
 	// If the command exited immediately (e.g., fast-exit profile), the PTY
@@ -445,12 +456,16 @@ func (m *Manager) Create(req CreateRequest) (*Session, error) {
 		s.AgentPID = pid
 		s.AgentStartToken = startToken
 		s.PTYSlavePath = ptySlavePath
+		s.HolderSocket = holderSocket
+		s.HolderPID = holderPID
 	})
 	if err := m.store.Transition(sessionID, StateRunning, func(s *Session) {
 		s.AgentPID = pid
 		s.AgentStartToken = startToken
 		s.WebsocketURL = ""
 		s.PTYSlavePath = ptySlavePath
+		s.HolderSocket = holderSocket
+		s.HolderPID = holderPID
 	}); err != nil {
 		// Something else (Destroy, Cleaner) took ownership of the session; it
 		// is responsible for store cleanup. Never return a nil-error stopped
@@ -531,8 +546,8 @@ func (m *Manager) Destroy(id string, force bool) error {
 	//     it never signals a PID that has already been reaped) and it reaps
 	//     the leader, so the reapAgentGroup that follows is a no-op backstop:
 	//     its identity check finds no matching process.
-	//   - Reattached handle (no child process, after a restart) or no handle
-	//     at all: reapAgentGroup first, while the leader is still alive and its
+	//   - Handle reattached to a PTY holder after a restart (agentd is not the
+	//     child's parent) or no handle at all: reapAgentGroup first, while the leader is still alive and its
 	//     identity can be confirmed. Closing the PTY master first would SIGHUP
 	//     the leader; it could exit and be reaped by init, the identity check
 	//     would then fail, and children ignoring SIGHUP would survive.
@@ -545,7 +560,13 @@ func (m *Manager) Destroy(id string, force bool) error {
 	}
 	if m.ptyDestroy != nil {
 		if err := m.ptyDestroy(sess.ID); err != nil {
-			slog.Warn("failed to destroy PTY session", "session", sess.ID, "error", err)
+			if errors.Is(err, pty.ErrSessionNotFound) && sess.HolderSocket != "" && m.pty != nil {
+				// Restored session whose holder never reconnected: the holder
+				// may still be running the agent. Stop it so it is not orphaned.
+				m.pty.KillHolder(sess.HolderSocket)
+			} else {
+				slog.Warn("failed to destroy PTY session", "session", sess.ID, "error", err)
+			}
 		}
 	}
 	if ownsProcess {
@@ -598,6 +619,9 @@ func (m *Manager) reconcile(sess *Session) {
 
 	// Check if PTY session still exists.
 	ptyExists := m.ptyHasSession(sess.ID)
+	if !ptyExists && m.retryHolderReconnect(sess, now) {
+		ptyExists = true
+	}
 	if !ptyExists {
 		// A missing PTY handle does not mean the agent exited: after a daemon
 		// restart (restoredFromDisk) or a lost handle the agent process may
@@ -653,6 +677,39 @@ func (m *Manager) reconcile(sess *Session) {
 	}
 }
 
+// holderReconnectRetry is the minimum gap between reconnect attempts that
+// reconcile makes for a live session whose holder is not attached.
+const holderReconnectRetry = 30 * time.Second
+
+// retryHolderReconnect re-attempts the holder reconnect for a live session
+// that has a holder socket but no PTY handle (its reconnect at restore failed,
+// e.g. a slow holder). Attempts are rate-limited per session. Returns true if
+// the session is now attached.
+func (m *Manager) retryHolderReconnect(sess *Session, now time.Time) bool {
+	if sess.HolderSocket == "" || sess.State != StateRunning || m.ptyReconnect == nil || !m.agentAlive(sess) {
+		return false
+	}
+	m.reconnectMu.Lock()
+	if m.reconnectTried == nil {
+		m.reconnectTried = make(map[string]time.Time)
+	}
+	if last, ok := m.reconnectTried[sess.ID]; ok && now.Sub(last) < holderReconnectRetry {
+		m.reconnectMu.Unlock()
+		return false
+	}
+	m.reconnectTried[sess.ID] = now
+	m.reconnectMu.Unlock()
+	if err := m.ptyReconnect(sess.ID, sess.HolderSocket, sess.AgentPID, sess.HolderPID); err != nil {
+		slog.Debug("holder reconnect retry failed", "id", sess.ID, "error", err)
+		return false
+	}
+	m.reconnectMu.Lock()
+	delete(m.reconnectTried, sess.ID)
+	m.reconnectMu.Unlock()
+	slog.Info("reconnected to PTY holder on retry", "id", sess.ID, "name", sess.Name, "pid", sess.AgentPID)
+	return true
+}
+
 // recoverIfAlive re-checks a Stopped session whose agent process may still be
 // alive (e.g. a spurious Stopped transition). If so it transitions the session
 // back to Running, clears StoppedAt and updates sess in place. Returns true if
@@ -676,10 +733,10 @@ func (m *Manager) recoverIfAlive(sess *Session) bool {
 	}
 	sess.State = StateRunning
 	sess.StoppedAt = time.Time{}
-	if sess.PTYSlavePath != "" && m.ptyReconnect != nil && !m.ptyHasSession(sess.ID) {
-		if err := m.ptyReconnect(sess.ID, sess.PTYSlavePath); err != nil {
-			slog.Warn("recoverIfAlive: PTY reconnect failed; keeping session running",
-				"id", sess.ID, "slavePath", sess.PTYSlavePath, "error", err)
+	if sess.HolderSocket != "" && m.ptyReconnect != nil && !m.ptyHasSession(sess.ID) {
+		if err := m.ptyReconnect(sess.ID, sess.HolderSocket, sess.AgentPID, sess.HolderPID); err != nil {
+			slog.Warn("recoverIfAlive: PTY holder reconnect failed; keeping session running",
+				"id", sess.ID, "holderSocket", sess.HolderSocket, "error", err)
 		}
 	}
 	slog.Warn("recovered stopped session: agent process still alive",
@@ -838,8 +895,9 @@ type skippedRestore struct {
 //     back to restoredFromDisk, and that handle now serves it.
 //   - Same AgentPID and AgentStartToken: same process, so do not kill it.
 //     A handle reattached for this record under its own distinct ID is still
-//     released; reattached handles have no child process, so releasing one
-//     only closes the fd agentd opened.
+//     released. Releasing detaches from the PTY holder without killing
+//     anything (the holder may serve the live alias); whether the process
+//     dies is decided only by the identity-checked reapAgentGroup above.
 func (m *Manager) reapSkippedOnRestore(sk skippedRestore) {
 	sess := sk.sess
 	if _, ok := m.store.Get(sess.ID); ok {
@@ -853,11 +911,11 @@ func (m *Manager) reapSkippedOnRestore(sk skippedRestore) {
 	} else {
 		m.reapAgentGroup(sess, "restore: skipped record")
 	}
-	if sk.reattached && m.ptyDestroy != nil {
+	if sk.reattached && m.ptyRelease != nil {
 		// The handle was created for this record and nothing else can have
 		// claimed its ID, so only a not-found error (handle already gone) is
 		// expected; there is nothing further to do about it.
-		_ = m.ptyDestroy(sess.ID)
+		_ = m.ptyRelease(sess.ID)
 	}
 	m.clearNoPTY(sess.ID)
 }
@@ -875,6 +933,22 @@ func (m *Manager) liveSessionWithProcess(sess *Session) *Session {
 		}
 	}
 	return nil
+}
+
+// SweepHolders cleans up PTY holder sockets that no live session claims
+// (orphaned holders are killed, stale sockets removed). Call once after
+// RestoreFromPersister.
+func (m *Manager) SweepHolders() {
+	if m.pty == nil {
+		return
+	}
+	keep := make(map[string]bool)
+	for _, sess := range m.store.List() {
+		if sess.HolderSocket != "" && (sess.State == StateRunning || sess.State == StateCreating) {
+			keep[sess.HolderSocket] = true
+		}
+	}
+	m.pty.SweepHolders(keep)
 }
 
 // RestoreFromPersister loads persisted sessions from disk into the store and
@@ -935,22 +1009,26 @@ func (m *Manager) RestoreFromPersister(p *Persister) error {
 					sess.StoppedAt = time.Now()
 				}
 				needsPersist = true
-			} else if sess.PTYSlavePath != "" {
-				// Process is alive and we have the slave PTY path — attempt
-				// to reconnect the PTY so the session is fully live again.
-				if err := m.ptyReconnect(sess.ID, sess.PTYSlavePath); err == nil {
+			} else if sess.HolderSocket != "" {
+				// Process is alive and a PTY holder owns its terminal — reconnect
+				// so the session is fully live again. Reconnect succeeds only if
+				// the holder answers with the same child pid and a working master.
+				if err := m.ptyReconnect(sess.ID, sess.HolderSocket, sess.AgentPID, sess.HolderPID); err == nil {
 					// PTY reconnected — session is fully live, no fallback guard needed.
 					needsPersist = false
 					reattached = true
 				} else {
 					// Reconnect failed — fall back to restoredFromDisk guard so
 					// reconcile() does not incorrectly stop the session.
-					slog.Warn("PTY reconnect failed on restore, falling back to restoredFromDisk guard",
-						"id", sess.ID, "slavePath", sess.PTYSlavePath, "error", err)
+					slog.Warn("PTY holder reconnect failed on restore, falling back to restoredFromDisk guard",
+						"id", sess.ID, "holderSocket", sess.HolderSocket, "error", err)
 					sess.restoredFromDisk = true
 				}
 			} else {
-				// Legacy session with no saved slave path — use existing fallback.
+				// No holder (created before holders, or without session.dir):
+				// its terminal did not survive the restart. Do not reopen the
+				// slave path — that reports a hung-up terminal as reconnected.
+				// Use the existing no-PTY fallback.
 				sess.restoredFromDisk = true
 			}
 			slog.Info("restored session", "id", sess.ID, "state", sess.State, "pid", sess.AgentPID)

@@ -212,6 +212,10 @@ type PTYConfig struct {
 	BufferSize      int    `yaml:"buffer_size,omitempty"`      // ring buffer size in bytes; must be < 1 MB (see #344)
 	WebSocketScheme string `yaml:"websocket_scheme,omitempty"` // "ws" or "wss"; defaults to "ws"
 	MaxSessions     int    `yaml:"max_sessions,omitempty"`     // max concurrent sessions; 0 means unlimited
+	// HolderDir is where per-session PTY holder sockets live. Defaults to
+	// <session.dir>/holders. Set it when that path is too long for a unix
+	// socket (sockets need a path under 104 bytes).
+	HolderDir string `yaml:"holder_dir,omitempty"`
 }
 
 // LogConfig holds logging settings.
@@ -517,6 +521,9 @@ func validate(cfg *Config) error {
 	}
 	if cfg.PTY.MaxSessions < 0 {
 		return fmt.Errorf("pty.max_sessions must be >= 0 (0 means unlimited)")
+	}
+	if cfg.PTY.HolderDir != "" && !filepath.IsAbs(cfg.PTY.HolderDir) {
+		return fmt.Errorf("pty.holder_dir %q must be an absolute path", cfg.PTY.HolderDir)
 	}
 	if cfg.Cleanup.CreatingSessionTTL < 0 {
 		return fmt.Errorf("cleanup.creating_session_ttl must be >= 0 (0 means disabled)")
