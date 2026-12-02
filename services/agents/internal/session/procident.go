@@ -2,8 +2,10 @@ package session
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -55,10 +57,56 @@ func currentBootID() string {
 	return id
 }
 
-// bootIDsDiffer reports whether a and b are both known and different, i.e.
-// they definitely name different boots.
+// bootIDsDiffer reports whether a and b are both known, come from the same
+// source, and are different, i.e. they definitely name different boots. A
+// boot id may carry a "<source>:" prefix (macOS: "uuid:" or "boottime:");
+// ids from different sources cannot be compared and count as unknown.
 func bootIDsDiffer(a, b string) bool {
-	return a != "" && b != "" && a != b
+	return a != "" && b != "" && bootIDSource(a) == bootIDSource(b) && a != b
+}
+
+// parseBootTime extracts the seconds from macOS `sysctl -n kern.boottime`
+// output, e.g. "{ sec = 1785157983, usec = 636013 } Mon Jul 27 09:13:03 2026",
+// and returns them as "boottime:<sec>". It is pure parsing, kept untagged so
+// every platform's tests cover it.
+func parseBootTime(out string) (string, error) {
+	_, rest, ok := strings.Cut(out, "sec = ")
+	if !ok {
+		return "", fmt.Errorf("unexpected kern.boottime %q", strings.TrimSpace(out))
+	}
+	sec, _, _ := strings.Cut(rest, ",")
+	sec = strings.TrimSpace(sec)
+	if !isNumericToken(sec) {
+		return "", fmt.Errorf("unexpected kern.boottime %q", strings.TrimSpace(out))
+	}
+	return "boottime:" + sec, nil
+}
+
+// maxBootIDLen bounds a boot id loaded from a session file.
+const maxBootIDLen = 64
+
+// sanitizeBootID returns id when it looks like a boot id this package
+// produces (at most maxBootIDLen bytes of [0-9A-Za-z:-]), else "" (unknown).
+func sanitizeBootID(id string) string {
+	if len(id) > maxBootIDLen {
+		return ""
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == ':' || c == '-') {
+			return ""
+		}
+	}
+	return id
+}
+
+// bootIDSource returns the "<source>:" prefix of a boot id, or "" when it has
+// none (Linux boot_id UUIDs contain no colon).
+func bootIDSource(id string) string {
+	if i := strings.IndexByte(id, ':'); i >= 0 {
+		return id[:i]
+	}
+	return ""
 }
 
 // isNumericToken reports whether tok is a non-empty string of ASCII digits.

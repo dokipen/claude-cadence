@@ -37,14 +37,15 @@ func readProcIdentity(pid int) (ProcIdentity, error) {
 	return parsePSOutput(string(out))
 }
 
-// readBootID returns kern.bootsessionuuid, a UUID fixed for each boot. It
-// falls back to kern.boottime seconds, which is derived from the wall clock
-// and can shift when the clock is stepped, so it is only used when the UUID
-// is unavailable.
+// readBootID returns "uuid:<kern.bootsessionuuid>", a UUID fixed for each
+// boot. It falls back to "boottime:<kern.boottime seconds>", which is derived
+// from the wall clock and can shift when the clock is stepped, so it is only
+// used when the UUID is unavailable. The prefix names the source, so
+// bootIDsDiffer never compares a UUID with a boottime.
 func readBootID() (string, error) {
 	if id, err := syscall.Sysctl("kern.bootsessionuuid"); err == nil {
 		if id = strings.TrimSpace(id); id != "" {
-			return id, nil
+			return "uuid:" + id, nil
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), psTimeout)
@@ -59,22 +60,6 @@ func readBootID() (string, error) {
 		return "", err
 	}
 	return parseBootTime(string(out))
-}
-
-// parseBootTime extracts the seconds from `sysctl -n kern.boottime` output,
-// e.g. "{ sec = 1785157983, usec = 636013 } Mon Jul 27 09:13:03 2026", and
-// returns them as "boottime:<sec>".
-func parseBootTime(out string) (string, error) {
-	_, rest, ok := strings.Cut(out, "sec = ")
-	if !ok {
-		return "", fmt.Errorf("unexpected kern.boottime %q", strings.TrimSpace(out))
-	}
-	sec, _, _ := strings.Cut(rest, ",")
-	sec = strings.TrimSpace(sec)
-	if !isNumericToken(sec) {
-		return "", fmt.Errorf("unexpected kern.boottime %q", strings.TrimSpace(out))
-	}
-	return "boottime:" + sec, nil
 }
 
 // parsePSOutput parses `ps -o stat=,lstart=` output produced under LC_ALL=C

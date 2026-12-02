@@ -1,8 +1,75 @@
 package session
 
 import (
+	"errors"
+	"strings"
 	"testing"
+
+	"github.com/dokipen/claude-cadence/services/agents/internal/config"
+	"github.com/dokipen/claude-cadence/services/agents/internal/pty"
 )
+
+func TestCreate_RecordsBootID(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		ident     func(int) (ProcIdentity, error)
+		wantToken string
+		wantBoot  string
+	}{
+		{"start token captured", func(int) (ProcIdentity, error) { return ProcIdentity{StartToken: "123"}, nil }, "123", "boot-x"},
+		{"no start token", func(int) (ProcIdentity, error) { return ProcIdentity{}, errors.New("boom") }, "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ptyMgr := pty.NewPTYManager(pty.PTYConfig{BufferSize: 4096})
+			profiles := map[string]config.Profile{"sh": {Type: "shell", Command: "sleep 30"}}
+			m := NewManager(NewStore(), ptyMgr, nil, nil, profiles, 0)
+			m.bootID = "boot-x"
+			m.procIdentity = tt.ident
+			sess, err := m.Create(CreateRequest{AgentProfile: "sh", SessionName: "boot-id"})
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			t.Cleanup(func() { _ = ptyMgr.Destroy(sess.ID) })
+			stored, ok := m.store.Get(sess.ID)
+			if !ok {
+				t.Fatal("session missing from store")
+			}
+			for _, s := range []*Session{sess, stored} {
+				if s.AgentStartToken != tt.wantToken || s.AgentBootID != tt.wantBoot {
+					t.Errorf("token/boot = %q/%q, want %q/%q", s.AgentStartToken, s.AgentBootID, tt.wantToken, tt.wantBoot)
+				}
+			}
+		})
+	}
+}
+
+func TestParseBootTime(t *testing.T) {
+	got, err := parseBootTime("{ sec = 1785157983, usec = 636013 } Mon Jul 27 09:13:03 2026\n")
+	if err != nil || got != "boottime:1785157983" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	for _, bad := range []string{"", "{ usec = 1 }", "{ sec = abc, usec = 1 }"} {
+		if _, err := parseBootTime(bad); err == nil {
+			t.Errorf("parseBootTime(%q): expected error", bad)
+		}
+	}
+}
+
+func TestSanitizeBootID(t *testing.T) {
+	for _, ok := range []string{"", "0b2c6d1e-3f4a-4b5c-8d9e-0f1a2b3c4d5e", "uuid:FAC5BCCB-4ECF-4BE6-A1C7-FC75DB5FD3FD", "boottime:1785157983"} {
+		if got := sanitizeBootID(ok); got != ok {
+			t.Errorf("sanitizeBootID(%q) = %q, want unchanged", ok, got)
+		}
+	}
+	for _, bad := range []string{strings.Repeat("a", maxBootIDLen+1), "boot id", "x\n", "a/b"} {
+		if got := sanitizeBootID(bad); got != "" {
+			t.Errorf("sanitizeBootID(%q) = %q, want empty", bad, got)
+		}
+	}
+	if got := recordToSession(sessionRecord{ID: "z", AgentBootID: "bad value\n"}).AgentBootID; got != "" {
+		t.Errorf("loaded invalid boot id = %q, want empty", got)
+	}
+}
 
 const (
 	bootA = "boot-a"
@@ -57,6 +124,28 @@ func TestAgentAlive_BootID(t *testing.T) {
 				t.Errorf("agentAlive = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestBootIDsDiffer(t *testing.T) {
+	for _, tt := range []struct {
+		a, b string
+		want bool
+	}{
+		{"", "", false},
+		{"x", "", false},
+		{"x", "x", false},
+		{"x", "y", true},
+		{"uuid:A", "uuid:B", true},
+		{"uuid:A", "uuid:A", false},
+		// Different sources (UUID vs wall-clock boottime) cannot be compared.
+		{"uuid:A", "boottime:1", false},
+		{"boottime:1", "uuid:A", false},
+		{"boottime:1", "boottime:2", true},
+	} {
+		if got := bootIDsDiffer(tt.a, tt.b); got != tt.want {
+			t.Errorf("bootIDsDiffer(%q, %q) = %v, want %v", tt.a, tt.b, got, tt.want)
+		}
 	}
 }
 

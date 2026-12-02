@@ -84,7 +84,7 @@ func recordToSession(r sessionRecord) *Session {
 		ErrorMessage:    r.ErrorMessage,
 		AgentPID:        r.AgentPID,
 		AgentStartToken: r.AgentStartToken,
-		AgentBootID:     r.AgentBootID,
+		AgentBootID:     sanitizeBootID(r.AgentBootID),
 		WebsocketURL:    r.WebsocketURL,
 		WorktreePath:    r.WorktreePath,
 		RepoURL:         r.RepoURL,
