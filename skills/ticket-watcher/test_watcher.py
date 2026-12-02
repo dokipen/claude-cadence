@@ -129,6 +129,7 @@ class FakePeek:
 
 
 def make(tmp_path, mode="refine", **kw):
+    kw.setdefault("merged_pr", lambda n: None)  # never call the real gh
     iss, hub, clk, logs = FakeIssues(), FakeHub(), Clock(), []
     peek = FakePeek()
 
@@ -1029,6 +1030,8 @@ def test_cmd_peek_bad_url_exits(monkeypatch):
 # ------------------------------------------------- orphans / nudge / send
 
 def _lead(tmp_path, **kw):
+    kw.setdefault("orphan_grace", 0)
+    kw.setdefault("merged_pr", lambda n: None)
     mk, iss, hub, clk, logs = make(tmp_path, mode="lead", **kw)
     wt = mk()
     wt.tick()  # baseline
@@ -1050,16 +1053,134 @@ def test_orphan_relaunched_once_and_logged(tmp_path):
     assert len(hub.created) == 1  # tracked now
 
 
-def test_orphan_live_session_not_relaunched_even_if_stopped(tmp_path):
+def test_orphan_live_session_not_relaunched(tmp_path):
     mk, wt, iss, hub, clk, logs = _lead(tmp_path)
-    sid = hub.add("PID-lead-5")
-    hub.sess[sid]["state"] = "stopped"
+    hub.add("PID-lead-5")
     iss.set(5, "IN_PROGRESS")
     wt.tick()
     wt.tick()
     assert hub.created == [] and hub.deleted == []
     assert sum("#5 has session PID-lead-5 (not ours), not relaunching" in m
                for m in logs) == 1
+
+
+def test_orphan_stopped_session_blank_peek_not_dead(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(3):
+        wt.tick()
+    assert mk.peek.calls.count(sid) >= 1  # hub `stopped` was peeked
+    assert hub.created == [] and hub.deleted == []
+    assert sum("screen not positively a shell prompt" in m for m in logs) == 1
+
+
+def test_orphan_stopped_session_unavailable_peek_not_dead(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.unavailable = True
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == [] and hub.deleted == []
+
+
+def test_orphan_stopped_session_still_on_claude_not_dead(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "working...\n\u276f \n" + IDLE_BOX
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == [] and hub.deleted == []
+
+
+def test_orphan_stopped_session_shell_prompt_replaced(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "\x1b[32mbob@mac\x1b[0m:~/repo$ "
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()  # candidate (no peek during candidacy)
+    assert mk.peek.calls == []
+    wt.tick()  # first shell-prompt peek: not yet
+    assert hub.deleted == [] and hub.created == []
+    wt.tick()  # second consecutive shell-prompt peek: delete + relaunch
+    assert hub.deleted == [sid]
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    assert any("deleted dead session PID-lead-5" in m for m in logs)
+
+
+def test_orphan_dead_screen_must_be_seen_on_consecutive_ticks(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    mk.peek.screens[sid] = "bob@mac:~/repo$ "
+    wt.tick()  # dead once
+    mk.peek.screens[sid] = ""  # blank: unknown, chain broken
+    wt.tick()
+    mk.peek.screens[sid] = "bob@mac:~/repo$ "
+    wt.tick()  # candidate again (grace restarted)
+    wt.tick()  # dead once more
+    assert hub.deleted == [] and hub.created == []
+    wt.tick()
+    assert hub.deleted == [sid]
+
+
+def test_orphan_statusline_ending_in_percent_not_dead(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    for scr in ("Working... (esc to interrupt)\n~/repo main | ctx: 42%",
+                "Running tests\nProgress: user@host 50%",
+                "\u256d\u2500\u2500\u256e\n/repo ctx 12%"):
+        assert not w.screen_is_shell_prompt(scr), scr
+    mk.peek.screens[sid] = "Working... (esc to interrupt)\n~/repo main | ctx: 42%"
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(5):
+        wt.tick()
+    assert hub.deleted == [] and hub.created == []
+
+
+def test_screen_is_shell_prompt_accepts_real_prompts():
+    for scr in ("bob@mac:~/repo$ ", "bob@mac repo % ", "[bob@box repo]$ ",
+                "(venv) bob@mac:~/x$", "exited\n~/repo $"):
+        assert w.screen_is_shell_prompt(scr), scr
+
+
+def test_orphan_delete_error_keeps_candidate(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "bob@mac:~/repo$ "
+
+    def boom(host, s):
+        raise RuntimeError("hub 500")
+    hub.delete = boom
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(4):
+        wt.tick()
+    assert hub.created == []
+    assert "5" in wt.s["orphan_candidates"]
+    assert sum("deleting dead session PID-lead-5 failed" in m
+               for m in logs) == 1
+
+
+def test_orphan_stopped_dead_session_with_merged_pr_not_deleted(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, merged_pr=lambda n: 99)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "bob@mac:~/repo$ "
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(4):
+        wt.tick()
+    assert hub.deleted == [] and hub.created == []
+    assert mk.peek.calls == []  # merged check runs before any peek
 
 
 def test_orphan_tracked_ticket_not_relaunched(tmp_path):
@@ -1265,7 +1386,7 @@ def test_orphan_404_on_sessions_no_relaunch(tmp_path):
     iss.set(5, "IN_PROGRESS")
     for _ in range(4):
         wt.tick()
-    assert hub.created == [] and wt.s["orphan_candidates"] == []
+    assert hub.created == [] and wt.s["orphan_candidates"] == {}
     assert sum("orphan scan skipped" in m for m in logs) == 1
 
 
@@ -1299,11 +1420,11 @@ def test_orphan_needs_two_consecutive_ticks_and_clears(tmp_path):
     mk, wt, iss, hub, clk, logs = _lead(tmp_path)
     iss.set(5, "IN_PROGRESS")
     wt.tick()
-    assert wt.s["orphan_candidates"] == [5] and hub.created == []
+    assert list(wt.s["orphan_candidates"]) == ["5"] and hub.created == []
     iss.set(5, "REFINED")  # stops being orphan (not in IN_PROGRESS)
     wt.s["launches"]["5"] = 3
     wt.tick()
-    assert wt.s["orphan_candidates"] == []
+    assert wt.s["orphan_candidates"] == {}
     wt.s["launches"].pop("5")
     wt.s["queue"] = []
     iss.set(5, "IN_PROGRESS")
@@ -1326,7 +1447,7 @@ def test_old_state_file_loads(tmp_path):
     st.pop("orphans")
     _j.dump(st, open(wt.state_path, "w"))
     wt2 = mk()
-    assert wt2.s["orphan_candidates"] == [] and wt2.s["orphans"] == []
+    assert wt2.s["orphan_candidates"] == {} and wt2.s["orphans"] == []
     wt2.tick()
 
 
@@ -1987,3 +2108,300 @@ def test_refine_done_line_idle_reaped_when_peek_shows_empty_box(tmp_path):
     clk.t += 6 * 60
     wt.tick()
     assert hub.deleted == [sid]
+
+
+def test_old_list_format_candidates_load_as_dict_grace_restarts(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    wt.save()
+    import json as _j
+    st = _j.load(open(wt.state_path))
+    st["orphan_candidates"] = [5]
+    _j.dump(st, open(wt.state_path, "w"))
+    wt2 = mk()
+    assert wt2.s["orphan_candidates"] == {"5": clk.t}
+
+
+# ------------------------------------------- orphan grace / merged PR (#714)
+
+def test_orphan_grace_period_respected(tmp_path):
+    calls = []
+    mk, wt, iss, hub, clk, logs = _lead(
+        tmp_path, orphan_grace=10, merged_pr=lambda n: calls.append(n))
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    clk.t += 5 * 60
+    wt.tick()
+    clk.t += 4 * 60
+    wt.tick()
+    assert hub.created == [] and calls == []  # 9 min < 10 min grace
+    clk.t += 60
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    assert any("orphan #5 confirmed (no session for 10 min)" in m
+               for m in logs)
+    assert any("after 10 min grace" in m for m in logs)
+
+
+def test_orphan_grace_restarts_when_session_appears(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, orphan_grace=10)
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    clk.t += 8 * 60
+    sid = hub.add("PID-lead-5")  # someone started it by hand
+    wt.tick()
+    hub.sess.pop(sid)
+    clk.t += 8 * 60
+    wt.tick()
+    clk.t += 8 * 60
+    wt.tick()
+    assert hub.created == []  # only 8 min since it became an orphan again
+    clk.t += 2 * 60
+    wt.tick()
+    assert len(hub.created) == 1
+
+
+def test_orphan_default_grace_is_10_min_and_gh_check(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", merged_pr=None)
+    wt = mk()
+    assert wt.orphan_grace == 10
+    assert wt.merged_pr is w.gh_merged_pr
+
+
+def test_orphan_grace_restarts_after_watcher_restart(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, orphan_grace=10)
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    wt.save()
+    clk.t += 2 * 3600  # watcher down for 2 h
+    wt2 = mk()
+    wt2.orphan_grace, wt2.merged_pr = 10, (lambda n: None)
+    wt2.tick()
+    assert hub.created == []
+    clk.t += 10 * 60
+    wt2.tick()
+    assert len(hub.created) == 1
+
+
+def test_orphan_with_merged_pr_not_relaunched(tmp_path):
+    calls = []
+
+    def merged(n):
+        calls.append(n)
+        return 804 if n == 5 else None
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, merged_pr=merged)
+    iss.set(5, "IN_PROGRESS")
+    iss.set(6, "IN_PROGRESS")
+    for _ in range(4):
+        wt.tick()
+    assert hub.created == [("PID-lead-6", "/lead 6")]
+    assert sum("#5 orphaned but PR #804 is already merged" in m
+               for m in logs) == 1
+    # Checked once per ticket after the grace, cached for the merged one.
+    assert calls.count(5) == 1 and calls.count(6) == 1
+
+
+def test_orphan_merged_pr_check_error_fails_closed(tmp_path):
+    def merged(n):
+        raise RuntimeError("gh down")
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, merged_pr=merged)
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == []
+    assert sum("merged-PR check failed" in m for m in logs) == 1
+
+
+def test_orphan_cli_flags():
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    orig = w.Watcher
+
+    def fake(*a, **k):
+        seen.update(k)
+        raise Stop()
+    w.Watcher = fake
+    try:
+        for argv, grace, orphans in (([], 10, True),
+                                     (["--orphan-grace", "3"], 3, True),
+                                     (["--no-orphans"], 10, False)):
+            seen.clear()
+            try:
+                _run_main_until_watcher(argv)
+            except Stop:
+                pass
+            assert seen["orphan_grace"] == grace
+            assert seen["orphans"] is orphans
+            assert seen["merged_pr"] is w.gh_merged_pr
+    finally:
+        w.Watcher = orig
+
+
+def _run_main_until_watcher(extra):
+    import tempfile
+    d = tempfile.mkdtemp()
+
+    class H:
+        def __init__(self, url):
+            pass
+
+        def agents(self):
+            return [{"name": "mac", "profiles": {"p-claude": {}}}]
+
+        def all_sessions(self):
+            return []
+    orig_hub, orig_ij = w.Hub, w.issues_json
+    w.Hub = H
+    w.issues_json = lambda args, opener=None: [{"id": "PID", "name": "proj"}]
+    try:
+        w.main(["--mode", "lead", "--state-dir", d, "--project", "proj",
+                "--hub", "http://h/api/v1", "--host", "mac",
+                "--profile", "p-claude"] + extra)
+    finally:
+        w.Hub, w.issues_json = orig_hub, orig_ij
+
+
+def test_pr_matches_ticket():
+    m = w._pr_matches
+    assert m({"headRefName": "714-x"}, 714)
+    assert not m({"headRefName": "7140-x"}, 714)
+    assert not m({"title": "feat(#714): x", "body": "Ref #714"}, 714)
+    assert m({"body": "Fixes #714."}, 714)
+    assert m({"body": "closes #714"}, 714)
+    assert not m({"body": "Closes #7145"}, 714)
+    assert not m({"body": "Ref #714"}, 714)
+
+
+def test_gh_merged_pr_parses_and_fails_closed():
+    class R:
+        def __init__(self, rc, out="", err=""):
+            self.returncode, self.stdout, self.stderr = rc, out, err
+    prs = [{"number": 1, "headRefName": "71-x", "title": "", "body": ""},
+           {"number": 804, "headRefName": "705-y", "title": "", "body": ""}]
+    argv = []
+
+    def run(a, **k):
+        argv.append(a)
+        return R(0, json.dumps(prs))
+    assert w.gh_merged_pr(705, run=run) == 804
+    assert "--state" in argv[0] and "merged" in argv[0]
+    assert w.gh_merged_pr(999, run=run) is None
+    with pytest.raises(RuntimeError):
+        w.gh_merged_pr(705, run=lambda a, **k: R(1, err="auth"))
+
+
+def test_gh_merged_pr_finds_branch_only_match_in_recent_list():
+    class R:
+        returncode, stderr = 0, ""
+
+        def __init__(self, out):
+            self.stdout = out
+    seen = []
+
+    def run(a, **k):
+        seen.append(a)
+        if "--search" in a:
+            return R("[]")  # text search does not cover branch names
+        return R(json.dumps([{"number": 77, "headRefName": "705-x",
+                              "body": ""}]))
+    assert w.gh_merged_pr(705, run=run) == 77
+    assert len(seen) == 2 and "--search" not in seen[1]
+
+
+# ------------------------------------------------ nudge wording (#714)
+
+def test_nudge_wording_matches_spec():
+    assert w.NUDGE_TEXT == (
+        "Follow the /lead skill prompt through every remaining phase without "
+        "stopping for confirmation. You own CI and QA: check CI yourself "
+        "(`gh pr checks <PR> --watch`), run the QA required by the QA "
+        "Triggers yourself, merge when green, and finish cleanup. Stop only "
+        "for a genuine product decision.")
+    assert "\r" not in w.NUDGE_TEXT and "\n" not in w.NUDGE_TEXT
+
+
+def test_no_nudge_on_question_menu(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = (
+        "Which approach?\n\u276f 1. A\n  2. B\nEnter to select \u00b7 "
+        "\u2191/\u2193 to navigate \u00b7 Esc to cancel")
+    wt.tick()
+    clk.t += 30 * 60
+    wt.tick()
+    assert hub.sent == []
+
+
+# ------------------------------------- dead-screen realism (#714 review 2)
+
+EXITED_SCREEN = (
+    "⏺ Done.\n╭" + "─" * 40 + "╮\n│ ❯            │\n"
+    "╰" + "─" * 40 + "╯\n  ? for shortcuts\n\n"
+    "Resume this session with:\nclaude --resume 1234\n"
+    "bob@mac:~/repo$ ")
+
+
+def test_exited_claude_frame_above_prompt_is_shell_prompt():
+    assert w.screen_is_shell_prompt(EXITED_SCREEN)
+
+
+def test_prompt_shaped_statusline_under_footer_not_dead():
+    scr = ("│ ❯            │\n  ? for shortcuts\n"
+           "bob@mac:~/repo %")
+    assert not w.screen_is_shell_prompt(scr)
+
+
+def test_orphan_exited_screen_deleted_and_relaunched(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = EXITED_SCREEN
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(3):
+        wt.tick()
+    assert hub.deleted == [sid]
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+
+
+def test_orphan_unknown_peek_keeps_candidate(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, orphan_grace=10)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "bob@mac:~/repo$ "
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    first = wt.s["orphan_candidates"]["5"]
+    clk.t += 10 * 60
+    mk.peek.unavailable = True
+    wt.tick()
+    assert wt.s["orphan_candidates"]["5"] == first  # grace not restarted
+    mk.peek.unavailable = False
+    wt.tick()  # dead once
+    wt.tick()  # dead twice -> relaunch, no new 10 min grace needed
+    assert hub.deleted == [sid] and len(hub.created) == 1
+
+
+def test_skipped_scan_clears_dead_marks_and_prunes_merged(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    wt.s["orphan_dead"] = {"sx": 1.0}
+    wt.s["merged_skip"] = {"9": 80}
+    hub.strict_error = RuntimeError("down")
+    wt.tick()
+    assert wt.s["orphan_dead"] == {} and wt.s["merged_skip"] == {}
+
+
+def test_ps1_style_statusline_under_live_input_box_not_dead():
+    live = ("⏺ Working on it\n" + "─" * 60 + "\n❯ \n"
+            + "─" * 60 + "\nbob@mac repo %")
+    assert not w.screen_is_shell_prompt(live)
+    live2 = ("❯ \n" + "─" * 60 + "\n" + "bob@mac:~/repo$")
+    assert not w.screen_is_shell_prompt(live2)
+
+
+def test_exited_frame_without_cue_directly_above_prompt_not_dead():
+    # No exit cue and Claude UI within the last 3 lines: fail closed.
+    scr = "│ ❯   │\n  ? for shortcuts\nnote\nbob@mac:~/repo$ "
+    assert not w.screen_is_shell_prompt(scr)

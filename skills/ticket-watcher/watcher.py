@@ -123,6 +123,44 @@ def screen_is_dead(screen):
         and last[-1] in "$%#"
 
 
+_CLAUDE_UI = ("\u276f", "forshortcuts", "esctointerrupt", "automodeon",
+              "accepteditson", "planmodeon", "bypasspermissionson",
+              "doyouwantto", "entertoselect", "\u256d", "\u2570", "\u2500",
+              "\u2502")
+_EXIT_CUE = ("resumethissessionwith", "claude--resume", "claude-r")
+_PROMPT_LINE = re.compile(
+    r"^(?:\([^)\s]*\)\s*)?\[?[\w.-]+@[\w.-]+(?::|\s)[^\s]*\]?\s?[$%#]$"
+    r"|^(?:\([^)\s]*\)\s*)?[~/][^\s]*\s?[$%#]$")
+
+
+def _has_claude_ui(lines):
+    flat = re.sub(r"\s+", "", "".join(lines)).lower()
+    return any(m in flat for m in _CLAUDE_UI)
+
+
+def screen_is_shell_prompt(screen):
+    """True only when a session's screen positively shows a shell, for
+    deleting a session the watcher did not launch. Stricter than
+    screen_is_dead and independent of is_idle_box (which also matches
+    Claude's last frame left above a shell after exit).
+
+    - the last line looks like a prompt (`user@host:path$`, `user@host dir
+      %`, `[user@host dir]$`, `~/path $`);
+    - neither it nor the line above holds Claude UI (incl. the input box
+      rules), so a PS1-style statusline under a live input box is rejected;
+    - and either Claude's exit cue ("Resume this session with" / `claude
+      --resume`) is in the last 6 lines, or the last 3 lines hold no
+      Claude UI at all."""
+    t = strip_ansi(screen or "").replace("\r\n", "\n").strip()
+    lines = [x for x in t.splitlines() if x.strip()]
+    if not lines or not _PROMPT_LINE.match(lines[-1].strip()):
+        return False
+    if _has_claude_ui(lines[-2:]):
+        return False
+    tail = re.sub(r"\s+", "", "".join(lines[-6:-1])).lower()
+    return any(c in tail for c in _EXIT_CUE) or not _has_claude_ui(lines[-3:])
+
+
 def is_permission_dialog(ctx):
     if not ctx or is_idle_box(ctx):
         return False
@@ -377,11 +415,11 @@ IDLE, WORKING, PERMISSION, HUMAN, UNKNOWN = (
 MAX_PEEKS_PER_TICK = 10
 NUDGE_INTERVAL = 10 * 60  # seconds between nudges to one session
 NUDGE_TEXT = (
-    "Nudge from the lead-watch session (it is in charge): follow the /lead "
-    "skill prompt through to the end. Check CI yourself (gh pr checks <PR> "
-    "--watch); run the required QA yourself; merge when green. Stop only for "
-    "a genuine product decision. Cross-session coordination (messages from "
-    "other sessions) never blocks the ticket work.")
+    "Follow the /lead skill prompt through every remaining phase without "
+    "stopping for confirmation. You own CI and QA: check CI yourself "
+    "(`gh pr checks <PR> --watch`), run the QA required by the QA Triggers "
+    "yourself, merge when green, and finish cleanup. Stop only for a genuine "
+    "product decision.")
 
 
 class EnterUnsent(Exception):
@@ -397,7 +435,10 @@ class Watcher:
     def __init__(self, mode, hub, issues, host, profile, prefix, state_dir,
                  max_sessions=None, include=(), include_all=False,
                  clock=time.time, log=None, peek=None, orphans=True,
-                 nudge_after=10, sleep=time.sleep, refine_idle_reap=5):
+                 nudge_after=10, sleep=time.sleep, refine_idle_reap=5,
+                 orphan_grace=10, merged_pr=None):
+        if merged_pr is None and orphans and mode == "lead":
+            merged_pr = gh_merged_pr
         assert mode in ("refine", "lead")
         self.mode, self.hub, self.issues = mode, hub, issues
         self.host, self.profile, self.prefix = host, profile, prefix
@@ -409,6 +450,8 @@ class Watcher:
         self.orphans = orphans and mode == "lead"
         self.nudge_after = nudge_after  # minutes
         self.refine_idle_reap = refine_idle_reap  # minutes
+        self.orphan_grace = orphan_grace  # minutes
+        self.merged_pr = merged_pr  # merged_pr(n) -> merged PR number or None
         self.sleep = sleep
         self.peek = peek  # peek(host, sid) -> raw screen; may raise PeekUnavailable
         self.state_dir = state_dir
@@ -424,7 +467,8 @@ class Watcher:
         self._peeks = 0
         self.s = {"seen": [], "queue": [], "tracked": {}, "launches": {},
                   "baselined": False, "orphans": [],
-                  "orphan_candidates": [], "adopted": []}
+                  "orphan_candidates": {}, "adopted": [],
+                  "orphan_dead": {}, "merged_skip": {}}
         self.load()
 
     # -- persistence / logging
@@ -447,8 +491,15 @@ class Watcher:
         except FileNotFoundError:
             pass
         self.s.setdefault("orphans", [])
-        if not isinstance(self.s.get("orphan_candidates"), list):
-            self.s["orphan_candidates"] = []
+        # Candidate times and dead-screen marks from before a restart say
+        # nothing about now: the grace and the 2-peek rule start afresh.
+        oc = self.s.get("orphan_candidates")
+        if not isinstance(oc, (list, dict)):
+            oc = []
+        self.s["orphan_candidates"] = {str(n): self.clock() for n in oc}
+        self.s["orphan_dead"] = {}
+        if not isinstance(self.s.get("merged_skip"), dict):
+            self.s["merged_skip"] = {}
         if not isinstance(self.s.get("adopted"), list):
             self.s["adopted"] = []
         # Idle time from before a restart is unknown: start counting afresh.
@@ -555,8 +606,8 @@ class Watcher:
         if self.orphans:
             self.log_once(("orphan-startup",),
                           "orphan relaunch enabled (IN_PROGRESS tickets with "
-                          "no session are relaunched after 2 consecutive "
-                          "ticks; disable with --no-orphans)")
+                          "no session are relaunched after %g min grace; "
+                          "disable with --no-orphans)" % self.orphan_grace)
             try:
                 extra = self._find_orphans()
             except AuthExpired:
@@ -574,10 +625,16 @@ class Watcher:
         self._service_tracked()
 
     def _find_orphans(self):
-        """IN_PROGRESS tickets with no tracked entry and no hub session of the
-        expected name are queued for a normal relaunch. Returns {n: ticket}
-        for every queued orphan. Hub `stopped` is never trusted: any session
-        by that name (even stopped) means not an orphan."""
+        """IN_PROGRESS tickets with no tracked entry and no live hub session of
+        the expected name are queued for a normal relaunch once they have been
+        orphan candidates for `orphan_grace` minutes (and on at least two
+        consecutive ticks). Returns {n: ticket} for every queued orphan.
+
+        Hub `stopped` is never trusted: a same-name session that is not
+        hub-stopped means not an orphan; a hub-stopped one is peeked and only
+        counts as dead when the screen positively shows a shell prompt (a
+        blank or unavailable peek is unknown = not an orphan). A ticket whose
+        PR is already merged is never relaunched."""
         ip = {t["number"]: t for t in self.issues.list_state("IN_PROGRESS")}
         keep = []
         for n in self.s["orphans"]:
@@ -588,48 +645,145 @@ class Watcher:
                     self.s["queue"].remove(n)
         self.s["orphans"] = keep
         self.s["adopted"] = [n for n in self.s["adopted"] if n in ip]
+        self.s["merged_skip"] = {k: v for k, v in self.s["merged_skip"].items()
+                                 if int(k) in ip}
+        prev_dead = self.s["orphan_dead"]
+        self.s["orphan_dead"] = {}
+
+        def queued():
+            return {n: ip[n] for n in self.s["orphans"] if n in ip}
         eligible = [n for n in sorted(ip)
                     if str(n) not in self.s["tracked"]
                     and n not in self.s["queue"]
                     and n not in self.s["adopted"]
                     and self.s["launches"].get(str(n), 0) < 3]
         if not eligible:
-            self.s["orphan_candidates"] = []
-            return {n: ip[n] for n in self.s["orphans"] if n in ip}
+            self.s["orphan_candidates"] = {}
+            return queued()
         # Fail closed: any problem listing sessions skips the scan.
         try:
-            names = {x["name"] for x in self.hub.sessions_strict(self.host)}
+            sessions = self.hub.sessions_strict(self.host)
         except AuthExpired:
             raise
         except Exception as e:
-            self.s["orphan_candidates"] = []
+            self.s["orphan_candidates"] = {}
             self.log_once(("orphan-skip", "err"),
                           "orphan scan skipped (hub sessions: %r)" % (e,))
-            return {n: ip[n] for n in self.s["orphans"] if n in ip}
-        if not names and self.s["tracked"]:
-            self.s["orphan_candidates"] = []
+            return queued()
+        if not sessions and self.s["tracked"]:
+            self.s["orphan_candidates"] = {}
             self.log_once(("orphan-skip", "empty"),
                           "orphan scan skipped (hub reports no sessions "
                           "but %d are tracked)" % len(self.s["tracked"]))
-            return {n: ip[n] for n in self.s["orphans"] if n in ip}
-        prev = set(self.s["orphan_candidates"])
-        cands = []
+            return queued()
+        by_name = {}
+        for x in sessions:
+            by_name.setdefault(x.get("name"), []).append(x)
+        prev = self.s["orphan_candidates"]
+        now = self.clock()
+        cands = {}
         for n in eligible:
-            if self.name(n) in names:
+            same = by_name.get(self.name(n)) or []
+            if any(x.get("state") not in ("stopped", "error") for x in same):
                 self.log_once(("notours", n),
                               "#%d has session %s (not ours), not relaunching"
                               % (n, self.name(n)))
                 continue
-            if n in prev:
-                self.log("orphan #%d confirmed (2 ticks), queued for "
-                         "relaunch" % n)
-                self.s["orphans"].append(n)
-                self._enqueue(n)
-            else:
-                cands.append(n)
+            first = prev.get(str(n))
+            if first is None:
+                cands[str(n)] = now
                 self.log_once(("cand", n), "orphan candidate #%d" % n)
+                continue
+            cands[str(n)] = first
+            if now - first < self.orphan_grace * 60:
+                continue  # grace period (no peeks, no gh calls)
+            if not self._orphan_not_merged(n):
+                continue
+            if same:
+                res = self._orphan_clear_dead(n, same, prev_dead, now)
+                if res == "alive":
+                    del cands[str(n)]  # not dead: restart the grace
+                if res != "free":
+                    continue
+            del cands[str(n)]
+            self.log("orphan #%d confirmed (%s for %d min), queued for "
+                     "relaunch" % (n, "dead session" if same else "no session",
+                                   (now - first) // 60))
+            self.s["orphans"].append(n)
+            self._enqueue(n)
         self.s["orphan_candidates"] = cands
-        return {n: ip[n] for n in self.s["orphans"] if n in ip}
+        return queued()
+
+    def _orphan_not_merged(self, n):
+        """True when ticket n has no merged PR. Unknown (gh error) = False."""
+        pr = self.s["merged_skip"].get(str(n))
+        if pr is None:
+            try:
+                pr = self.merged_pr(n) if self.merged_pr else None
+            except AuthExpired:
+                raise
+            except Exception as e:  # fail closed: unknown = do not relaunch
+                self.log_once(("mergederr", n, repr(e)),
+                              "#%d orphan: merged-PR check failed (%r), not "
+                              "relaunching" % (n, e))
+                return False
+        if pr:
+            self.s["merged_skip"][str(n)] = pr  # no more gh calls for it
+            self.log_once(("merged", n),
+                          "#%d orphaned but PR #%s is already merged, not "
+                          "relaunching (close the ticket)" % (n, pr))
+            return False
+        return True
+
+    def _orphan_clear_dead(self, n, same, prev_dead, now):
+        """Hub-stopped same-name sessions of an orphan (hub `stopped` is not
+        trusted). Each is peeked; only a screen that is positively a shell
+        prompt (screen_is_shell_prompt) on two consecutive ticks counts as
+        dead. Then they are deleted so the name is free. Returns "free"
+        (deleted, relaunch), "wait" (keep the candidate: dead once, peek
+        unavailable, delete failed) or "alive" (blank/Claude screen or no
+        id: restart the grace)."""
+        sids = [x.get("id") for x in same]
+        if not all(sids):
+            self.log_once(("noid", n), "#%d: session %s has no id, not "
+                          "relaunching" % (n, self.name(n)))
+            return "alive"
+        for sid in sids:
+            screen = self._peek({"sid": sid, "name": self.name(n)})
+            if screen is None:
+                # Unknown (peek cap / no websockets / error): keep the
+                # candidate (no dead marks carried over), retry next tick.
+                self.log_once(("orphan-nopeek", n),
+                              "#%d: cannot peek session %s yet, keeping it "
+                              "as an orphan candidate" % (n, self.name(n)))
+                return "wait"
+            if not screen_is_shell_prompt(screen):
+                self.log_once(("notours-stopped", n),
+                              "#%d has session %s (hub stopped, screen not "
+                              "positively a shell prompt), not relaunching"
+                              % (n, self.name(n)))
+                return "alive"
+        for sid in sids:
+            self.s["orphan_dead"][sid] = prev_dead.get(sid, now)
+        if not all(sid in prev_dead for sid in sids):
+            self.log_once(("deadonce", n), "#%d: session %s shows a shell "
+                          "prompt; confirming on the next tick"
+                          % (n, self.name(n)))
+            return "wait"
+        for sid in sids:
+            try:
+                self.hub.delete(self.host, sid)
+            except AuthExpired:
+                raise
+            except Exception as e:
+                self.log_once(("delerr", sid, repr(e)),
+                              "#%d: deleting dead session %s failed: %r"
+                              % (n, self.name(n), e))
+                return "wait"
+            self.s["orphan_dead"].pop(sid, None)
+            self.log("#%d: deleted dead session %s (shell prompt on screen "
+                     "twice) before orphan relaunch" % (n, self.name(n)))
+        return "free"
 
     def send_message(self, host, sid, text):
         """Text and Enter as two separate inputs (a single input with a
@@ -1084,6 +1238,35 @@ def find_session_host(hub, sid):
     return None
 
 
+def _pr_matches(pr, n):
+    """PR closes ticket n: branch `n-...` or a closing keyword for #n in the
+    body. A `(#n)` title alone is not enough (partial-work PRs use it with
+    `Ref #n`)."""
+    if re.match(r"%d-" % n, pr.get("headRefName") or ""):
+        return True
+    return bool(re.search(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#%d"
+                          r"(?!\d)" % n, pr.get("body") or "", re.I))
+
+
+def gh_merged_pr(n, run=subprocess.run):
+    """Number of a merged PR that closes ticket n (see _pr_matches), else
+    None. Looks at a text search for n and at the 100 most recently merged
+    PRs (search does not cover branch names). Raises when gh fails, so
+    callers fail closed."""
+    n = int(n)
+    base = ["gh", "pr", "list", "--state", "merged", "--json",
+            "number,headRefName,body"]
+    for extra in (["--search", str(n), "--limit", "50"], ["--limit", "100"]):
+        r = run(base + extra, capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError("gh pr list failed: %s"
+                               % (r.stderr or "").strip()[:200])
+        for pr in json.loads(r.stdout or "[]"):
+            if _pr_matches(pr, n):
+                return pr.get("number")
+    return None
+
+
 def cmd_peek(args):
     api = os.environ.get("CADENCE_API_URL", "").rstrip("/")
     hub_url = args.hub or (api + "/api/v1" if api else "")
@@ -1120,6 +1303,9 @@ def main(argv=None):
     ap.add_argument("--no-orphans", action="store_true",
                     help="lead mode: do not relaunch IN_PROGRESS tickets "
                          "that have no session")
+    ap.add_argument("--orphan-grace", type=float, default=10,
+                    help="lead mode: minutes a ticket must be an orphan "
+                         "before it is relaunched (default 10)")
     ap.add_argument("--nudge-after", type=float, default=10,
                     help="lead mode: minutes idle before nudging (default 10)")
     ap.add_argument("--refine-idle-reap", type=float, default=5,
@@ -1175,6 +1361,7 @@ def main(argv=None):
                 args.state_dir, args.max, inc, include_all=inc_all,
                 orphans=not args.no_orphans, nudge_after=args.nudge_after,
                 refine_idle_reap=args.refine_idle_reap,
+                orphan_grace=args.orphan_grace, merged_pr=gh_merged_pr,
                 peek=lambda h, s: peek_screen(hub_url, h, s))
     w.log("watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds"
           % (project, args.mode, host, profile, prefix, w.max, args.poll))
