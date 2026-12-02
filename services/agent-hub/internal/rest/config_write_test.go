@@ -24,7 +24,7 @@ import (
 const (
 	cwAPIToken   = "read-tok"
 	cwAgentToken = "agent-tok"
-	cwAdminToken = "admin-write-tok"
+	cwAdminToken = "admin-write-token-0123456789abcdef0123"
 	cwAdminEnv   = "TEST_HUB_CFGWRITE_ADMIN_TOKEN"
 	rawSecret    = "RAW-HUB-SECRET-1234"
 )
@@ -33,13 +33,14 @@ const (
 // [REDACTED] placeholders against the raw config like agentd does, keeps one
 // backup, and returns redacted views.
 type fakeConfigAgent struct {
-	mu       sync.Mutex
-	raw      map[string]any
-	backup   map[string]any
-	sessions []map[string]any
-	listErr  bool
-	gotWrite []json.RawMessage // params received by writeConfig
-	writes   int
+	mu        sync.Mutex
+	raw       map[string]any
+	backup    map[string]any
+	sessions  []map[string]any
+	listErr   bool
+	hangWrite bool              // never answer writeConfig (simulates a lost response)
+	gotWrite  []json.RawMessage // params received by writeConfig
+	writes    int
 }
 
 func (f *fakeConfigAgent) handle(req hub.Request) *hub.Response {
@@ -56,6 +57,10 @@ func (f *fakeConfigAgent) handle(req hub.Request) *hub.Response {
 		r, _ := hub.NewResponse(req.ID, map[string]any{"sessions": f.sessions})
 		return r
 	case "writeConfig":
+		if f.hangWrite {
+			f.writes++
+			return nil
+		}
 		f.gotWrite = append(f.gotWrite, append(json.RawMessage(nil), req.Params...))
 		var p struct {
 			Config map[string]any `json:"config"`
@@ -144,7 +149,11 @@ func (f *fakeConfigAgent) connect(t *testing.T, baseURL, name string) {
 			}
 			var req hub.Request
 			_ = json.Unmarshal(data, &req)
-			out, _ := json.Marshal(f.handle(req))
+			resp := f.handle(req)
+			if resp == nil {
+				continue
+			}
+			out, _ := json.Marshal(resp)
 			_ = conn.Write(context.Background(), websocket.MessageText, out)
 		}
 	}()
@@ -166,8 +175,12 @@ type cwEnv struct {
 }
 
 func startConfigWriteServer(t *testing.T, withPrincipals bool) *cwEnv {
+	return startConfigWriteServerTok(t, withPrincipals, cwAdminToken)
+}
+
+func startConfigWriteServerTok(t *testing.T, withPrincipals bool, adminToken string) *cwEnv {
 	t.Helper()
-	t.Setenv(cwAdminEnv, cwAdminToken)
+	t.Setenv(cwAdminEnv, adminToken)
 	cfg := testConfig(cwAPIToken, cwAgentToken)
 	env := &cwEnv{audit: filepath.Join(t.TempDir(), "audit", "config-writes.jsonl")}
 	var opts []rest.Option
@@ -477,6 +490,67 @@ func TestConfigWrite_LiveSessionGuard(t *testing.T) {
 	if code, _, raw := doJSON(t, "PUT", url+"?force=1", cwAdminToken, map[string]any{"config": editedConfig("info")}); code != 200 {
 		t.Fatalf("probe failure forced: %d %s", code, raw)
 	}
+	recs = readAudit(t, env.audit)
+	if last := recs[len(recs)-1]; !last.LiveSessionsUnverified || !last.Forced {
+		t.Fatalf("forced-through probe failure should be flagged: %+v", last)
+	}
+	if recs[len(recs)-3].LiveSessionsUnverified {
+		t.Fatal("verified probe should not be flagged")
+	}
+}
+
+func TestConfigWrite_WeakOrReusedTokenDisabled(t *testing.T) {
+	// A disabled principal's token is just an unknown token (401), except the
+	// read token, which stays a valid read credential (403).
+	for name, tc := range map[string]struct {
+		tok  string
+		want int
+	}{
+		"short":            {"short-token", 401},
+		"equals read":      {cwAPIToken, 403},
+		"equals agent tok": {cwAgentToken, 401},
+	} {
+		tok := tc.tok
+		t.Run(name, func(t *testing.T) {
+			env := startConfigWriteServerTok(t, true, tok)
+			fa := newFakeConfigAgent(true)
+			fa.connect(t, env.baseURL, "a1")
+			waitForAgent(t, env.h, "a1")
+			code, _, raw := doJSON(t, "PUT", env.baseURL+"/api/v1/agents/a1/config", tok, map[string]any{"config": editedConfig("debug")})
+			if code != tc.want || fa.writeCount() != 0 {
+				t.Fatalf("got %d %s", code, raw)
+			}
+		})
+	}
+}
+
+func TestConfigWrite_UnknownOutcomeOnTimeout(t *testing.T) {
+	defer rest.SetConfigWriteRPCTimeout(300 * time.Millisecond)()
+	env := startConfigWriteServer(t, true)
+	fa := newFakeConfigAgent(true)
+	fa.hangWrite = true
+	fa.connect(t, env.baseURL, "a1")
+	waitForAgent(t, env.h, "a1")
+	url := env.baseURL + "/api/v1/agents/a1/config"
+	code, _, raw := doJSON(t, "PUT", url, cwAdminToken, map[string]any{"config": editedConfig("debug")})
+	if code != 504 || !strings.Contains(raw, "may or may not") {
+		t.Fatalf("timeout: %d %s", code, raw)
+	}
+	recs := readAudit(t, env.audit)
+	if len(recs) != 2 || recs[1].Outcome != audit.OutcomeUnknown {
+		t.Fatalf("want attempted+unknown, got %+v", recs)
+	}
+	// The next change is flagged as diffed against a possibly stale baseline.
+	fa.mu.Lock()
+	fa.hangWrite = false
+	fa.mu.Unlock()
+	if code, _, raw := doJSON(t, "PUT", url, cwAdminToken, map[string]any{"config": editedConfig("warn")}); code != 200 {
+		t.Fatalf("follow-up: %d %s", code, raw)
+	}
+	recs = readAudit(t, env.audit)
+	if last := recs[len(recs)-1]; last.Outcome != audit.OutcomeSucceeded || !last.BaselineStale {
+		t.Fatalf("follow-up record: %+v", last)
+	}
 }
 
 func TestConfigWrite_AgentStates(t *testing.T) {
@@ -502,7 +576,7 @@ func TestConfigWrite_AgentStates(t *testing.T) {
 	fresh.connect(t, env.baseURL, "fresh")
 	waitForAgent(t, env.h, "fresh")
 	code, _, raw = doJSON(t, "POST", env.baseURL+"/api/v1/agents/fresh/config/revert", cwAdminToken, nil)
-	if code != 404 || !strings.Contains(raw, "no config backup") {
+	if code != 404 || raw != "{\"error\":\"no config backup to revert to\"}\n" {
 		t.Errorf("no backup: %d %s", code, raw)
 	}
 

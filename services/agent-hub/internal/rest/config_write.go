@@ -36,6 +36,14 @@ import (
 //	503 agent offline, live-session probe failed without force, or audit unavailable
 //	502/504 agent communication error / timeout
 
+// minPrincipalTokenLen is the minimum write token length (e.g. 16 random
+// bytes hex-encoded).
+const minPrincipalTokenLen = 32
+
+// configWriteRPCTimeout bounds the writeConfig/revertConfig call. A variable
+// so tests can shorten it.
+var configWriteRPCTimeout = rpcCallTimeout
+
 // principal is a resolved write identity.
 type principal struct {
 	name  string
@@ -48,9 +56,19 @@ type principalCtxKey struct{}
 // with an unset token, a token equal to the read API token, or a token shared
 // with an earlier principal are skipped with a warning (fail closed).
 func resolvePrincipals(cfg *config.Config) []principal {
-	readToken := ""
+	// Other hub secrets a write token must not reuse: holders of those must
+	// not gain write access.
+	otherSecrets := []string{cfg.HubAuth.ResolveToken(), cfg.Terminal.ResolveToken()}
 	if cfg.Auth.Mode == "token" {
-		readToken = cfg.Auth.ResolveToken()
+		otherSecrets = append(otherSecrets, cfg.Auth.ResolveToken())
+	}
+	reused := func(tok string) bool {
+		for _, s := range otherSecrets {
+			if s != "" && tok == s {
+				return true
+			}
+		}
+		return false
 	}
 	var out []principal
 	seen := make(map[string]bool)
@@ -60,8 +78,11 @@ func resolvePrincipals(cfg *config.Config) []principal {
 		case tok == "":
 			slog.Warn("config_write principal disabled: token env var is empty", "principal", p.Name, "env_var", p.TokenEnvVar)
 			continue
-		case readToken != "" && tok == readToken:
-			slog.Warn("config_write principal disabled: token equals the read API token", "principal", p.Name)
+		case len(tok) < minPrincipalTokenLen:
+			slog.Warn("config_write principal disabled: token too short", "principal", p.Name, "min_length", minPrincipalTokenLen)
+			continue
+		case reused(tok):
+			slog.Warn("config_write principal disabled: token reuses another hub token (auth, hub_auth or terminal)", "principal", p.Name)
 			continue
 		case seen[tok]:
 			slog.Warn("config_write principal disabled: token shared with another principal", "principal", p.Name)
@@ -81,11 +102,11 @@ type configWriter struct {
 	readToken  string // empty when auth mode is "none"
 
 	locksMu sync.Mutex
-	locks   map[string]*sync.Mutex // per-agent serialization of writes
+	locks   map[string]chan struct{} // per-agent serialization of writes (1-slot semaphore)
 }
 
 func newConfigWriter(h *hub.Hub, cfg *config.Config, store *audit.Store) *configWriter {
-	cw := &configWriter{h: h, store: store, principals: resolvePrincipals(cfg), locks: make(map[string]*sync.Mutex)}
+	cw := &configWriter{h: h, store: store, principals: resolvePrincipals(cfg), locks: make(map[string]chan struct{})}
 	if cfg.Auth.Mode == "token" {
 		cw.readToken = cfg.Auth.ResolveToken()
 	}
@@ -123,7 +144,7 @@ func (cw *configWriter) auth(next http.Handler) http.Handler {
 				writeJSONError(w, http.StatusForbidden, "remote agentd config writes are not enabled on this hub")
 				return
 			}
-			slog.Warn("config write denied: caller not on write allow-list", "path", r.URL.Path)
+			slog.Warn("config write denied: caller not on write allow-list", "path", r.URL.Path, "remote_addr", r.RemoteAddr)
 			writeJSONError(w, http.StatusForbidden, "not authorized to modify agent config")
 		default:
 			writeJSONError(w, http.StatusUnauthorized, "invalid token")
@@ -136,16 +157,22 @@ func principalFrom(r *http.Request) string {
 	return s
 }
 
-func (cw *configWriter) lockAgent(name string) func() {
+// lockAgent serializes changes per agent. It gives up when ctx ends (e.g. the
+// client disconnects while queued behind a slow change).
+func (cw *configWriter) lockAgent(ctx context.Context, name string) (func(), error) {
 	cw.locksMu.Lock()
-	mu, ok := cw.locks[name]
+	sem, ok := cw.locks[name]
 	if !ok {
-		mu = &sync.Mutex{}
-		cw.locks[name] = mu
+		sem = make(chan struct{}, 1)
+		cw.locks[name] = sem
 	}
 	cw.locksMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 type writeConfigBody struct {
@@ -285,7 +312,11 @@ func (cw *configWriter) change(w http.ResponseWriter, r *http.Request, action, m
 		return
 	}
 
-	unlock := cw.lockAgent(name)
+	unlock, err := cw.lockAgent(r.Context(), name)
+	if err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("another config change for agent %q is in progress", name))
+		return
+	}
 	defer unlock()
 
 	live, err := cw.liveSessions(r.Context(), agent)
@@ -313,15 +344,20 @@ func (cw *configWriter) change(w http.ResponseWriter, r *http.Request, action, m
 		Outcome:      audit.OutcomeAttempted,
 		Forced:       force,
 		LiveSessions: len(live),
+		// Only reachable with force: the probe failed but the caller overrode.
+		LiveSessionsUnverified: err != nil,
 	}
 	if err := cw.store.Append(rec); err != nil {
 		slog.Error("config change refused: audit log unavailable", "agent", name, "action", action, "error", err)
 		writeJSONError(w, http.StatusServiceUnavailable, "audit log unavailable; config change refused")
 		return
 	}
-	oldCfg := agent.ConfigBaseline()
+	oldCfg, stale := agent.ConfigBaseline()
+	rec.BaselineStale = stale
 
-	callCtx, cancel := context.WithTimeout(r.Context(), rpcCallTimeout)
+	// Detach from the client: once agentd has the request it may apply it,
+	// so a client disconnect must not cut the wait short and mis-audit it.
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), configWriteRPCTimeout)
 	defer cancel()
 	raw, callErr := cw.h.Call(callCtx, agent, method, params)
 
@@ -330,7 +366,16 @@ func (cw *configWriter) change(w http.ResponseWriter, r *http.Request, action, m
 		callErr = errors.New("invalid response from agentd")
 	}
 	if callErr != nil {
-		rec.Time, rec.Outcome, rec.Error = time.Now().UTC(), audit.OutcomeFailed, callErr.Error()
+		// A JSON-RPC error means agentd refused the change. Anything else
+		// (timeout, transport failure, bad response) leaves it unknown.
+		outcome := audit.OutcomeUnknown
+		var ce *hub.CallError
+		if errors.As(callErr, &ce) {
+			outcome = audit.OutcomeFailed
+		} else {
+			agent.MarkConfigBaselineStale()
+		}
+		rec.Time, rec.Outcome, rec.Error = time.Now().UTC(), outcome, callErr.Error()
 		if err := cw.store.Append(rec); err != nil {
 			slog.Error("failed to write audit record", "agent", name, "action", action, "error", err)
 		}
@@ -376,7 +421,8 @@ func writeConfigRPCError(w http.ResponseWriter, err error, action string) {
 			writeJSONError(w, http.StatusBadRequest, msg)
 		case hub.RPCErrNotFound:
 			if action == audit.ActionRevert {
-				writeJSONError(w, http.StatusNotFound, "no config backup to revert to: "+msg)
+				// agentd's message may name the backup path; keep it generic.
+				writeJSONError(w, http.StatusNotFound, "no config backup to revert to")
 				return
 			}
 			writeJSONError(w, http.StatusNotFound, msg)
@@ -391,5 +437,5 @@ func writeConfigRPCError(w http.ResponseWriter, err error, action string) {
 		writeJSONError(w, http.StatusGatewayTimeout, "agent timeout; the change may or may not have been applied")
 		return
 	}
-	writeJSONError(w, http.StatusBadGateway, "agent communication error")
+	writeJSONError(w, http.StatusBadGateway, "agent communication error; the change may or may not have been applied")
 }

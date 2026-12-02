@@ -30,6 +30,9 @@ const (
 	OutcomeAttempted = "attempted"
 	OutcomeSucceeded = "succeeded"
 	OutcomeFailed    = "failed"
+	// OutcomeUnknown means agentd may or may not have applied the change
+	// (RPC timeout, transport failure, or an unreadable response).
+	OutcomeUnknown = "unknown"
 )
 
 // Change ops.
@@ -52,17 +55,23 @@ type Change struct {
 
 // Record is one audit log line.
 type Record struct {
-	ID            string    `json:"id"`
-	Time          time.Time `json:"time"`
-	Principal     string    `json:"principal"`
-	Agent         string    `json:"agent"`
-	Action        string    `json:"action"`
-	Outcome       string    `json:"outcome"`
-	Forced        bool      `json:"forced"`
-	LiveSessions  int       `json:"live_sessions"`
-	BackupCreated bool      `json:"backup_created,omitempty"`
-	Error         string    `json:"error,omitempty"`
-	Diff          []Change  `json:"redacted_diff,omitempty"`
+	ID           string    `json:"id"`
+	Time         time.Time `json:"time"`
+	Principal    string    `json:"principal"`
+	Agent        string    `json:"agent"`
+	Action       string    `json:"action"`
+	Outcome      string    `json:"outcome"`
+	Forced       bool      `json:"forced"`
+	LiveSessions int       `json:"live_sessions"`
+	// LiveSessionsUnverified is set when the live-session probe failed and
+	// the change proceeded only because it was forced.
+	LiveSessionsUnverified bool `json:"live_sessions_unverified,omitempty"`
+	// BaselineStale is set when an earlier change to this agent had an
+	// unknown outcome, so the "old" side of Diff may not match the file.
+	BaselineStale bool     `json:"baseline_stale,omitempty"`
+	BackupCreated bool     `json:"backup_created,omitempty"`
+	Error         string   `json:"error,omitempty"`
+	Diff          []Change `json:"redacted_diff,omitempty"`
 }
 
 // maxLineBytes bounds a single record when reading the log back.
@@ -94,9 +103,6 @@ func Open(path string) (*Store, error) {
 	}
 	return &Store{path: path, f: f}, nil
 }
-
-// Path returns the audit file path.
-func (s *Store) Path() string { return s.path }
 
 // Close closes the audit file.
 func (s *Store) Close() error {

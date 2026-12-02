@@ -46,6 +46,9 @@ type ConnectedAgent struct {
 	// disk via writeConfig/revertConfig since this registration. It differs
 	// from configReport (the running config) until agentd restarts.
 	writtenConfig map[string]any
+	// baselineStale is set when a write/revert had an unknown outcome, so the
+	// hub no longer knows what is on disk.
+	baselineStale bool
 
 	terminalMu       sync.Mutex
 	terminalChannels map[uuid.UUID]*terminalRelay
@@ -98,14 +101,23 @@ func (a *ConnectedAgent) Config() ConfigReport {
 // ConfigBaseline returns the redacted view of the config currently on disk as
 // far as the hub knows: the last written config if a write or revert happened
 // since registration, otherwise the reported running config. Used as the "old"
-// side of config-change audit diffs.
-func (a *ConnectedAgent) ConfigBaseline() map[string]any {
+// side of config-change audit diffs. stale is true when an earlier change had
+// an unknown outcome, so the baseline may not match the file on disk.
+func (a *ConnectedAgent) ConfigBaseline() (cfg map[string]any, stale bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.writtenConfig != nil {
-		return a.writtenConfig
+		return a.writtenConfig, a.baselineStale
 	}
-	return a.configReport
+	return a.configReport, a.baselineStale
+}
+
+// MarkConfigBaselineStale records that a config change had an unknown outcome
+// (timeout or transport failure): agentd may or may not have applied it.
+func (a *ConnectedAgent) MarkConfigBaselineStale() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.baselineStale = true
 }
 
 // SetWrittenConfig records the redacted view of a config agentd just wrote.
@@ -115,6 +127,7 @@ func (a *ConnectedAgent) SetWrittenConfig(cfg map[string]any) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.writtenConfig = red
+	a.baselineStale = false
 }
 
 // Meta returns the agent's reported metadata.

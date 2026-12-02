@@ -42,6 +42,9 @@ log:
 # put tokens in this file). The shared auth token above can read config but
 # gets 403 on writes. The principal name is recorded as the actor in the audit
 # log. The target agentd must also set hub.allow_config_write: true.
+# Write tokens must be at least 32 characters and must not reuse the auth,
+# hub_auth or terminal tokens; otherwise the principal is disabled at startup
+# (e.g. generate with: openssl rand -hex 32).
 #
 # Writes are refused (409) while the agentd has live sessions unless the
 # request sets force (body "force": true or ?force=true), because applying the
