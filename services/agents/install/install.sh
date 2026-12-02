@@ -37,7 +37,7 @@ validate_username() {
     fi
 }
 
-SCRIPT_DIR_LIB="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib-sessions.sh
 source "$SCRIPT_DIR_LIB/lib-sessions.sh"
 
@@ -480,11 +480,33 @@ install_cleanup_systemd() {
 
 # --- Health check ---
 
+# Asks the service manager, not the process table: every session's PTY holder
+# is `agentd __pty-holder` (comm `agentd`) and outlives a stopped or
+# crash-looping agentd, so `pgrep -x agentd` would pass with no service up (#796).
+service_running() {
+    local os="$1"
+    case "$os" in
+        darwin)
+            local job
+            job="$(launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null || true)"
+            grep -qE '^[[:space:]]*pid = [0-9]+' <<< "$job"
+            ;;
+        linux)
+            local main_pid
+            systemctl is-active --quiet agentd || return 1
+            main_pid="$(systemctl show -p MainPID --value agentd 2>/dev/null || true)"
+            [[ "$main_pid" =~ ^[0-9]+$ && "$main_pid" != "0" ]]
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 health_check() {
+    local os="$1"
     info "Waiting for service to start..."
     local retries=10
     while [[ $retries -gt 0 ]]; do
-        if pgrep -x agentd >/dev/null 2>&1; then
+        if service_running "$os"; then
             info "Service is running."
             return 0
         fi
@@ -541,7 +563,7 @@ main() {
             ;;
     esac
 
-    health_check || true
+    health_check "$os" || true
 
     if [[ "$os" == "darwin" && -n "$HUB_URL" ]] && is_lan_url "$HUB_URL"; then
         echo
@@ -577,4 +599,7 @@ main() {
     fi
 }
 
-main "$@"
+# Sourcing (test-install.sh) defines the functions without running the installer.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
