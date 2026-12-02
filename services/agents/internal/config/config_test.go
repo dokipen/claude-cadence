@@ -746,6 +746,43 @@ func TestCleanup_NoPTYHold(t *testing.T) {
 	}
 }
 
+func TestPluginSyncInterval(t *testing.T) {
+	tests := []struct {
+		name    string
+		extra   string
+		want    time.Duration
+		wantErr string
+	}{
+		{"default", "", DefaultPluginSyncInterval, ""},
+		{"explicit", "plugin_sync:\n  interval: 1m", time.Minute, ""},
+		{"zero disables", "plugin_sync:\n  interval: \"0\"", 0, ""},
+		{"minimum", "plugin_sync:\n  interval: 5s", MinPluginSyncInterval, ""},
+		{"negative", "plugin_sync:\n  interval: -1m", 0, "plugin_sync.interval"},
+		{"too short", "plugin_sync:\n  interval: 1ms", 0, "at least 5s"},
+		{"invalid", "plugin_sync:\n  interval: often", 0, "plugin_sync.interval"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := Load(writeConfigFile(t, noPTYHoldConfig(tt.extra)))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cfg.PluginSync.Interval != tt.want {
+				t.Errorf("Interval = %v, want %v", cfg.PluginSync.Interval, tt.want)
+			}
+			if got := cfg.Redacted()["plugin_sync"].(map[string]any)["interval"]; got != tt.want.String() {
+				t.Errorf("redacted interval = %v, want %v", got, tt.want.String())
+			}
+		})
+	}
+}
+
 // Derivation lives in HubConfig.ResolveAPIURL; these cases pin the
 // values sessions actually receive.
 func TestHubAPIURLDerivation(t *testing.T) {
