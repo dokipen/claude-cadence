@@ -237,7 +237,7 @@ CONFIG_DIR="${AGENTD_CONFIG_DIR:-$HOME/.config/agentd}"
 ROOT_DIR="${AGENTD_ROOT_DIR:-$HOME/lib/agentd}"
 PLIST_DIR="${AGENTD_PLIST_DIR:-$HOME/Library/LaunchAgents}"
 REMOTE_CONFIG="/etc/agentd/config.yaml"
-KILLMODE_DROPIN_DIR="/etc/systemd/system/agentd.service.d"
+DROPIN_DIR="/etc/systemd/system/agentd.service.d"
 KILLMODE_DROPIN="# Managed by deploy.sh (#701): stop/restart signal only agentd, not session children.
 [Service]
 KillMode=process"
@@ -448,49 +448,80 @@ deploy_remote() {
     # Refuse to kill live sessions unless --force
     check_live_remote "$remote_config"
 
+    # EnvironmentFile lives in a managed drop-in that every run overwrites, like
+    # 10-killmode.conf (#799). Earlier deploys appended it to the unit instead:
+    # their unprivileged grep could not read the root-only unit, so each run
+    # appended another copy. Strip those lines (and the template's own one) so
+    # the drop-in is the only place the env file is set. The check runs under
+    # sudo, and a failure to read (no sudo: exit 3; grep exit 2; ssh 255) stops
+    # the deploy here, before anything is changed or stopped, instead of
+    # passing for "not present" (grep exit 1, which sudo's own failure would
+    # mimic without the `sudo -n true` probe).
+    # $remote_env goes into the ERE and a '...' / \#...# remote command as is:
+    # it must stay a plain constant path (no ' # . or regex metacharacters).
+    local unit="/etc/systemd/system/agentd.service" env_line_ere grep_rc=0
+    env_line_ere="^EnvironmentFile=-?($remote_env|__ENV_PATH__)\$"
+    ssh -- "$HOST" "sudo -n true || exit 3; sudo -n grep -Eq '$env_line_ere' \"$unit\"" || grep_rc=$?
+    if [[ "$grep_rc" -ne 0 && "$grep_rc" -ne 1 ]]; then
+        error "Could not read $HOST:$unit (exit $grep_rc). Check that agentd is installed there and that passwordless sudo works over ssh; nothing was changed."
+    fi
+    # Drop-in first, then strip: a failure in between leaves the setting twice
+    # (harmless), never zero. Unlike the template's '-' form the drop-in makes
+    # the file required: it is written below, before the restart, and agentd
+    # without HUB_AGENT_TOKEN should fail to start rather than run unregistered.
+    info "Ensuring EnvironmentFile drop-in on $HOST..."
+    printf '%s\n' "# Managed by deploy.sh (#799): agentd's env file (HUB_AGENT_TOKEN)." \
+        "[Service]" "EnvironmentFile=$remote_env" \
+        | ssh -- "$HOST" "sudo mkdir -p \"$DROPIN_DIR\" && sudo tee \"$DROPIN_DIR/20-env.conf\" > /dev/null"
+    if [[ "$grep_rc" -eq 0 ]]; then
+        info "Removing EnvironmentFile lines from $HOST:$unit (moved to a drop-in)..."
+        # -i.suffix: the one in-place form GNU and BSD sed share.
+        ssh -- "$HOST" "sudo sed -E -i.deploy-bak '\\#$env_line_ere#d' \"$unit\" && sudo rm -f \"$unit.deploy-bak\""
+    fi
+
     # KillMode=process, so stop/restart signal only agentd and leave session
     # children alone (#701). A drop-in reaches units rendered before the template
     # had it (this path never re-renders the unit). systemd stops a unit with the
     # definition it has loaded, so daemon-reload must come BEFORE the stop below,
     # or this first deploy would still kill every session in the cgroup.
     info "Ensuring KillMode=process drop-in on $HOST..."
-    printf '%s\n' "$KILLMODE_DROPIN" | ssh -- "$HOST" "sudo mkdir -p \"$KILLMODE_DROPIN_DIR\" && sudo tee \"$KILLMODE_DROPIN_DIR/10-killmode.conf\" > /dev/null && sudo systemctl daemon-reload"
+    printf '%s\n' "$KILLMODE_DROPIN" | ssh -- "$HOST" "sudo mkdir -p \"$DROPIN_DIR\" && sudo tee \"$DROPIN_DIR/10-killmode.conf\" > /dev/null && sudo systemctl daemon-reload"
 
     # Stop service
     info "Stopping agentd on $HOST..."
-    ssh "$HOST" "sudo systemctl stop agentd 2>/dev/null || true"
+    ssh -- "$HOST" "sudo systemctl stop agentd 2>/dev/null || true"
 
     # Copy binary
     info "Copying binary to $HOST:$remote_binary..."
-    scp "$binary" "$HOST:/tmp/agentd"
-    ssh "$HOST" "sudo mv /tmp/agentd \"$remote_binary\" && sudo chmod 755 \"$remote_binary\""
+    scp -- "$binary" "$HOST:/tmp/agentd"
+    ssh -- "$HOST" "sudo mv /tmp/agentd \"$remote_binary\" && sudo chmod 755 \"$remote_binary\""
 
     # Ensure config dir
-    ssh "$HOST" "sudo mkdir -p \"$remote_config_dir\""
+    ssh -- "$HOST" "sudo mkdir -p \"$remote_config_dir\""
 
     # Write env file - preserve existing values, only update HUB_AGENT_TOKEN
     info "Writing env file..."
-    if ssh "$HOST" "sudo test -f \"$remote_env\""; then
+    if ssh -- "$HOST" "sudo test -f \"$remote_env\""; then
         {
-            ssh "$HOST" "sudo grep -v '^HUB_AGENT_TOKEN=' \"$remote_env\" || true"
+            ssh -- "$HOST" "sudo grep -v '^HUB_AGENT_TOKEN=' \"$remote_env\" || true"
             printf 'HUB_AGENT_TOKEN=%s\n' "$HUB_AGENT_TOKEN"
-        } | ssh "$HOST" "sudo tee \"${remote_env}.tmp\" > /dev/null && sudo chmod 600 \"${remote_env}.tmp\" && sudo mv \"${remote_env}.tmp\" \"$remote_env\""
+        } | ssh -- "$HOST" "sudo tee \"${remote_env}.tmp\" > /dev/null && sudo chmod 600 \"${remote_env}.tmp\" && sudo mv \"${remote_env}.tmp\" \"$remote_env\""
     else
-        printf 'HUB_AGENT_TOKEN=%s\n' "$HUB_AGENT_TOKEN" | ssh "$HOST" "sudo tee \"$remote_env\" > /dev/null && sudo chmod 600 \"$remote_env\""
+        printf 'HUB_AGENT_TOKEN=%s\n' "$HUB_AGENT_TOKEN" | ssh -- "$HOST" "sudo tee \"$remote_env\" > /dev/null && sudo chmod 600 \"$remote_env\""
     fi
 
     # Warn about a deprecated ttyd: block (not auto-stripped over ssh)
-    if ssh "$HOST" "sudo grep -q '^ttyd:' \"$remote_config\" 2>/dev/null"; then
+    if ssh -- "$HOST" "sudo grep -q '^ttyd:' \"$remote_config\" 2>/dev/null"; then
         warn "Deprecated 'ttyd:' block (e.g. ttyd.advertise_address) found in $HOST:$remote_config. Remove it so terminal connections use the hub relay; a stale address breaks terminal connects."
     fi
 
     # Add hub section to config if missing
-    if ssh "$HOST" "grep -q '^hub:' \"$remote_config\" 2>/dev/null"; then
+    if ssh -- "$HOST" "grep -q '^hub:' \"$remote_config\" 2>/dev/null"; then
         info "Hub config already present in $HOST:$remote_config"
     else
         info "Adding hub section to $HOST:$remote_config..."
         # shellcheck disable=SC2087  # EOF unquoted intentionally: $HUB_URL and $NAME expand on client side
-        ssh "$HOST" "sudo tee -a \"$remote_config\" > /dev/null" <<EOF
+        ssh -- "$HOST" "sudo tee -a \"$remote_config\" > /dev/null" <<EOF
 
 hub:
   url: "$HUB_URL"
@@ -500,25 +531,17 @@ hub:
 EOF
     fi
 
-    # Ensure EnvironmentFile in systemd unit
-    if ssh "$HOST" "grep -q 'EnvironmentFile' /etc/systemd/system/agentd.service 2>/dev/null"; then
-        info "EnvironmentFile already present in systemd unit."
-    else
-        info "Adding EnvironmentFile to agentd systemd unit..."
-        ssh "$HOST" "sudo sed -i '/^\[Service\]/a EnvironmentFile=$remote_env' /etc/systemd/system/agentd.service"
-    fi
-
     # Restart
     info "Restarting agentd on $HOST..."
-    ssh "$HOST" "sudo systemctl daemon-reload && sudo systemctl enable agentd && sudo systemctl restart agentd"
+    ssh -- "$HOST" "sudo systemctl daemon-reload && sudo systemctl enable agentd && sudo systemctl restart agentd"
 
     sleep 2
-    if ssh "$HOST" "systemctl is-active agentd >/dev/null 2>&1"; then
+    if ssh -- "$HOST" "systemctl is-active agentd >/dev/null 2>&1"; then
         info "agentd is running on $HOST."
     else
         warn "agentd may not have started. Check: ssh $HOST journalctl -u agentd -n 20"
     fi
-    info "Installed agentd version on $HOST: $(ssh "$HOST" "$remote_binary --version" 2>/dev/null || echo unknown)"
+    info "Installed agentd version on $HOST: $(ssh -- "$HOST" "$remote_binary --version" 2>/dev/null || echo unknown)"
 }
 
 # ===========================================================================

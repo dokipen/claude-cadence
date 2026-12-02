@@ -327,11 +327,12 @@ xml_encode() {
 
 render_template() {
     local template="$1" output="$2" use_xml="${3:-false}"
-    local binary_path cleanup_script_path config_path user group root_dir log_dir daemon_path
+    local binary_path cleanup_script_path config_path env_path user group root_dir log_dir daemon_path
     if [[ "$use_xml" == "true" ]]; then
         binary_path=$(xml_encode "$INSTALL_DIR/$BINARY_NAME")
         cleanup_script_path=$(xml_encode "$INSTALL_DIR/$CLEANUP_BINARY_NAME")
         config_path=$(xml_encode "$AGENTD_CONFIG_DIR/config.yaml")
+        env_path=$(xml_encode "$AGENTD_CONFIG_DIR/env")
         user=$(xml_encode "$AGENTD_USER")
         group=$(xml_encode "$AGENTD_GROUP")
         root_dir=$(xml_encode "$AGENTD_ROOT_DIR")
@@ -341,6 +342,7 @@ render_template() {
         binary_path="$INSTALL_DIR/$BINARY_NAME"
         cleanup_script_path="$INSTALL_DIR/$CLEANUP_BINARY_NAME"
         config_path="$AGENTD_CONFIG_DIR/config.yaml"
+        env_path="$AGENTD_CONFIG_DIR/env"
         user="$AGENTD_USER"
         group="$AGENTD_GROUP"
         root_dir="$AGENTD_ROOT_DIR"
@@ -351,6 +353,7 @@ render_template() {
         -e "s|__BINARY_PATH__|$(sed_escape "$binary_path")|g" \
         -e "s|__CLEANUP_SCRIPT_PATH__|$(sed_escape "$cleanup_script_path")|g" \
         -e "s|__CONFIG_PATH__|$(sed_escape "$config_path")|g" \
+        -e "s|__ENV_PATH__|$(sed_escape "$env_path")|g" \
         -e "s|__USER__|$(sed_escape "$user")|g" \
         -e "s|__GROUP__|$(sed_escape "$group")|g" \
         -e "s|__ROOT_DIR__|$(sed_escape "$root_dir")|g" \
