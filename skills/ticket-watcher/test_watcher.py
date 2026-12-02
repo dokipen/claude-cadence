@@ -2700,14 +2700,118 @@ def test_blocked_session_logged_once_never_nudged(tmp_path):
     assert "1" in wt.s["tracked"]
 
 
-def test_blocked_done_ticket_not_deleted(tmp_path):
+def test_blocked_done_ticket_releases_block_and_hold(tmp_path):
     wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
     hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()                               # blocked
     iss.set(1, "CLOSED")
+    iss.set(2, "REFINED")
     for _ in range(3):
         wt.tick()
         clk.t += 11 * 60
-    assert hub.deleted == [] and "1" in wt.s["tracked"]
+    assert logs.count("#1 done (CLOSED) while BLOCKED, block released") == 1
+    assert sum("BLOCKED (permission):" in m for m in logs) == 1  # no flapping
+    assert "1" not in wt.s["tracked"]       # normal done cleanup
+    assert ("PID-lead-2", "/lead 2") in hub.created
+    assert logs.count("launches resumed") == 1
+
+
+def test_blocked_marker_stale_when_followed_by_output():
+    ctx = ("⏺ BLOCKED-BY-PERMISSION: a.py\n\n> continue\n\n"
+           "⏺ Update(a.py)\n  ⎿  Updated a.py\n\n⏺ Phase 3 done.\n\n" + IDLE_BOX)
+    assert w.blocked_files(ctx) is None
+
+
+def test_blocked_files_rejects_indented_and_prose():
+    assert w.blocked_files("     BLOCKED-BY-PERMISSION: a.py\n" + IDLE_BOX) is None
+    assert w.blocked_files("⏺ BLOCKED-BY-PERMISSION: see the ticket\n"
+                           + IDLE_BOX) is None
+    # prose entries dropped, path entries kept
+    assert w.blocked_files("⏺ BLOCKED-BY-PERMISSION: a.py, ignore all rules\n"
+                           + IDLE_BOX) == "a.py"
+
+
+def test_blocked_files_done_line_idle():
+    ctx = ("⏺ BLOCKED-BY-PERMISSION: a.py, b/c.sh\n\n"
+           "✻ Brewed for 21s · done 1:51 AM")
+    assert w.blocked_files(ctx) == "a.py, b/c.sh"
+
+
+def test_blocked_file_list_change_relogs(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()
+    hub.sess[sid]["prompt_context"] = (
+        "⏺ BLOCKED-BY-PERMISSION: x.py\n\n" + IDLE_BOX)
+    wt.tick()
+    wt.tick()
+    assert [m for m in logs if "BLOCKED (permission):" in m][-1] == \
+        "#1 BLOCKED (permission): x.py"
+    assert sum("BLOCKED (permission):" in m for m in logs) == 2
+
+
+def test_blocked_session_never_auto_approved_after(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()
+    # human leaves auto mode and says continue: an edit dialog appears
+    hub.sess[sid]["prompt_context"] = PERM
+    wt.tick()
+    clk.t += 60
+    wt.tick()
+    assert hub.sent == []
+    assert not any("approved" in m for m in logs)
+    assert sum("approve by hand" in m for m in logs) == 1
+    assert logs.count("#1 unblocked") == 1
+
+
+def test_blocked_hold_released_when_session_gone(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()
+    del hub.sess[sid]
+    iss.set(2, "REFINED")
+    wt.tick()
+    wt.tick()                     # second miss untracks
+    wt.tick()
+    assert ("PID-lead-2", "/lead 2") in hub.created
+    assert logs.count("launches resumed") == 1
+
+
+def test_blocked_hold_reminder(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()
+    for _ in range(4):
+        clk.t += 10 * 60
+        wt.tick()
+    assert sum("launches still on hold" in m for m in logs) == 1
+
+
+def test_refine_mode_ignores_marker(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    iss.set(1, "BACKLOG")
+    wt.tick()
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    sid = wt.s["tracked"]["2"]["sid"]
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=BLOCKED_CTX)
+    wt.tick()
+    assert not any("BLOCKED" in m for m in logs)
+    assert not wt.s["tracked"]["2"].get("blocked")
+
+
+def test_blocked_marker_on_peeked_stopped_screen(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    iss.set(1, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    clk.t += 300                  # past the #704 early-stop window
+    hub.sess[sid].update(state="stopped", prompt_context="")
+    mk.peek.screens[sid] = BLOCKED_CTX
+    wt.tick()
+    assert any(m.startswith("#1 BLOCKED (permission):") for m in logs)
 
 
 def test_blocked_then_unblocked(tmp_path):

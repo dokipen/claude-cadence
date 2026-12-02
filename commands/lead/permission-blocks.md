@@ -10,11 +10,14 @@ If `Write` or `Edit` is denied or gets no verdict, **do not create or change tha
 - `sed -i`, `perl -i`, `awk` with in-place output, `patch`, `git apply`
 - `cp`/`mv` from a scratch or temp file
 - a script (Python, Node, …) that writes the file
+- `git checkout`/`git restore`/`git stash apply`/`git cherry-pick` of a commit that contains the change, `ln -s`, `dd`, `install`, or an editor in batch mode
 - a subagent asked to write it for you
+
+**Catch-all:** any action whose effect is to put the refused content into that path is a bypass, whatever tool it uses.
 
 This applies to every agent `/lead` delegates to. Each delegation prompt carries this rule (see [Coordination Protocol](coordination-protocol.md)). A subagent that hits a block stops and reports `TASK BLOCKED` with the files and the diff it intended. When it reports this, the lead escalates. It does not retry through another agent.
 
-If a file was already written around a block, do not keep it. Say so in the escalation comment, so the human can decide whether to keep it.
+If a file was already written around a block (by you or a subagent), do not commit it or build on it. Leave it uncommitted, list it in the escalation comment as "written around the block", and let the human decide whether to keep or revert it.
 
 ### Escalate
 
@@ -47,7 +50,7 @@ Retrying the same edit once is fine: a "no verdict" can be transient. If it is b
    BLOCKED-BY-PERMISSION: path/to/file1, path/to/file2
    ```
 
-   `/lead-watch` recognises this line, logs the session as `BLOCKED (permission)`, never nudges it, and holds new launches until it clears. Do not write the marker anywhere else (other messages, comments, commits).
+   `/lead-watch` recognises this line only when it is the session's final output (nothing but the input box after it). It logs the session as `BLOCKED (permission)`, never nudges it, never auto-approves a later permission prompt in it, and holds new launches until it clears. Do not write the marker anywhere else (other messages, comments, commits). Use plain paths without spaces; anything else in the list is dropped.
 
 A nudge such as "Follow the /lead skill prompt through every remaining phase…" does not unblock anything. Retry the edit once; if it is still blocked, end your turn with the marker again.
 
