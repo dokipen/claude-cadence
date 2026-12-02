@@ -839,8 +839,6 @@ func TestSendAgentMessage_TokenNamingWrongAgentForPinnedSender(t *testing.T) {
 	}
 }
 
-// When two agents report the same session id, neither may vouch for it or
-// receive messages for it.
 // A second agent reporting the target: refused, nothing delivered.
 func TestSendAgentMessage_DuplicateTargetHostsRefused(t *testing.T) {
 	h, wsURL := newMessagingTestHub(t)
