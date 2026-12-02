@@ -43,11 +43,14 @@ type identCacheEntry struct {
 	at  time.Time
 }
 
+// readBootIDFn is readBootID, replaceable in tests.
+var readBootIDFn = readBootID
+
 // currentBootID returns readBootID's result, or "" (logged at Warn) when the
 // boot id cannot be read. Without a boot id, a start token recorded before a
 // reboot cannot be told apart from one recorded in this boot.
 func currentBootID() string {
-	id, err := readBootID()
+	id, err := readBootIDFn()
 	if err != nil {
 		if !errors.Is(err, errProcIdentUnsupported) {
 			slog.Warn("failed to read boot id; PID reuse across reboots will not be detected", "error", err)

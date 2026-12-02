@@ -43,6 +43,49 @@ func TestCreate_RecordsBootID(t *testing.T) {
 	}
 }
 
+func TestCreate_UnknownBootIDRecordsEmpty(t *testing.T) {
+	ptyMgr := pty.NewPTYManager(pty.PTYConfig{BufferSize: 4096})
+	profiles := map[string]config.Profile{"sh": {Type: "shell", Command: "sleep 30"}}
+	m := NewManager(NewStore(), ptyMgr, nil, nil, profiles, 0)
+	m.bootID = "" // boot id unreadable at startup
+	m.procIdentity = func(int) (ProcIdentity, error) { return ProcIdentity{StartToken: "123"}, nil }
+	sess, err := m.Create(CreateRequest{AgentProfile: "sh", SessionName: "boot-id-unknown"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { _ = ptyMgr.Destroy(sess.ID) })
+	if sess.AgentStartToken != "123" || sess.AgentBootID != "" {
+		t.Errorf("token/boot = %q/%q, want 123/empty", sess.AgentStartToken, sess.AgentBootID)
+	}
+	// Such a record behaves like a legacy one: the start token alone confirms.
+	m.processAlive = func(int) bool { return true }
+	sess.AgentPID = 5
+	if !m.agentIdentityConfirmed(sess) {
+		t.Error("record without boot id should be confirmed by its start token")
+	}
+}
+
+func TestCurrentBootID(t *testing.T) {
+	orig := readBootIDFn
+	t.Cleanup(func() { readBootIDFn = orig })
+	for _, tt := range []struct {
+		name string
+		fn   func() (string, error)
+		want string
+	}{
+		{"ok", func() (string, error) { return "uuid:A", nil }, "uuid:A"},
+		{"error", func() (string, error) { return "", errors.New("boom") }, ""},
+		{"unsupported", func() (string, error) { return "", errProcIdentUnsupported }, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			readBootIDFn = tt.fn
+			if got := currentBootID(); got != tt.want {
+				t.Errorf("currentBootID() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestParseBootTime(t *testing.T) {
 	got, err := parseBootTime("{ sec = 1785157983, usec = 636013 } Mon Jul 27 09:13:03 2026\n")
 	if err != nil || got != "boottime:1785157983" {
