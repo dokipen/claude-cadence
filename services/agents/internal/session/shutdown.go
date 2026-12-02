@@ -9,8 +9,9 @@ import "fmt"
 // them; the holder keeps the agent running and the next agentd reconnects.
 //
 // terminated: sessions without a holder (created before the holder existed,
-// or by the in-process fallback). Their PTY master closes with agentd, and
-// agents such as Claude Code exit when it does (#698).
+// or by the in-process fallback). Their PTY master closes with agentd:
+// Claude Code exits (#698); processes that ignore the hangup keep running
+// orphaned, with no terminal the next agentd can reattach.
 func LiveSessions(sessions []*Session) (detached, terminated []string) {
 	for _, s := range sessions {
 		if s == nil || (s.State != StateRunning && s.State != StateCreating) {

@@ -250,7 +250,7 @@ func main() {
 			slog.Info("detaching from live sessions; their PTY holders keep them running", "count", len(detached), "sessions", detached)
 		}
 		if len(terminated) > 0 {
-			slog.Warn("shutting down with live sessions that have no PTY holder; they will be terminated", "count", len(terminated), "sessions", terminated)
+			slog.Warn("shutting down with live sessions that have no PTY holder; their terminal closes (Claude Code exits; other processes are orphaned)", "count", len(terminated), "sessions", terminated)
 		}
 	}
 

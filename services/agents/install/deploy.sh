@@ -15,8 +15,9 @@ set -euo pipefail
 #   --force      Proceed even if live sessions without a PTY holder exist.
 #                Sessions with a live holder (#700) survive the restart and are
 #                only listed. Sessions without one (started before the holder
-#                upgrade) end when agentd stops; without --force the deploy
-#                refuses while any are live.
+#                upgrade) lose their terminal when agentd stops (Claude Code
+#                exits; other processes are orphaned); without --force the
+#                deploy refuses while any are live.
 #   --detach     Run the deploy once, detached from the caller's process tree, and
 #                print the log path. Required when run from inside an agentd
 #                session ($AGENTD_SESSION_ID set): restarting agentd can kill the
@@ -569,9 +570,16 @@ deploy_local() {
     fi
 
     # Install binary
+    # Never overwrite the file in place: PTY holders (`agentd __pty-holder`)
+    # keep running from it across the restart, and on macOS rewriting a
+    # running binary invalidates its code signature, so the next exec of
+    # that inode is SIGKILLed (OS_REASON_CODESIGNING) and agentd crash-loops.
+    # A rename gives the new binary its own inode; running holders keep the
+    # old one.
     info "Installing binary to $bin_dir/agentd..."
-    cp "$binary" "$bin_dir/agentd"
-    chmod 755 "$bin_dir/agentd"
+    cp "$binary" "$bin_dir/agentd.new.$$"
+    chmod 755 "$bin_dir/agentd.new.$$"
+    mv -f "$bin_dir/agentd.new.$$" "$bin_dir/agentd"
 
     # Write env file - preserve existing values, only update HUB_AGENT_TOKEN
     info "Writing env file..."
@@ -676,10 +684,12 @@ PLIST
     launchctl bootstrap "gui/$(id -u)" "$plist_file"
 
     sleep 2
-    if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+    # A loaded label is not enough: a job that dies at exec stays loaded
+    # ("spawn scheduled"). Require a pid.
+    if launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -qE '^[[:space:]]*pid = [0-9]+'; then
         info "agentd is running locally."
     else
-        warn "agentd may not have started. Check: cat $root_dir/agentd.log"
+        warn "agentd is not running (launchd job has no pid). Check: launchctl print gui/$(id -u)/$LABEL and $root_dir/agentd.log"
     fi
     info "Installed agentd version: $("$bin_dir/agentd" --version 2>/dev/null || echo unknown)"
 }

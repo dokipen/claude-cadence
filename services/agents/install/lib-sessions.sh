@@ -85,7 +85,7 @@ live_sessions() {
 # continue. Any other status (3, ssh 255, ...): the probe failed -> fail closed
 # unless force == "true". Sessions with a live PTY holder survive the restart
 # and are only listed. Errors out (exit 1) when sessions WITHOUT a holder are
-# live and force != "true": those end when agentd stops.
+# live and force != "true": they lose their terminal when agentd stops.
 guard_live_sessions() {
     local force="$1" where="$2" output="$3" status="$4"
     if [[ "$status" -eq 2 ]]; then
@@ -113,10 +113,10 @@ guard_live_sessions() {
     [[ -z "$doomed" ]] && return 0
     count="$(printf '%s\n' "$doomed" | grep -c .)"
     if [[ "$force" == "true" ]]; then
-        warn "$count live session(s) on $where have no PTY holder and will be terminated (--force):"
+        warn "$count live session(s) on $where have no PTY holder and will lose their terminal (--force); Claude Code exits, other processes are orphaned:"
         printf '%s\n' "$doomed" | sed 's/^/    /' >&2
         return 0
     fi
     printf '%s\n' "$doomed" | sed 's/^/    /' >&2
-    error "$count live session(s) on $where have no PTY holder (started before the holder upgrade, or holder unavailable) and would be terminated by restarting agentd. Stop/finish them first, or re-run with --force."
+    error "$count live session(s) on $where have no PTY holder (started before the holder upgrade, or holder unavailable). Restarting agentd closes their terminal: Claude Code exits, and other processes keep running orphaned with no terminal. Stop/finish them first, or re-run with --force."
 }

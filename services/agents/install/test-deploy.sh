@@ -195,8 +195,16 @@ reset; live_caller
 run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_OS=Darwin -- --detach --force
 check "detach --force exit" 0 "$rc"
 has "--force listing marks caller" "<-- caller" "$out"
-has "warns caller session will die" "calling session $CALLER: it will die" "$out"
+has "warns caller session will die" "calling session $CALLER: it has no PTY holder and will die" "$out"
 has "child gets --force" "<string>--force</string>" "$(cat "$CALLS.plist")"
+
+# 6b. Caller has a live PTY holder (#700): no refusal, no "will die" warning.
+reset
+printf '{"id":"%s","name":"lead-722","state":2,"agent_pid":%s,"holder_socket":"/x/c.sock","holder_pid":%s}' "$CALLER" "$$" "$$" > "$SB/sessions/caller.json"
+run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_OS=Darwin -- --detach
+check "holder caller without --force proceeds" 0 "$rc"
+has "holder caller listed as surviving" "keep running across the restart" "$out"
+lacks "no will-die warning for holder caller" "will die" "$out"
 
 # 7. A previous detached deploy still running: refuse.
 reset
@@ -261,7 +269,7 @@ check "child deploy exit" 0 "$rc"
 has "child completes" "Deploy complete!" "$out"
 lacks "child not refused as in-session" "Running inside agentd session" "$out"
 has "child marks caller" "<-- caller" "$out"
-has "child warns caller dies" "calling session $CALLER: it will die" "$out"
+has "child warns caller dies" "calling session $CALLER: it has no PTY holder and will die" "$out"
 check "token file consumed" "no" "$(exists "$tokfile")"
 check "env file has token" "HUB_AGENT_TOKEN=tok-123" "$(cat "$SB/config/env")"
 check "env file mode 600" "600" "$(mode "$SB/config/env")"

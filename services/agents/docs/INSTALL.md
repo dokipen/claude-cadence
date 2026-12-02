@@ -478,13 +478,17 @@ is preserved too: the holder keeps buffering output while agentd is down. A
 session's persisted record (`<session.dir>/<id>.json`) has `holder_socket` and
 `holder_pid` when it has a holder.
 
-Sessions **without** a holder still end when agentd stops. Agents such as
-Claude Code exit within seconds once the terminal master closes (#698). A
+Sessions **without** a holder lose their terminal when agentd stops. Claude
+Code exits within seconds once the terminal master closes (#698). Processes
+that ignore the hangup, such as a shell loop, keep running orphaned. The next
+agentd restores them as `running` with no terminal: attaching fails, and after
+`cleanup.no_pty_hold` (default 1h) the session is marked as an error. Its
+process is not killed, so end it by hand (`kill -TERM -- -<agent_pid>`). A
 session has no holder when:
 
 - **it was started before the upgrade that introduced the holder.** The first
-  deploy or install of a holder-capable agentd ends these sessions, and every
-  session started afterwards has a holder.
+  deploy or install of a holder-capable agentd closes these sessions'
+  terminals, and every session started afterwards has a holder.
 - **the holder could not be used.** If the socket path under the holder dir is
   too long for a unix socket (about 104 bytes), agentd logs an error and falls
   back to in-process terminals. Set `pty.holder_dir` to a short absolute path
@@ -497,11 +501,11 @@ What happens to a session that **has** a holder:
 | Event | macOS (launchd) | Linux (systemd) |
 |---|---|---|
 | agentd SIGTERM / SIGKILL, no supervisor | survives (verified, #700) | survives (verified, #700) |
-| `launchctl kickstart -k` | QA-PENDING | n/a |
-| `launchctl bootout` + `bootstrap` | QA-PENDING | n/a |
-| `systemctl restart`, `stop` + `start` | n/a | QA-PENDING |
-| `deploy.sh` (local / `--host`) | QA-PENDING | QA-PENDING |
-| `install.sh` over an existing install | QA-PENDING | QA-PENDING |
+| `launchctl kickstart -k` | survives (verified, #702) | n/a |
+| `launchctl bootout` + `bootstrap` | survives (verified, #702) | n/a |
+| `systemctl restart`, `stop` + `start` | n/a | survives (verified, #702, `KillMode=process`) |
+| `deploy.sh` | local: survives (verified, #702, sandbox deploy) | `--host`: not run end to end; its stop/restart and binary swap were verified separately |
+| `install.sh` over an existing install | not run end to end; uses `bootout` + `bootstrap` | not run end to end; uses `daemon-reload` + `restart` |
 | `uninstall.sh` | asks; see below | asks; see below |
 | laptop sleep / wake | survives (verified, #737) | not tested |
 | agentd crash, restarted by the supervisor | same as the supervised rows | same as the supervised rows |
@@ -511,8 +515,16 @@ cgroup, and the default `control-group` mode would kill them on every stop.
 Hosts provisioned before that change get the setting on their next
 `deploy.sh --host` (as a drop-in, `agentd.service.d/10-killmode.conf`) or
 `install.sh`. Both reload the unit definition *before* stopping agentd, so the
-upgrade that introduces `KillMode=process` already spares holder sessions. It
-still ends sessions without a holder, as above. With `KillMode=process`,
+upgrade that introduces `KillMode=process` already spares holder sessions.
+Sessions without a holder still lose their terminal, as above.
+
+**Binary upgrades:** holders keep running the agentd binary they started
+from. `deploy.sh` and `install.sh` therefore install the new binary under a
+temporary name and rename it into place, never overwriting the running file.
+If you replace the binary by hand, do the same (`install`, or `cp` to a temp
+file then `mv`). On macOS an in-place `cp` invalidates the running file's code
+signature, and launchd then kills the new agentd at every start
+(`OS_REASON_CODESIGNING`). On Linux the `cp` fails with "Text file busy". With `KillMode=process`,
 systemd logs `Found left-over process … Ignoring.` once per surviving process
 on each start. That is expected.
 
@@ -541,7 +553,8 @@ persisted session files under `session.dir` before they stop agentd:
 - Live sessions **with** a live holder are listed as "will keep running across
   the restart" and do not block.
 - Live sessions **without** a holder make the script refuse, unless `--force`
-  is given. With `--force` they are listed and then end.
+  is given. With `--force` they are listed and then lose their terminal, as
+  described above.
 - If the probe itself fails (for example ssh or sudo errors), the script
   refuses unless `--force` is given. If `session.dir` is not configured, it
   warns and continues.
@@ -551,7 +564,7 @@ service user differs from the invoker.
 
 When agentd receives a shutdown signal, it logs holder sessions at INFO
 (`detaching from live sessions; their PTY holders keep them running`) and any
-others at WARN (`… no PTY holder; they will be terminated`).
+others at WARN (`… no PTY holder; their terminal closes …`).
 
 `uninstall.sh` stops the service, which no longer ends sessions. Before
 stopping, it lists live sessions and asks whether to terminate them: TERM to
