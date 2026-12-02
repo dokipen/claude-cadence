@@ -49,6 +49,9 @@ func (s *stubDispatcher) GetDiagnostics(_ context.Context, _ json.RawMessage) (j
 func (s *stubDispatcher) SendInput(_ json.RawMessage) (json.RawMessage, *rpcError) {
 	return json.RawMessage(`{}`), nil
 }
+func (s *stubDispatcher) VerifySessionToken(_ json.RawMessage) (json.RawMessage, *rpcError) {
+	return json.RawMessage(`{"valid":false}`), nil
+}
 func (s *stubDispatcher) WriteConfig(_ json.RawMessage) (json.RawMessage, *rpcError) {
 	return json.RawMessage(`{}`), nil
 }

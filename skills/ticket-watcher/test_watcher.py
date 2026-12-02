@@ -47,6 +47,7 @@ class FakeIssues:
         self.tickets = {}
         self.auth = False
         self.auth_get = False
+        self.auth_nums = set()  # get(n) raises AuthExpired for these
 
     def set(self, n, state, blockers=(), assignee=None):
         bl = []
@@ -64,7 +65,7 @@ class FakeIssues:
         return [t for t in self.tickets.values() if t["state"] == state]
 
     def get(self, n):
-        if self.auth or self.auth_get:
+        if self.auth or self.auth_get or n in self.auth_nums:
             raise w.AuthExpired()
         return self.tickets[n]
 
@@ -1305,6 +1306,49 @@ def test_launch_persisted_when_auth_fails_later_in_tick(tmp_path):
     assert sum("AUTH EXPIRED" in m for m in logs) == 1
 
 
+def test_auth_error_on_one_tracked_ticket_does_not_stop_others(tmp_path):
+    # #769: AuthExpired servicing #1 must not skip #2 in the same tick.
+    # (#1's get is caught inside _service_one; the loop-level catch is
+    # covered by test_service_loop_survives_auth_error_from_any_session.)
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    sid1 = wt.s["tracked"]["1"]["sid"]
+    sid2 = wt.s["tracked"]["2"]["sid"]
+    iss.auth_nums = {1}
+    iss.set(2, "REFINED")
+    for sid in (sid1, sid2):
+        hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    wt.tick()
+    wt.tick()
+    assert sid2 in hub.deleted and "2" not in wt.s["tracked"]
+    assert sid1 not in hub.deleted and "1" in wt.s["tracked"]
+    assert sum("AUTH EXPIRED" in m for m in logs) == 1
+
+
+def test_service_loop_survives_auth_error_from_any_session(tmp_path):
+    # #769: whatever raises AuthExpired inside one session's servicing, the
+    # loop goes on to the rest and logs AUTH EXPIRED once.
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.s["tracked"] = {"1": {}, "2": {}, "3": {}}
+    done = []
+
+    def one(key, tr):
+        if key == "1":
+            raise w.AuthExpired()
+        done.append(key)
+    wt._service_one = one
+    wt._service_tracked()
+    wt._service_tracked()
+    assert done == ["2", "3", "2", "3"]
+    assert sum("AUTH EXPIRED" in m for m in logs) == 1
+    assert wt._auth_hit and wt.auth_logged  # tick() keeps the log quiet
+
+
 def test_one_launch_failure_does_not_abort_tick(tmp_path):
     mk, iss, hub, clk, logs = make(tmp_path)
     wt = mk()
@@ -1467,6 +1511,54 @@ def test_issues_auth_and_errors(monkeypatch):
     monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp("[oops"))
     with pytest.raises(w.IssuesError):
         w.issues_json(["x"], opener="[")
+
+
+def test_issues_auth_phrase_in_successful_stdout_is_not_auth_error(
+        monkeypatch):
+    # #769: a ticket whose text quotes the CLI's auth error must still load.
+    phrase = "Authentication" + " required"
+    t = {"number": 766, "state": "REFINED", "blockedBy": [],
+         "description": "CLI printed:\nError: %s\n%s" % (phrase, phrase)}
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+        "⠋ Loading...\n" + json.dumps(t)))
+    assert w.Issues("p").get(766)["state"] == "REFINED"
+    # Exit 0 never means expired auth, even with the line on stderr.
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+        json.dumps(t), 0, "Error: %s\n" % phrase))
+    assert w.Issues("p").get(766)["state"] == "REFINED"
+
+
+def test_issues_auth_error_needs_failure_and_stderr_line(monkeypatch):
+    phrase = "Authentication" + " required"
+    # Real CLI failure: exit 1, error line on stderr (maybe coloured).
+    for err in ("Error: %s\nYour session has expired.\n" % phrase,
+                "\x1b[31mError: %s\x1b[39m\n" % phrase):
+        monkeypatch.setattr(w.subprocess, "run",
+                            lambda *a, **k: _cp("", 1, err))
+        with pytest.raises(w.AuthExpired):
+            w.Issues("p").get(1)
+    # Phrase only on stdout, or mid-line on stderr: a plain failure.
+    for out, err in (("Error: %s" % phrase, "boom"),
+                     ("", "Error: ticket says '%s'" % phrase)):
+        monkeypatch.setattr(w.subprocess, "run",
+                            lambda *a, **k: _cp(out, 1, err))
+        with pytest.raises(w.IssuesError):
+            w.Issues("p").get(1)
+
+
+def test_failed_call_stdout_cannot_look_like_network_error(monkeypatch):
+    # #769: stdout (ticket text) is kept out of the error that
+    # is_network_error scans; stderr still classifies.
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+        "ticket says: fetch failed, ECONNREFUSED", 1, "Error: boom"))
+    with pytest.raises(w.IssuesError) as ei:
+        w.Issues("p").get(1)
+    assert not w.is_network_error(ei.value)
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+        "", 1, "Error: fetch failed"))
+    with pytest.raises(w.IssuesError) as ei:
+        w.Issues("p").get(1)
+    assert w.is_network_error(ei.value)
 
 
 def test_project_list_parses_from_first_bracket(monkeypatch):
@@ -4567,3 +4659,158 @@ def test_typed_workflow_command_without_peek_is_suggestion(tmp_path):
     hub.sess[sid].update(waiting_for_input=True, prompt_context=TAIL_775)
     wt.tick()
     assert hub.deleted == [sid]
+
+# ------------------------------------------------- stale code / cwd (#773)
+
+@pytest.fixture
+def stale(tmp_path):
+    src = tmp_path / "watcher_src.py"
+    src.write_text("x = 1\n")
+    cwd = tmp_path / "wt"
+    cwd.mkdir()
+    old = os.getcwd()
+    os.chdir(cwd)
+    try:
+        yield src, cwd, w.StaleCheck(str(src), str(cwd))
+    finally:
+        os.chdir(old)
+
+
+def test_stale_fresh_is_clean(stale):
+    _, _, sc = stale
+    assert sc.check() == set()
+
+
+def test_stale_code_changed(stale):
+    src, _, sc = stale
+    src.write_text("x = 2  # merged fix\n")
+    assert sc.check() == {"code"}
+    assert sc.code_changed() == "changed"
+
+
+def test_stale_code_touch_only_is_not_change(stale):
+    src, _, sc = stale
+    st = os.stat(src)
+    os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    assert sc.check() == set()
+
+
+def test_stale_code_removed(stale):
+    src, _, sc = stale
+    src.unlink()
+    assert sc.code_changed() == "removed"
+    assert sc.check() == {"code"}
+
+
+def test_stale_cwd_removed(stale):
+    _, cwd, sc = stale
+    os.rmdir(cwd)
+    assert sc.check() == {"cwd"}
+
+
+def test_stale_cwd_recreated_same_path_still_gone(stale):
+    _, cwd, sc = stale
+    os.rmdir(cwd)
+    cwd.mkdir()
+    assert sc.cwd_gone()
+
+
+def test_stale_reexec_ready_only_when_changed_compiles_and_cwd_ok(stale):
+    src, cwd, sc = stale
+    assert not sc.reexec_ready()  # unchanged
+    src.write_text("def broken(:\n")
+    assert not sc.reexec_ready()  # mid-write / syntax error
+    src.write_text("x = 3\n")
+    assert sc.reexec_ready()
+    os.rmdir(cwd)
+    assert not sc.reexec_ready()  # cwd gone: new process could not start
+    src.unlink()
+    assert not sc.reexec_ready()
+
+
+def test_watcher_logs_code_updated_and_cwd_gone_once(tmp_path, stale):
+    src, cwd, sc = stale
+    mk, iss, hub, clk, logs = make(tmp_path / "state", selfcheck=sc)
+    wt = mk()
+    wt.tick()
+    assert not [m for m in logs if "CODE UPDATED" in m or "CWD GONE" in m]
+    src.write_text("x = 9\n")
+    wt.tick()
+    wt.tick()
+    assert [m for m in logs if "CODE UPDATED" in m] == [w.CODE_UPDATED_MSG]
+    os.rmdir(cwd)
+    wt.tick()
+    wt.tick()
+    gone = [m for m in logs if "CWD GONE" in m]
+    assert len(gone) == 1 and gone[0].startswith(w.CWD_GONE_MSG)
+    assert str(cwd) in gone[0]
+
+
+def test_watcher_logs_code_removed(tmp_path, stale):
+    src, _, sc = stale
+    mk, iss, hub, clk, logs = make(tmp_path / "state", selfcheck=sc)
+    wt = mk()
+    src.unlink()
+    wt.tick()
+    assert [m for m in logs if "CODE UPDATED" in m] == [w.CODE_REMOVED_MSG]
+
+
+def test_watcher_selfcheck_error_never_kills_tick(tmp_path):
+    class Boom:
+        source = "/nonexistent"
+
+        def check(self):
+            raise OSError("boom")
+    mk, iss, hub, clk, logs = make(tmp_path, selfcheck=Boom())
+    wt = mk()
+    wt.tick()
+    wt.tick()
+    assert len([m for m in logs if "self-check error" in m]) == 1
+    assert os.path.exists(os.path.join(str(tmp_path), "state.json"))
+
+
+def test_reexec_uses_same_argv_and_logs_failure(tmp_path, stale):
+    src, _, sc = stale
+    mk, iss, hub, clk, logs = make(tmp_path / "state", selfcheck=sc)
+    wt = mk()
+    calls = []
+    w.reexec(wt, ["--mode", "lead", "--state-dir", "S"],
+             execv=lambda p, a: calls.append((p, a)))
+    assert calls == [(sys.executable, [sys.executable, "-u", str(src),
+                                       "--mode", "lead", "--state-dir", "S"])]
+
+    def fail(p, a):
+        raise OSError("nope")
+    w.reexec(wt, [], execv=fail)
+    assert any("re-exec failed" in m and w.CODE_UPDATED_MSG in m
+               for m in logs)
+    assert wt.reexec_failed
+
+
+def test_reexec_on_update_suppresses_restart_prompt_and_never_retries(
+        tmp_path, stale):
+    src, _, sc = stale
+    mk, iss, hub, clk, logs = make(tmp_path / "state", selfcheck=sc,
+                                   reexec_on_update=True)
+    wt = mk()
+    assert not wt.will_reexec()  # nothing changed
+    src.write_text("def broken(:\n")
+    wt.tick()  # does not compile: no re-exec, so the prompt is logged
+    assert not wt.will_reexec()
+    assert [m for m in logs if "CODE UPDATED" in m] == [w.CODE_UPDATED_MSG]
+
+    logs.clear()
+    wt._once.clear()
+    src.write_text("x = 4\n")
+    wt.tick()  # compiles: main() re-execs; a human restart would race it
+    assert wt.will_reexec()
+    assert not [m for m in logs if "CODE UPDATED" in m]
+
+    def fail(p, a):
+        raise OSError("nope")
+    w.reexec(wt, [], execv=fail)
+    assert not wt.will_reexec()  # never retried
+    wt.tick()
+    wt.tick()
+    assert len([m for m in logs if "re-executing" in m]) == 1
+    assert len([m for m in logs if w.CODE_UPDATED_MSG in m]) == 1

@@ -13,10 +13,12 @@ export class HubError extends Error {
 
 const STATUS_HINTS: Record<number, string> = {
   400: "bad request",
-  401: "unauthenticated — set HUB_API_TOKEN to a valid hub token",
+  401:
+    "unauthenticated — set HUB_API_TOKEN to a valid hub token, and send from an agentd session " +
+    "(AGENTD_SESSION_TOKEN)",
   403:
-    "forbidden — the target is not an agent session (e.g. a shell), or `from` is not a " +
-    "session known to the hub",
+    "forbidden — the target is not an agent session (e.g. a shell), or the hub could not verify " +
+    "AGENTD_SESSION_TOKEN for your session",
   404: "not found",
   409: "conflict — the target session is not running",
   413: "payload too large — text exceeds the hub's 4 KiB limit",
@@ -54,6 +56,8 @@ export interface HubRequest {
   path: string;
   query?: Record<string, string>;
   body?: unknown;
+  /** Extra request headers. Values may be secrets: never log them. */
+  headers?: Record<string, string>;
 }
 
 /**
@@ -68,7 +72,7 @@ export async function hubRequest(req: HubRequest): Promise<unknown> {
     url += `?${new URLSearchParams(req.query).toString()}`;
   }
 
-  const headers: Record<string, string> = { Accept: "application/json" };
+  const headers: Record<string, string> = { Accept: "application/json", ...req.headers };
   if (req.body !== undefined) headers["Content-Type"] = "application/json";
   if (token) headers["Authorization"] = `Bearer ${token}`;
 

@@ -37,7 +37,8 @@ All configuration comes from environment variables. The server reads them on eac
 | `AGENT_HUB_URL` | one of these two | agent-hub REST base, including `/api/v1` (e.g. `https://cadence.example.com/api/v1`). Takes precedence. Set automatically by agentd when it has a hub configured. |
 | `CADENCE_API_URL` | one of these two | Cadence base URL (e.g. `https://cadence.example.com`); `/api/v1` is appended. |
 | `HUB_API_TOKEN` | no | Sent as `Authorization: Bearer <token>` when set. Never logged. Not injected by agentd. |
-| `AGENTD_SESSION_ID` | no | The caller's own session id, set by agentd. Sent as the message `from` field, and used to refuse messages to yourself. |
+| `AGENTD_SESSION_TOKEN` | to send | The caller's messaging token, set by agentd in every session. Sent as `X-Agent-Session-Token`; the hub derives and verifies the sender from it. `agent_session_send` refuses to run without it. Never logged. |
+| `AGENTD_SESSION_ID` | no | The caller's own session id, set by agentd. Used for `from` and the self-send check only if `AGENTD_SESSION_TOKEN` is malformed; otherwise the token's session id is used. |
 
 URLs must use `http` or `https`; trailing slashes are stripped. Requests time out after 30 seconds.
 
@@ -78,7 +79,7 @@ Returns the hub's JSON: `{ "sessions": [{ session_id, agent_name, session_name, 
 | `session_id` | string, required | Target session id (from `agent_session_find`) |
 | `text` | string, required | Non-empty, at most 4096 bytes UTF-8 |
 
-The recipient sees `[agent message from <sender>] <text>`, submitted as a prompt. The hub flattens newlines and control characters to spaces. Delivery is fire-and-forget; no reply comes back.
+The recipient sees `[agent message from <sender>] <text>`, submitted as a prompt. `<sender>` is your session id as verified by the hub from `AGENTD_SESSION_TOKEN`. The hub flattens newlines and control characters to spaces. Delivery is fire-and-forget; no reply comes back.
 
 The server checks input before calling the hub: empty text, text over 4096 bytes, a non-positive ticket, and sending to your own session are all refused.
 
@@ -88,11 +89,11 @@ Failed hub calls return a tool result with `isError: true` and a message that in
 
 | Status | Meaning |
 |---|---|
-| 401 | Unauthenticated: set `HUB_API_TOKEN` |
-| 403 | Target is not an agent session (e.g. a shell), or `from` is not a known session |
+| 401 | Unauthenticated: set `HUB_API_TOKEN`, or the session token header is missing/malformed |
+| 403 | Target is not an agent session (e.g. a shell), or the hub could not verify `AGENTD_SESSION_TOKEN` for your session |
 | 404 | Session not found |
-| 409 | Session not running |
+| 409 | Session not running; the target's session id is reported by more than one agent; or an agent other than the target's pinned owner reports it |
 | 413 | Text over the hub's 4 KiB limit |
 | 429 | Rate limited, per client IP, per sender or per target |
-| 502 | An agent was unreachable, the RPC failed, or the message was only partially delivered (typed but not submitted; do not resend) |
+| 502 | An agent was unreachable, the agent named in your token is offline (or was renamed: restart the session), the sender's agentd could not verify the token (if it never answers, it predates verified messaging and must be upgraded), the RPC failed, or the message was only partially delivered (typed but not submitted; do not resend) |
 | 504 | The agent timed out; the message may or may not have arrived |

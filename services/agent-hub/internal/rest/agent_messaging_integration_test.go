@@ -2,6 +2,9 @@ package rest_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -54,18 +57,23 @@ func TestIntegration_AgentMessagingRequiresAuth(t *testing.T) {
 	}
 	req, _ = http.NewRequest("POST", baseURL+"/api/v1/sessions/s-1/messages", strings.NewReader(`{"text":"hi"}`))
 	req.Header.Set("Authorization", "Bearer test-api-token")
+	req.Header.Set("X-Agent-Session-Token", sessionToken("s-sender", "auth-agent", "secret"))
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound {
-		t.Errorf("authorized message to unknown session: expected 404, got %d", resp.StatusCode)
+	// Past API auth, the hub asks auth-agent (which does not implement
+	// verifySessionToken) to verify the sender: anything but 401 means the
+	// route was reached.
+	if resp.StatusCode == http.StatusUnauthorized {
+		t.Errorf("authorized message: got 401")
 	}
 }
 
 // simulateSessionAgent registers an agent that reports two running agent
-// sessions and records the text of every sendInput call.
+// sessions, accepts goodToken as s-sender's session token, and records
+// the text of every sendInput call.
 func simulateSessionAgent(t *testing.T, baseURL, agentToken, name string) func() []string {
 	t.Helper()
 	ctx := context.Background()
@@ -101,7 +109,10 @@ func simulateSessionAgent(t *testing.T, baseURL, agentToken, name string) func()
 				return
 			}
 			var req hub.Request
-			json.Unmarshal(msg, &req)
+			if err := json.Unmarshal(msg, &req); err != nil {
+				t.Errorf("fake agent: bad request %s: %v", msg, err)
+				continue
+			}
 			var result any = map[string]bool{"ok": true}
 			switch req.Method {
 			case "ping":
@@ -111,11 +122,22 @@ func simulateSessionAgent(t *testing.T, baseURL, agentToken, name string) func()
 					{"id": "s-sender", "name": "x-lead-7", "agent_profile": "cadence", "state": "running"},
 					{"id": "s-target", "name": "x-lead-8", "agent_profile": "cadence", "state": "running"},
 				}}
+			case "verifySessionToken":
+				var p struct {
+					SessionID   string `json:"session_id"`
+					TokenSHA256 string `json:"token_sha256"`
+				}
+				if err := json.Unmarshal(req.Params, &p); err != nil {
+					t.Errorf("fake agent: bad verifySessionToken params %s: %v", req.Params, err)
+				}
+				result = map[string]bool{"valid": p.SessionID == "s-sender" && p.TokenSHA256 == goodTokenHash}
 			case "sendInput":
 				var p struct {
 					Text string `json:"text"`
 				}
-				json.Unmarshal(req.Params, &p)
+				if err := json.Unmarshal(req.Params, &p); err != nil {
+					t.Errorf("fake agent: bad sendInput params %s: %v", req.Params, err)
+				}
 				mu.Lock()
 				texts = append(texts, p.Text)
 				mu.Unlock()
@@ -140,13 +162,30 @@ func TestIntegration_AgentMessageDelivered(t *testing.T) {
 	texts := simulateSessionAgent(t, baseURL, "test-agent-token", "msg-agent")
 	waitForAgent(t, h, "msg-agent")
 
-	req, _ := http.NewRequest("POST", baseURL+"/api/v1/sessions/s-target/messages",
-		strings.NewReader(`{"from":"s-sender","text":"please rebase"}`))
-	req.Header.Set("Authorization", "Bearer test-api-token")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("request: %v", err)
+	send := func(sessionToken string) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest("POST", baseURL+"/api/v1/sessions/s-target/messages",
+			strings.NewReader(`{"text":"please rebase"}`))
+		req.Header.Set("Authorization", "Bearer test-api-token")
+		req.Header.Set("X-Agent-Session-Token", sessionToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		return resp
 	}
+
+	// A wrong secret for s-sender is refused and nothing is typed.
+	bad := send(sessionToken("s-sender", "msg-agent", "wrong"))
+	bad.Body.Close()
+	if bad.StatusCode != http.StatusForbidden {
+		t.Fatalf("spoofed token: expected 403, got %d", bad.StatusCode)
+	}
+	if got := texts(); len(got) != 0 {
+		t.Fatalf("spoofed message was delivered: %q", got)
+	}
+
+	resp := send(goodToken)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d", resp.StatusCode)
@@ -163,3 +202,18 @@ func TestIntegration_AgentMessageDelivered(t *testing.T) {
 		t.Errorf("unexpected sendInput texts %q", got)
 	}
 }
+
+// sessionToken builds a messaging token in agentd's format.
+func sessionToken(id, agent, secret string) string {
+	return id + "." + base64.RawURLEncoding.EncodeToString([]byte(agent)) + "." + secret
+}
+
+// goodToken is s-sender's token issued by msg-agent; goodTokenHash is its
+// SHA-256, as the hub sends it in verifySessionToken.
+var (
+	goodToken     = sessionToken("s-sender", "msg-agent", "good")
+	goodTokenHash = func() string {
+		sum := sha256.Sum256([]byte(goodToken))
+		return hex.EncodeToString(sum[:])
+	}()
+)

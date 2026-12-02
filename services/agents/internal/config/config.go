@@ -14,6 +14,8 @@ import (
 	"strings"
 	"text/template"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -588,6 +590,9 @@ func validate(cfg *Config) error {
 		if cfg.Hub.Name == "" {
 			return fmt.Errorf("hub.name is required when hub is configured")
 		}
+		if err := validateHubName(cfg.Hub.Name); err != nil {
+			return err
+		}
 		if cfg.Hub.Token == "" && cfg.Hub.TokenEnvVar == "" {
 			return fmt.Errorf("hub.token or hub.token_env_var required when hub is configured")
 		}
@@ -622,4 +627,27 @@ func (c *Config) LogDeprecations(log *slog.Logger) {
 	if c.Ttyd.AdvertiseAddress != "" {
 		log.Warn("config key ttyd.advertise_address is deprecated; terminal connections use the hub relay by default. Remove it from your config")
 	}
+}
+
+// maxHubNameLen matches the agent-hub's limit on the agent name carried in a
+// session messaging token (maxAgentNameLen in agent-hub internal/rest).
+const maxHubNameLen = 128
+
+// validateHubName refuses a hub.name the hub would reject inside a session
+// messaging token (#739), which would otherwise surface only as a 401
+// "malformed" on every message the sessions send. Keep in step with
+// parseSessionToken and unsafeNameRune in agent-hub internal/rest.
+func validateHubName(name string) error {
+	if len(name) > maxHubNameLen {
+		return fmt.Errorf("hub.name must be at most %d bytes, got %d", maxHubNameLen, len(name))
+	}
+	if !utf8.ValidString(name) {
+		return fmt.Errorf("hub.name must be valid UTF-8")
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			return fmt.Errorf("hub.name %q contains a control, format or separator character", name)
+		}
+	}
+	return nil
 }
