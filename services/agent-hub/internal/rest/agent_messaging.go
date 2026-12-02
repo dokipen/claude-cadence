@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/hub"
 	"golang.org/x/sync/errgroup"
@@ -69,6 +70,10 @@ const (
 
 	// messageSendTimeout bounds each sendInput call.
 	messageSendTimeout = 5 * time.Second
+
+	// maxLoggedAgentErrorLen caps the agent-controlled error text written to
+	// the server log, so a misbehaving agent cannot bloat it.
+	maxLoggedAgentErrorLen = 256
 )
 
 // safeIDPattern matches session IDs and sender identifiers: short, printable
@@ -305,7 +310,7 @@ loop:
 			if err != nil {
 				// The RPC error text is agent-controlled: log it, but give
 				// clients only a generic message.
-				slog.Warn("listSessions fan-out: call failed", "agent", info.Name, "error", err)
+				slog.Warn("listSessions fan-out: call failed", append([]any{"agent", info.Name}, agentErrorLogAttrs(err)...)...)
 				addErr(info.Name, fanOutCallError(err))
 				return nil
 			}
@@ -367,6 +372,29 @@ func fanOutCallError(err error) string {
 		return "agent timeout"
 	}
 	return "agent request failed"
+}
+
+// agentErrorLogAttrs returns slog attributes for a failed agent RPC: the
+// error text truncated to maxLoggedAgentErrorLen bytes (on a UTF-8 boundary,
+// with error_truncated set when cut) and, for agent-reported errors, the RPC
+// code as rpc_code.
+func agentErrorLogAttrs(err error) []any {
+	msg := err.Error()
+	attrs := make([]any, 0, 6)
+	if len(msg) > maxLoggedAgentErrorLen {
+		cut := maxLoggedAgentErrorLen
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		attrs = append(attrs, "error", msg[:cut], "error_truncated", true)
+	} else {
+		attrs = append(attrs, "error", msg)
+	}
+	var callErr *hub.CallError
+	if errors.As(err, &callErr) && callErr.RPCError != nil {
+		attrs = append(attrs, "rpc_code", callErr.RPCError.Code)
+	}
+	return attrs
 }
 
 // toSessionView annotates a wire session with project and ticket.
@@ -729,7 +757,7 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 			_, err := h.Call(callCtx, agent, "sendInput", map[string]any{"session_id": sessionID, "text": text})
 			callCancel()
 			if err != nil {
-				slog.Warn("agent message delivery failed", "agent", agentName, "session_id", sessionID, "submit", i == 1, "error", err)
+				slog.Warn("agent message delivery failed", append([]any{"agent", agentName, "session_id", sessionID, "submit", i == 1}, agentErrorLogAttrs(err)...)...)
 				if i == 1 {
 					// The text is already in the target's input line.
 					writeJSONError(w, http.StatusBadGateway, "message partially delivered: text was typed but not submitted; do not resend")

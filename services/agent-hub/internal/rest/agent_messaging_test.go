@@ -1,8 +1,12 @@
 package rest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -606,11 +610,12 @@ func TestSendAgentMessage_RPCErrorTextNotLeaked(t *testing.T) {
 	cases := []struct {
 		code   int
 		status int
+		msg    string
 	}{
-		{hub.RPCErrNotFound, http.StatusNotFound},
-		{hub.RPCErrFailedPrecondition, http.StatusConflict},
-		{hub.RPCErrInvalidArgument, http.StatusBadRequest},
-		{hub.RPCErrInternal, http.StatusBadGateway},
+		{hub.RPCErrNotFound, http.StatusNotFound, "session not found by agent"},
+		{hub.RPCErrFailedPrecondition, http.StatusConflict, "session cannot accept input"},
+		{hub.RPCErrInvalidArgument, http.StatusBadRequest, "agent rejected the message"},
+		{hub.RPCErrInternal, http.StatusBadGateway, "agent failed to deliver message"},
 	}
 	for _, tc := range cases {
 		h, _ := setupTwoAgents(t, &hub.RPCError{Code: tc.code, Message: secret})
@@ -618,8 +623,166 @@ func TestSendAgentMessage_RPCErrorTextNotLeaked(t *testing.T) {
 		if rw.Code != tc.status {
 			t.Errorf("rpc code %d: expected %d, got %d: %s", tc.code, tc.status, rw.Code, rw.Body.String())
 		}
-		if strings.Contains(rw.Body.String(), "secret-agent-detail") {
+		if strings.Contains(rw.Body.String(), secret) {
 			t.Errorf("rpc code %d: response leaks agent error text: %s", tc.code, rw.Body.String())
+		}
+		if msg := errorText(t, rw); msg != tc.msg {
+			t.Errorf("rpc code %d: expected message %q, got %q", tc.code, tc.msg, msg)
+		}
+	}
+}
+
+// captureSlog routes slog.Default to a JSON buffer for the rest of the test.
+// Tests using it must not be parallel: slog.Default is process-global.
+func captureSlog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var (
+		buf bytes.Buffer
+		mu  sync.Mutex
+	)
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&lockedWriter{w: &buf, mu: &mu}, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+type lockedWriter struct {
+	w  *bytes.Buffer
+	mu *sync.Mutex
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// findLogRecord returns the first JSON log record with the given message.
+func findLogRecord(t *testing.T, buf *bytes.Buffer, msg string) map[string]any {
+	t.Helper()
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil {
+			continue
+		}
+		if rec["msg"] == msg {
+			return rec
+		}
+	}
+	t.Fatalf("no log record %q in:\n%s", msg, buf.String())
+	return nil
+}
+
+// The agent's error text is withheld from clients but logged, with the RPC code.
+func TestSendAgentMessage_DeliveryFailureLogged(t *testing.T) {
+	buf := captureSlog(t)
+	const detail = "pty write failed: secret-agent-detail"
+	h, _ := setupTwoAgents(t, &hub.RPCError{Code: hub.RPCErrFailedPrecondition, Message: detail})
+	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"s-other","text":"hi"}`)
+	if rw.Code != http.StatusConflict {
+		t.Fatalf("expected 409, got %d: %s", rw.Code, rw.Body.String())
+	}
+
+	rec := findLogRecord(t, buf, "agent message delivery failed")
+	if rec["agent"] != "agent-a" {
+		t.Errorf("agent = %v, want agent-a", rec["agent"])
+	}
+	if rec["session_id"] != "s-lead" {
+		t.Errorf("session_id = %v, want s-lead", rec["session_id"])
+	}
+	if code, _ := rec["rpc_code"].(float64); int(code) != hub.RPCErrFailedPrecondition {
+		t.Errorf("rpc_code = %v, want %d", rec["rpc_code"], hub.RPCErrFailedPrecondition)
+	}
+	if rec["error"] != detail {
+		t.Errorf("error = %v, want %q", rec["error"], detail)
+	}
+	if _, ok := rec["error_truncated"]; ok {
+		t.Errorf("short error should not be marked truncated: %v", rec)
+	}
+}
+
+func TestSendAgentMessage_LongDeliveryErrorTruncatedInLog(t *testing.T) {
+	buf := captureSlog(t)
+	long := strings.Repeat("x", 10*maxLoggedAgentErrorLen)
+	h, _ := setupTwoAgents(t, &hub.RPCError{Code: hub.RPCErrInternal, Message: long})
+	rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"from":"s-other","text":"hi"}`)
+	if rw.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d: %s", rw.Code, rw.Body.String())
+	}
+
+	rec := findLogRecord(t, buf, "agent message delivery failed")
+	got, _ := rec["error"].(string)
+	if got != long[:maxLoggedAgentErrorLen] {
+		t.Errorf("logged error has %d bytes, want first %d bytes of the agent text", len(got), maxLoggedAgentErrorLen)
+	}
+	if rec["error_truncated"] != true {
+		t.Errorf("error_truncated = %v, want true", rec["error_truncated"])
+	}
+	if code, _ := rec["rpc_code"].(float64); int(code) != hub.RPCErrInternal {
+		t.Errorf("rpc_code = %v, want %d", rec["rpc_code"], hub.RPCErrInternal)
+	}
+}
+
+func TestAgentErrorLogAttrs_TruncatesOnRuneBoundary(t *testing.T) {
+	// 255 ASCII bytes then a 3-byte rune straddling the 256-byte cap.
+	msg := strings.Repeat("a", maxLoggedAgentErrorLen-1) + "€" + "tail"
+	attrs := agentErrorLogAttrs(errors.New(msg))
+	if len(attrs) < 2 || attrs[0] != "error" {
+		t.Fatalf("unexpected attrs %v", attrs)
+	}
+	got := attrs[1].(string)
+	if got != strings.Repeat("a", maxLoggedAgentErrorLen-1) {
+		t.Errorf("expected cut before the split rune, got %d bytes", len(got))
+	}
+	for i := 0; i < len(attrs); i += 2 {
+		if attrs[i] == "rpc_code" {
+			t.Errorf("plain error must not carry rpc_code: %v", attrs)
+		}
+	}
+}
+
+// A listSessions call that outlives its timeout is reported as "agent timeout".
+// The per-call timeout (listAllSessionsTimeout, 5s) is a shared const, so the
+// call is bounded here by a short fan-out deadline instead: the per-call
+// context derives from it and expires with context.DeadlineExceeded.
+func TestFanOutListSessions_TimeoutReported(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(cadenceSessions, nil))
+	release := make(chan struct{})
+	connectFakeAgent(t, h, wsURL, "agent-slow", otherProfiles, func(string, json.RawMessage) (any, *hub.RPCError) {
+		<-release
+		return map[string]any{"sessions": []wireSession{}}, nil
+	})
+	t.Cleanup(func() { close(release) })
+
+	start := time.Now()
+	results, errs := fanOutListSessions(context.Background(), h, 200*time.Millisecond)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("fan-out took %v, expected it to stop at the deadline", elapsed)
+	}
+	if len(results) != 1 || results[0].agentName != "agent-a" {
+		t.Errorf("expected results from agent-a only, got %+v", results)
+	}
+	want := []agentFanOutError{{AgentName: "agent-slow", Error: "agent timeout"}}
+	if len(errs) != 1 || errs[0] != want[0] {
+		t.Errorf("errs = %+v, want %+v", errs, want)
+	}
+}
+
+func TestFanOutCallError(t *testing.T) {
+	tests := []struct {
+		err  error
+		want string
+	}{
+		{context.DeadlineExceeded, "agent timeout"},
+		{fmt.Errorf("write request: %w", context.DeadlineExceeded), "agent timeout"},
+		{context.Canceled, "agent request failed"},
+		{&hub.CallError{RPCError: &hub.RPCError{Code: hub.RPCErrInternal, Message: "boom"}}, "agent request failed"},
+		{errors.New("agent offline"), "agent request failed"},
+	}
+	for _, tt := range tests {
+		if got := fanOutCallError(tt.err); got != tt.want {
+			t.Errorf("fanOutCallError(%v) = %q, want %q", tt.err, got, tt.want)
 		}
 	}
 }
