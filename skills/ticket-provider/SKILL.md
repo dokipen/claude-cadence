@@ -236,10 +236,10 @@ EOF
 
 Claiming a ticket is two actions: **assign it to yourself** and **move it to in-progress**. Do both. This is what CLAUDE.md's **Claim Before Implementing** rule asks of any session that starts work on a ticket, inside or outside `/lead`.
 
-**Assign to yourself:**
+**Assign to yourself** (only yourself: if the ticket is already assigned to someone else, ask the user rather than reassigning it):
 
 - **GitHub:** `gh issue edit [NUMBER] --add-assignee @me`
-- **Issues API (MCP preferred):** look up your user CUID once with `issues auth whoami --json | jq -r '.id'`, then call `mcp__issues__ticket_assign` with `ticketId: "<TICKET_CUID>"` and `userId: "<YOUR_USER_CUID>"`.
+- **Issues API (MCP preferred):** look up your user CUID once with `issues auth whoami --json | jq -r '.id'` (take only `.id`; don't paste raw whoami output into tickets or PRs), then call `mcp__issues__ticket_assign` with `ticketId: "<TICKET_CUID>"` and `userId: "<YOUR_USER_CUID>"`.
 - **Issues API (CLI fallback):** `issues assign [NUMBER] --project $PROJECT --user me --json`. `--user` takes `me`, your own login, or a user CUID; a ticket CUID works in place of the number and needs no `--project`.
 
 **Move to in-progress:** check the ticket's current state first, then transition through required intermediate states:
