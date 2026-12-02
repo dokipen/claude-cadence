@@ -26,9 +26,23 @@ type holderLink struct {
 	pid       int // child pid, from the holder's hello
 	holderPID int // verified against the socket peer's credentials
 
-	mu         sync.Mutex // guards conn and destroying; serialises writes to conn
+	mu         sync.Mutex // guards conn, destroying and redialing; serialises writes to conn
 	conn       *net.UnixConn
 	destroying bool
+	redialing  bool          // the read loop lost conn and is redialing; holderPID is unverified
+	closed     chan struct{} // closed when the link is being torn down; wakes a redial sleep
+	closeOnce  sync.Once
+}
+
+func newHolderLink(socket string, pid, holderPID int, conn *net.UnixConn) *holderLink {
+	return &holderLink{socket: socket, pid: pid, holderPID: holderPID, conn: conn, closed: make(chan struct{})}
+}
+
+// markDestroyingLocked flags teardown and wakes any redial sleep. Caller
+// holds l.mu.
+func (l *holderLink) markDestroyingLocked() {
+	l.destroying = true
+	l.closeOnce.Do(func() { close(l.closed) })
 }
 
 // sendKill asks the holder to kill the child and close the master. It also
@@ -36,8 +50,8 @@ type holderLink struct {
 func (l *holderLink) sendKill() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.destroying = true
-	if l.conn == nil {
+	l.markDestroyingLocked()
+	if l.conn == nil || l.redialing {
 		return errors.New("pty holder: not connected")
 	}
 	_ = l.conn.SetWriteDeadline(time.Now().Add(holderWriteTimeout))
@@ -50,10 +64,19 @@ func (l *holderLink) isDestroying() bool {
 	return l.destroying
 }
 
+// holderPIDVerified reports whether holderPID is known to be the live holder:
+// the read loop holds an open connection whose peer was checked against it.
+// While redialing the holder may be gone and its pid reused.
+func (l *holderLink) holderPIDVerified() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return !l.redialing && l.conn != nil && l.holderPID > 0
+}
+
 func (l *holderLink) close() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.destroying = true
+	l.markDestroyingLocked()
 	if l.conn != nil {
 		_ = l.conn.Close()
 	}
@@ -251,21 +274,10 @@ func dialHolder(socket string) (*holderConn, error) {
 	// ForkLock keeps a concurrent fork/exec from inheriting the received fd
 	// before it is marked close-on-exec.
 	buf := make([]byte, 64<<10)
-	oob := make([]byte, syscall.CmsgSpace(4))
-	syscall.ForkLock.RLock()
-	n, oobn, _, _, err := conn.ReadMsgUnix(buf, oob)
-	var master *os.File
-	var perr error
-	if err == nil && oobn > 0 {
-		master, perr = fileFromRights(oob[:oobn])
-	}
-	syscall.ForkLock.RUnlock()
+	n, master, err := recvWithRights(conn, buf)
 	hc.master = master
 	if err != nil {
 		return fail(fmt.Errorf("pty holder: read hello: %w", err))
-	}
-	if perr != nil {
-		return fail(perr)
 	}
 	hc.r = bufio.NewReader(io.MultiReader(bytes.NewReader(buf[:n]), conn))
 
@@ -307,6 +319,46 @@ func dialHolder(socket string) (*holderConn, error) {
 	hc.snapshot = payload
 	_ = conn.SetReadDeadline(time.Time{})
 	return hc, nil
+}
+
+// recvWithRights reads the first bytes from conn together with an optional
+// SCM_RIGHTS fd. The fd is marked close-on-exec atomically where the platform
+// allows (MSG_CMSG_CLOEXEC on Linux), and otherwise while holding ForkLock so
+// no concurrent fork/exec can inherit it. ForkLock is held only around the
+// non-blocking recvmsg, never while waiting for data (RawConn.Read waits via
+// the poller and honours conn's read deadline).
+func recvWithRights(conn *net.UnixConn, buf []byte) (int, *os.File, error) {
+	rc, err := conn.SyscallConn()
+	if err != nil {
+		return 0, nil, err
+	}
+	oob := make([]byte, syscall.CmsgSpace(4))
+	var n int
+	var f *os.File
+	var rerr error
+	err = rc.Read(func(fd uintptr) bool {
+		syscall.ForkLock.RLock()
+		defer syscall.ForkLock.RUnlock()
+		var oobn int
+		n, oobn, _, _, rerr = syscall.Recvmsg(int(fd), buf, oob, recvmsgCloexecFlag) //nolint:gosec // fd fits in int
+		if rerr == syscall.EAGAIN {
+			return false
+		}
+		if rerr == nil && oobn > 0 {
+			f, rerr = fileFromRights(oob[:oobn])
+		}
+		return true
+	})
+	if err != nil {
+		return 0, f, err
+	}
+	if rerr != nil {
+		return 0, f, rerr
+	}
+	if n == 0 && f == nil {
+		return 0, nil, io.EOF
+	}
+	return n, f, nil
 }
 
 // fileFromRights extracts the single fd from an SCM_RIGHTS control message,
@@ -391,18 +443,13 @@ func (m *PTYManager) attachHolder(id, socket string, wantPID, wantHolderPID int,
 		master: hc.master,
 		rb:     rb,
 		done:   make(chan struct{}),
-		holder: &holderLink{
-			socket:    socket,
-			pid:       hc.hello.PID,
-			holderPID: hc.hello.HolderPID,
-			conn:      hc.conn,
-		},
+		holder: newHolderLink(socket, hc.hello.PID, hc.hello.HolderPID, hc.conn),
 	}
 	if exited {
 		// Nothing to stream; the master is gone. Destroy just cleans up.
 		sess.master, _ = os.Open(os.DevNull)
 		sess.waitErr = exitErr
-		sess.holder.destroying = true
+		sess.holder.markDestroyingLocked()
 		_ = hc.conn.Close()
 		close(sess.done)
 	}
@@ -437,6 +484,12 @@ func (m *PTYManager) holderReadLoop(sess *session, r *bufio.Reader) {
 				sess.waitErr = errors.New("pty holder: session destroyed")
 				return
 			}
+			sess.holder.mu.Lock()
+			sess.holder.redialing = true
+			if sess.holder.conn != nil {
+				_ = sess.holder.conn.Close()
+			}
+			sess.holder.mu.Unlock()
 			nr, rerr := m.redialHolder(sess)
 			if rerr != nil {
 				slog.Warn("pty holder connection lost", "session", sess.id, "error", err, "redial_error", rerr)
@@ -468,12 +521,13 @@ func (m *PTYManager) redialHolder(sess *session) (*bufio.Reader, error) {
 	var lastErr error
 	delay := 100 * time.Millisecond
 	for attempt := 0; attempt < 8; attempt++ {
-		time.Sleep(delay)
+		select {
+		case <-time.After(delay):
+		case <-sess.holder.closed:
+			return nil, errors.New("session destroyed")
+		}
 		if delay < 8*time.Second {
 			delay *= 2
-		}
-		if sess.holder.isDestroying() {
-			return nil, errors.New("session destroyed")
 		}
 		hc, err := dialHolder(sess.holder.socket)
 		if err != nil {
@@ -499,6 +553,7 @@ func (m *PTYManager) redialHolder(sess *session) (*bufio.Reader, error) {
 			return nil, errors.New("session destroyed")
 		}
 		sess.holder.conn = hc.conn
+		sess.holder.redialing = false
 		sess.holder.mu.Unlock()
 		sess.rb.Reset(hc.snapshot)
 		slog.Info("pty holder reconnected", "session", sess.id)
@@ -530,12 +585,15 @@ func (m *PTYManager) destroyHolderSession(sess *session) {
 			m.KillHolder(l.socket)
 		}
 	case <-timer.C:
-		// The read loop is still waiting on an open connection, so the
-		// holder process is alive and its pid cannot have been reused.
-		slog.Warn("pty holder did not report exit after kill; killing holder",
-			"session", sess.id, "holder_pid", l.holderPID, "kill_error", killErr)
-		if l.holderPID > 0 {
+		// Kill the holder directly only while the read loop holds an open,
+		// peer-verified connection to it: then it is alive and its pid cannot
+		// have been reused. Otherwise go through the socket.
+		if l.holderPIDVerified() {
+			slog.Warn("pty holder did not report exit after kill; killing holder",
+				"session", sess.id, "holder_pid", l.holderPID, "kill_error", killErr)
 			_ = syscall.Kill(l.holderPID, syscall.SIGKILL)
+		} else {
+			m.KillHolder(l.socket)
 		}
 	}
 	l.close()
@@ -684,4 +742,28 @@ func (m *PTYManager) Detach() {
 		sess.closeMaster()
 		<-sess.done
 	}
+}
+
+// Release drops the session id from m without stopping it. For a
+// holder-backed session the holder connection and master fd are closed and
+// the holder and its child keep running (the caller decides separately
+// whether the process should die). An in-process session cannot outlive its
+// handle, so it is destroyed.
+func (m *PTYManager) Release(id string) error {
+	m.mu.Lock()
+	sess, ok := m.sessions[id]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("pty: session %q not found: %w", id, ErrSessionNotFound)
+	}
+	if sess.holder == nil {
+		m.mu.Unlock()
+		return m.Destroy(id)
+	}
+	delete(m.sessions, id)
+	m.mu.Unlock()
+	sess.holder.close()
+	sess.closeMaster()
+	<-sess.done
+	return nil
 }

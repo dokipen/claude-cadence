@@ -53,3 +53,7 @@ func peerCred(c *net.UnixConn) (pid, uid int, err error) {
 	}
 	return pid, uid, gerr
 }
+
+// recvmsgCloexecFlag is 0: macOS has no MSG_CMSG_CLOEXEC, so received fds
+// are marked close-on-exec under ForkLock (see recvWithRights).
+const recvmsgCloexecFlag = 0

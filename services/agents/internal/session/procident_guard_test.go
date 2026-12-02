@@ -11,7 +11,7 @@ import (
 )
 
 // restoreCreating restores a persisted Creating session with the given PID and
-// token and returns the restored session and the PIDs passed to killProcess.
+// token and returns the restored session and the PIDs passed to killProcessGroup.
 func restoreCreating(t *testing.T, token string, identFn func(int) (ProcIdentity, error)) (*Session, []int) {
 	t.Helper()
 	dir := t.TempDir()
@@ -29,7 +29,7 @@ func restoreCreating(t *testing.T, token string, identFn func(int) (ProcIdentity
 	m := newManagerWithStore(store, map[string]bool{}, map[int]bool{777: true})
 	m.procIdentity = identFn
 	var killed []int
-	m.killProcess = func(pid int) error { killed = append(killed, pid); return nil }
+	m.killProcessGroup = func(pid int) error { killed = append(killed, pid); return nil }
 	if err := m.RestoreFromPersister(p); err != nil {
 		t.Fatalf("RestoreFromPersister: %v", err)
 	}

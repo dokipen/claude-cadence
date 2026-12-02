@@ -104,6 +104,7 @@ func main() {
 	errCh := make(chan error, 1)
 	go func() {
 		slog.Info("starting agent-hub", "addr", srv.Addr())
+		warnIfAuthDisabled(slog.Default(), cfg.Auth.Mode, srv.Addr())
 		errCh <- srv.Start()
 	}()
 
@@ -122,4 +123,15 @@ func main() {
 	srv.Stop()
 	h.Stop()
 	slog.Info("agent-hub stopped")
+}
+
+// warnIfAuthDisabled logs a prominent warning when the hub is running with
+// auth.mode "none". It logs nothing for any other mode.
+func warnIfAuthDisabled(logger *slog.Logger, mode, addr string) {
+	if mode != "none" {
+		return
+	}
+	logger.Warn("AUTHENTICATION DISABLED: auth.mode is \"none\"; all /api/v1 endpoints are unauthenticated, "+
+		"including agent messaging, which types into session terminals",
+		"auth_mode", mode, "addr", addr)
 }

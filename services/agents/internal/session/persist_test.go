@@ -1028,9 +1028,9 @@ func TestRestoreFromPersister_Creating_NonZeroPID_KillsProcess(t *testing.T) {
 	m := newManagerWithStore(store, map[string]bool{}, alivePIDs)
 	m.procIdentity = func(int) (ProcIdentity, error) { return ProcIdentity{StartToken: "100"}, nil }
 
-	// Track whether killProcess was called and with which PID.
+	// Track whether killProcessGroup was called and with which PID.
 	var killedPID int
-	m.killProcess = func(pid int) error {
+	m.killProcessGroup = func(pid int) error {
 		killedPID = pid
 		return nil
 	}
@@ -1039,10 +1039,10 @@ func TestRestoreFromPersister_Creating_NonZeroPID_KillsProcess(t *testing.T) {
 		t.Fatalf("RestoreFromPersister: %v", err)
 	}
 
-	// BUG: RestoreFromPersister never calls killProcess, so killedPID remains 0.
+	// BUG: RestoreFromPersister never calls killProcessGroup, so killedPID remains 0.
 	// This assertion will FAIL until Bug 3 is fixed.
 	if killedPID != 42 {
-		t.Errorf("killProcess called with PID %d, want 42 (bug: orphaned process not killed during StateCreating restore)", killedPID)
+		t.Errorf("killProcessGroup called with PID %d, want 42 (bug: orphaned process not killed during StateCreating restore)", killedPID)
 	}
 }
 

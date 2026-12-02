@@ -276,6 +276,11 @@ func TestWrite_RejectsAndWritesNothing(t *testing.T) {
 			wantErr: "hub.url cannot be changed remotely",
 		},
 		{
+			name:    "hub api_url added",
+			mutate:  func(m map[string]any) { sub(m, "hub")["api_url"] = "https://evil.example.com/api/v1" },
+			wantErr: "hub.api_url",
+		},
+		{
 			name:    "vault address changed keeping credentials",
 			mutate:  func(m map[string]any) { sub(m, "vault")["address"] = "https://evil.example.com" },
 			wantErr: "vault.address cannot be changed remotely",

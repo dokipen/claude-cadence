@@ -17,6 +17,7 @@ You are now acting as the technical lead, coordinating specialist agents on this
 - A decision requires user judgement (e.g., breaking down a large issue, choosing between approaches)
 - Manual QA is needed (Phase 6, visual changes or agent-service changes)
 - A phase is blocked and you cannot unblock it yourself
+- Auto mode's safety check denies a `Write`/`Edit`, or gives it no verdict: never write the file another way; escalate as described in **[Safety-Check Blocks](permission-blocks.md)**
 
 **Completion rule:** Do not treat "implementation done", "tests passed", "status update sent", or "PR created" as stopping points. `/lead` is complete only when the workflow reaches its terminal phase:
 - Standard implementation workflow: finish through **Phase 7: Merge and Cleanup**
@@ -159,3 +160,4 @@ The workflow is split across sub-files. Read the relevant sub-file for full phas
 - **[Plan Workflow](plan-workflow.md)** — For tickets with the `plan` label: goal analysis, plan document, sub-ticket creation
 - **[Human Activity Workflow](human-activity-workflow.md)** — For tickets with the `human-activity` label: walkthrough and step confirmation
 - **[Coordination Protocol](coordination-protocol.md)** — Delegation template, file ownership, discovering new issues
+- **[Safety-Check Blocks](permission-blocks.md)** — What to do when auto mode denies or gives no verdict on an edit: never route around it; comment, label, end with the `BLOCKED-BY-PERMISSION:` marker

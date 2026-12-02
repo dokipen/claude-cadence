@@ -114,10 +114,12 @@ type holder struct {
 
 	closeOnce sync.Once
 
-	mu     sync.Mutex // guards client, exited and exit; never held across socket I/O
-	client *holderClient
-	exited bool
-	exit   holderExit
+	mu           sync.Mutex // guards client, reaping, masterClosed, exited and exit; never held across socket I/O
+	client       *holderClient
+	reaping      bool // set under mu immediately before cmd.Wait(): the pid may be reaped from then on
+	masterClosed bool // set under mu just before the master is closed
+	exited       bool
+	exit         holderExit
 
 	collected   chan struct{} // closed once a client has received the exit frame
 	collectOnce sync.Once
@@ -133,8 +135,10 @@ type holderClient struct {
 }
 
 type clientFrame struct {
-	data     []byte
-	withFD   bool // attach a dup of the master (hello frame)
+	data  []byte
+	hasFD bool // attach fd, a dup of the master (hello frame); writeLoop closes it
+	fd    int
+
 	exitMark bool // successful write delivers the exit status
 }
 
@@ -145,8 +149,40 @@ func (c *holderClient) close() {
 	})
 }
 
+// closeMaster closes the master once. masterClosed is set under mu first, so
+// serve never promises a new client a master fd it can no longer dup.
+// Caller must not hold mu.
 func (h *holder) closeMaster() {
-	h.closeOnce.Do(func() { _ = h.master.Close() })
+	h.closeOnce.Do(func() {
+		h.mu.Lock()
+		h.masterClosed = true
+		h.mu.Unlock()
+		_ = h.master.Close()
+	})
+}
+
+// dupMasterLocked returns a close-on-exec dup of the master fd, or -1 once
+// the master is closed or cannot be duplicated. Caller holds mu.
+func (h *holder) dupMasterLocked() int {
+	if h.masterClosed {
+		return -1
+	}
+	rc, err := h.master.SyscallConn()
+	if err != nil {
+		return -1
+	}
+	dup := -1
+	if cerr := rc.Control(func(fd uintptr) {
+		syscall.ForkLock.RLock()
+		defer syscall.ForkLock.RUnlock()
+		if d, derr := syscall.Dup(int(fd)); derr == nil { //nolint:gosec // fd fits in int
+			syscall.CloseOnExec(d)
+			dup = d
+		}
+	}); cerr != nil {
+		return -1
+	}
+	return dup
 }
 
 // enqueueLocked queues a frame for the current client, dropping the client
@@ -181,6 +217,9 @@ func (h *holder) drain() {
 			break
 		}
 	}
+	h.mu.Lock()
+	h.reaping = true
+	h.mu.Unlock()
 	waitErr := h.cmd.Wait()
 	h.closeMaster()
 
@@ -231,13 +270,19 @@ func (h *holder) serve(conn *net.UnixConn) {
 	if old := h.client; old != nil {
 		old.close()
 	}
+	// Once the master is closed the child is dead or being killed: report it
+	// as exited, without an fd; the exit frame follows (now, or from drain).
+	fd := -1
+	if !h.exited {
+		fd = h.dupMasterLocked()
+	}
 	hello, _ := json.Marshal(holderHello{
 		Version:   holderProtoVersion,
 		PID:       h.cmd.Process.Pid,
 		HolderPID: os.Getpid(),
-		Exited:    h.exited,
+		Exited:    fd < 0,
 	})
-	c.out <- clientFrame{data: encodeFrame(frameHello, hello), withFD: !h.exited}
+	c.out <- clientFrame{data: encodeFrame(frameHello, hello), hasFD: fd >= 0, fd: fd}
 	c.out <- clientFrame{data: encodeFrame(frameSnapshot, h.rb.Snapshot())}
 	if h.exited {
 		c.out <- h.exitFrameLocked()
@@ -271,8 +316,9 @@ func (h *holder) writeLoop(c *holderClient) {
 	for f := range c.out {
 		_ = c.conn.SetWriteDeadline(time.Now().Add(holderWriteTimeout))
 		var err error
-		if f.withFD {
-			err = h.sendWithMaster(c.conn, f.data)
+		if f.hasFD {
+			_, _, err = c.conn.WriteMsgUnix(f.data, syscall.UnixRights(f.fd), nil)
+			_ = syscall.Close(f.fd)
 		} else {
 			_, err = c.conn.Write(f.data)
 		}
@@ -291,32 +337,19 @@ func (h *holder) writeLoop(c *holderClient) {
 	}
 }
 
-// sendWithMaster writes frame with a dup of the master fd attached. The fd is
-// obtained via SyscallConn so the master is not switched to blocking mode.
-func (h *holder) sendWithMaster(c *net.UnixConn, frame []byte) error {
-	rc, err := h.master.SyscallConn()
-	if err != nil {
-		return err
-	}
-	var werr error
-	if cerr := rc.Control(func(fd uintptr) {
-		_, _, werr = c.WriteMsgUnix(frame, syscall.UnixRights(int(fd)), nil) //nolint:gosec // fd fits in int
-	}); cerr != nil {
-		return cerr
-	}
-	return werr
-}
-
 // kill terminates the child, the same way PTYManager.Destroy does for an
-// in-process session: SIGKILL the child (only while it is unreaped, so the
-// pid cannot have been reused) and close the master, which hangs up the slave
-// for any remaining descendants. drain then reaps the child and reports X.
+// in-process session: SIGKILL the child's whole process group (the child
+// leads its own session and group) and close the master, which hangs up the
+// slave for anything left. The group is signalled only under mu while
+// reaping has not started, so the pid cannot have been reaped and reused.
+// drain then reaps the child and reports X.
 func (h *holder) kill() {
 	h.mu.Lock()
-	exited := h.exited
-	h.mu.Unlock()
-	if !exited {
-		_ = h.cmd.Process.Kill()
+	if !h.reaping {
+		pid := h.cmd.Process.Pid
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
+	h.mu.Unlock()
 	h.closeMaster()
 }

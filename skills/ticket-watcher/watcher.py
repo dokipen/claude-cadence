@@ -8,6 +8,7 @@ Also auto-approves Claude *permission* prompts in sessions it launched.
 Python 3 stdlib only (optional `websockets` for `peek`).
 """
 import argparse
+import collections
 import json
 import os
 import re
@@ -84,6 +85,7 @@ _FOOTER = re.compile(
     r"auto\s*mode\s*on|\?\s*for\s*shortcuts|accept\s*edits\s*on|"
     r"plan\s*mode\s*on|bypass\s*permissions\s*on|\(shift\+tab\s*to\s*cycle\)",
     re.I)
+_AUTO_ON = re.compile(r"auto\s*mode\s*on", re.I)
 _INPUT_LINE = re.compile(r"^[ \t]*[❯>][ \t\xa0]?(.*)$", re.M)
 
 
@@ -183,6 +185,162 @@ def dialog_at_tail(ctx):
         return flat[j + len("esctocancel"):] == ""
     lines = [x for x in t.splitlines() if x.strip()]
     return bool(lines) and bool(re.match(r"^[\s❯>]*\d+\.", lines[-1]))
+
+
+# `/lead` ends its turn with this marker when Claude Code's auto-mode safety
+# check denied (or gave no verdict on) a Write/Edit (#736).
+# The line must start the message: `⏺ ` (or `● `) or at most 2 spaces, so an
+# indented example (e.g. a `cat` of the docs) does not match.
+_BLOCKED = re.compile(
+    r"^(?:[⏺●][ \t\xa0]+|[ \xa0]{0,2})BLOCKED-BY-PERMISSION:[ \t\xa0]*(.*)$")
+_BLOCKED_TAIL = 40  # lines; an earlier mention scrolled up does not count
+_BLOCKED_MAX = 300  # chars of the file list kept/logged
+# Lines that start Claude's input box / footer / done-line area.
+_BOX_START = ("❯", ">", "─", "│", "╭", "╰", "✻", "⏵")
+_WRAP_STOP = _BOX_START + ("⏺", "●", "⎿")
+_PATH = re.compile(r"^[\w./@+~-]+$")
+
+
+def blocked_files(ctx):
+    """The file list of a `BLOCKED-BY-PERMISSION: <files>` line that is the
+    session's final output: within the last 40 screen lines and followed
+    only by wrapped continuation lines, blank lines, and then the input box,
+    footer or done-line. A marker followed by any other output is stale (the
+    lead moved on) and does not count. Only path-like comma-separated entries
+    are kept (whitespace collapsed, max 300 chars); none left (empty,
+    `<files>`, prose) means None."""
+    t = _clean_tail(ctx or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = t.split("\n")[-_BLOCKED_TAIL:]
+    for i in range(len(lines) - 1, -1, -1):
+        m = _BLOCKED.match(lines[i])
+        if not m:
+            continue
+        parts = [m.group(1)]
+        j = i + 1
+        while j < len(lines):  # a long list wraps onto indented lines
+            s = lines[j].strip(" \t\xa0")
+            if not s or s.startswith(_WRAP_STOP) or _FOOTER.search(s):
+                break
+            parts.append(s)
+            j += 1
+        # Only blank lines may sit between the list and the input box area.
+        rest = [x.strip(" \t\xa0") for x in lines[j:]]
+        nxt = next((x for x in rest if x), None)
+        if nxt is not None and not (nxt.startswith(_BOX_START)
+                                    or _FOOTER.search(nxt)):
+            return None
+        # Any later assistant output (e.g. after a human `> continue`)
+        # means the lead moved on.
+        if any(x.startswith(("⏺", "●")) for x in rest):
+            return None
+        joined = " ".join(" ".join(parts).split())
+        entries = [e.strip() for e in joined.split(",")]
+        good = [e for e in entries if _PATH.match(e)]
+        if not good:
+            return None
+        return ", ".join(good)[:_BLOCKED_MAX]
+
+
+# Sensitive permission prompts are HELD for a human, never approved (#725).
+# Matched (case-sensitively) against the dialog body returned by
+# prompt_command(): the command/file shown and the question line, never the
+# PreToolUse hook hint ("... settings.json to update hooks"). Best effort:
+# a deny-list on screen text cannot see through quoting, eval or scripts.
+# Start of a command word: after a separator, or after a path ("/usr/bin/").
+_W = r"(?:(?<![\w./-])|(?<=/))"
+_SEP = r"[^|;&\n]*"   # rest of the same simple command
+DEFAULT_HOLD = (
+    _W + r"(?:sudo|doas)\b",
+    _W + r"rm\s" + _SEP + r"(?<!\S)-[a-zA-Z]*(?:[rR][a-zA-Z]*f|f[a-zA-Z]*[rR])",
+    _W + r"rm\s" + _SEP + r"(?<!\S)-[rR]\b" + _SEP + r"(?<!\S)-f\b",
+    _W + r"rm\s" + _SEP + r"(?<!\S)-f\b" + _SEP + r"(?<!\S)-[rR]\b",
+    # force push (-f, +ref, src:+dst) and remote ref deletion (--delete, :ref)
+    _W + r"git\s" + _SEP + r"\bpush\b" + _SEP
+    + r"(?<!\S)(?:-f\b|-d\b|--delete\b|--mirror\b|\+\S|:\S|\S*:\+\S)",
+    r"(?<!\S)--force\b",
+    # recursive chmod/chown on a path outside the repo (absolute, ~, $VAR, ..)
+    _W + r"ch(?:mod|own)\s" + _SEP + r"(?<!\S)(?:-[a-zA-Z]*R|--recursive\b)"
+    + _SEP + r"(?<!\S)['\"]?(?:/|~|\$|\.\.)",
+    _W + r"find\s" + _SEP + r"(?<!\S)-delete\b",
+    r"settings\.local\.json(?![\w.])",
+    r"\.claude/settings[\w.-]*\.json(?![\w.])",
+    _W + r"(?:launchctl|systemctl)\b",
+    _W + r"(?:kill|pkill|killall)(?![\w-])",
+)
+# A line that is ONLY the hook hint ("[settings] settings.json to update
+# hooks" or "Edit .claude/settings.json to update hooks"); a command that
+# merely contains the phrase is still matched. The only prefixes allowed are
+# a bracketed tag and the word "Edit", so the hint cannot hide a command.
+_HOOK_HINT = re.compile(
+    r"^\s*(?:\[\w+\]\s*)?(?:Edit\s+)?[\w./~-]*settings\.json\s+to\s+update"
+    r"\s+hooks\.?\s*$", re.I)
+# The dialog's top border: a long horizontal rule (or a rounded/boxed top
+# edge, as older Claude Code versions draw it), then a tool header.
+_RULE = re.compile(r"^\s*[╭┌]?[─━═]{10,}[╮┐]?\s*$")
+_HEADER = re.compile(
+    r"^\s*[│┃]?\s*(?:Bash command|Edit file|Create file|Write file|"
+    r"Overwrite file|Read file|Fetch|Web ?search|Tool use|Notebook edit|"
+    r"Hook)\b", re.I)
+_FILE_HEADER = re.compile(
+    r"^\s*[│┃]?\s*(?:Edit file|Create file|Write file|Overwrite file|"
+    r"Notebook edit)\b", re.I)
+
+
+Dialog = collections.namedtuple("Dialog", "text top_found joins")
+
+
+def prompt_dialog(ctx, max_lines=60):
+    """Dialog(text, top_found, joins) for the last permission dialog. `text`
+    is what the hold list is matched against, whitespace-collapsed: from the
+    dialog's top
+    (a long rule line followed by a tool header such as 'Bash command')
+    through the 'Do you want to …' question. Lines that are only the hook
+    hint are dropped. For file edit/create dialogs only the header, the path
+    line and the question are used, not the diff. When no top is found within
+    `max_lines` above the question, `top_found` is False and `text` is those
+    `max_lines` lines: the start of the command may be cut off (the hub's
+    prompt context is only the last lines of the screen), so the caller must
+    not approve on it alone. `joins` holds each pair of adjacent body lines
+    concatenated without a space, so a token the terminal hard-wrapped
+    (".claude/sett" + "ings.json") can still be matched."""
+    lines = _clean_tail(ctx or "").replace("\r\n", "\n").replace(
+        "\r", "\n").split("\n")
+    q = None
+    for i in range(len(lines) - 1, -1, -1):
+        if "doyouwantto" in re.sub(r"\s+", "", lines[i]).lower():
+            q = i
+            break
+    if q is None:
+        return Dialog("", False, [])
+    start = max(0, q - max_lines)
+    top = None
+    for i in range(q - 1, start - 1, -1):
+        if _HEADER.match(lines[i]) and i > 0 and _RULE.match(lines[i - 1]):
+            top = i
+            break
+    window = lines[(start if top is None else top):q + 1]
+    if top is not None and _FILE_HEADER.match(lines[top]):
+        rest = [x for x in lines[top + 1:q] if x.strip()]
+        window = [lines[top]] + rest[:1] + [lines[q]]
+    body = [x.strip(" │┃\t") for x in window if not _HOOK_HINT.match(x)]
+    body = [x for x in body if x]
+    joins = [a + b for a, b in zip(body, body[1:])]
+    return Dialog(re.sub(r"\s+", " ", " ".join(body)).strip(),
+                  top is not None, joins)
+
+
+def prompt_command(ctx, max_lines=60):
+    """The text of prompt_dialog(): what the hold list is matched against."""
+    return prompt_dialog(ctx, max_lines).text
+
+
+def held_match(command, patterns, extra=()):
+    """The first hold pattern that matches `command` or any of the `extra`
+    strings (e.g. Dialog.joins), or None."""
+    for p in patterns:
+        if p.search(command) or any(p.search(x) for x in extra):
+            return p.pattern
+    return None
 
 
 def snippet(ctx, n=160):
@@ -415,6 +573,7 @@ IDLE, WORKING, PERMISSION, HUMAN, UNKNOWN = (
     "idle", "working", "permission", "human", "unknown")
 MAX_PEEKS_PER_TICK = 10
 NUDGE_INTERVAL = 10 * 60  # seconds between nudges to one session
+HOLD_REMIND = 30 * 60  # seconds between "launches still on hold" reminders
 NUDGE_TEXT = (
     "Follow the /lead skill prompt through every remaining phase without "
     "stopping for confirmation. You own CI and QA: check CI yourself "
@@ -438,7 +597,7 @@ class Watcher:
                  clock=time.time, log=None, peek=None, orphans=True,
                  nudge_after=10, sleep=time.sleep, refine_idle_reap=5,
                  orphan_grace=10, merged_pr=None, worked=None,
-                 self_login=None):
+                 self_login=None, hold=DEFAULT_HOLD):
         if merged_pr is None and orphans and mode == "lead":
             merged_pr = gh_merged_pr
         if worked is None and mode == "lead":
@@ -460,6 +619,8 @@ class Watcher:
         # for #n exists, else None. Raises when unknown (fail closed).
         self.worked = worked
         self.self_login = self_login  # our issues login (assignee check)
+        # regexes; a permission prompt whose command matches is never approved
+        self.hold = [re.compile(p) for p in hold]
         self._worked_reason = {}  # n -> reason last logged (in memory)
         self.sleep = sleep
         self.peek = peek  # peek(host, sid) -> raw screen; may raise PeekUnavailable
@@ -474,6 +635,8 @@ class Watcher:
         self.net_logged = False
         self._once = set()
         self._peeks = 0
+        self._hold = False  # launches held: a session is BLOCKED (#736)
+        self._hold_logged = 0.0
         self.s = {"seen": [], "queue": [], "tracked": {}, "launches": {},
                   "baselined": False, "orphans": [],
                   "orphan_candidates": {}, "adopted": [],
@@ -836,7 +999,31 @@ class Watcher:
             c += 1
         return c
 
+    def _launch_hold(self):
+        """Lead mode: while any tracked session is BLOCKED by the permission
+        check (a broad auto-mode outage stalls every new lead at its first
+        edit), launch nothing. Logged once when the hold starts and ends."""
+        blocked = [k for k, t in self.s["tracked"].items() if t.get("blocked")]
+        if self.mode == "lead" and blocked:
+            now = self.clock()
+            if not self._hold:
+                self._hold = True
+                self._hold_logged = now
+                self.log("launches on hold: %d session(s) BLOCKED (permission)"
+                         % len(blocked))
+            elif now - self._hold_logged >= HOLD_REMIND:
+                self._hold_logged = now
+                self.log("launches still on hold: BLOCKED (permission) %s"
+                         % ", ".join("#%s" % k for k in sorted(blocked, key=int)))
+            return True
+        if self._hold:
+            self._hold = False
+            self.log("launches resumed")
+        return False
+
     def _launch_queue(self, src, extra=None):
+        if self._launch_hold():
+            return  # everything stays queued
         by_num = dict(extra or {})
         by_num.update({t["number"]: t for t in src})
         existing = None
@@ -1085,13 +1272,78 @@ class Watcher:
                 tr["idle_since"] = now
         else:
             tr["idle_since"] = None
+        files = (blocked_files(ctx)
+                 if kind == IDLE and self.mode == "lead" else None)
+        if files:
+            # Sticky: a human now drives this session's approvals (#736).
+            tr["was_blocked"] = True
+            # A done ticket (done_since set) never re-blocks: see done check.
+            if tr.get("blocked") != files and tr.get("done_since") is None:
+                tr["blocked"] = files
+                self.log("#%d BLOCKED (permission): %s" % (n, files))
+        elif tr.get("blocked") and ctx.strip() and kind != UNKNOWN:
+            tr["blocked"] = None
+            self.log("#%d unblocked" % n)
+        if tr.get("was_blocked") and not tr.get("blocked") and kind == IDLE \
+                and _AUTO_ON.search(_clean_tail(ctx)[-600:]):
+            # The human put the session back in auto mode: its prompts are
+            # ordinary again.
+            tr["was_blocked"] = False
+            self.log("#%d back in auto mode, auto-approve re-enabled" % n)
+        held = None
+        held_why = "sensitive"
         if kind == PERMISSION:
+            dlg = prompt_dialog(ctx)
+            if not dlg.top_found and not from_peek:
+                # The hub context is only the screen's last lines; a long
+                # command pushes the dialog top (and its first lines, e.g.
+                # "sudo ...") off it. Read the full screen before deciding.
+                full = screen if screen is not None else self._peek(tr)
+                if full is not None:
+                    fdlg = prompt_dialog(full)
+                    if fdlg.top_found:
+                        dlg = fdlg
+            if held_match(dlg.text, self.hold, dlg.joins):
+                held = dlg.text
+            elif not dlg.top_found:
+                # Fail closed: the whole command could not be read.
+                held, held_why = dlg.text, "dialog top not found"
+        if held is None and tr.get("held") is not None:
+            # Forget the held prompt only after two polls without it, so a
+            # one-poll misread (stale peek) does not log it again.
+            tr["held_miss"] = tr.get("held_miss", 0) + 1
+            if tr["held_miss"] >= 2:
+                tr["held"] = None
+        if kind == PERMISSION and tr.get("was_blocked"):
+            # The human took this session out of auto mode to approve what
+            # the safety check refused: never auto-approve for them.
+            if tr["human_since"] is None:
+                tr["human_since"] = now
+            if not tr["human_logged"]:
+                tr["human_logged"] = True
+                self.log("#%d needs human: permission prompt in a session "
+                         "that was BLOCKED, approve by hand: %s"
+                         % (n, snippet(ctx)))
+        elif held is not None:
+            # Sensitive: never approved; left for the human / monitoring
+            # agent. Counts as a human wait; logged once per distinct prompt.
+            tr["held_miss"] = 0
+            if tr.get("human_since") is None:
+                tr["human_since"] = now
+            if tr.get("held") != held:
+                tr["held"] = held
+                self.log("#%d HELD (%s): %s" % (n, held_why, held[:500]))
+        elif kind == PERMISSION:
             tr["human_since"] = None
             tr["human_logged"] = False
             if now - tr["last_approve"] >= 20:
                 self.hub.send(self.host, tr["sid"], "\r")
                 tr["last_approve"] = now
                 self.log("#%d approved: %s" % (n, snippet(ctx)))
+        elif files:
+            # BLOCKED replaces "needs human"; send nothing to the session.
+            tr["human_since"] = None
+            tr["human_logged"] = False
         elif kind == HUMAN:
             if tr["human_since"] is None:
                 tr["human_since"] = now
@@ -1129,6 +1381,12 @@ class Watcher:
             self._log_auth()
             return
         if self._is_done(tstate):
+            if tr.get("blocked"):
+                # The ticket is closed: nothing left to approve, and a
+                # forgotten session must not hold launches forever.
+                tr["blocked"] = None
+                self.log("#%d done (%s) while BLOCKED, block released"
+                         % (n, tstate))
             if tr["done_since"] is None:
                 tr["done_since"] = now
             timed_out = now - tr["done_since"] >= 10 * 60
@@ -1149,6 +1407,8 @@ class Watcher:
         else:
             tr["done_since"] = None
             tr["stuck_since"] = None
+            if files:
+                return  # BLOCKED: never reaped for idleness, never nudged
             # nudge_ok: the input box is readable (empty or not is `unsent`)
             if nudge_ok and not down and self._maybe_reap_idle_refine(
                     n, key, tr, now, kind, unsent, tstate, ctx):
@@ -1447,6 +1707,13 @@ def main(argv=None):
                     help="refine mode: minutes a session may sit idle with "
                          "its ticket still BACKLOG before it is deleted "
                          "(default 5)")
+    ap.add_argument("--hold", action="append", default=[], metavar="REGEX",
+                    help="extra regex for permission prompts to HOLD (never "
+                         "approve); matched against the command shown in the "
+                         "dialog. Repeatable")
+    ap.add_argument("--no-default-hold", action="store_true",
+                    help="drop the built-in hold list (sudo, rm -rf, "
+                         "--force, kill, ...); only --hold patterns apply")
     args = ap.parse_args(argv)
     if args.cmd == "peek":
         return cmd_peek(args)
@@ -1488,6 +1755,12 @@ def main(argv=None):
                                   if x.strip()]
     except ValueError:
         sys.exit("--include takes comma-separated ticket numbers or 'all'")
+    hold = ([] if args.no_default_hold else list(DEFAULT_HOLD)) + args.hold
+    try:
+        for p in args.hold:
+            re.compile(p)
+    except re.error as e:
+        sys.exit("bad --hold regex: %s" % e)
     if not os.path.isdir(args.state_dir):
         os.makedirs(args.state_dir, mode=0o700, exist_ok=True)
     with open(os.path.join(args.state_dir, "pid"), "w") as f:
@@ -1499,6 +1772,7 @@ def main(argv=None):
                 orphan_grace=args.orphan_grace, merged_pr=gh_merged_pr,
                 self_login=(args.self_login or issues_self_login())
                 if args.mode == "lead" else None,
+                hold=hold,
                 peek=lambda h, s: peek_screen(hub_url, h, s))
     w.log("watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds"
           % (project, args.mode, host, profile, prefix, w.max, args.poll))

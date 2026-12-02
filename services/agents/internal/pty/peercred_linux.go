@@ -25,3 +25,6 @@ func peerCred(c *net.UnixConn) (pid, uid int, err error) {
 	}
 	return int(cred.Pid), int(cred.Uid), nil
 }
+
+// recvmsgCloexecFlag makes recvmsg mark received fds close-on-exec atomically.
+const recvmsgCloexecFlag = syscall.MSG_CMSG_CLOEXEC
