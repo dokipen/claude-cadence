@@ -1,10 +1,17 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
+	"text/template"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -14,9 +21,9 @@ import (
 
 // AuthConfig holds authentication settings.
 type AuthConfig struct {
-	Mode        string `yaml:"mode"`          // "none", "token"
-	Token       string `yaml:"token"`         // shared bearer token
-	TokenEnvVar string `yaml:"token_env_var"` // env var override for token
+	Mode        string `yaml:"mode,omitempty"`          // "none", "token"
+	Token       string `yaml:"token,omitempty"`         // shared bearer token
+	TokenEnvVar string `yaml:"token_env_var,omitempty"` // env var override for token
 }
 
 // ResolveToken returns the token, preferring the env var if set.
@@ -31,17 +38,17 @@ func (a *AuthConfig) ResolveToken() string {
 
 // VaultConfig holds HashiCorp Vault connection settings.
 type VaultConfig struct {
-	Address    string `yaml:"address"`     // Vault server address
-	AuthMethod string `yaml:"auth_method"` // "token" or "approle"
+	Address    string `yaml:"address,omitempty"`     // Vault server address
+	AuthMethod string `yaml:"auth_method,omitempty"` // "token" or "approle"
 
 	// Token auth fields.
-	Token       string `yaml:"token"`
-	TokenEnvVar string `yaml:"token_env_var"` // env var override (default: VAULT_TOKEN)
+	Token       string `yaml:"token,omitempty"`
+	TokenEnvVar string `yaml:"token_env_var,omitempty"` // env var override (default: VAULT_TOKEN)
 
 	// AppRole auth fields.
-	RoleID         string `yaml:"role_id"`
-	SecretID       string `yaml:"secret_id"`
-	SecretIDEnvVar string `yaml:"secret_id_env_var"` // env var override for secret_id
+	RoleID         string `yaml:"role_id,omitempty"`
+	SecretID       string `yaml:"secret_id,omitempty"`
+	SecretIDEnvVar string `yaml:"secret_id_env_var,omitempty"` // env var override for secret_id
 }
 
 // ResolveToken returns the Vault token, preferring the env var if set.
@@ -68,14 +75,14 @@ func (v *VaultConfig) ResolveSecretID() string {
 
 // HubConfig holds optional hub connection settings.
 type HubConfig struct {
-	URL               string        `yaml:"url"`
-	Name              string        `yaml:"name"`
-	Token             string        `yaml:"token"`
-	TokenEnvVar       string        `yaml:"token_env_var"`
+	URL               string        `yaml:"url,omitempty"`
+	Name              string        `yaml:"name,omitempty"`
+	Token             string        `yaml:"token,omitempty"`
+	TokenEnvVar       string        `yaml:"token_env_var,omitempty"`
 	ReconnectInterval time.Duration `yaml:"-"`
-	RawReconnect      string        `yaml:"reconnect_interval"`
+	RawReconnect      string        `yaml:"reconnect_interval,omitempty"`
 	KeepaliveInterval time.Duration `yaml:"-"`
-	RawKeepalive      string        `yaml:"keepalive_interval"`
+	RawKeepalive      string        `yaml:"keepalive_interval,omitempty"`
 }
 
 // ResolveToken returns the hub token, preferring the env var if set.
@@ -90,21 +97,21 @@ func (h *HubConfig) ResolveToken() string {
 
 // SessionConfig holds session persistence settings.
 type SessionConfig struct {
-	Dir string `yaml:"dir"` // directory for persisted session state; empty disables persistence
+	Dir string `yaml:"dir,omitempty"` // directory for persisted session state; empty disables persistence
 }
 
 // Config is the top-level agentd configuration.
 type Config struct {
-	RootDir  string             `yaml:"root_dir"`
-	Ttyd     TtydConfig         `yaml:"ttyd"` // Most fields deprecated after PTY migration; advertise_address is deprecated (direct mode, backward-compat only)
-	PTY      PTYConfig          `yaml:"pty"`
-	Log      LogConfig          `yaml:"log"`
-	Profiles map[string]Profile `yaml:"profiles"`
-	Auth     AuthConfig         `yaml:"auth"`
-	Vault    *VaultConfig       `yaml:"vault"`
-	Cleanup  CleanupConfig      `yaml:"cleanup"`
-	Hub      *HubConfig         `yaml:"hub"`
-	Session  SessionConfig      `yaml:"session"`
+	RootDir  string             `yaml:"root_dir,omitempty"`
+	Ttyd     TtydConfig         `yaml:"ttyd,omitempty"` // Most fields deprecated after PTY migration; advertise_address is deprecated (direct mode, backward-compat only)
+	PTY      PTYConfig          `yaml:"pty,omitempty"`
+	Log      LogConfig          `yaml:"log,omitempty"`
+	Profiles map[string]Profile `yaml:"profiles,omitempty"`
+	Auth     AuthConfig         `yaml:"auth,omitempty"`
+	Vault    *VaultConfig       `yaml:"vault,omitempty"`
+	Cleanup  CleanupConfig      `yaml:"cleanup,omitempty"`
+	Hub      *HubConfig         `yaml:"hub,omitempty"`
+	Session  SessionConfig      `yaml:"session,omitempty"`
 }
 
 // CleanupConfig holds stale session cleanup settings.
@@ -114,34 +121,34 @@ type CleanupConfig struct {
 	CreatingSessionTTL    time.Duration `yaml:"-"`
 	ErrorSessionTTL       time.Duration `yaml:"-"`
 	NoPTYHold             time.Duration `yaml:"-"`
-	RawTTL                string        `yaml:"stale_session_ttl"`
-	RawReapInterval       string        `yaml:"session_reap_interval"`
-	RawCreatingSessionTTL string        `yaml:"creating_session_ttl"`
-	RawErrorSessionTTL    string        `yaml:"error_session_ttl"`
-	RawNoPTYHold          string        `yaml:"no_pty_hold"`
+	RawTTL                string        `yaml:"stale_session_ttl,omitempty"`
+	RawReapInterval       string        `yaml:"session_reap_interval,omitempty"`
+	RawCreatingSessionTTL string        `yaml:"creating_session_ttl,omitempty"`
+	RawErrorSessionTTL    string        `yaml:"error_session_ttl,omitempty"`
+	RawNoPTYHold          string        `yaml:"no_pty_hold,omitempty"`
 }
 
 // TtydConfig holds ttyd websocket terminal settings.
 type TtydConfig struct {
-	Enabled          bool   `yaml:"enabled"`
-	BasePort         int    `yaml:"base_port"`
-	MaxPorts         int    `yaml:"max_ports"`
-	BindAddress      string `yaml:"bind_address"`
-	AdvertiseAddress string `yaml:"advertise_address"`
+	Enabled          bool   `yaml:"enabled,omitempty"`
+	BasePort         int    `yaml:"base_port,omitempty"`
+	MaxPorts         int    `yaml:"max_ports,omitempty"`
+	BindAddress      string `yaml:"bind_address,omitempty"`
+	AdvertiseAddress string `yaml:"advertise_address,omitempty"`
 }
 
 // PTYConfig holds PTY manager settings.
 type PTYConfig struct {
-	BufferSize      int    `yaml:"buffer_size"`      // ring buffer size in bytes; must be < 1 MB (see #344)
-	WebSocketScheme string `yaml:"websocket_scheme"` // "ws" or "wss"; defaults to "ws"
-	MaxSessions     int    `yaml:"max_sessions"`     // max concurrent sessions; 0 means unlimited
+	BufferSize      int    `yaml:"buffer_size,omitempty"`      // ring buffer size in bytes; must be < 1 MB (see #344)
+	WebSocketScheme string `yaml:"websocket_scheme,omitempty"` // "ws" or "wss"; defaults to "ws"
+	MaxSessions     int    `yaml:"max_sessions,omitempty"`     // max concurrent sessions; 0 means unlimited
 }
 
 // LogConfig holds logging settings.
 type LogConfig struct {
-	Level  string `yaml:"level"`
-	Format string `yaml:"format"`
-	Path   string `yaml:"path"` // path to stderr log file; empty = use journald on Linux
+	Level  string `yaml:"level,omitempty"`
+	Format string `yaml:"format,omitempty"`
+	Path   string `yaml:"path,omitempty"` // path to stderr log file; empty = use journald on Linux
 }
 
 // Profile defines an agent profile with its command and repo.
@@ -149,13 +156,13 @@ type Profile struct {
 	// Name is a human-readable display label for this profile. When present, the
 	// UI shows Name instead of the dictionary key. The dictionary key always
 	// remains the internal identifier used to select and reference the profile.
-	Name        string `yaml:"name"`
-	Repo        string `yaml:"repo"`
-	Command     string `yaml:"command"`
-	Description string `yaml:"description"`
-	VaultSecret string `yaml:"vault_secret"` // Vault path for credentials (e.g. "secret/data/agentd/github/repo")
-	PluginDir   string `yaml:"plugin_dir"`   // Claude Code plugin directory (available as {{.PluginDir}} in command template)
-	Type        string `yaml:"type"`         // "agent" or "shell"; defaults to "agent"
+	Name        string `yaml:"name,omitempty"`
+	Repo        string `yaml:"repo,omitempty"`
+	Command     string `yaml:"command,omitempty"`
+	Description string `yaml:"description,omitempty"`
+	VaultSecret string `yaml:"vault_secret,omitempty"` // Vault path for credentials (e.g. "secret/data/agentd/github/repo")
+	PluginDir   string `yaml:"plugin_dir,omitempty"`   // Claude Code plugin directory (available as {{.PluginDir}} in command template)
+	Type        string `yaml:"type,omitempty"`         // "agent" or "shell"; defaults to "agent"
 }
 
 // Load reads and validates a YAML config file.
@@ -164,23 +171,103 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading config file: %w", err)
 	}
+	return Parse(data)
+}
 
+// Parse decodes and validates a YAML config document. It applies the same
+// defaults, duration parsing and validation as Load, without touching disk.
+// Unknown keys are ignored so existing configs keep loading.
+func Parse(data []byte) (*Config, error) {
 	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("parsing config file: %w", err)
+	if err := decode(data, &cfg, false); err != nil {
+		return nil, err
 	}
-
-	applyDefaults(&cfg)
-
-	if err := parseDurations(&cfg); err != nil {
-		return nil, fmt.Errorf("parsing config: %w", err)
+	if err := finalize(&cfg); err != nil {
+		return nil, err
 	}
+	return &cfg, nil
+}
 
-	if err := validate(&cfg); err != nil {
+// ParseStrict is Parse for configs submitted for writing (see Write). In
+// addition to Parse's checks it rejects unknown keys and runs writeChecks,
+// which verify profile command templates and paths on this host. Those checks
+// are not applied at startup so existing configs keep loading.
+func ParseStrict(data []byte) (*Config, error) {
+	var cfg Config
+	if err := decode(data, &cfg, true); err != nil {
+		return nil, err
+	}
+	if err := finalize(&cfg); err != nil {
+		return nil, err
+	}
+	if err := writeChecks(&cfg); err != nil {
 		return nil, fmt.Errorf("validating config: %w", err)
 	}
-
 	return &cfg, nil
+}
+
+// yamlSnippetRe matches the backquoted source excerpts yaml.v3 embeds in type
+// errors (e.g. "cannot unmarshal !!str `abc` into int"); they may echo a value.
+var yamlSnippetRe = regexp.MustCompile("`[^`]*`")
+
+// decode unmarshals one YAML document into cfg. Errors are sanitized so they
+// never echo config values. strict rejects unknown keys.
+func decode(data []byte, cfg *Config, strict bool) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(strict)
+	if err := dec.Decode(cfg); err != nil {
+		if errors.Is(err, io.EOF) {
+			return fmt.Errorf("parsing config file: empty document")
+		}
+		return fmt.Errorf("parsing config file: %s", yamlSnippetRe.ReplaceAllString(err.Error(), "<value>"))
+	}
+	return nil
+}
+
+func finalize(cfg *Config) error {
+	applyDefaults(cfg)
+
+	if err := parseDurations(cfg); err != nil {
+		return fmt.Errorf("parsing config: %w", err)
+	}
+
+	if err := validate(cfg); err != nil {
+		return fmt.Errorf("validating config: %w", err)
+	}
+	return nil
+}
+
+// writeChecks are extra validations applied only to configs submitted for
+// writing: they check the profile command template and filesystem paths on
+// this host, which a long-running agentd's on-disk config was never held to.
+func writeChecks(cfg *Config) error {
+	if cfg.RootDir != "" && !filepath.IsAbs(cfg.RootDir) {
+		return fmt.Errorf("root_dir must be an absolute path")
+	}
+	names := make([]string, 0, len(cfg.Profiles))
+	for name := range cfg.Profiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		p := cfg.Profiles[name]
+		if _, err := template.New("cmd").Parse(p.Command); err != nil {
+			return fmt.Errorf("profile %q: command is not a valid template", name)
+		}
+		if p.Repo != "" && cfg.RootDir == "" {
+			return fmt.Errorf("profile %q: repo requires root_dir to be set", name)
+		}
+		if p.PluginDir != "" {
+			if !filepath.IsAbs(p.PluginDir) {
+				return fmt.Errorf("profile %q: plugin_dir must be an absolute path", name)
+			}
+			fi, err := os.Stat(p.PluginDir)
+			if err != nil || !fi.IsDir() {
+				return fmt.Errorf("profile %q: plugin_dir %q is not an existing directory", name, p.PluginDir)
+			}
+		}
+	}
+	return nil
 }
 
 func applyDefaults(cfg *Config) {

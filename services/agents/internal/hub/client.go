@@ -65,6 +65,10 @@ type SessionDispatcher interface {
 	GetTerminalEndpoint(params json.RawMessage) (json.RawMessage, *rpcError)
 	GetDiagnostics(ctx context.Context, params json.RawMessage) (json.RawMessage, *rpcError)
 	SendInput(params json.RawMessage) (json.RawMessage, *rpcError)
+	// WriteConfig and RevertConfig replace the agentd config file (see
+	// Dispatcher.WriteConfig). Their params must never be logged.
+	WriteConfig(params json.RawMessage) (json.RawMessage, *rpcError)
+	RevertConfig(params json.RawMessage) (json.RawMessage, *rpcError)
 	// IsShellSession returns true if the session is a shell-type profile.
 	// Shell sessions replay the ring buffer on reconnect; agent/TUI sessions do not.
 	IsShellSession(sessionID string) bool
@@ -354,7 +358,7 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 				return err
 			}
 
-		case "createSession", "getSession", "listSessions", "destroySession", "getTerminalEndpoint", "getDiagnostics", "sendInput":
+		case "createSession", "getSession", "listSessions", "destroySession", "getTerminalEndpoint", "getDiagnostics", "sendInput", "writeConfig", "revertConfig":
 			// Dispatch asynchronously so long-running operations (e.g., git clone)
 			// don't block the read loop from responding to heartbeat pings.
 			go c.dispatchSessionAsync(ctx, conn, req)
@@ -411,6 +415,10 @@ func (c *Client) dispatchSessionAsync(ctx context.Context, conn *websocket.Conn,
 		}
 	case "sendInput":
 		fn = c.dispatcher.SendInput
+	case "writeConfig":
+		fn = c.dispatcher.WriteConfig
+	case "revertConfig":
+		fn = c.dispatcher.RevertConfig
 	}
 
 	resp := c.dispatchSession(req.ID, req.Params, fn)

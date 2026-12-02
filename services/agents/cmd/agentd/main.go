@@ -130,6 +130,7 @@ func main() {
 	var hubClient *hub.Client
 	if cfg.Hub != nil {
 		dispatcher := hub.NewDispatcher(manager, advertiseAddr, cfg.PTY.WebSocketScheme, cfg.Log.Path, ptyManager)
+		dispatcher.SetConfigPath(*configPath)
 		hubClient = hub.NewClient(*cfg.Hub, cfg.Profiles, ttydCfg, dispatcher, ptyManager)
 		hubClient.SetConfigReport(*configPath, cfg)
 		hubClient.Start()

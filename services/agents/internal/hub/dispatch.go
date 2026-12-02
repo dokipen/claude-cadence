@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,6 +32,11 @@ type Dispatcher struct {
 	webSocketScheme  string
 	logPath          string
 	pty              *pty.PTYManager
+
+	// configMu serializes writeConfig/revertConfig; configPath is the agentd
+	// config file they operate on (see SetConfigPath).
+	configMu   sync.Mutex
+	configPath string
 }
 
 // NewDispatcher creates a Dispatcher backed by the given session manager.
