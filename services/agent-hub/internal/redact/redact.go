@@ -71,7 +71,10 @@ var benignTails = map[string]bool{
 	"mode": true, "type": true, "kind": true, "format": true, "header": true,
 	"ttl": true, "expiry": true, "lifetime": true, "timeout": true,
 	"length": true, "len": true, "digits": true, "period": true, "window": true,
-	"file": true, "path": true, "dir": true, "url": true, "uri": true, "name": true,
+	"dir": true, "name": true,
+	// file, path, url and uri are deliberately absent: "pw_file" or "sig_url"
+	// may hold inline key material or a token-bearing URL, as "password_file"
+	// already would.
 }
 
 // shortFlagCmds maps the ambiguous one-letter flags to the commands in which
@@ -81,58 +84,133 @@ var benignTails = map[string]bool{
 // when one of these commands appears earlier in the same command segment, so
 // "ssh -p 2222", "claude -p prompt" and "git checkout -b x" are kept, while a
 // numeric or attached password ("mysql -p1234") is still caught.
+//
+// Command names are matched on the lowercased base name with any ".exe"
+// stripped. Combined flag clusters ("mysql -sphunter2", "curl -vb c") are not
+// recognised.
 var shortFlagCmds = map[string]map[string]bool{
-	"-p": {"mysql": true, "mysqldump": true, "mysqladmin": true, "mysqlimport": true, "mysqlshow": true, "mysqlcheck": true, "mariadb": true, "mariadb-dump": true, "mariadb-admin": true, "sshpass": true},
-	"-a": {"redis-cli": true, "valkey-cli": true},
+	"-p": {
+		"mysql": true, "mysqldump": true, "mysqladmin": true, "mysqlimport": true, "mysqlshow": true,
+		"mysqlcheck": true, "mysqlbinlog": true, "mysqlpump": true, "mycli": true,
+		"mariadb": true, "mariadb-dump": true, "mariadb-admin": true, "mariabackup": true, "sshpass": true,
+	},
+	"-a": {"redis-cli": true, "valkey-cli": true, "keydb-cli": true, "redict-cli": true, "redis-benchmark": true},
 	"-b": {"curl": true},
 }
 
-// shortFlagRe matches -p/-a/-b with a separate, '='-joined or attached value.
-// The value must not start with '-' so a following flag is never swallowed, and
-// an unquoted value stops at ';', '&' and '|' so the command separator stays.
-var shortFlagRe = regexp.MustCompile(`(\s|^)(-[pab])(=|\s*)("[^"]*"|'[^']*'|[^\s'";&|-][^\s;&|]*)`)
+// shortSeparators end a command segment when unquoted.
+const shortSeparators = ";&|()`\n"
 
-// argvSeparators split an argv list into command segments.
-var argvSeparators = map[string]bool{";": true, "&&": true, "||": true, "|": true, "&": true}
-
-// shortFlagCommand reports whether prefix, the text before a short flag,
-// names a command in which that flag carries a secret within its last command
-// segment (after the last ';', '&' or '|').
-func shortFlagCommand(prefix, flag string) bool {
-	if i := strings.LastIndexAny(prefix, ";&|\n"); i >= 0 {
-		prefix = prefix[i+1:]
-	}
-	for _, w := range strings.Fields(prefix) {
-		if isShortFlagCommand(w, flag) {
-			return true
-		}
-	}
-	return false
+// shortScanner redacts the values of the short flags in shortFlagCmds in one
+// linear pass. It splits its input into shell-like words, honouring quotes,
+// backslash escapes and line continuations, and tracks which known commands
+// appeared in the current command segment. State carries across scan calls, so
+// an argv list can be fed element by element.
+type shortScanner struct {
+	seen    map[string]bool // short flags whose command is in the segment
+	pending bool            // the previous word was a bare secret short flag
 }
 
-func isShortFlagCommand(word, flag string) bool {
-	return shortFlagCmds[flag][path.Base(strings.Trim(word, `"'`))]
-}
+func (sc *shortScanner) reset() { sc.seen, sc.pending = nil, false }
 
-// scrubShortFlags redacts the value of -p/-a/-b where shortFlagCommand holds.
-func scrubShortFlags(s string) string {
-	idx := shortFlagRe.FindAllStringSubmatchIndex(s, -1)
-	var b strings.Builder
+func (sc *shortScanner) scan(s string) string {
+	var out strings.Builder
 	last := 0
-	for _, m := range idx {
-		val := s[m[8]:m[9]]
-		if strings.Contains(val, Placeholder) || !shortFlagCommand(s[:m[0]], s[m[4]:m[5]]) {
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case c == '\\' && i+1 < len(s) && s[i+1] == '\n': // line continuation
+			i += 2
+			continue
+		case c == ' ' || c == '\t' || c == '\r':
+			i++
+			continue
+		case strings.IndexByte(shortSeparators, c) >= 0:
+			sc.reset()
+			i++
 			continue
 		}
-		b.WriteString(s[last:m[8]])
-		b.WriteString(Placeholder)
-		last = m[9]
+		start := i
+		var w strings.Builder
+		var quote byte
+	word:
+		for ; i < len(s); i++ {
+			c := s[i]
+			switch {
+			case quote != 0:
+				if c == quote {
+					quote = 0
+				} else if c == '\\' && quote == '"' && i+1 < len(s) {
+					i++
+					w.WriteByte(s[i])
+				} else {
+					w.WriteByte(c)
+				}
+			case c == '\'' || c == '"':
+				quote = c
+			case c == '\\' && i+1 < len(s):
+				if s[i+1] == '\n' { // line continuation ends the word
+					break word
+				}
+				i++
+				w.WriteByte(s[i])
+			case c == ' ' || c == '\t' || c == '\r' || strings.IndexByte(shortSeparators, c) >= 0:
+				break word
+			default:
+				w.WriteByte(c)
+			}
+		}
+		if red, ok := sc.word(w.String()); ok {
+			out.WriteString(s[last:start])
+			out.WriteString(red)
+			last = i
+		}
 	}
 	if last == 0 {
 		return s
 	}
-	b.WriteString(s[last:])
-	return b.String()
+	out.WriteString(s[last:])
+	return out.String()
+}
+
+// word processes one unquoted word and returns its replacement, if any.
+func (sc *shortScanner) word(w string) (string, bool) {
+	if sc.pending {
+		sc.pending = false
+		if w != "" && !strings.HasPrefix(w, "-") {
+			return Placeholder, true
+		}
+	}
+	if len(w) >= 2 && w[0] == '-' && strings.IndexByte("pab", w[1]) >= 0 && sc.seen[w[:2]] {
+		switch rest := w[2:]; {
+		case rest == "":
+			sc.pending = true
+			return "", false
+		case rest == "=":
+			return "", false
+		case rest[0] == '=':
+			return w[:3] + Placeholder, true
+		default: // attached value, which may itself start with '-'
+			return w[:2] + Placeholder, true
+		}
+	}
+	name := strings.TrimSuffix(strings.ToLower(path.Base(strings.TrimLeft(w, "{$"))), ".exe")
+	for flag, cmds := range shortFlagCmds {
+		if cmds[name] {
+			if sc.seen == nil {
+				sc.seen = map[string]bool{}
+			}
+			sc.seen[flag] = true
+		}
+	}
+	return "", false
+}
+
+// scrubShortFlags redacts the value of -p/-a/-b after a command that uses it
+// for a secret (see shortFlagCmds).
+func scrubShortFlags(s string) string {
+	var sc shortScanner
+	return sc.scan(s)
 }
 
 // keyClass reports whether a key names a secret and whether it is "weak"
@@ -228,10 +306,8 @@ var bareFlagRe = regexp.MustCompile(`^--?[A-Za-z0-9_.-]+$`)
 // header, -u/--user and short-flag rules as String. After a secret flag the
 // next element is redacted unless it is a long flag ("--verbose"), so a value
 // such as "-hunter2" or a numeric password is still caught. The ambiguous short
-// flags (shortFlagCmds) count only when argvCommand finds their command in
-// prev, the elements before the flag; their value is then redacted unless it
-// is a flag itself.
-func argvValue(prev []any, flag string, v any) (any, bool) {
+// flags (shortFlagCmds) are handled by tree's shortScanner instead.
+func argvValue(flag string, v any) (any, bool) {
 	if !bareFlagRe.MatchString(flag) || isEmpty(v) {
 		return nil, false
 	}
@@ -256,11 +332,7 @@ func argvValue(prev []any, flag string, v any) (any, bool) {
 		}
 		return nil, false
 	}
-	if _, short := shortFlagCmds[flag]; short {
-		if !argvCommand(prev, flag) || (isStr && strings.HasPrefix(str, "-")) {
-			return nil, false
-		}
-	} else if sec, _ := keyClass(strings.TrimLeft(flag, "-")); !sec {
+	if sec, _ := keyClass(strings.TrimLeft(flag, "-")); !sec {
 		return nil, false
 	}
 	switch v.(type) {
@@ -271,39 +343,6 @@ func argvValue(prev []any, flag string, v any) (any, bool) {
 		return nil, false
 	}
 	return Placeholder, true
-}
-
-// argvCommand reports whether prev, the argv elements before a short flag,
-// holds a command in which that flag carries a secret, within the last command
-// segment (after the last ";", "&&", "||", "|" or "&" element).
-func argvCommand(prev []any, flag string) bool {
-	for i := len(prev) - 1; i >= 0; i-- {
-		w, ok := prev[i].(string)
-		if !ok {
-			continue
-		}
-		if argvSeparators[w] {
-			return false
-		}
-		if isShortFlagCommand(w, flag) {
-			return true
-		}
-	}
-	return false
-}
-
-// attachedShortRe matches an argv element with a short flag and its value in
-// one piece, such as "-phunter2" or "-p=hunter2".
-var attachedShortRe = regexp.MustCompile(`^(-[pab]=?)([^-].*)$`)
-
-// argvAttached redacts the value of an attached short flag element when its
-// command appears in prev.
-func argvAttached(prev []any, elem string) (string, bool) {
-	m := attachedShortRe.FindStringSubmatch(elem)
-	if m == nil || strings.Contains(m[2], Placeholder) || !argvCommand(prev, m[1][:2]) {
-		return "", false
-	}
-	return m[1] + Placeholder, true
 }
 
 // IsSecretKey reports whether a value under this key must be redacted.
@@ -340,24 +379,38 @@ func tree(v any, depth int) any {
 		return out
 	case []any:
 		out := make([]any, len(t))
-		for i, val := range t {
-			out[i] = tree(val, depth+1)
-		}
 		// argv-style lists split a flag and its value into separate elements,
-		// which the per-string rules cannot connect.
-		for i := 0; i < len(t); i++ {
+		// which the per-string rules cannot connect. One shortScanner runs
+		// across the list so "mysql" in one element arms "-p" in a later one.
+		var sc shortScanner
+		for i, val := range t {
+			switch v := val.(type) {
+			case string:
+				if v == "" {
+					sc.pending = false
+					out[i] = v
+					continue
+				}
+				out[i] = String(sc.scan(v))
+			case map[string]any, []any, []string, nil:
+				sc.pending = false
+				out[i] = tree(val, depth+1)
+			default: // a number or bool after a secret short flag
+				if sc.pending {
+					out[i] = Placeholder
+				} else {
+					out[i] = tree(val, depth+1)
+				}
+				sc.pending = false
+			}
+		}
+		for i := 0; i+1 < len(t); i++ {
 			flag, ok := t[i].(string)
 			if !ok {
 				continue
 			}
-			if red, hit := argvAttached(t[:i], flag); hit {
-				out[i] = red
-				continue
-			}
-			if i+1 < len(t) {
-				if red, hit := argvValue(t[:i], flag, t[i+1]); hit {
-					out[i+1] = red
-				}
+			if red, hit := argvValue(flag, t[i+1]); hit {
+				out[i+1] = red
 			}
 		}
 		return out

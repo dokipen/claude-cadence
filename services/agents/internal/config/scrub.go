@@ -65,7 +65,10 @@ var benignTails = map[string]bool{
 	"mode": true, "type": true, "kind": true, "format": true, "header": true,
 	"ttl": true, "expiry": true, "lifetime": true, "timeout": true,
 	"length": true, "len": true, "digits": true, "period": true, "window": true,
-	"file": true, "path": true, "dir": true, "url": true, "uri": true, "name": true,
+	"dir": true, "name": true,
+	// file, path, url and uri are deliberately absent: "pw_file" or "sig_url"
+	// may hold inline key material or a token-bearing URL, as "password_file"
+	// already would.
 }
 
 // shortFlagCmds maps the ambiguous one-letter flags to the commands in which
@@ -75,51 +78,133 @@ var benignTails = map[string]bool{
 // when one of these commands appears earlier in the same command segment, so
 // "ssh -p 2222", "claude -p prompt" and "git checkout -b x" are kept, while a
 // numeric or attached password ("mysql -p1234") is still caught.
+//
+// Command names are matched on the lowercased base name with any ".exe"
+// stripped. Combined flag clusters ("mysql -sphunter2", "curl -vb c") are not
+// recognised.
 var shortFlagCmds = map[string]map[string]bool{
-	"-p": {"mysql": true, "mysqldump": true, "mysqladmin": true, "mysqlimport": true, "mysqlshow": true, "mysqlcheck": true, "mariadb": true, "mariadb-dump": true, "mariadb-admin": true, "sshpass": true},
-	"-a": {"redis-cli": true, "valkey-cli": true},
+	"-p": {
+		"mysql": true, "mysqldump": true, "mysqladmin": true, "mysqlimport": true, "mysqlshow": true,
+		"mysqlcheck": true, "mysqlbinlog": true, "mysqlpump": true, "mycli": true,
+		"mariadb": true, "mariadb-dump": true, "mariadb-admin": true, "mariabackup": true, "sshpass": true,
+	},
+	"-a": {"redis-cli": true, "valkey-cli": true, "keydb-cli": true, "redict-cli": true, "redis-benchmark": true},
 	"-b": {"curl": true},
 }
 
-// shortFlagRe matches -p/-a/-b with a separate, '='-joined or attached value.
-// The value must not start with '-' so a following flag is never swallowed, and
-// an unquoted value stops at ';', '&' and '|' so the command separator stays.
-var shortFlagRe = regexp.MustCompile(`(\s|^)(-[pab])(=|\s*)("[^"]*"|'[^']*'|[^\s'";&|-][^\s;&|]*)`)
+// shortSeparators end a command segment when unquoted.
+const shortSeparators = ";&|()`\n"
 
-// shortFlagCommand reports whether prefix, the text before a short flag,
-// names a command in which that flag carries a secret within its last command
-// segment (after the last ';', '&' or '|').
-func shortFlagCommand(prefix, flag string) bool {
-	if i := strings.LastIndexAny(prefix, ";&|\n"); i >= 0 {
-		prefix = prefix[i+1:]
-	}
-	for _, w := range strings.Fields(prefix) {
-		if shortFlagCmds[flag][path.Base(strings.Trim(w, `"'`))] {
-			return true
-		}
-	}
-	return false
+// shortScanner redacts the values of the short flags in shortFlagCmds in one
+// linear pass. It splits its input into shell-like words, honouring quotes,
+// backslash escapes and line continuations, and tracks which known commands
+// appeared in the current command segment. State carries across scan calls, so
+// an argv list can be fed element by element.
+type shortScanner struct {
+	seen    map[string]bool // short flags whose command is in the segment
+	pending bool            // the previous word was a bare secret short flag
 }
 
-// scrubShortFlags redacts the value of -p/-a/-b where shortFlagCommand holds.
-func scrubShortFlags(s string) string {
-	idx := shortFlagRe.FindAllStringSubmatchIndex(s, -1)
-	var b strings.Builder
+func (sc *shortScanner) reset() { sc.seen, sc.pending = nil, false }
+
+func (sc *shortScanner) scan(s string) string {
+	var out strings.Builder
 	last := 0
-	for _, m := range idx {
-		val := s[m[8]:m[9]]
-		if strings.Contains(val, RedactedPlaceholder) || !shortFlagCommand(s[:m[0]], s[m[4]:m[5]]) {
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case c == '\\' && i+1 < len(s) && s[i+1] == '\n': // line continuation
+			i += 2
+			continue
+		case c == ' ' || c == '\t' || c == '\r':
+			i++
+			continue
+		case strings.IndexByte(shortSeparators, c) >= 0:
+			sc.reset()
+			i++
 			continue
 		}
-		b.WriteString(s[last:m[8]])
-		b.WriteString(RedactedPlaceholder)
-		last = m[9]
+		start := i
+		var w strings.Builder
+		var quote byte
+	word:
+		for ; i < len(s); i++ {
+			c := s[i]
+			switch {
+			case quote != 0:
+				if c == quote {
+					quote = 0
+				} else if c == '\\' && quote == '"' && i+1 < len(s) {
+					i++
+					w.WriteByte(s[i])
+				} else {
+					w.WriteByte(c)
+				}
+			case c == '\'' || c == '"':
+				quote = c
+			case c == '\\' && i+1 < len(s):
+				if s[i+1] == '\n' { // line continuation ends the word
+					break word
+				}
+				i++
+				w.WriteByte(s[i])
+			case c == ' ' || c == '\t' || c == '\r' || strings.IndexByte(shortSeparators, c) >= 0:
+				break word
+			default:
+				w.WriteByte(c)
+			}
+		}
+		if red, ok := sc.word(w.String()); ok {
+			out.WriteString(s[last:start])
+			out.WriteString(red)
+			last = i
+		}
 	}
 	if last == 0 {
 		return s
 	}
-	b.WriteString(s[last:])
-	return b.String()
+	out.WriteString(s[last:])
+	return out.String()
+}
+
+// word processes one unquoted word and returns its replacement, if any.
+func (sc *shortScanner) word(w string) (string, bool) {
+	if sc.pending {
+		sc.pending = false
+		if w != "" && !strings.HasPrefix(w, "-") {
+			return RedactedPlaceholder, true
+		}
+	}
+	if len(w) >= 2 && w[0] == '-' && strings.IndexByte("pab", w[1]) >= 0 && sc.seen[w[:2]] {
+		switch rest := w[2:]; {
+		case rest == "":
+			sc.pending = true
+			return "", false
+		case rest == "=":
+			return "", false
+		case rest[0] == '=':
+			return w[:3] + RedactedPlaceholder, true
+		default: // attached value, which may itself start with '-'
+			return w[:2] + RedactedPlaceholder, true
+		}
+	}
+	name := strings.TrimSuffix(strings.ToLower(path.Base(strings.TrimLeft(w, "{$"))), ".exe")
+	for flag, cmds := range shortFlagCmds {
+		if cmds[name] {
+			if sc.seen == nil {
+				sc.seen = map[string]bool{}
+			}
+			sc.seen[flag] = true
+		}
+	}
+	return "", false
+}
+
+// scrubShortFlags redacts the value of -p/-a/-b after a command that uses it
+// for a secret (see shortFlagCmds).
+func scrubShortFlags(s string) string {
+	var sc shortScanner
+	return sc.scan(s)
 }
 
 // keyClass reports whether a key names a secret and whether it is "weak"

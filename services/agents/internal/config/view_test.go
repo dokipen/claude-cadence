@@ -116,12 +116,12 @@ func TestIsSecretKeyAligned(t *testing.T) {
 // Mirrors redact.TestSecretVocabulary748 in the hub.
 func TestSecretVocabulary748(t *testing.T) {
 	P := RedactedPlaceholder
-	for _, k := range []string{"passphrase", "key_passphrase", "sshPassphrase", "psk", "wifi_psk", "wifiPSK", "bearer", "bearer_value", "jwt", "id_jwt", "jwt_value", "otp", "otp_code", "otp_seed", "signature", "signature_value", "sig", "request_sig", "requestSig", "sig_hex", "pw", "db_pw", "pw_hash", "x_sig_y"} {
+	for _, k := range []string{"passphrase", "key_passphrase", "sshPassphrase", "psk", "wifi_psk", "wifiPSK", "bearer", "bearer_value", "jwt", "id_jwt", "jwt_value", "otp", "otp_code", "otp_seed", "signature", "signature_value", "sig", "request_sig", "requestSig", "sig_hex", "pw", "db_pw", "pw_hash", "x_sig_y", "psk_file", "pw_file", "sig_url"} {
 		if sec, _ := keyClass(k); !sec {
 			t.Errorf("%q should be secret", k)
 		}
 	}
-	for _, k := range []string{"jwt_issuer", "otp_enabled", "signature_algorithm", "sig_alg", "psk_file", "psk_file_env", "bearer_mode", "pwd_env", "otp_digits", "jwt_ttl", "signatures", "power", "spw"} {
+	for _, k := range []string{"jwt_issuer", "otp_enabled", "signature_algorithm", "sig_alg", "psk_file_env", "bearer_mode", "pwd_env", "otp_digits", "jwt_ttl", "signatures", "power", "spw"} {
 		if sec, _ := keyClass(k); sec {
 			t.Errorf("%q should not be secret", k)
 		}
@@ -164,6 +164,24 @@ func TestSecretVocabulary748(t *testing.T) {
 		{"mysql --pw x; ssh -p 22 h", "mysql --pw " + P + " ssh -p 22 h"},
 		{"mysql -px; ssh -p 22 h", "mysql -p" + P + "; ssh -p 22 h"},
 		{"mysql -P 3306 -B", "mysql -P 3306 -B"},
+		// Round 2 review: quoting, subshells, continuations, more commands.
+		{"mysql -e 'select 1;' -p hunter2", "mysql -e 'select 1;' -p " + P},
+		{`mysql -e "select 1 | 2" -p hunter2`, `mysql -e "select 1 | 2" -p ` + P},
+		{"mysql -u root \\\n  -p hunter2", "mysql -u root \\\n  -p " + P},
+		{"mysql -u root \\\n  -phunter2", "mysql -u root \\\n  -p" + P},
+		{"x=$(mysql -p hunter2)", "x=$(mysql -p " + P + ")"},
+		{"(mysql -p hunter2)", "(mysql -p " + P + ")"},
+		{"`mysql -p hunter2`", "`mysql -p " + P + "`"},
+		{`mysql "-p" hunter2`, `mysql "-p" ` + P},
+		{"mysql '-p' hunter2", "mysql '-p' " + P},
+		{"mysql -p-hunter2", "mysql -p" + P},
+		{`mysql -p"pa\"ss tail" db`, "mysql -p" + P + " db"},
+		{"MYSQL.EXE -p x", "MYSQL.EXE -p " + P},
+		{"mycli -p x; keydb-cli -a y", "mycli -p " + P + "; keydb-cli -a " + P},
+		{"ssh -p 2222; mysql -p x", "ssh -p 2222; mysql -p " + P},
+		{"mysql -p1234&&echo ok", "mysql -p" + P + "&&echo ok"},
+		{"mysql \\", "mysql \\"},
+		{"mysql -p", "mysql -p"},
 	}
 	for _, c := range cases {
 		if got := scrubString(c.in); got != c.want {

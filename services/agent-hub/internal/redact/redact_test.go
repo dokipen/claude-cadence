@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIsSecretKey(t *testing.T) {
@@ -171,8 +172,8 @@ func TestTreeAuthContainerAndCamel(t *testing.T) {
 // pw, and the ambiguous short flags -p, -a, -b.
 func TestSecretVocabulary748(t *testing.T) {
 	P := Placeholder
-	yes := []string{"passphrase", "key_passphrase", "sshPassphrase", "psk", "wifi_psk", "wifiPSK", "bearer", "bearer_value", "jwt", "id_jwt", "jwt_value", "otp", "otp_code", "otp_seed", "signature", "signature_value", "sig", "request_sig", "requestSig", "sig_hex", "pw", "db_pw", "pw_hash", "x_sig_y"}
-	no := []string{"jwt_issuer", "otp_enabled", "signature_algorithm", "sig_alg", "psk_file", "psk_file_env", "bearer_mode", "pwd_env", "otp_digits", "jwt_ttl", "signatures", "power", "spw"}
+	yes := []string{"passphrase", "key_passphrase", "sshPassphrase", "psk", "wifi_psk", "wifiPSK", "bearer", "bearer_value", "jwt", "id_jwt", "jwt_value", "otp", "otp_code", "otp_seed", "signature", "signature_value", "sig", "request_sig", "requestSig", "sig_hex", "pw", "db_pw", "pw_hash", "x_sig_y", "psk_file", "pw_file", "sig_url"}
+	no := []string{"jwt_issuer", "otp_enabled", "signature_algorithm", "sig_alg", "psk_file_env", "bearer_mode", "pwd_env", "otp_digits", "jwt_ttl", "signatures", "power", "spw"}
 	for _, k := range yes {
 		if !IsSecretKey(k) {
 			t.Errorf("%q should be secret", k)
@@ -236,6 +237,24 @@ func TestSecretVocabulary748(t *testing.T) {
 		{"mysql --pw x; ssh -p 22 h", "mysql --pw " + P + " ssh -p 22 h"},
 		{"mysql -px; ssh -p 22 h", "mysql -p" + P + "; ssh -p 22 h"},
 		{"mysql -P 3306 -B", "mysql -P 3306 -B"},
+		// Round 2 review: quoting, subshells, continuations, more commands.
+		{"mysql -e 'select 1;' -p hunter2", "mysql -e 'select 1;' -p " + P},
+		{`mysql -e "select 1 | 2" -p hunter2`, `mysql -e "select 1 | 2" -p ` + P},
+		{"mysql -u root \\\n  -p hunter2", "mysql -u root \\\n  -p " + P},
+		{"mysql -u root \\\n  -phunter2", "mysql -u root \\\n  -p" + P},
+		{"x=$(mysql -p hunter2)", "x=$(mysql -p " + P + ")"},
+		{"(mysql -p hunter2)", "(mysql -p " + P + ")"},
+		{"`mysql -p hunter2`", "`mysql -p " + P + "`"},
+		{`mysql "-p" hunter2`, `mysql "-p" ` + P},
+		{"mysql '-p' hunter2", "mysql '-p' " + P},
+		{"mysql -p-hunter2", "mysql -p" + P},
+		{`mysql -p"pa\"ss tail" db`, "mysql -p" + P + " db"},
+		{"MYSQL.EXE -p x", "MYSQL.EXE -p " + P},
+		{"mycli -p x; keydb-cli -a y", "mycli -p " + P + "; keydb-cli -a " + P},
+		{"ssh -p 2222; mysql -p x", "ssh -p 2222; mysql -p " + P},
+		{"mysql -p1234&&echo ok", "mysql -p" + P + "&&echo ok"},
+		{"mysql \\", "mysql \\"},
+		{"mysql -p", "mysql -p"},
 	}
 	for _, c := range strs {
 		if got := String(c.in); got != c.want {
@@ -264,11 +283,36 @@ func TestSecretVocabulary748(t *testing.T) {
 		{[]any{"gcc", "-pthread"}, []any{"gcc", "-pthread"}},
 		{[]any{"mysql", "-e", "q", "&&", "ssh", "-p", "22"}, []any{"mysql", "-e", "q", "&&", "ssh", "-p", "22"}},
 		{[]any{"-p", "x"}, []any{"-p", "x"}},
+		{[]any{"mysql -u root", "-p", "hunter2"}, []any{"mysql -u root", "-p", P}},
+		{[]any{"sh", "-c", "mysql -u root -p", "hunter2"}, []any{"sh", "-c", "mysql -u root -p", P}},
+		{[]any{"sh", "-c", "mysql -px"}, []any{"sh", "-c", "mysql -p" + P}},
+		{[]any{"(mysql", "-p", "x"}, []any{"(mysql", "-p", P}},
+		{[]any{"mysql", "-p-x"}, []any{"mysql", "-p" + P}},
+		{[]any{"mysql", "-p", nil, "x"}, []any{"mysql", "-p", nil, "x"}},
 	}
 	for _, c := range argv {
 		if got, want := string(mustJSON(Tree(c.in))), string(mustJSON(c.want)); got != want {
 			t.Errorf("Tree(%v) = %s, want %s", c.in, got, want)
 		}
+	}
+}
+
+// The short-flag scan must stay linear: round 2 measured 32s for 40KB of
+// "-p x " with the earlier per-match prefix rescan.
+func TestShortFlagsLinear(t *testing.T) {
+	s := "mysql " + strings.Repeat("-p x -a y ", 20000) // ~200KB
+	argv := make([]any, 0, 40001)
+	argv = append(argv, "mysql")
+	for i := 0; i < 20000; i++ {
+		argv = append(argv, "-p", "x")
+	}
+	start := time.Now()
+	if out := String(s); strings.Contains(out, "-p x ") {
+		t.Fatal("not redacted")
+	}
+	Tree(argv)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("short-flag scan took %v on ~200KB; want linear time", d)
 	}
 }
 
