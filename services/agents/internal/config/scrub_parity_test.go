@@ -21,6 +21,7 @@ const hubRedactSource = "../../../agent-hub/internal/redact/redact.go"
 var hubOnlyDecls = map[string]bool{
 	"maxDepth": true, "IsSecretKey": true, "Tree": true, "tree": true, "isEmpty": true,
 	"bareFlagRe": true, "argvValue": true, "shortScanner.element": true,
+	"argvSeparators": true, "typedTree": true,
 }
 
 // declSources prints each top-level declaration of a file, without comments,

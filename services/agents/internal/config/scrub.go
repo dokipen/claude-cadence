@@ -96,32 +96,54 @@ var shortFlagCmds = map[string]map[string]bool{
 const shortSeparators = ";&|()`\n"
 
 // shortScanner redacts the values of the short flags in shortFlagCmds in one
-// linear pass. It splits its input into shell-like words, honouring quotes,
-// backslash escapes and line continuations, and tracks which known commands
-// appeared in the current command segment. State carries across scan calls, so
-// an argv list can be fed element by element.
+// linear pass. It splits its input into shell-like words, honouring '...',
+// "...", ANSI-C $'...' quoting, backslash escapes and line continuations, and
+// tracks which known commands appeared in the current command segment. State
+// carries across calls, so an argv list can be fed element by element.
 //
 // A quoted word that holds whitespace ("sh -c 'mysql -p x'") is scanned again
-// as a command line of its own, up to maxShortDepth levels. A quote that is
-// never closed is read as a literal character so that it cannot hide the rest
-// of the input ("echo it's done; mysql -p x"). After one, the segment bounds
-// are unreliable, so separators no longer forget the commands seen ("mysql -e
-// "select 1; -p x" stays redacted). ANSI-C $'...' quoting is read as plain
-// single quotes.
+// as a command line of its own, and its redactions are spliced into the raw
+// text, so quoting is never rebuilt and a second pass changes nothing. Past
+// maxShortDepth such levels the word is redacted whole. A quote that is never
+// closed ends the word before it and scanning resumes after it, so it cannot
+// hide the rest of the input ("echo it's done; mysql -p x"); after one the
+// segment bounds are unreliable, so separators stop forgetting the commands
+// seen ("mysql -e "select 1; -p x" stays redacted).
 type shortScanner struct {
-	seen     map[string]bool // short flags whose command is in the segment
-	pending  bool            // the previous word was a bare secret short flag
-	depth    int             // nesting level of quoted command lines
-	unclosed bool            // an unclosed quote was seen
+	seen    map[string]bool // short flags whose command is in the segment
+	pending bool            // the previous word was a bare secret short flag
+	depth   int             // nesting level of quoted command lines
+	sticky  bool            // separators keep seen: unclosed quote or argv list
 }
 
-const maxShortDepth = 4
+const maxShortDepth = 8
+
+// edit replaces s[start:end] with text.
+type edit struct {
+	start, end int
+	text       string
+}
 
 func (sc *shortScanner) reset() {
-	if !sc.unclosed {
+	if !sc.sticky {
 		sc.seen = nil
 	}
 	sc.pending = false
+}
+
+func applyEdits(s string, es []edit) string {
+	if len(es) == 0 {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	for _, e := range es {
+		b.WriteString(s[last:e.start])
+		b.WriteString(e.text)
+		last = e.end
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 // continuation returns the length of a backslash line continuation ("\\\n"
@@ -138,9 +160,11 @@ func continuation(s string, i int) int {
 	return 0
 }
 
-func (sc *shortScanner) scan(s string) string {
-	var out strings.Builder
-	last := 0
+func (sc *shortScanner) scan(s string) string { return applyEdits(s, sc.edits(s)) }
+
+// edits returns the replacements for s, in order and without overlap.
+func (sc *shortScanner) edits(s string) []edit {
+	var es []edit
 	for i := 0; i < len(s); {
 		c := s[i]
 		if n := continuation(s, i); n > 0 {
@@ -156,62 +180,82 @@ func (sc *shortScanner) scan(s string) string {
 			i++
 			continue
 		}
-		start := i
+		start, end := i, -1
+		// w is the word's unquoted text; s[from[k]:to[k]] produced w[k], and
+		// seg[k] counts the quote openings and closings before it.
 		var w []byte
-		var quote byte
+		var from, to, seg []int
+		segN := 0
+		add := func(b byte, f, t int) {
+			w, from, to, seg = append(w, b), append(from, f), append(to, t), append(seg, segN)
+		}
+		var quote byte // '\'', '"', or '$' for $'...'
 		quoted := false
-		qStart, qLen := 0, 0 // where the open quote began, and len(w) then
+		qEnd, qResume, qLen := 0, 0, 0 // word end, resume index and len(w) if unclosed
 	word:
 		for {
 			if i >= len(s) {
-				if quote == 0 {
-					break
+				if quote != 0 {
+					w, from, to, seg = w[:qLen], from[:qLen], to[:qLen], seg[:qLen]
+					end, i, sc.sticky = qEnd, qResume, true
 				}
-				// Unclosed quote: take it as a literal and rescan after it.
-				w = append(w[:qLen], quote)
-				i, quote, sc.unclosed = qStart+1, 0, true
-				continue
+				break
 			}
 			c := s[i]
 			switch {
-			case quote != 0:
-				if c == quote {
+			case quote == '\'':
+				if c == '\'' {
 					quote = 0
-				} else if c == '\\' && quote == '"' && i+1 < len(s) {
-					i++
-					w = append(w, s[i])
+					segN++
 				} else {
-					w = append(w, c)
+					add(c, i, i+1)
+				}
+			case quote != 0: // "..." or $'...'
+				closer := byte('"')
+				if quote == '$' {
+					closer = '\''
+				}
+				switch {
+				case c == closer:
+					quote = 0
+					segN++
+				case c == '\\' && i+1 < len(s):
+					add(s[i+1], i, i+2)
+					i++
+				default:
+					add(c, i, i+1)
 				}
 			case c == '\'' || c == '"':
-				quote, quoted, qStart, qLen = c, true, i, len(w)
+				quote, quoted, qEnd, qResume, qLen = c, true, i, i+1, len(w)
+				segN++
+				if n := len(w); c == '\'' && n > 0 && w[n-1] == '$' && to[n-1] == i {
+					quote, qEnd, qLen = '$', from[n-1], n-1
+					w, from, to, seg = w[:n-1], from[:n-1], to[:n-1], seg[:n-1]
+				}
 			case continuation(s, i) > 0:
 				break word
 			case c == '\\' && i+1 < len(s):
+				add(s[i+1], i, i+2)
 				i++
-				w = append(w, s[i])
 			case c == ' ' || c == '\t' || c == '\r' || strings.IndexByte(shortSeparators, c) >= 0:
 				break word
 			default:
-				w = append(w, c)
+				add(c, i, i+1)
 			}
 			i++
 		}
-		red, ok := sc.word(string(w))
-		if !ok && quoted {
-			red, ok = sc.nested(string(w), s[start:i])
+		if end < 0 {
+			end = i
+		} else if len(w) == 0 {
+			continue // only an unclosed quote: not a word, so pending survives
 		}
-		if ok {
-			out.WriteString(s[last:start])
-			out.WriteString(red)
-			last = i
+		if red, ok := sc.word(string(w)); ok {
+			es = append(es, edit{start, end, red})
+		} else if quoted {
+			es = append(es, sc.nested(string(w), from, to, seg, start, end)...)
 		}
 	}
-	if last == 0 {
-		return s
-	}
-	out.WriteString(s[last:])
-	return out.String()
+	return es
 }
 
 // word processes one unquoted word and returns its replacement, if any.
@@ -247,21 +291,29 @@ func (sc *shortScanner) word(w string) (string, bool) {
 	return "", false
 }
 
-// nested scans w, the unquoted text of the quoted word raw, as a command line
-// of its own and returns raw rewritten if that redacted anything.
-func (sc *shortScanner) nested(w, raw string) (string, bool) {
-	if sc.depth >= maxShortDepth || !strings.ContainsAny(w, " \t\n") {
-		return "", false
+// nested scans w, the unquoted text of the quoted word s[start:end], as a
+// command line of its own and maps its edits back to the raw text through
+// from and to. An edit is spliced in only when its text lies inside one quoting
+// segment (seg), so no quote is ever removed; otherwise, and past
+// maxShortDepth, the whole word is redacted. Either way a second pass changes
+// nothing.
+func (sc *shortScanner) nested(w string, from, to, seg []int, start, end int) []edit {
+	if !strings.ContainsAny(w, " \t\n") {
+		return nil
+	}
+	whole := []edit{{start, end, RedactedPlaceholder}}
+	if sc.depth >= maxShortDepth {
+		return whole
 	}
 	inner := shortScanner{depth: sc.depth + 1}
-	res := inner.scan(w)
-	if res == w {
-		return "", false
+	es := inner.edits(w)
+	for k, e := range es {
+		if seg[e.start] != seg[e.end-1] {
+			return whole
+		}
+		es[k] = edit{from[e.start], to[e.end-1], e.text}
 	}
-	if q := raw[0]; (q == '\'' || q == '"') && len(raw) > 1 && raw[len(raw)-1] == q {
-		return string(q) + res + string(q), true
-	}
-	return res, true
+	return es
 }
 
 // scrubShortFlags redacts the value of -p/-a/-b after a command that uses it
@@ -315,6 +367,10 @@ var (
 	// value must not start with '-' so a following flag is never swallowed.
 	flagRe   = regexp.MustCompile(`(\s|^)(--?[A-Za-z0-9_.-]+)(=|\s+)("[^"]*"|'[^']*'|[^\s'"-]\S*)`)
 	assignRe = regexp.MustCompile(`\b([A-Za-z0-9_.]+)=("[^"]*"|'[^']*'|\S+)`)
+	// queryRe matches one key=value pair of a URL query string, so a secret
+	// pair after a benign one ("?a=b&pw=x") is caught: assignRe would take
+	// "b&pw=x" as the value of "a".
+	queryRe = regexp.MustCompile(`([?&;])([A-Za-z0-9_.\-]+)=([^&#\s"'<>]+)`)
 )
 
 var secretHeaderRe = regexp.MustCompile(`key|token|auth|secret|passw|cookie|credential`)
@@ -323,7 +379,21 @@ func scrubHeader(m []string) string {
 	if !secretHeaderRe.MatchString(strings.ToLower(m[2])) || strings.Contains(m[4], RedactedPlaceholder) {
 		return m[0]
 	}
-	return m[1] + m[2] + m[3] + RedactedPlaceholder
+	return m[1] + m[2] + m[3] + keepSeps(m[4])
+}
+
+// keepSeps returns the placeholder for the value v, followed by any ';', '&'
+// or '|' that ended v. The value rules match \S+, so without this a redaction
+// would remove the command separator after a value ("--pw x; ssh -p 22"), and
+// scrubbing the result again would join two commands (String must be
+// idempotent: the hub re-scrubs agentd's scrubbed config). A value inside the
+// run, as in "--cookie a=1;b=2", is still redacted whole.
+func keepSeps(v string) string {
+	t := strings.TrimRight(v, ";&|")
+	if t == "" {
+		return v
+	}
+	return RedactedPlaceholder + v[len(t):]
 }
 
 // scrubString scrubs secrets embedded in a free-form string (command lines,
@@ -334,24 +404,37 @@ func scrubString(s string) string {
 	s = scrubShortFlags(s)
 	s = userinfoRe.ReplaceAllString(s, "${1}"+RedactedPlaceholder+"@")
 	s = literalRe.ReplaceAllString(s, RedactedPlaceholder)
-	s = bearerRe.ReplaceAllString(s, "${1}"+RedactedPlaceholder)
+	s = bearerRe.ReplaceAllStringFunc(s, func(m string) string {
+		sub := bearerRe.FindStringSubmatch(m)
+		return sub[1] + keepSeps(sub[2])
+	})
 	for _, re := range []*regexp.Regexp{headerQRe, headerRe} {
 		s = re.ReplaceAllStringFunc(s, func(m string) string { return scrubHeader(re.FindStringSubmatch(m)) })
 	}
-	s = userRe.ReplaceAllString(s, "${1}${2}${3}"+RedactedPlaceholder)
+	s = userRe.ReplaceAllStringFunc(s, func(m string) string {
+		sub := userRe.FindStringSubmatch(m)
+		return sub[1] + sub[2] + sub[3] + keepSeps(sub[4])
+	})
 	s = flagRe.ReplaceAllStringFunc(s, func(m string) string {
 		sub := flagRe.FindStringSubmatch(m)
 		if sec, _ := keyClass(strings.TrimLeft(sub[2], "-")); !sec || strings.Contains(sub[4], RedactedPlaceholder) {
 			return m
 		}
-		return sub[1] + sub[2] + sub[3] + RedactedPlaceholder
+		return sub[1] + sub[2] + sub[3] + keepSeps(sub[4])
+	})
+	s = queryRe.ReplaceAllStringFunc(s, func(m string) string {
+		sub := queryRe.FindStringSubmatch(m)
+		if sec, _ := keyClass(sub[2]); !sec || strings.Contains(sub[3], RedactedPlaceholder) {
+			return m
+		}
+		return sub[1] + sub[2] + "=" + keepSeps(sub[3])
 	})
 	s = assignRe.ReplaceAllStringFunc(s, func(m string) string {
 		sub := assignRe.FindStringSubmatch(m)
 		if sec, _ := keyClass(sub[1]); !sec || strings.Contains(sub[2], RedactedPlaceholder) {
 			return m
 		}
-		return sub[1] + "=" + RedactedPlaceholder
+		return sub[1] + "=" + keepSeps(sub[2])
 	})
 	return s
 }

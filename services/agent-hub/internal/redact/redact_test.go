@@ -2,6 +2,8 @@ package redact
 
 import (
 	"encoding/json"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -234,7 +236,10 @@ func TestSecretVocabulary748(t *testing.T) {
 		{"redis-cli ping; ls -a /tmp", "redis-cli ping; ls -a /tmp"},
 		{"mysql -e q && ssh -p 22 h", "mysql -e q && ssh -p 22 h"},
 		// Found in QA: an earlier rule's value swallowed the ';'.
-		{"mysql --pw x; ssh -p 22 h", "mysql --pw " + P + " ssh -p 22 h"},
+		{"mysql --pw x; ssh -p 22 h", "mysql --pw " + P + "; ssh -p 22 h"},
+		{"x --cookie a=1;b=2 y", "x --cookie " + P + " y"},
+		{"Authorization: Bearer abc; ssh -p 22 h", "Authorization: Bearer " + P + "; ssh -p 22 h"},
+		{"PASSWORD=x&& ssh -p 22 h", "PASSWORD=" + P + "&& ssh -p 22 h"},
 		{"mysql -px; ssh -p 22 h", "mysql -p" + P + "; ssh -p 22 h"},
 		{"mysql -P 3306 -B", "mysql -P 3306 -B"},
 		// Round 2 review: quoting, subshells, continuations, more commands.
@@ -267,11 +272,43 @@ func TestSecretVocabulary748(t *testing.T) {
 		{"mysql -u root \\\r\n  -p hunter2", "mysql -u root \\\r\n  -p " + P},
 		{"mysql -u root \\\r\n  -phunter2", "mysql -u root \\\r\n  -p" + P},
 		{`mysql -p ""`, `mysql -p ""`},
+		// Round 4 review: unclosed quote on a command word, deep nesting,
+		// requoting, ANSI-C quoting.
+		{"sh -c 'mysql -p hunter2", "sh -c 'mysql -p " + P},
+		{`bash -c "mysql -p hunter2`, `bash -c "mysql -p ` + P},
+		{"ssh h 'mysql -p hunter2", "ssh h 'mysql -p " + P},
+		{`sh -c "mysql -pS3cret`, `sh -c "mysql -p` + P},
+		{"sh -c 'curl -b sess=abc http://x", "sh -c 'curl -b " + P + " http://x"},
+		{"mysql -p 'hunter2", "mysql -p '" + P},
+		{`sh -c 'a '\'' mysql -p hunter2'`, `sh -c 'a '\'' mysql -p ` + P + `'`},
+		{`sh -c "mysql -p \"a b\" db"`, `sh -c "mysql -p ` + P + ` db"`},
+		{"mysql -p $'a\\'b hunter2'", "mysql -p " + P},
+		{"sh -c $'mysql -p x'", "sh -c $'mysql -p " + P + "'"},
+		{"mysql -p $'unclosed", "mysql -p $'" + P},
+		// #779: secret pairs in a query string.
+		{"curl 'https://h/x?a=b&pw=hunter2'", "curl 'https://h/x?a=b&pw=" + P + "'"},
+		{"curl 'u?x=1&token=abc&y=2'", "curl 'u?x=1&token=" + P + "&y=2'"},
+		{"https://s3/o?X-Amz-Signature=abc123&X-Amz-Date=1", "https://s3/o?X-Amz-Signature=" + P + "&X-Amz-Date=1"},
+		{"https://h/x?page=2&sort=asc", "https://h/x?page=2&sort=asc"},
 	}
 	for _, c := range strs {
 		if got := String(c.in); got != c.want {
 			t.Errorf("String(%q) = %q, want %q", c.in, got, c.want)
 		}
+		// Idempotent: the hub re-scrubs agentd's scrubbed config and
+		// mergeScrubbed compares scrubbed forms.
+		if once := String(c.in); String(once) != once {
+			t.Errorf("String not idempotent for %q: %q then %q", c.in, once, String(once))
+		}
+	}
+
+	// Past maxShortDepth levels a quoted command line is redacted whole.
+	deep := "mysql -p hunter2"
+	for i := 0; i < 10; i++ {
+		deep = "sh -c " + strconv.Quote(deep)
+	}
+	if out := String(deep); strings.Contains(out, "hunter2") || String(out) != out {
+		t.Errorf("deep nesting leaked or is not idempotent: %s", out)
 	}
 
 	argv := []struct{ in, want []any }{
@@ -313,6 +350,18 @@ func TestSecretVocabulary748(t *testing.T) {
 		{[]any{"mysql", "-p", 5.0}, []any{"mysql", "-p", P}},
 		{[]any{"mysql", "-p", []any{"a"}, "b"}, []any{"mysql", "-p", []any{"a"}, "b"}},
 		{[]any{"sh", "-c", "mysql -p 'a b'"}, []any{"sh", "-c", "mysql -p " + P}},
+		// Round 4 review: separators inside an element are data.
+		{[]any{"mysql", "-e", "select 1; select 2", "-p", "L"}, []any{"mysql", "-e", "select 1; select 2", "-p", P}},
+		{[]any{"mysql", "-e", "a|b", "-pL"}, []any{"mysql", "-e", "a|b", "-p" + P}},
+		{[]any{"mysql", "-e", "(x)", "-p", "L"}, []any{"mysql", "-e", "(x)", "-p", P}},
+		{[]any{"mysql", "-e", "a\nb", "-p", "L"}, []any{"mysql", "-e", "a\nb", "-p", P}},
+		{[]any{"curl", "-H", "X: a;b", "-b", "L"}, []any{"curl", "-H", "X: a;b", "-b", P}},
+		{[]any{"redis-cli", "-e", "a&b", "-a", "L"}, []any{"redis-cli", "-e", "a&b", "-a", P}},
+		{[]any{"mysql", "--init-command=set a=1; set b=2", "-p", "L"}, []any{"mysql", "--init-command=set a=1; set b=2", "-p", P}},
+		{[]any{"sh", "-c", "'mysql -p hunter2"}, []any{"sh", "-c", "'mysql -p " + P}},
+		{[]any{"mysql", "-p", "", "db"}, []any{"mysql", "-p", "", "db"}},
+		// Only a separator element ends the segment.
+		{[]any{"mysql", "-e", "q", ";", "ssh", "-p", "22"}, []any{"mysql", "-e", "q", ";", "ssh", "-p", "22"}},
 	}
 	for _, c := range argv {
 		if got, want := string(mustJSON(Tree(c.in))), string(mustJSON(c.want)); got != want {
@@ -338,6 +387,56 @@ func TestShortFlagsLinear(t *testing.T) {
 	// Linear runs take well under a second; quadratic ones take minutes.
 	if d := time.Since(start); d > 10*time.Second {
 		t.Errorf("short-flag scan took %v on ~200KB; want linear time", d)
+	}
+}
+
+// FuzzStringIdempotent checks that String never panics and that scrubbing a
+// scrubbed string changes nothing (the hub re-scrubs agentd's output, and
+// agentd's mergeScrubbed compares scrubbed forms).
+func FuzzStringIdempotent(f *testing.F) {
+	for _, s := range []string{
+		"mysql -u root -p hunter2 db", `sh -c "bash -c 'mysql -px'"`, "echo it's done; mysql -p x",
+		"mysql -p $'a\\'b c'", "mysql -u r \\\r\n -p x", "x=$(mysql -p y)", "--pw x; ssh -p 22 h",
+		"curl -b 'a=1; b' -H 'Cookie: z' u?a=b&pw=x", `sh -c 'a '\'' mysql -p hunter2'`, "\\", `"'$'`,
+	} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		once := String(s)
+		if twice := String(once); twice != once {
+			t.Errorf("not idempotent for %q:\n once:  %q\n twice: %q", s, once, twice)
+		}
+	})
+}
+
+// #780: typed containers are redacted, keeping their type where values fit.
+func TestTreeTypedContainers(t *testing.T) {
+	P := Placeholder
+	type label string
+	cases := []struct {
+		name     string
+		in, want any
+	}{
+		{"map[string]string", map[string]string{"password": "z", "user": "u"}, map[string]string{"password": P, "user": "u"}},
+		{"named key type", map[label]string{"token": "z"}, map[label]string{"token": P}},
+		{"[]map[string]any", []map[string]any{{"token": "x", "n": 1.0}}, []map[string]any{{"token": P, "n": 1.0}}},
+		{"map[string][]string", map[string][]string{"args": {"--password", "x"}}, map[string][]string{"args": {"--password", P}}},
+		{"array", [2]string{"--jwt", "x"}, [2]string{"--jwt", P}},
+		{"map[string]int falls back", map[string]int{"pw": 1234, "n": 1}, map[string]any{"pw": P, "n": 1}},
+		{"nil map", map[string]string(nil), map[string]string(nil)},
+		{"[]byte untouched", []byte("password=x"), []byte("password=x")},
+		{"int keys untouched", map[int]string{1: "x"}, map[int]string{1: "x"}},
+	}
+	for _, c := range cases {
+		got := Tree(c.in)
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: Tree(%#v) = %#v, want %#v", c.name, c.in, got, c.want)
+		}
+	}
+	in := map[string]string{"password": "z"}
+	Tree(in)
+	if in["password"] != "z" {
+		t.Error("input mutated")
 	}
 }
 

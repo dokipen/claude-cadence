@@ -161,7 +161,10 @@ func TestSecretVocabulary748(t *testing.T) {
 		{"redis-cli ping; ls -a /tmp", "redis-cli ping; ls -a /tmp"},
 		{"mysql -e q && ssh -p 22 h", "mysql -e q && ssh -p 22 h"},
 		// Found in QA: an earlier rule's value swallowed the ';'.
-		{"mysql --pw x; ssh -p 22 h", "mysql --pw " + P + " ssh -p 22 h"},
+		{"mysql --pw x; ssh -p 22 h", "mysql --pw " + P + "; ssh -p 22 h"},
+		{"x --cookie a=1;b=2 y", "x --cookie " + P + " y"},
+		{"Authorization: Bearer abc; ssh -p 22 h", "Authorization: Bearer " + P + "; ssh -p 22 h"},
+		{"PASSWORD=x&& ssh -p 22 h", "PASSWORD=" + P + "&& ssh -p 22 h"},
 		{"mysql -px; ssh -p 22 h", "mysql -p" + P + "; ssh -p 22 h"},
 		{"mysql -P 3306 -B", "mysql -P 3306 -B"},
 		// Round 2 review: quoting, subshells, continuations, more commands.
@@ -194,10 +197,25 @@ func TestSecretVocabulary748(t *testing.T) {
 		{"mysql -u root \\\r\n  -p hunter2", "mysql -u root \\\r\n  -p " + P},
 		{"mysql -u root \\\r\n  -phunter2", "mysql -u root \\\r\n  -p" + P},
 		{`mysql -p ""`, `mysql -p ""`},
+		// Round 4 review: unclosed quote on a command word, requoting, ANSI-C.
+		{"sh -c 'mysql -p hunter2", "sh -c 'mysql -p " + P},
+		{`bash -c "mysql -p hunter2`, `bash -c "mysql -p ` + P},
+		{"mysql -p 'hunter2", "mysql -p '" + P},
+		{`sh -c 'a '\'' mysql -p hunter2'`, `sh -c 'a '\'' mysql -p ` + P + `'`},
+		{`sh -c "mysql -p \"a b\" db"`, `sh -c "mysql -p ` + P + ` db"`},
+		{"mysql -p $'a\\'b hunter2'", "mysql -p " + P},
+		{"sh -c $'mysql -p x'", "sh -c $'mysql -p " + P + "'"},
+		// #779: secret pairs in a query string.
+		{"curl 'https://h/x?a=b&pw=hunter2'", "curl 'https://h/x?a=b&pw=" + P + "'"},
+		{"https://h/x?page=2&sort=asc", "https://h/x?page=2&sort=asc"},
 	}
 	for _, c := range cases {
 		if got := scrubString(c.in); got != c.want {
 			t.Errorf("scrubString(%q) = %q, want %q", c.in, got, c.want)
+		}
+		// Idempotent, so mergeScrubbed and the hub's re-scrub agree.
+		if once := scrubString(c.in); scrubString(once) != once {
+			t.Errorf("scrubString not idempotent for %q: %q then %q", c.in, once, scrubString(once))
 		}
 	}
 }
