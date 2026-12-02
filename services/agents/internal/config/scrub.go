@@ -82,8 +82,9 @@ var shortFlagCmds = map[string]map[string]bool{
 }
 
 // shortFlagRe matches -p/-a/-b with a separate, '='-joined or attached value.
-// The value must not start with '-' so a following flag is never swallowed.
-var shortFlagRe = regexp.MustCompile(`(\s|^)(-[pab])(=|\s*)("[^"]*"|'[^']*'|[^\s'"-]\S*)`)
+// The value must not start with '-' so a following flag is never swallowed, and
+// an unquoted value stops at ';', '&' and '|' so the command separator stays.
+var shortFlagRe = regexp.MustCompile(`(\s|^)(-[pab])(=|\s*)("[^"]*"|'[^']*'|[^\s'";&|-][^\s;&|]*)`)
 
 // shortFlagCommand reports whether prefix, the text before a short flag,
 // names a command in which that flag carries a secret within its last command
@@ -179,6 +180,9 @@ func scrubHeader(m []string) string {
 // scrubString scrubs secrets embedded in a free-form string (command lines,
 // arguments, env assignments, URLs, headers, well-known token formats).
 func scrubString(s string) string {
+	// Short flags first: later rules can consume a ';' or '&' that
+	// shortFlagCommand needs to find command boundaries.
+	s = scrubShortFlags(s)
 	s = userinfoRe.ReplaceAllString(s, "${1}"+RedactedPlaceholder+"@")
 	s = literalRe.ReplaceAllString(s, RedactedPlaceholder)
 	s = bearerRe.ReplaceAllString(s, "${1}"+RedactedPlaceholder)
@@ -193,7 +197,6 @@ func scrubString(s string) string {
 		}
 		return sub[1] + sub[2] + sub[3] + RedactedPlaceholder
 	})
-	s = scrubShortFlags(s)
 	s = assignRe.ReplaceAllStringFunc(s, func(m string) string {
 		sub := assignRe.FindStringSubmatch(m)
 		if sec, _ := keyClass(sub[1]); !sec || strings.Contains(sub[2], RedactedPlaceholder) {

@@ -232,6 +232,9 @@ func TestSecretVocabulary748(t *testing.T) {
 		{"gcc -pthread x.c", "gcc -pthread x.c"},
 		{"redis-cli ping; ls -a /tmp", "redis-cli ping; ls -a /tmp"},
 		{"mysql -e q && ssh -p 22 h", "mysql -e q && ssh -p 22 h"},
+		// Found in QA: an earlier rule's value swallowed the ';'.
+		{"mysql --pw x; ssh -p 22 h", "mysql --pw " + P + " ssh -p 22 h"},
+		{"mysql -px; ssh -p 22 h", "mysql -p" + P + "; ssh -p 22 h"},
 		{"mysql -P 3306 -B", "mysql -P 3306 -B"},
 	}
 	for _, c := range strs {
