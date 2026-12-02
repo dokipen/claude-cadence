@@ -148,6 +148,25 @@ curl -s -H "Authorization: Bearer $HUB_API_TOKEN" \
   https://<HUB_URL>/api/v1/agents/<agent-name>/sessions | jq '.'
 ```
 
+## Deploying agentd From an Agent Session
+
+Restarting agentd terminates **every** live session, including the one doing the
+deploy. A foreground `services/agents/install/deploy.sh` run from a session dies
+partway through and can leave agentd stopped, so `deploy.sh` refuses when
+`$AGENTD_SESSION_ID` is set unless `--detach` is given:
+
+```bash
+bash services/agents/install/deploy.sh --name mac --detach --force
+```
+
+`--detach` runs the deploy exactly once, as a one-shot launchd job on macOS or
+`systemd-run --user --collect` on Linux, and prints `DEPLOY_LOG=<path>`. Your
+session will end if the deploy restarts the agentd hosting it. Check the log from
+a new session.
+
+- **Never** use `launchctl submit` to background a deploy (or any one-shot job). Submitted jobs are KeepAlive and re-run the command until removed, restarting agentd in a loop.
+- **Never** run a deploy against the installed agentd to "test" something. Use the sandbox overrides documented in `deploy.sh` (throwaway `AGENTD_LABEL`, dirs, config and hub URL) and `install/test-deploy.sh`.
+
 ## Error Codes
 
 JSON-RPC errors returned by the dispatcher use these codes:

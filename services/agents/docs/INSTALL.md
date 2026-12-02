@@ -494,6 +494,44 @@ journalctl -u agentd -f
 The systemd unit template (`install/agentd.service.tmpl`) sets `Restart=on-failure`
 with a 5-second restart delay. Logs go to the journal (`SyslogIdentifier=agentd`).
 
+### Deploying from inside an agentd session
+
+Agents run inside agentd sessions, so a foreground `deploy.sh` kills its own
+caller when it stops agentd. If the script dies between "stop" and "install",
+agentd stays down. When `$AGENTD_SESSION_ID` is set, `deploy.sh` refuses to run
+without `--detach`:
+
+```bash
+bash install/deploy.sh --name mac --detach --force
+# ==> Log: ~/.local/state/agentd-deploy/deploy-20261202-020000.log
+# DEPLOY_LOG=/Users/you/.local/state/agentd-deploy/deploy-20261202-020000.log
+```
+
+`--detach` runs the same deploy **exactly once**, outside the caller's process
+tree and outside the agentd service, and writes its output to the printed log:
+
+- **macOS**: a one-shot launchd job (`com.cadence.agentd-deploy`) with `RunAtLoad`
+  and `LaunchOnlyOnce`, and **no `KeepAlive`**. A finished job is replaced on the
+  next `--detach`; while one is still running, a new `--detach` is refused.
+- **Linux**: `systemd-run --user --collect --unit=com.cadence.agentd-deploy-<ts>`.
+  This needs a user systemd manager (`loginctl enable-linger <user>`).
+
+The live-session check runs before detaching, so a missing `--force` fails
+immediately. With `--force`, the listing marks the calling session, which ends
+when agentd restarts. Read the log from a new session afterwards.
+
+> **Never use `launchctl submit` for one-shot jobs.** Submitted jobs are
+> KeepAlive: launchd re-runs the command every time it exits. A submitted
+> deploy restarts agentd in a loop (27 times in one incident), killing every
+> session each time, until the job is removed with `launchctl remove`.
+
+For testing, deploy.sh honors sandbox overrides (`AGENTD_LABEL`, `AGENTD_BIN_DIR`,
+`AGENTD_CONFIG_DIR`, `AGENTD_ROOT_DIR`, `AGENTD_PLIST_DIR`, `AGENTD_DEPLOY_LABEL`,
+`AGENTD_DEPLOY_LOG_DIR`, a preset `HUB_AGENT_TOKEN`). These keep a test deploy
+away from the installed agentd; see the header of `install/deploy.sh`.
+`install/test-deploy.sh` covers the detach path with stubbed `launchctl` and
+`systemd-run`.
+
 ### Uninstalling
 
 ```bash
