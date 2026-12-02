@@ -20,7 +20,8 @@ has() { # desc needle haystack
 lacks() { # desc needle haystack
     if [[ "$3" != *"$2"* ]]; then echo "ok   - $1"; else echo "FAIL - $1: unexpected [$2]"; fails=$((fails + 1)); fi
 }
-mode() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
+# GNU first: GNU `stat -f` succeeds (it prints filesystem info), BSD `stat -c` fails.
+mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 exists() { if [[ -e "$1" ]]; then echo yes; else echo no; fi; }
 
 # --- service tree copy (SERVICE_DIR for the script under test) ---
@@ -65,7 +66,10 @@ echo "ssh $*" >> "$CALLS"
 # Commands on the agentd unit or its drop-ins really run, against a fake remote
 # root ($REMOTE_ROOT/etc/systemd/system) with sudo stubbed, so tests see the
 # files a re-run leaves behind (#799). The remote command is the last argument.
+# Any command naming those paths runs here, so keep that the only remote use
+# of them. Without REMOTE_ROOT the rewrite would be a no-op: refuse instead.
 if [[ "${*: -1}" == *"/etc/systemd/system/agentd.service"* ]]; then
+    : "${REMOTE_ROOT:?ssh stub: REMOTE_ROOT unset}"
     cmd="${*: -1}"
     exec bash -c "${cmd//\/etc\/systemd\/system/$REMOTE_ROOT/etc/systemd/system}"
 fi
@@ -78,6 +82,10 @@ EOF
 cat > "$STUBS/sudo" <<'EOF'
 #!/usr/bin/env bash
 echo "sudo $*" >> "$CALLS"
+# Only ever reached from the ssh stub's fake-root branch.
+: "${REMOTE_ROOT:?sudo stub: REMOTE_ROOT unset}"
+[[ -z "${STUB_SUDO_FAIL:-}" ]] || exit 1   # e.g. sudo -n needing a password
+[[ "$1" != -n ]] || shift
 exec "$@"
 EOF
 cat > "$STUBS/scp" <<'EOF'
@@ -431,8 +439,10 @@ check "duplicates: rest of unit kept" 1 "$(grep -c '^ExecStart=' "$UNIT" || true
 check "env drop-in content" "$expected_env_dropin" "$(cat "$DROPINS/20-env.conf" 2>/dev/null)"
 check "first run: exactly one EnvironmentFile setting" 1 "$(envfile_count)"
 c="$(calls)"
-has "unit checked under sudo" "sudo grep -Eq ^EnvironmentFile=" "$c"
+has "unit checked under sudo" "sudo -n grep -Eq ^EnvironmentFile=" "$c"
 env_line="$(printf '%s\n' "$c" | grep -n 'agentd.service.d/20-env.conf' | head -1 | cut -d: -f1)"
+strip_line="$(printf '%s\n' "$c" | grep -n 'sed -E -i' | head -1 | cut -d: -f1)"
+check "drop-in written before the unit is stripped" "yes" "$([[ -n "$env_line" && -n "$strip_line" && "$env_line" -lt "$strip_line" ]] && echo yes || echo no)"
 reload_line="$(printf '%s\n' "$c" | grep -n 'systemctl daemon-reload' | head -1 | cut -d: -f1)"
 stop_line="$(printf '%s\n' "$c" | grep -n 'systemctl stop agentd' | head -1 | cut -d: -f1)"
 check "env drop-in before first reload and stop" "yes" "$([[ -n "$env_line" && "$env_line" -lt "$reload_line" && "$reload_line" -lt "$stop_line" ]] && echo yes || echo no)"
@@ -463,6 +473,21 @@ run AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1 --force
 check "missing unit: deploy fails" 1 "$rc"
 has "missing unit: explains" "Could not read remote1:" "$out"
 lacks "missing unit: nothing stopped" "systemctl stop" "$(calls)"
+
+# 18g. sudo itself failing exits 1 like grep's "no match"; the probe keeps it
+#      from passing for "not present" (#799).
+reset
+run AGENTD_DEPLOY_HUB_TOKEN=tok STUB_SUDO_FAIL=1 -- --host remote1 --force
+check "no sudo: deploy fails" 1 "$rc"
+has "no sudo: explains" "Could not read remote1:/etc/systemd/system/agentd.service (exit 3)" "$out"
+check "no sudo: no drop-ins written" "no" "$(exists "$DROPINS")"
+lacks "no sudo: nothing stopped" "systemctl stop" "$(calls)"
+
+# 18h. Every ssh/scp ends options before the host (a --host starting with '-'
+#      is never an option).
+reset
+run AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1 --force
+check "all ssh/scp calls use --" "" "$(calls | grep -E '^(ssh|scp) ' | grep -vE '^(ssh|scp) -- ' || true)"
 
 # 19. The real (non-sandbox) stale pattern, as pgrep/pkill -f apply it (an ERE
 #     over the space-joined command line): matches agentd on this deploy's
