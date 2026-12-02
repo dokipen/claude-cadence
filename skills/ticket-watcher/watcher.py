@@ -597,11 +597,18 @@ class Watcher:
                  clock=time.time, log=None, peek=None, orphans=True,
                  nudge_after=10, sleep=time.sleep, refine_idle_reap=5,
                  orphan_grace=10, merged_pr=None, worked=None,
-                 self_login=None, hold=DEFAULT_HOLD):
+                 self_login=None, hold=DEFAULT_HOLD, local_work=None,
+                 activity_window=30):
         if merged_pr is None and orphans and mode == "lead":
             merged_pr = gh_merged_pr
         if worked is None and mode == "lead":
             worked = WorkSignals()
+        if local_work is None and orphans and mode == "lead":
+            local_work = LocalWorkSignals(clock=clock, window=activity_window)
+        # local_work(n, ours) -> reason when #n looks worked outside a lead
+        # session on this machine (worktree/process/commit activity), else
+        # None. Raises when unknown (fail closed). Orphans only (#762).
+        self.local_work = local_work
         assert mode in ("refine", "lead")
         self.mode, self.hub, self.issues = mode, hub, issues
         self.host, self.profile, self.prefix = host, profile, prefix
@@ -622,6 +629,7 @@ class Watcher:
         # regexes; a permission prompt whose command matches is never approved
         self.hold = [re.compile(p) for p in hold]
         self._worked_reason = {}  # n -> reason last logged (in memory)
+        self._all_sessions = None  # hub.all_sessions(), cached per tick
         self.sleep = sleep
         self.peek = peek  # peek(host, sid) -> raw screen; may raise PeekUnavailable
         self.state_dir = state_dir
@@ -695,9 +703,11 @@ class Watcher:
     # -- tick
     def tick(self):
         self._peeks = 0
-        new_tick = getattr(self.worked, "new_tick", None)
-        if new_tick:
-            new_tick()
+        for sig in (self.worked, self.local_work):
+            new_tick = getattr(sig, "new_tick", None)
+            if new_tick:
+                new_tick()
+        self._all_sessions = None
         self._auth_hit = False
         self._net_hit = False
         self._net_unknown = False
@@ -874,6 +884,9 @@ class Watcher:
                 continue  # grace period (no peeks, no gh calls)
             if not self._orphan_not_merged(n):
                 continue
+            if self._worked_outside(n):
+                del cands[str(n)]  # worked: restart the grace
+                continue
             if same:
                 res = self._orphan_clear_dead(n, same, prev_dead, now)
                 if res == "alive":
@@ -909,6 +922,50 @@ class Watcher:
                           "relaunching (close the ticket)" % (n, pr))
             return False
         return True
+
+    def _worked_outside(self, n):
+        """True when orphan candidate n looks worked outside a
+        watcher-launched session (#762): a live session on any host whose
+        name or worktree references #n (other than our own `<prefix>-lead-N`
+        name, which the caller handles), or local worktree/process/commit
+        activity (local_work). Logged once per ticket and reason. Any error
+        fails closed (True: no relaunch)."""
+        ours = self.s["launches"].get(str(n), 0) > 0
+        try:
+            reason = self._session_ref(n)
+            if reason is None and self.local_work:
+                reason = self.local_work(n, ours)
+        except AuthExpired:
+            raise
+        except Exception as e:
+            self.log_once(("localerr", n, repr(e)),
+                          "#%d orphan: outside-work check failed (%r), not "
+                          "relaunching" % (n, e))
+            return True
+        if reason is None:
+            return False
+        self.log_once(("worked-outside", n, reason),
+                      "#%d looks worked outside a lead session (%s), not "
+                      "relaunching" % (n, reason))
+        return True
+
+    def _session_ref(self, n):
+        """Reason when a live session on any agentd host references #n."""
+        if self._all_sessions is None:
+            self._all_sessions = self.hub.all_sessions()
+        own = self.name(n)
+        for a in self._all_sessions:
+            here = (a.get("agent_name") or a.get("name")) == self.host
+            for s in a.get("sessions") or []:
+                if here and s.get("name") == own:
+                    continue  # our own lead name here: the caller's job
+                if s.get("state") in ("stopped", "error"):
+                    continue
+                if _session_refs_ticket(s, n):
+                    return "session %s on %s references it" % (
+                        s.get("name") or s.get("id"),
+                        a.get("agent_name") or a.get("name") or "?")
+        return None
 
     def _orphan_clear_dead(self, n, same, prev_dead, now):
         """Hub-stopped same-name sessions of an orphan (hub `stopped` is not
@@ -1647,6 +1704,177 @@ class WorkSignals:
         return None
 
 
+def _wt_ticket_num(path, branch):
+    """Ticket number of a worktree: branch `N-...`, else dir name `N-...`."""
+    num = _ticket_branch_num(branch)
+    if num is None:
+        num = _ticket_branch_num(os.path.basename((path or "").rstrip("/")))
+    return num
+
+
+def _session_refs_ticket(s, n):
+    """A hub session references ticket n by name (`N` as a whole token, as
+    in `qa-761` or `bob-761-fix`) or by a worktree dir `N-...`."""
+    tok = r"(?:^|[^0-9A-Za-z])%d(?:$|[^0-9A-Za-z])" % n
+    if re.search(tok, s.get("name") or ""):
+        return True
+    wt = (s.get("worktree_path") or "").rstrip("/")
+    return bool(wt) and _ticket_branch_num(os.path.basename(wt)) == n
+
+
+class LocalWorkSignals:
+    """local(n, ours) for orphan relaunch (#762): reason string when ticket
+    n looks worked outside a watcher-launched session on this machine, else
+    None. Checks the ticket's local worktree(s) (`git worktree list`; branch
+    or dir `N-...`) and its branch:
+
+    - uncommitted changes (not for `ours`: our own dead lead leaves them)
+    - a changed/untracked file modified within `window` minutes
+    - a process whose command line references the worktree (not `ours`:
+      our dead lead may leave QA services behind)
+    - a commit on `N-...` (local or origin) within `window` minutes
+
+    The worktree list and process table are read at most once per tick
+    (new_tick() drops the cache). Raises when git/ps fails (fail closed)."""
+
+    WALK_CAP = 2000  # files stat'ed per untracked dir
+
+    def __init__(self, run=subprocess.run, clock=time.time, window=30,
+                 own_pid=None, mtime=os.path.getmtime, walk=os.walk,
+                 repo=None):
+        self.run, self.clock, self.window = run, clock, window
+        self.repo = repo  # git commands run here (default: our cwd)
+        self.own_pid = os.getpid() if own_pid is None else own_pid
+        self.mtime, self.walk = mtime, walk
+        self._wts = None
+        self._ps = None
+
+    def new_tick(self):
+        self._wts = self._ps = None
+
+    def _call(self, argv):
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        r = self.run(argv, capture_output=True, text=True, timeout=60,
+                     env=env, cwd=self.repo)
+        if r.returncode != 0:
+            raise RuntimeError("%s failed: %s" % (" ".join(argv[:3]),
+                               (r.stderr or "").strip()[:200]))
+        return r.stdout or ""
+
+    def worktrees(self):
+        """{n: [(path, branch)]} from `git worktree list --porcelain`."""
+        if self._wts is None:
+            out, path = {}, None
+            for line in self._call(["git", "worktree", "list",
+                                    "--porcelain"]).splitlines() + [""]:
+                if line.startswith("worktree "):
+                    path, branch = line[len("worktree "):], ""
+                elif line.startswith("branch ") and path:
+                    branch = line[len("branch "):]
+                    if branch.startswith("refs/heads/"):
+                        branch = branch[len("refs/heads/"):]
+                elif not line and path:
+                    num = _wt_ticket_num(path, branch)
+                    if num is not None:
+                        out.setdefault(num, []).append((path, branch))
+                    path = None
+            self._wts = out
+        return self._wts
+
+    def processes(self):
+        """[(pid, command)] from `ps`, without our own process."""
+        if self._ps is None:
+            rows = []
+            for line in self._call(["ps", "-axww", "-o",
+                                    "pid=,command="]).splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) == 2 and parts[0].isdigit() \
+                        and int(parts[0]) != self.own_pid:
+                    rows.append((int(parts[0]), parts[1]))
+            self._ps = rows
+        return self._ps
+
+    def dirty(self, path):
+        """Paths (relative) from `git status --porcelain` of the worktree.
+        --no-optional-locks: our status call must not touch the index."""
+        out = self._call(["git", "--no-optional-locks", "-C", path, "status",
+                          "--porcelain"])
+        files = []
+        for line in out.splitlines():
+            f = line[3:]
+            if " -> " in f:  # rename: the new name
+                f = f.split(" -> ", 1)[1]
+            files.append(f.strip().strip('"'))
+        return [f for f in files if f]
+
+    def recent_file(self, path, files):
+        """A changed/untracked file under path modified within the window
+        (untracked dirs are walked, at most WALK_CAP files each)."""
+        cutoff = self.clock() - self.window * 60
+        for f in files:
+            full = os.path.join(path, f)
+            cands = [full]
+            if f.endswith("/"):
+                cands = []
+                for root, _dirs, names in self.walk(full):
+                    cands.extend(os.path.join(root, x) for x in names)
+                    if len(cands) >= self.WALK_CAP:
+                        break
+            for c in cands:
+                try:
+                    if self.mtime(c) >= cutoff:
+                        return os.path.relpath(c, path)
+                except OSError:
+                    continue  # deleted file: nothing to stat
+        return None
+
+    def process_in(self, path):
+        """A running process whose command line references the worktree by
+        its full path or as `.worktrees/<dir>` (a relative launch)."""
+        p = path.rstrip("/")
+        pats = [re.escape(p),
+                re.escape(".worktrees/" + os.path.basename(p))]
+        rx = re.compile(r"(?:%s)(?:/|\s|$)" % "|".join(pats))
+        for pid, cmd in self.processes():
+            if rx.search(cmd):
+                return pid, cmd
+        return None
+
+    def recent_commit(self, branch):
+        """Newest commit time on refs/heads/<branch> or origin/<branch> when
+        it is within the window, else None."""
+        if not branch:
+            return None
+        out = self._call(["git", "for-each-ref",
+                          "--format=%(committerdate:unix)",
+                          "refs/heads/" + branch,
+                          "refs/remotes/origin/" + branch])
+        times = [int(x) for x in out.split() if x.isdigit()]
+        if times and max(times) >= self.clock() - self.window * 60:
+            return max(times)
+        return None
+
+    def __call__(self, n, ours=False):
+        for path, branch in self.worktrees().get(n, []):
+            name = os.path.basename(path.rstrip("/"))
+            files = self.dirty(path)
+            if files and not ours:
+                return "worktree %s has uncommitted changes" % name
+            f = self.recent_file(path, files)
+            if f:
+                return "worktree %s: %s modified in the last %g min" % (
+                    name, f, self.window)
+            if not ours:
+                hit = self.process_in(path)
+                if hit:
+                    return "process %d is running from worktree %s" % (
+                        hit[0], name)
+            if self.recent_commit(branch):
+                return "branch %s has a commit in the last %g min" % (
+                    branch, self.window)
+        return None
+
+
 def issues_self_login(run=subprocess.run):
     """Our issues-api login (from `issues auth whoami`), or None."""
     try:
@@ -1697,6 +1925,10 @@ def main(argv=None):
     ap.add_argument("--orphan-grace", type=float, default=10,
                     help="lead mode: minutes a ticket must be an orphan "
                          "before it is relaunched (default 10)")
+    ap.add_argument("--activity-window", type=float, default=30,
+                    help="lead mode: an orphan whose worktree has a file "
+                         "change or whose branch has a commit within this "
+                         "many minutes is not relaunched (default 30)")
     ap.add_argument("--self-login",
                     help="lead mode: our issues login; tickets assigned to "
                          "anyone else are not launched (default: from "
@@ -1770,6 +2002,7 @@ def main(argv=None):
                 orphans=not args.no_orphans, nudge_after=args.nudge_after,
                 refine_idle_reap=args.refine_idle_reap,
                 orphan_grace=args.orphan_grace, merged_pr=gh_merged_pr,
+                activity_window=args.activity_window,
                 self_login=(args.self_login or issues_self_login())
                 if args.mode == "lead" else None,
                 hold=hold,
