@@ -358,6 +358,50 @@ EOF
 expect_cmd "Test13: empty section does not read the next section's body" "$CLAUDE_T13" ""
 
 # ---------------------------------------------------------------------------
+# Test 16 — Prose lead-in before a fenced command: the fenced line wins
+# ---------------------------------------------------------------------------
+echo "--- Test 16: Prose before fenced command ---"
+
+CLAUDE_T16="$(make_claude_md << 'EOF'
+## Verification
+
+Run this:
+
+```bash
+make test
+```
+EOF
+)"
+expect_cmd "Test16: prose lead-in is skipped in favour of the fenced command" "$CLAUDE_T16" "make test"
+
+# ---------------------------------------------------------------------------
+# Test 17 — HTML comment before a bare command is skipped
+# ---------------------------------------------------------------------------
+echo "--- Test 17: HTML comment before bare command ---"
+
+CLAUDE_T17="$(make_claude_md << 'EOF'
+## Verification
+<!-- keep this in sync with CI -->
+npm test
+EOF
+)"
+expect_cmd "Test17: HTML comment line is skipped" "$CLAUDE_T17" "npm test"
+
+# ---------------------------------------------------------------------------
+# Test 18 — A level-3 heading ends the section
+# ---------------------------------------------------------------------------
+echo "--- Test 18: Level-3 heading ends the section ---"
+
+CLAUDE_T18="$(make_claude_md << 'EOF'
+## Verification
+
+### Notes
+not a command
+EOF
+)"
+expect_cmd "Test18: subheading ends an empty section" "$CLAUDE_T18" ""
+
+# ---------------------------------------------------------------------------
 # Test 14 — Missing CLAUDE.md: empty, exit 0
 # ---------------------------------------------------------------------------
 echo "--- Test 14: Missing file ---"
@@ -381,8 +425,13 @@ CLEANUP_DIRS+=("$E2E_DIR")
     cd "$E2E_DIR" || exit 1
     git init -q -b main . && git checkout -q -b 1-test
     printf '# Project\n' > CLAUDE.md
+    # Stub gh so step 4 never depends on real auth or network.
+    mkdir -p stubbin
+    printf '#!/bin/sh\nexit 1\n' > stubbin/gh
+    chmod +x stubbin/gh
 ) >/dev/null 2>&1
-e2e_skip="$(cd "$E2E_DIR" && bash "$PREFLIGHT" 2>&1)"
+E2E_PATH="$E2E_DIR/stubbin:$PATH"
+e2e_skip="$(cd "$E2E_DIR" && PATH="$E2E_PATH" bash "$PREFLIGHT" 2>&1)"
 if [[ "$e2e_skip" == *"No verification command found in CLAUDE.md — skipping"* ]]; then
     ok "Test15a: no section prints the existing skip message"
 else
@@ -400,7 +449,7 @@ cat > "$E2E_DIR/CLAUDE.md" << 'EOF'
 ## Verification
 echo VERIFY-RAN
 EOF
-e2e_run="$(cd "$E2E_DIR" && bash "$PREFLIGHT" 2>&1)"
+e2e_run="$(cd "$E2E_DIR" && PATH="$E2E_PATH" bash "$PREFLIGHT" 2>&1)"
 if [[ "$e2e_run" == *"Running: echo VERIFY-RAN"* && "$e2e_run" == *"Verification passed"* ]]; then
     ok "Test15b: pr-preflight.sh runs the bare-line command from the real section"
 else

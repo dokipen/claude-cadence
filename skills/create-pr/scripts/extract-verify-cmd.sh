@@ -5,10 +5,18 @@
 #
 # Finds the real "## Verification" heading, ignoring any heading that appears
 # inside a fenced code block (``` or ~~~), such as the example in the
-# "Project Integration" section of cadence's own CLAUDE.md. The command is the
-# first non-empty line under that heading, either a bare line or the first
-# line inside a fenced block. Prints nothing if there is no such section or
-# the section is empty. Always exits 0 when the file is readable.
+# "Project Integration" section of cadence's own CLAUDE.md. The section ends at
+# the next heading of any level.
+#
+# Within the section:
+#   - If it contains a fenced block, the command is the first non-empty line
+#     inside the first such block (so a lead-in like "Run this:" is skipped).
+#   - Otherwise the command is the first non-empty bare line, skipping HTML
+#     comment lines.
+# Only one line is returned; multi-line commands are not supported. Fence
+# detection accepts any indentation (it does not model CommonMark's
+# 4-space indented code). Prints nothing if there is no such section or no
+# command in it. Always exits 0.
 
 set -euo pipefail
 
@@ -34,7 +42,7 @@ awk '
     sub(/[[:space:]]+$/, "", s)
     return s
   }
-  BEGIN { in_code = 0; open_fence = ""; in_verify = 0 }
+  BEGIN { in_code = 0; open_fence = ""; in_verify = 0; bare = ""; result = ""; done = 0 }
   {
     marker = fence_marker($0)
 
@@ -48,11 +56,12 @@ awk '
           && length(marker) >= length(open_fence) && rest ~ /^[[:space:]]*$/) {
         in_code = 0
         open_fence = ""
-        # An empty fenced block under the heading means no command.
-        if (in_verify) exit
+        # An empty fenced block under the heading means no fenced command;
+        # fall back to any bare line seen before it.
+        if (in_verify) { result = bare; done = 1; exit }
         next
       }
-      if (in_verify && $0 ~ /[^[:space:]]/) { print trim($0); exit }
+      if (in_verify && $0 ~ /[^[:space:]]/) { result = trim($0); done = 1; exit }
       next
     }
 
@@ -67,9 +76,13 @@ awk '
       next
     }
 
-    # Inside the real section, outside any fence.
-    # The next level-1 or level-2 heading ends the section.
-    if ($0 ~ /^##?[[:space:]]/) exit
-    if ($0 ~ /[^[:space:]]/) { print trim($0); exit }
+    # Inside the real section, outside any fence. Any heading ends it.
+    if ($0 ~ /^#+[[:space:]]/) { result = bare; done = 1; exit }
+    line = trim($0)
+    if (bare == "" && line != "" && line !~ /^<!--/) bare = line
+  }
+  END {
+    if (!done && in_verify) result = bare
+    if (result != "") print result
   }
 ' "$CLAUDE_MD"
