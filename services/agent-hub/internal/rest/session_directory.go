@@ -73,6 +73,17 @@ type sessionDirectory struct {
 	// so an agent's entries can be replaced or dropped.
 	bySession map[string]map[string]*hub.ConnectedAgent
 	byAgent   map[string]map[string]struct{}
+	// pins maps session ID to the name of the agent that first reported it
+	// alone (#739). Another agent that later reports the same ID is a
+	// foreign claimant: it is never indexed for that ID, and messaging to or
+	// from the ID is refused while the claim stands. A pin outlives its
+	// owner going offline or reconnecting under the same name, which is
+	// exactly when a rogue claim would otherwise be the only one heard. It
+	// is released when the owner answers without the session, or when the
+	// owner is no longer registered with the hub. Pins are in memory, so a
+	// hub restart clears them; the first agent to report an ID after that is
+	// trusted (or nobody, if two report it at once).
+	pins map[string]string
 }
 
 func newSessionDirectory(h *hub.Hub) *sessionDirectory {
@@ -83,6 +94,7 @@ func newSessionDirectory(h *hub.Hub) *sessionDirectory {
 		now:       time.Now,
 		bySession: make(map[string]map[string]*hub.ConnectedAgent),
 		byAgent:   make(map[string]map[string]struct{}),
+		pins:      make(map[string]string),
 	}
 }
 
@@ -150,9 +162,10 @@ func (d *sessionDirectory) discover(ctx context.Context) ([]agentSessionsResult,
 // calls, never from the discovery cache.
 //
 // An index hit asks only the indexed owner, so a second agent that starts
-// claiming an ID after it was indexed is not seen until the next fan-out
-// records it. That agent is never asked to verify or deliver in the
-// meantime. Pinning IDs to their first agent is tracked in #791.
+// claiming an ID after it was indexed is not seen until the next fan-out;
+// it is never asked to verify or deliver in the meantime. A claim on an ID
+// pinned to another agent is never indexed (see pins), so an index hit
+// cannot land on a foreign claimant either.
 func (d *sessionDirectory) locate(ctx context.Context, deadline time.Duration, ids ...string) ([]agentSessionsResult, []agentFanOutError) {
 	ctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
@@ -162,7 +175,7 @@ func (d *sessionDirectory) locate(ctx context.Context, deadline time.Duration, i
 		errs    []agentFanOutError
 		asked   []string
 	)
-	agents, ok, _ := d.lookup(ids)
+	agents, ok := d.lookup(ids)
 	if ok {
 		fo := fanOutListSessions(ctx, d.h, fanOutOptions{deadline: deadline, agents: agents})
 		d.record(fo.results)
@@ -189,9 +202,8 @@ func (d *sessionDirectory) locate(ctx context.Context, deadline time.Duration, i
 
 // lookup returns the distinct agents the index holds for ids, or ok=false if
 // any ID is unindexed, ambiguous, or indexed on a connection that is no
-// longer the online one for that name. ambiguous reports an ID indexed on
-// more than one agent. The hub is consulted outside d.mu.
-func (d *sessionDirectory) lookup(ids []string) (agents []string, ok, ambiguous bool) {
+// longer the online one for that name. The hub is consulted outside d.mu.
+func (d *sessionDirectory) lookup(ids []string) (agents []string, ok bool) {
 	type hit struct {
 		name string
 		conn *hub.ConnectedAgent
@@ -202,7 +214,7 @@ func (d *sessionDirectory) lookup(ids []string) (agents []string, ok, ambiguous 
 		owners := d.bySession[id]
 		if len(owners) != 1 {
 			d.mu.Unlock()
-			return nil, false, len(owners) > 1
+			return nil, false
 		}
 		for name, conn := range owners {
 			hits = append(hits, hit{name, conn})
@@ -215,23 +227,62 @@ func (d *sessionDirectory) lookup(ids []string) (agents []string, ok, ambiguous 
 	for _, e := range hits {
 		if conn := live[e.name]; conn == nil || conn != e.conn {
 			d.prune(live)
-			return nil, false, false
+			return nil, false
 		}
 		if !seen[e.name] {
 			seen[e.name] = true
 			agents = append(agents, e.name)
 		}
 	}
-	return agents, true, false
+	return agents, true
 }
 
 // record replaces each answering agent's index entries with the sessions it
 // just reported, and drops entries for agents no longer online. Results
 // from a connection that has since gone away are ignored.
+//
+// It also maintains pins. Releases are applied before new pins, so a session
+// that its owner no longer reports can be claimed by another agent in the
+// same batch. An unpinned ID reported by several agents in one batch is
+// pinned to none of them.
 func (d *sessionDirectory) record(results []agentSessionsResult) {
 	live := d.stamp()
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
+	valid := results[:0:0]
+	for _, res := range results {
+		if conn := live[res.agentName]; conn != nil && conn == res.agent {
+			valid = append(valid, res)
+		}
+	}
+	// Pass 1: an owner that answered without a pinned session releases it.
+	for _, res := range valid {
+		reported := make(map[string]bool, len(res.sessions))
+		for _, s := range res.sessions {
+			reported[s.ID] = true
+		}
+		for id, owner := range d.pins {
+			if owner == res.agentName && !reported[id] {
+				delete(d.pins, id)
+			}
+		}
+	}
+	// Pass 2: pin IDs reported by exactly one agent in this batch.
+	reporters := make(map[string]int)
+	for _, res := range valid {
+		for _, s := range res.sessions {
+			reporters[s.ID]++
+		}
+	}
+	for _, res := range valid {
+		for _, s := range res.sessions {
+			if _, pinned := d.pins[s.ID]; !pinned && reporters[s.ID] == 1 {
+				d.pins[s.ID] = res.agentName
+			}
+		}
+	}
+
 	for _, res := range results {
 		d.dropAgentLocked(res.agentName)
 		if conn := live[res.agentName]; conn == nil || conn != res.agent {
@@ -239,6 +290,9 @@ func (d *sessionDirectory) record(results []agentSessionsResult) {
 		}
 		ids := make(map[string]struct{}, len(res.sessions))
 		for _, s := range res.sessions {
+			if owner, pinned := d.pins[s.ID]; pinned && owner != res.agentName {
+				continue // foreign claim: never index it
+			}
 			owners := d.bySession[s.ID]
 			if owners == nil {
 				owners = make(map[string]*hub.ConnectedAgent, 1)
@@ -265,6 +319,36 @@ func (d *sessionDirectory) pruneLocked(live agentStamp) {
 			d.dropAgentLocked(name)
 		}
 	}
+	// Pins survive an owner going offline, but not its removal from the hub.
+	for id, owner := range d.pins {
+		if _, registered := live[owner]; !registered {
+			delete(d.pins, id)
+		}
+	}
+}
+
+// foreignClaim reports the first of ids that results show on an agent other
+// than the one it is pinned to, with the pinned owner and the claimant.
+func (d *sessionDirectory) foreignClaim(results []agentSessionsResult, ids ...string) (id, owner, claimant string, found bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, want := range ids {
+		pinned, ok := d.pins[want]
+		if !ok {
+			continue
+		}
+		for _, res := range results {
+			if res.agentName == pinned {
+				continue
+			}
+			for _, s := range res.sessions {
+				if s.ID == want {
+					return want, pinned, res.agentName, true
+				}
+			}
+		}
+	}
+	return "", "", "", false
 }
 
 // dropAgentLocked removes every index entry for the named agent.

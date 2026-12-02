@@ -71,7 +71,11 @@ export function getSessionToken(): string | undefined {
   return nonEmpty(process.env.AGENTD_SESSION_TOKEN);
 }
 
-/** The session id a messaging token names ("<session-id>.<secret>"). */
+/**
+ * The session id a messaging token names ("<session-id>.<secret>").
+ * Keep in step with senderFromToken in services/agent-hub/internal/rest/agent_messaging.go
+ * and newMessageToken in services/agents/internal/session/msgtoken.go: all split at the last ".".
+ */
 export function sessionIdFromToken(token: string): string | undefined {
   const i = token.lastIndexOf(".");
   return i > 0 && i < token.length - 1 ? token.slice(0, i) : undefined;

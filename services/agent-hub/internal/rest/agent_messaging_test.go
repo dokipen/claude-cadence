@@ -682,6 +682,68 @@ func TestSendAgentMessage_SenderAgentCannotVerify(t *testing.T) {
 	}
 }
 
+// Other ways the sender's agent can fail to vouch: all fail closed with 502.
+func TestSendAgentMessage_VerifySenderFailures(t *testing.T) {
+	tests := []struct {
+		name   string
+		verify func(release <-chan struct{}) (any, *hub.RPCError)
+		msg    string
+	}{
+		{"malformed result", func(<-chan struct{}) (any, *hub.RPCError) {
+			return "not an object", nil
+		}, "invalid verifySessionToken response"},
+		{"never answers (pre-#739 agentd)", func(release <-chan struct{}) (any, *hub.RPCError) {
+			<-release
+			return nil, nil
+		}, "upgrade agentd"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h, wsURL := newMessagingTestHub(t)
+			_, calls := connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(cadenceSessions, nil))
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			base := sessionsHandler(otherSessions, nil)
+			connectFakeAgent(t, h, wsURL, "agent-b", otherProfiles, func(method string, params json.RawMessage) (any, *hub.RPCError) {
+				if method == "verifySessionToken" {
+					return tt.verify(release)
+				}
+				return base(method, params)
+			})
+
+			rw := doMessage(t, messagingMux(h, generousLimiter()), "s-lead", `{"text":"hi"}`)
+			if rw.Code != http.StatusBadGateway {
+				t.Fatalf("expected 502, got %d: %s", rw.Code, rw.Body.String())
+			}
+			if msg := errorText(t, rw); !strings.Contains(msg, tt.msg) {
+				t.Errorf("error %q does not contain %q", msg, tt.msg)
+			}
+			if sends := sendInputs(calls); len(sends) != 0 {
+				t.Fatalf("unverified message must not be delivered, got %+v", sends)
+			}
+		})
+	}
+}
+
+func TestSenderFromToken(t *testing.T) {
+	tests := []struct{ token, want string }{
+		{"abc.secret", "abc"},
+		{"a.b.secret", "a.b"}, // split at the last ".", like agentd and agent-hub-mcp
+		{"3bb757b5-1e69-4ccd-a764-5390be9a78c3.Zm9v_-x", "3bb757b5-1e69-4ccd-a764-5390be9a78c3"},
+		{"", ""},
+		{"nodot", ""},
+		{".secret", ""},
+		{"abc.", ""},
+		{"x y.secret", ""},   // unsafe id
+		{"x\x1b.secret", ""}, // control character
+	}
+	for _, tt := range tests {
+		if got := senderFromToken(tt.token); got != tt.want {
+			t.Errorf("senderFromToken(%q) = %q, want %q", tt.token, got, tt.want)
+		}
+	}
+}
+
 // A failed verification must not consume the claimed session's sender
 // budget, or anyone could silence a session by spoofing it.
 func TestSendAgentMessage_SpoofDoesNotDrainSenderBucket(t *testing.T) {

@@ -203,6 +203,19 @@ func (s *Store) Get(id string) (*Session, bool) {
 	return &cp, true
 }
 
+// MessageTokenHash returns a session's stored messaging-token hash without
+// copying the whole Session (#739). ok is false for an unknown session; the
+// hash is "" for a session created before messaging tokens existed.
+func (s *Store) MessageTokenHash(id string) (hash string, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	sess, ok := s.sessions[id]
+	if !ok {
+		return "", false
+	}
+	return sess.MessageTokenHash, true
+}
+
 // GetByName retrieves a session by name.
 func (s *Store) GetByName(name string) (*Session, bool) {
 	s.mu.RLock()

@@ -525,6 +525,11 @@ func clientIP(r *http.Request) string {
 
 // senderFromToken returns the session id a messaging token claims, or ""
 // when the token is not "<session-id>.<secret>" with a safe session id.
+//
+// Keep in step with the other two parsers of this format: newMessageToken in
+// services/agents/internal/session/msgtoken.go (which mints it) and
+// sessionIdFromToken in services/agent-hub-mcp/src/config.ts. All split at
+// the last ".".
 func senderFromToken(token string) string {
 	i := strings.LastIndexByte(token, '.')
 	if i <= 0 || i == len(token)-1 {
@@ -566,6 +571,11 @@ func verifySender(ctx context.Context, w http.ResponseWriter, h *hub.Hub, agentN
 	raw, err := h.Call(callCtx, agent, "verifySessionToken", map[string]any{"session_id": senderID, "token_sha256": tokenSHA256(token)})
 	if err != nil {
 		slog.Warn("agent message: sender verification failed", "agent", agentName, "sender", senderID, "error", err)
+		if errors.Is(err, context.DeadlineExceeded) {
+			// agentd before #739 ignores unknown methods, so it never answers.
+			writeJSONError(w, http.StatusBadGateway, "cannot verify sender: agent "+agentName+" did not answer verifySessionToken; it probably predates verified messaging, so upgrade agentd on that host")
+			return false
+		}
 		writeJSONError(w, http.StatusBadGateway, "cannot verify sender: agent "+agentName+" did not verify the session token (it may predate verified messaging)")
 		return false
 	}
@@ -720,6 +730,15 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 		// Locate the target and the sender: via the index when it knows
 		// both, else across all online agents (see sessionDirectory.locate).
 		results, errs := dir.locate(ctx, messageFanOutDeadline, sessionID, from)
+
+		// Fail closed when an agent reports a session pinned to another
+		// agent, even if the owner is offline and the claimant is the only
+		// one heard from: the claimant must never vouch for or receive it.
+		if id, owner, claimant, found := dir.foreignClaim(results, sessionID, from); found {
+			slog.Warn("agent message refused: session claimed by an agent other than its owner", "session_id", id, "owner", owner, "claimant", claimant)
+			writeJSONError(w, http.StatusConflict, "session "+id+" belongs to agent "+owner+" but is also reported by agent "+claimant+"; refusing to deliver")
+			return
+		}
 
 		// Fail closed when two agents claim the target or the sender: the
 		// hub cannot tell which one should receive the message or may vouch

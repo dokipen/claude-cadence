@@ -100,14 +100,15 @@ export async function agentSessionSend(params: SendParams): Promise<CallToolResu
     );
   }
 
-  const from = getOwnSessionId();
-  const self = sessionIdFromToken(token) ?? from;
+  // The hub derives the sender from the token, so the token's session id is
+  // who we are; AGENTD_SESSION_ID is only a fallback for a malformed token.
+  const self = sessionIdFromToken(token) ?? getOwnSessionId();
   if (self !== undefined && self === sessionId) {
     return toolError("refusing to send a message to this session itself (session_id is your own session)");
   }
 
   const body: { from?: string; text: string } = { text };
-  if (from !== undefined) body.from = from;
+  if (self !== undefined) body.from = self;
 
   try {
     return ok(
@@ -119,6 +120,8 @@ export async function agentSessionSend(params: SendParams): Promise<CallToolResu
       })
     );
   } catch (error) {
-    return toolError(errorMessage(error));
+    // Defence in depth: never let the token reach tool output, even if an
+    // error (or the hub's response body) were to echo the request.
+    return toolError(errorMessage(error).split(token).join("[redacted]"));
   }
 }

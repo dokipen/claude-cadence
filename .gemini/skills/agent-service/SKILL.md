@@ -193,7 +193,8 @@ Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `proj
 - The sender is verified. agentd gives every session a secret token in `$AGENTD_SESSION_TOKEN` (format `<session-id>.<secret>`; agentd stores only its hash). The hub takes the sender's session id from the `X-Agent-Session-Token` header and asks the agentd hosting that session to verify the token before delivering, so a caller cannot send as another session. Only the token's SHA-256 is sent to agentd, never the token itself. If more than one agent reports the same session id (sender or target), the hub refuses the message (409). The optional body `from` must match the token's session (403 otherwise). The `<sender>` shown in the delivered frame is the verified session id.
 - **Limit:** the token is in the session's process environment, and all sessions on a host run as the agentd user. A process on the same host can read another session's environment (`ps eww` on macOS, `/proc/<pid>/environ` on Linux) and send as that session. Verification stops spoofing from other hosts and from hub clients without a token. It does not isolate sessions on the same host from each other.
 - Messages can only be sent from inside an agentd session. Sessions created before verified messaging have no token and must be restarted to send. A sender whose agentd predates verified messaging gets a 502 ("cannot verify sender").
-- Never log, echo or paste `$AGENTD_SESSION_TOKEN`; anyone holding it can send as your session.
+- Never log, echo or paste `$AGENTD_SESSION_TOKEN`; anyone holding it can send as your session. It travels as a bearer header, so only reach the hub over HTTPS (or plain HTTP on loopback).
+- The hub pins each session id to the agent that first reported it. If another agent later reports the same id, messages to or from that session are refused (409) while the claim stands, even if the owner is offline. Pins live in hub memory, so a hub restart clears them.
 - A 502 saying **partially delivered** means the text was typed into the target's input line but Enter was not sent. Do not resend; the target or a human may need to submit or clear the line. A 504 means the agent timed out and the message may or may not have arrived; resending may deliver it twice, so check with the recipient (or wait) rather than retrying immediately.
 
 ### Errors
@@ -204,10 +205,10 @@ Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `proj
 | 401 | Missing/invalid `HUB_API_TOKEN` (when hub auth is enabled), or missing/malformed `X-Agent-Session-Token` |
 | 403 | Target is not an agent session (e.g. a shell) or its type cannot be determined; the session token is not valid for the session it names or names an unknown session; or `from` does not match the token |
 | 404 | Unknown session (every agent answered) |
-| 409 | Target session is not `running`, or more than one agent reports the target's or the sender's session id |
+| 409 | Target session is not `running`; more than one agent reports the target's or the sender's session id; or an agent other than the session's pinned owner reports it |
 | 413 | Text exceeds 4 KiB |
 | 429 | Rate limited: per verified sender 10/min (burst 5), per target 20/min (burst 10), per client IP and claimed sender before verification 20/min (burst 10), plus a coarse per-client-IP flood cap of 300/min (burst 60; shared by all callers behind one proxy) |
-| 502 | Session not found but some agents were unreachable (named in the error), the sender's agentd could not verify the token, RPC failure, or partial delivery (see above) |
+| 502 | Session not found but some agents were unreachable (named in the error), the sender's agentd could not verify the token (an agentd that never answers verification predates verified messaging: upgrade it), RPC failure, or partial delivery (see above) |
 | 504 | The target's agentd timed out |
 
 ### Configuration
@@ -215,7 +216,7 @@ Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `proj
 - `AGENT_HUB_URL` (e.g. `https://<HUB_URL>/api/v1`), or `CADENCE_API_URL` (`/api/v1` is appended). agentd injects `AGENT_HUB_URL` into sessions when it has a hub configured (from `hub.api_url`, or derived from `hub.url`).
 - `HUB_API_TOKEN`: optional bearer token (see Authentication above).
 - `AGENTD_SESSION_TOKEN`: injected by agentd; sent as `X-Agent-Session-Token` to prove the sender. Required to send.
-- `AGENTD_SESSION_ID`: injected by agentd; sent as the (optional) `from`.
+- `AGENTD_SESSION_ID`: injected by agentd. The MCP tool sends the token's session id as `from` and uses `AGENTD_SESSION_ID` only if the token is malformed.
 - agentd does not inject `HUB_API_TOKEN` (secrets stay out of session env). If the hub's REST API needs a token, provide it to sessions yourself (Vault secret or agentd's service environment).
 - Build: `cd services/agent-hub-mcp && npm ci && npm run build`.
 

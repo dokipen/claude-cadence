@@ -33,7 +33,9 @@ const (
 )
 
 // newMessageToken returns a fresh token for sessionID and the hex SHA-256
-// hash of it to store.
+// hash of it to store. The secret is unpadded base64url, so it never
+// contains "."; senderFromToken (agent-hub) and sessionIdFromToken
+// (agent-hub-mcp) rely on that when they split at the last ".".
 func newMessageToken(sessionID string) (token, hash string, err error) {
 	b := make([]byte, messageTokenSecretBytes)
 	if _, err := rand.Read(b); err != nil {
@@ -57,9 +59,9 @@ func (m *Manager) VerifyMessageTokenHash(id, tokenHash string) bool {
 	if id == "" || len(tokenHash) != sha256.Size*2 {
 		return false
 	}
-	sess, ok := m.store.Get(id)
-	if !ok || sess.MessageTokenHash == "" {
+	stored, ok := m.store.MessageTokenHash(id)
+	if !ok || stored == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(tokenHash), []byte(sess.MessageTokenHash)) == 1
+	return subtle.ConstantTimeCompare([]byte(tokenHash), []byte(stored)) == 1
 }

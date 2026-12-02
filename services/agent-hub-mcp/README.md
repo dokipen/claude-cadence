@@ -38,7 +38,7 @@ All configuration comes from environment variables. The server reads them on eac
 | `CADENCE_API_URL` | one of these two | Cadence base URL (e.g. `https://cadence.example.com`); `/api/v1` is appended. |
 | `HUB_API_TOKEN` | no | Sent as `Authorization: Bearer <token>` when set. Never logged. Not injected by agentd. |
 | `AGENTD_SESSION_TOKEN` | to send | The caller's messaging token, set by agentd in every session. Sent as `X-Agent-Session-Token`; the hub derives and verifies the sender from it. `agent_session_send` refuses to run without it. Never logged. |
-| `AGENTD_SESSION_ID` | no | The caller's own session id, set by agentd. Sent as the message `from` field (which must match the token), and used to refuse messages to yourself. |
+| `AGENTD_SESSION_ID` | no | The caller's own session id, set by agentd. Used for `from` and the self-send check only if `AGENTD_SESSION_TOKEN` is malformed; otherwise the token's session id is used. |
 
 URLs must use `http` or `https`; trailing slashes are stripped. Requests time out after 30 seconds.
 
@@ -92,8 +92,8 @@ Failed hub calls return a tool result with `isError: true` and a message that in
 | 401 | Unauthenticated: set `HUB_API_TOKEN`, or the session token header is missing/malformed |
 | 403 | Target is not an agent session (e.g. a shell), or the hub could not verify `AGENTD_SESSION_TOKEN` for your session |
 | 404 | Session not found |
-| 409 | Session not running, or the target's or sender's session id is reported by more than one agent |
+| 409 | Session not running; the target's or sender's session id is reported by more than one agent; or an agent other than the session's pinned owner reports it |
 | 413 | Text over the hub's 4 KiB limit |
 | 429 | Rate limited, per client IP, per sender or per target |
-| 502 | An agent was unreachable, the sender's agentd could not verify the token, the RPC failed, or the message was only partially delivered (typed but not submitted; do not resend) |
+| 502 | An agent was unreachable, the sender's agentd could not verify the token (if it never answers, it predates verified messaging and must be upgraded), the RPC failed, or the message was only partially delivered (typed but not submitted; do not resend) |
 | 504 | The agent timed out; the message may or may not have arrived |

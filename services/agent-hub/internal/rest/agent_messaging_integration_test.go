@@ -105,7 +105,10 @@ func simulateSessionAgent(t *testing.T, baseURL, agentToken, name string) func()
 				return
 			}
 			var req hub.Request
-			json.Unmarshal(msg, &req)
+			if err := json.Unmarshal(msg, &req); err != nil {
+				t.Errorf("fake agent: bad request %s: %v", msg, err)
+				continue
+			}
 			var result any = map[string]bool{"ok": true}
 			switch req.Method {
 			case "ping":
@@ -120,13 +123,17 @@ func simulateSessionAgent(t *testing.T, baseURL, agentToken, name string) func()
 					SessionID   string `json:"session_id"`
 					TokenSHA256 string `json:"token_sha256"`
 				}
-				json.Unmarshal(req.Params, &p)
+				if err := json.Unmarshal(req.Params, &p); err != nil {
+					t.Errorf("fake agent: bad verifySessionToken params %s: %v", req.Params, err)
+				}
 				result = map[string]bool{"valid": p.SessionID == "s-sender" && p.TokenSHA256 == goodTokenHash}
 			case "sendInput":
 				var p struct {
 					Text string `json:"text"`
 				}
-				json.Unmarshal(req.Params, &p)
+				if err := json.Unmarshal(req.Params, &p); err != nil {
+					t.Errorf("fake agent: bad sendInput params %s: %v", req.Params, err)
+				}
 				mu.Lock()
 				texts = append(texts, p.Text)
 				mu.Unlock()

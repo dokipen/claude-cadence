@@ -117,7 +117,7 @@ describe("agent_session_find", () => {
 });
 
 describe("agent_session_send", () => {
-  it("POSTs the text with from = AGENTD_SESSION_ID and the session token header", async () => {
+  it("POSTs the text with from = the token's session and the session token header", async () => {
     process.env.AGENTD_SESSION_ID = "me-123";
     fetchMock.mockResolvedValue(jsonResponse(202, { status: "delivered", session_id: "s/1", agent_name: "a" }));
     const result = await callTool("agent_session_send", { session_id: "s/1", text: "hello\nthere" });
@@ -131,10 +131,26 @@ describe("agent_session_send", () => {
     expect(JSON.parse(text(result)).status).toBe("delivered");
   });
 
-  it("omits from when AGENTD_SESSION_ID is unset", async () => {
+  it("takes from from the token even when AGENTD_SESSION_ID is unset", async () => {
     fetchMock.mockResolvedValue(jsonResponse(202, { status: "delivered" }));
     await callTool("agent_session_send", { session_id: "s1", text: "hi" });
-    expect(JSON.parse(lastCall().init.body as string)).toEqual({ text: "hi" });
+    expect(JSON.parse(lastCall().init.body as string)).toEqual({ from: "me-123", text: "hi" });
+  });
+
+  it("trusts the token over a mismatched AGENTD_SESSION_ID", async () => {
+    process.env.AGENTD_SESSION_ID = "other-1";
+    fetchMock.mockResolvedValue(jsonResponse(202, { status: "delivered" }));
+
+    // The token's session is self, so sending to it is refused...
+    const self = await callTool("agent_session_send", { session_id: "me-123", text: "hi" });
+    expect(self.isError).toBe(true);
+    expect(text(self)).toMatch(/refusing to send a message to this session itself/);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // ...while the env id is just another session, and from names the token's.
+    const other = await callTool("agent_session_send", { session_id: "other-1", text: "hi" });
+    expect(other.isError).toBeUndefined();
+    expect(JSON.parse(lastCall().init.body as string)).toEqual({ from: "me-123", text: "hi" });
   });
 
   it.each([
@@ -187,11 +203,21 @@ describe("agent_session_send", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("never includes the session token in error output", async () => {
-    fetchMock.mockResolvedValue(jsonResponse(403, { error: "session token is not valid for session me-123" }));
+  it("never includes the session token in error output, even if the hub echoes it", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(403, { error: "session token me-123.s3cret is not valid" }));
     const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
     expect(result.isError).toBe(true);
     expect(text(result)).toMatch(/403/);
+    expect(text(result)).not.toContain("s3cret");
+    expect(text(result)).toContain("[redacted]");
+  });
+
+  it("never includes the session token in error output when fetch fails with the request in its message", async () => {
+    fetchMock.mockImplementation((_url: unknown, init: RequestInit) =>
+      Promise.reject(new Error(`network down: ${JSON.stringify(init.headers)}`))
+    );
+    const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    expect(result.isError).toBe(true);
     expect(text(result)).not.toContain("s3cret");
   });
 });
