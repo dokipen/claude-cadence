@@ -1939,3 +1939,51 @@ def test_refine_idle_clock_resets_when_working(tmp_path):
     clk.t += 61
     wt.tick()
     assert hub.deleted == [sid]
+
+
+def test_refine_ghost_suggestion_confirmed_by_peek_is_reaped(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    # hub text is ANSI-stripped, so the dim ghost suggestion looks typed
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(RAW_GHOST))
+    mk.peek.screens[sid] = RAW_GHOST
+    wt.tick()
+    clk.t += 6 * 60
+    wt.tick()
+    assert hub.deleted == [sid]
+
+
+def test_refine_typed_text_confirmed_by_peek_not_reaped(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    typed = RAW_GHOST.replace("\x1b[2mkeep", "keep")
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(typed))
+    mk.peek.screens[sid] = typed
+    for _ in range(3):
+        wt.tick()
+        clk.t += 6 * 60
+    assert hub.deleted == []
+
+
+def test_refine_done_line_idle_without_readable_box_not_reaped(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(
+        waiting_for_input=True,
+        prompt_context="x\n✻ Cooked for 1m 5s · done 13:02 ❯ /lead 9")
+    mk.peek.unavailable = True
+    for _ in range(3):
+        wt.tick()
+        clk.t += 6 * 60
+    assert hub.deleted == []
+
+
+def test_refine_done_line_idle_reaped_when_peek_shows_empty_box(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(
+        waiting_for_input=True,
+        prompt_context="x\n✻ Cooked for 1m 5s · done 13:02 ❯ /lead 9")
+    mk.peek.screens[sid] = "done\n❯\xa0\n" + "─" * 10 + "\n" + IDLE_BOX
+    wt.tick()
+    clk.t += 6 * 60
+    wt.tick()
+    assert hub.deleted == [sid]
