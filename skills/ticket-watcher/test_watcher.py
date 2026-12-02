@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -49,7 +50,7 @@ class FakeIssues:
         self.auth_get = False
         self.auth_nums = set()  # get(n) raises AuthExpired for these
 
-    def set(self, n, state, blockers=(), assignee=None):
+    def set(self, n, state, blockers=(), assignee=None, priority=None):
         bl = []
         for b in blockers:
             if isinstance(b, dict):
@@ -57,7 +58,7 @@ class FakeIssues:
             else:
                 bl.append({"number": b[0], "state": b[1]})
         self.tickets[n] = {"number": n, "state": state, "blockers": bl,
-                           "assignee": assignee}
+                           "assignee": assignee, "priority": priority}
 
     def list_state(self, state):
         if self.auth:
@@ -4596,3 +4597,218 @@ def test_reexec_on_update_suppresses_restart_prompt_and_never_retries(
     wt.tick()
     assert len([m for m in logs if "re-executing" in m]) == 1
     assert len([m for m in logs if w.CODE_UPDATED_MSG in m]) == 1
+
+
+# ------------------------------------- #772: restart safety and launch order
+
+def _free_slot(iss, hub, wt, n):
+    """Close #n and idle its session so the next ticks delete it."""
+    sid = wt.s["tracked"][str(n)]["sid"]
+    iss.set(n, "CLOSED")
+    hub.sess[sid]["waiting_for_input"] = True
+    hub.sess[sid]["prompt_context"] = IDLE_BOX
+
+
+def test_launch_saved_before_rest_of_tick(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", include_all=True)
+    iss.set(1, "REFINED")
+    iss.set(2, "REFINED")
+    real, on_disk = hub.create, []
+
+    def create(host, profile, name, prompt):
+        if hub.created:  # 2nd launch: the 1st must already be on disk
+            with open(os.path.join(str(tmp_path), "state.json")) as f:
+                on_disk.append(set(json.load(f)["tracked"]))
+        return real(host, profile, name, prompt)
+    hub.create = create
+    mk().tick()
+    assert on_disk == [{"1"}]
+
+
+def test_kill_mid_tick_then_restart_no_extra_launches(tmp_path):
+    """The #772 incident: killed right after a launch (before it was
+    recorded), the next watcher adopts it instead of filling the cap."""
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", max_sessions=2,
+                                   include_all=True)
+    for n in (1, 2, 3):
+        iss.set(n, "REFINED")
+    real = hub.create
+
+    def create(host, profile, name, prompt):
+        r = real(host, profile, name, prompt)
+        if len(hub.created) == 2:
+            raise SystemExit(143)  # SIGTERM between create and tracking
+        return r
+    hub.create = create
+    with pytest.raises(SystemExit):
+        mk().tick()
+    hub.create = real
+    assert set(mk().s["tracked"]) == {"1"}  # #2 was never recorded
+    wt2 = mk()
+    wt2.tick()
+    wt2.tick()
+    assert len(hub.created) == 2  # no third launch
+    assert set(wt2.s["tracked"]) == {"1", "2"}
+    assert wt2.s["queue"] == [3]
+    assert any("adopted untracked live session PID-lead-2" in m for m in logs)
+
+
+def test_startup_adopts_only_live_sessions_of_workable_tickets(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", max_sessions=3)
+    iss.set(7, "IN_PROGRESS")
+    iss.set(8, "REFINED")
+    iss.set(9, "CLOSED")
+    s7 = hub.add("PID-lead-7")
+    s8 = hub.add("PID-lead-8")
+    hub.add("PID-lead-9")  # ticket closed: not adopted, still holds a slot
+    hub.sess[hub.add("PID-lead-10")]["state"] = "stopped"  # not live
+    hub.add("OTHER-lead-11")  # another project's prefix
+    wt = mk()
+    wt.tick()
+    assert {k: v["sid"] for k, v in wt.s["tracked"].items()} == \
+        {"7": s7, "8": s8}
+    assert sum("adopted untracked live session" in m for m in logs) == 2
+    assert any("PID-lead-9: #9 is not REFINED or IN_PROGRESS, not adopted"
+               in m for m in logs)
+    assert set(mk().s["tracked"]) == {"7", "8"}  # saved
+    iss.set(12, "REFINED")
+    wt.tick()
+    assert hub.created == []  # 2 adopted + live PID-lead-9 = cap of 3
+    assert any("cap of 3 sessions reached" in m for m in logs)
+
+
+def test_adoption_runs_once_and_retries_after_hub_error(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    iss.set(7, "IN_PROGRESS")
+    hub.strict_error = RuntimeError("hub down")
+    wt = mk()
+    wt.tick()
+    assert wt.s["tracked"] == {}
+    assert any("startup adoption skipped" in m for m in logs)
+    hub.strict_error = None
+    hub.add("PID-lead-7")
+    wt.tick()
+    assert "7" in wt.s["tracked"]
+    wt._untrack("7")
+    wt.tick()  # not re-adopted after startup
+    assert "7" not in wt.s["tracked"]
+
+
+def test_renamed_human_ticket_not_adopted(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    iss.set(7, "IN_PROGRESS")
+    wt = mk()
+    wt.s["adopted"] = [7]
+    wt.save()
+    hub.add("PID-lead-7")
+    wt = mk()
+    wt.tick()
+    assert "7" not in wt.s["tracked"]
+
+
+def test_cap_counts_live_untracked_sessions(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", max_sessions=2)
+    wt = mk()
+    wt.tick()  # baseline; adoption found nothing
+    hub.add("PID-lead-50")  # appears later, untracked (not adopted)
+    for n in (1, 2):
+        iss.set(n, "REFINED")
+    wt.tick()
+    assert [c[0] for c in hub.created] == ["PID-lead-1"]
+    assert any("1 live untracked session(s) count toward the cap" in m
+               for m in logs)
+
+
+def test_launch_order_orphans_then_priority_then_number(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, max_sessions=1)
+    iss.set(1, "REFINED")
+    wt.tick()
+    assert [c[0] for c in hub.created] == ["PID-lead-1"]
+    iss.set(2, "IN_PROGRESS")  # orphan
+    iss.set(3, "REFINED", priority="LOW")
+    iss.set(4, "REFINED", priority="HIGHEST")
+    iss.set(5, "REFINED")  # no priority: as MEDIUM
+    iss.set(6, "REFINED", priority="HIGH")
+    wt.tick()
+    wt.tick()  # orphan #2 confirmed and queued
+    assert sorted(wt.s["queue"]) == [2, 3, 4, 5, 6]
+    order = []
+    for n in (1, 2, 4, 6, 5):
+        _free_slot(iss, hub, wt, n)
+        wt.tick()
+        wt.tick()
+        order.append(hub.created[-1][0])
+    assert order == ["PID-lead-2", "PID-lead-4", "PID-lead-6", "PID-lead-5",
+                     "PID-lead-3"]
+
+
+def test_launch_order_unit(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.s["queue"] = [9, 3, 8, 4, 7]
+    wt.s["orphans"] = [9]
+    by_num = {3: {"priority": "LOW"}, 4: {"priority": None},
+              7: {"priority": "HIGHEST"}, 8: {"priority": "HIGHEST"},
+              9: {"priority": "LOWEST"}}
+    assert wt._launch_order(by_num) == [9, 7, 8, 4, 3]
+
+
+def _own_orphan(tmp_path, **kw):
+    """#5 launched by us, then its session vanished (agentd restart)."""
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, max_sessions=1,
+                                        orphan_grace=10, **kw)
+    iss.set(5, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["5"]["sid"]
+    iss.set(5, "IN_PROGRESS")
+    hub.sess.pop(sid)
+    wt.tick()
+    wt.tick()  # 2 misses: untracked
+    assert "5" not in wt.s["tracked"]
+    iss.set(6, "REFINED")
+    wt.tick()  # #5 orphan candidate; #6 queued
+    return mk, wt, iss, hub, clk, logs
+
+
+def test_new_ticket_waits_for_own_orphan_slot(tmp_path):
+    mk, wt, iss, hub, clk, logs = _own_orphan(tmp_path)
+    assert [c[0] for c in hub.created] == ["PID-lead-5"]
+    assert any("#6 queued: 1 slot(s) held for orphan relaunch" in m
+               for m in logs)
+    clk.t += 10 * 60
+    wt.tick()
+    assert [c[0] for c in hub.created] == ["PID-lead-5", "PID-lead-5"]
+    assert wt.s["queue"] == [6]
+
+
+def test_orphan_slot_hold_expires(tmp_path):
+    mk, wt, iss, hub, clk, logs = _own_orphan(tmp_path,
+                                              merged_pr=lambda n: 99)
+    clk.t += 10 * 60
+    wt.tick()  # merged PR: #5 is never relaunched
+    assert [c[0] for c in hub.created] == ["PID-lead-5"]
+    clk.t += w.ORPHAN_RESERVE_SLACK + 1
+    wt.tick()
+    assert [c[0] for c in hub.created] == ["PID-lead-5", "PID-lead-6"]
+
+
+def test_sigterm_saves_state_and_exits(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", include_all=True)
+    iss.set(1, "REFINED")
+    wt = mk()
+    old = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        w.install_stop_handlers()
+
+        def sleep(_):
+            wt.s["queue"].append(99)  # changed after the tick's own save
+            os.kill(os.getpid(), signal.SIGTERM)
+        with pytest.raises(SystemExit) as e:
+            w.run_forever(wt, 30, sleep=sleep)
+        assert e.value.code == 128 + signal.SIGTERM
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+    st = mk().s
+    assert "1" in st["tracked"] and 99 in st["queue"]
+    assert "watcher stopped, state saved" in logs
