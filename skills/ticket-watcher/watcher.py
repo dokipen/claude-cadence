@@ -910,7 +910,9 @@ class Watcher:
         """True when ticket n is already being worked outside this watcher:
         a remote `n-*` branch, an open PR referencing #n, or an assignee
         other than us. Logged once per reason; once it clears the ticket
-        launches normally. An error in the branch/PR check fails closed."""
+        launches normally. An error in the branch/PR check fails closed.
+        A ticket this watcher launched before (an orphan of our own lead)
+        skips the branch/PR check: those are its own leftovers."""
         reason = None
         who = t.get("assignee")
         if who:
@@ -919,13 +921,13 @@ class Watcher:
                               "assignee check is skipped (pass --self-login)")
             elif who != self.self_login:
                 reason = "assigned to %s" % who
-        if reason is None and self.worked:
+        ours = self.s["launches"].get(str(n), 0) > 0
+        if reason is None and self.worked and not ours:
             try:
                 reason = self.worked(n)
             except AuthExpired:
                 raise
-            except Exception as e:
-                self._note_net(e)
+            except Exception as e:  # git/gh trouble is not hub/issues loss
                 self.log_once(("workederr", n, repr(e)),
                               "#%d: already-worked check failed (%r), not "
                               "launching" % (n, e))
@@ -1347,7 +1349,9 @@ class WorkSignals:
         self._branches = self._prs = None
 
     def _call(self, argv):
-        r = self.run(argv, capture_output=True, text=True, timeout=60)
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")  # never hang on auth
+        r = self.run(argv, capture_output=True, text=True, timeout=60,
+                     env=env)
         if r.returncode != 0:
             raise RuntimeError("%s failed: %s" % (" ".join(argv[:3]),
                                (r.stderr or "").strip()[:200]))
@@ -1369,7 +1373,7 @@ class WorkSignals:
     def prs(self):
         if self._prs is None:
             self._prs = json.loads(self._call(
-                ["gh", "pr", "list", "--state", "open", "--limit", "200",
+                ["gh", "pr", "list", "--state", "open", "--limit", "1000",
                  "--json", "number,title,body,headRefName"]) or "[]")
         return self._prs
 

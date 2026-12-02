@@ -2600,3 +2600,55 @@ def test_issues_self_login_parses_whoami():
     def boom(a, **k):
         raise OSError("no issues")
     assert w.issues_self_login(run=boom) is None
+
+
+def test_worked_ticket_never_burns_a_launch(tmp_path):
+    wk = Worked()
+    wk.reasons[5] = "remote branch 5-x exists"
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED")
+    for _ in range(5):
+        wt.tick()
+    assert wt.s["launches"].get("5", 0) == 0
+    assert wt.s["queue"] == [5]
+
+
+def test_own_orphan_skips_branch_pr_check_but_not_assignee(tmp_path):
+    wk = Worked()
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk,
+                                   orphan_grace=0)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED")
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    # our lead pushed a branch, moved the ticket on, then died
+    wk.reasons[5] = "remote branch 5-x exists"
+    wk.calls.clear()
+    iss.set(5, "IN_PROGRESS")
+    hub.sess.clear()
+    for _ in range(4):
+        wt.tick()
+    assert len(hub.created) == 2  # relaunched despite its own branch
+    assert 5 not in wk.calls
+    iss.set(5, "IN_PROGRESS", assignee="alice")
+    hub.sess.clear()
+    for _ in range(4):
+        wt.tick()
+    assert len(hub.created) == 2  # assignee still guards our own orphans
+    assert any("#5 already being worked: assigned to alice" in m
+               for m in logs)
+
+
+def test_worked_check_error_is_not_network_loss(tmp_path):
+    wk = Worked()
+    wk.error = RuntimeError("fetch failed")
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED")
+    for _ in range(5):
+        wt.tick()
+    assert not any(m.startswith("NETWORK DOWN") for m in logs)
