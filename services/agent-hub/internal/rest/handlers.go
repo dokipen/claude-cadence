@@ -255,6 +255,16 @@ func handleGetAgent(h *hub.Hub) http.HandlerFunc {
 	}
 }
 
+// handleVersion reports the agent-hub build version (set via ldflags).
+func handleVersion(version string) http.HandlerFunc {
+	body, _ := json.Marshal(map[string]string{"version": version})
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Write(body)
+	}
+}
+
 // handleGetAgentConfig returns the agent's reported metadata and its redacted
 // effective config. Read-only; config is null if the agent never reported one.
 func handleGetAgentConfig(h *hub.Hub) http.HandlerFunc {

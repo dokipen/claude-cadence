@@ -3,20 +3,24 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, fireEvent, screen, waitFor, cleanup } from "@testing-library/react";
 import type { AgentSession } from "../hooks/useAllSessions";
 
-const { mockFetchConfig, mockAgents } = vi.hoisted(() => ({
+const { mockFetchConfig, mockFetchHubVersion, mockAgents } = vi.hoisted(() => ({
   mockFetchConfig: vi.fn(),
+  mockFetchHubVersion: vi.fn(),
   mockAgents: { value: [] as unknown[] },
 }));
 
+const UI_SHA = "adcac394a2b651d3cae21ce97b1e0d1fbc1609f1";
+
 vi.mock("../styles/agentd-instances.module.css", () => ({ default: {} }));
+vi.mock("../styles/component-versions.module.css", () => ({ default: {} }));
 
 vi.mock("../api/agentHubClient", () => {
   class HubError extends Error {
-    constructor(public status: number, message: string) {
+    constructor(public status: number, message: string, public routeMissing = false) {
       super(message);
     }
   }
-  return { fetchAgentConfig: mockFetchConfig, HubError };
+  return { fetchAgentConfig: mockFetchConfig, fetchHubVersion: mockFetchHubVersion, HubError };
 });
 
 vi.mock("../hooks/useAgents", () => ({
@@ -55,10 +59,16 @@ const report = (over: Record<string, unknown> = {}) => ({
 });
 
 beforeEach(() => {
+  vi.stubGlobal("__BUILD_SHA__", UI_SHA);
+  mockFetchHubVersion.mockReset();
+  mockFetchHubVersion.mockResolvedValue("adcac39");
   mockFetchConfig.mockReset();
   mockAgents.value = [agent({}), agent({ name: "a2", status: "offline", version: "" })];
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 const sessions = [
   sess("a1", "running", "1"),
@@ -145,8 +155,57 @@ describe("AgentdInstances", () => {
     render(<AgentdInstances sessions={sessions} />);
     fireEvent.click(screen.getByRole("button", { name: "a1" }));
     expect((await screen.findByTestId("agentd-config-missing")).textContent).toBe(
-      "This agentd has not reported its config (older version).",
+      "agentd 1.2.3 is too old to report its config — redeploy agentd.",
     );
+  });
+
+  it("says agent-hub is too old when the config route is missing", async () => {
+    mockFetchConfig.mockRejectedValue(new HubError(404, "Not Found", true));
+    render(<AgentdInstances sessions={sessions} />);
+    fireEvent.click(screen.getByRole("button", { name: "a1" }));
+    expect((await screen.findByTestId("agentd-config-hub-too-old")).textContent).toBe(
+      "agent-hub is too old for the config viewer — redeploy agent-hub.",
+    );
+    expect(screen.queryByTestId("agentd-config-offline")).toBeNull();
+    expect(screen.queryByTestId("agentd-config-error")).toBeNull();
+  });
+
+  it("shows UI and agent-hub versions with no warning when they match", async () => {
+    mockAgents.value = [agent({ version: "adcac39" })];
+    render(<AgentdInstances sessions={sessions} />);
+    await waitFor(() => expect(screen.getByTestId("version-hub").textContent).toBe("adcac39"));
+    expect(screen.getByTestId("version-ui").textContent).toBe("adcac39");
+    expect(screen.queryByTestId("version-warnings")).toBeNull();
+    expect(screen.getByTestId("agentd-version-a1").textContent).toBe("adcac39");
+  });
+
+  it("flags an agent-hub and agentd whose sha differs from the UI", async () => {
+    mockFetchHubVersion.mockResolvedValue("f476151");
+    mockAgents.value = [agent({ version: "1111111" }), agent({ name: "a2", version: "adcac39-dirty" })];
+    render(<AgentdInstances sessions={sessions} />);
+    const warnings = await screen.findByTestId("version-warnings");
+    expect(warnings.textContent).toContain("agent-hub f476151 differs from the UI build adcac39");
+    expect(warnings.textContent).toContain("a1 (1111111)");
+    expect(warnings.textContent).not.toContain("a2");
+    expect(screen.getByTestId("agentd-version-a1").textContent).toContain("⚠");
+    expect(screen.getByTestId("agentd-version-a2").textContent).toBe("adcac39-dirty");
+  });
+
+  it("does not flag non-sha versions such as dev", async () => {
+    mockFetchHubVersion.mockResolvedValue("dev");
+    render(<AgentdInstances sessions={sessions} />);
+    await waitFor(() => expect(screen.getByTestId("version-hub").textContent).toBe("dev"));
+    expect(screen.queryByTestId("version-warnings")).toBeNull();
+    expect(screen.getByTestId("agentd-version-a1").textContent).toBe("1.2.3");
+  });
+
+  it("warns when agent-hub is too old to report its version", async () => {
+    mockFetchHubVersion.mockRejectedValue(new HubError(404, "Not Found", true));
+    render(<AgentdInstances sessions={sessions} />);
+    expect((await screen.findByTestId("version-warnings")).textContent).toContain(
+      "agent-hub is too old to report its version — redeploy agent-hub.",
+    );
+    expect(screen.getByTestId("version-hub").textContent).toBe("too old");
   });
 
   it("shows other errors", async () => {

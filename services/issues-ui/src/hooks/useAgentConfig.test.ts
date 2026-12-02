@@ -10,7 +10,7 @@ const { mockFetch, impl } = vi.hoisted(() => ({
 
 vi.mock("../api/agentHubClient", () => {
   class HubError extends Error {
-    constructor(public status: number, message: string) {
+    constructor(public status: number, message: string, public routeMissing = false) {
       super(message);
     }
   }
@@ -45,6 +45,14 @@ describe("useAgentConfig", () => {
     rejectWith(new HubError(404, "nope"));
     const { result } = renderHook(() => useAgentConfig("a1"));
     await waitFor(() => expect(result.current.notFound).toBe(true));
+    expect(result.current.error).toBeNull();
+  });
+
+  it("flags a route-missing 404 as hubTooOld, not notFound", async () => {
+    rejectWith(new HubError(404, "Not Found", true));
+    const { result } = renderHook(() => useAgentConfig("a1"));
+    await waitFor(() => expect(result.current.hubTooOld).toBe(true));
+    expect(result.current.notFound).toBe(false);
     expect(result.current.error).toBeNull();
   });
 

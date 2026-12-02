@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, fireEvent, act, cleanup } from "@testing-library/react";
+import { render, fireEvent, act, cleanup, screen } from "@testing-library/react";
 import { create } from "@bufbuild/protobuf";
 import { SessionSchema } from "../gen/hub/v1/hub_pb";
 import type { AgentSession } from "../hooks/useAllSessions";
@@ -101,6 +101,10 @@ vi.mock("./TilingLayout", () => ({
   },
 }));
 
+vi.mock("./ComponentVersions", () => ({
+  ComponentVersions: ({ mode }: { mode?: string }) => <div data-testid="component-versions" data-mode={mode} />,
+}));
+
 vi.mock("./MobileSessionView", () => ({
   MobileSessionView: ({ onBack, onClose }: { onBack: () => void; onClose: () => void; win: unknown }) => (
     <div data-testid="mobile-session-view">
@@ -137,6 +141,15 @@ const makeSession = (id: string, agentName: string): AgentSession => ({
 });
 
 describe("AgentManager", () => {
+  it("renders the stale-version banner in warnings-only mode", () => {
+    render(
+      <MemoryRouter>
+        <AgentManager sessions={[]} sessionsLoaded={true} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("component-versions").getAttribute("data-mode")).toBe("warnings");
+  });
+
   it("minimized session button no longer has the open CSS class", async () => {
     const agentName = "test-agent";
     const sessionId = "sess-1";

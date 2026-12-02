@@ -8,6 +8,8 @@ interface UseAgentConfigResult {
   error: string | null;
   /** True when the hub reports the agent as unknown/evicted (404). */
   notFound: boolean;
+  /** True when the running agent-hub predates the config route (route-missing 404). */
+  hubTooOld: boolean;
   /** Re-fetches the config (read-only). */
   refresh: () => void;
 }
@@ -23,17 +25,19 @@ export function useAgentConfig(name: string | null): UseAgentConfigResult {
     let cancelled = false;
     fetchAgentConfig(name)
       .then((report) => {
-        if (!cancelled) setState({ name, result: { report, error: null, notFound: false } });
+        if (!cancelled) setState({ name, result: { report, error: null, notFound: false, hubTooOld: false } });
       })
       .catch((err: unknown) => {
         if (cancelled) return;
-        const notFound = err instanceof HubError && err.status === 404;
+        const hubTooOld = err instanceof HubError && err.routeMissing;
+        const notFound = !hubTooOld && err instanceof HubError && err.status === 404;
         setState({
           name,
           result: {
             report: null,
             notFound,
-            error: notFound ? null : err instanceof Error ? err.message : "Failed to fetch agent config",
+            hubTooOld,
+            error: notFound || hubTooOld ? null : err instanceof Error ? err.message : "Failed to fetch agent config",
           },
         });
       });
@@ -42,7 +46,7 @@ export function useAgentConfig(name: string | null): UseAgentConfigResult {
     };
   }, [name, tick]);
 
-  if (!name) return { report: null, loading: false, error: null, notFound: false, refresh };
-  if (!state || state.name !== name) return { report: null, loading: true, error: null, notFound: false, refresh };
+  if (!name) return { report: null, loading: false, error: null, notFound: false, hubTooOld: false, refresh };
+  if (!state || state.name !== name) return { report: null, loading: true, error: null, notFound: false, hubTooOld: false, refresh };
   return { ...state.result, loading: false, refresh };
 }

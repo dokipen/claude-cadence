@@ -3,6 +3,8 @@ import { useAgents } from "../hooks/useAgents";
 import { useAgentConfig } from "../hooks/useAgentConfig";
 import type { AgentSession } from "../hooks/useAllSessions";
 import type { Agent } from "../types";
+import { ComponentVersions } from "./ComponentVersions";
+import { compareToUi, shortVersion } from "../utils/buildVersion";
 import styles from "../styles/agentd-instances.module.css";
 
 interface AgentdInstancesProps {
@@ -48,9 +50,16 @@ function ConfigView({ value }: { value: unknown }) {
 }
 
 function ConfigPane({ name }: { name: string }) {
-  const { report, loading, error, notFound, refresh } = useAgentConfig(name);
+  const { report, loading, error, notFound, hubTooOld, refresh } = useAgentConfig(name);
 
   if (loading) return <p data-testid="agentd-config-loading">Loading config…</p>;
+  if (hubTooOld) {
+    return (
+      <p className={styles.notice} data-testid="agentd-config-hub-too-old">
+        agent-hub is too old for the config viewer — redeploy agent-hub.
+      </p>
+    );
+  }
   if (notFound) {
     return <p className={styles.notice} data-testid="agentd-config-offline">Agent is offline and no config is available.</p>;
   }
@@ -74,7 +83,9 @@ function ConfigPane({ name }: { name: string }) {
         Config path: <code data-testid="agentd-config-path">{report.path || "—"}</code>
       </p>
       {report.config === null ? (
-        <p data-testid="agentd-config-missing">This agentd has not reported its config (older version).</p>
+        <p className={styles.notice} data-testid="agentd-config-missing">
+          agentd{report.version ? ` ${shortVersion(report.version)}` : ""} is too old to report its config — redeploy agentd.
+        </p>
       ) : (
         <ConfigView value={report.config} />
       )}
@@ -98,6 +109,7 @@ export function AgentdInstances({ sessions }: AgentdInstancesProps) {
           Install agentd
         </a>
       </div>
+      <ComponentVersions agents={agents} />
       {error && <p className={styles.error}>{error}</p>}
       {loading && agents.length === 0 ? (
         <p>Loading agents…</p>
@@ -129,7 +141,15 @@ export function AgentdInstances({ sessions }: AgentdInstancesProps) {
                   </button>
                 </td>
                 <td data-testid={`agentd-status-${a.name}`}>{a.status}</td>
-                <td>{a.version || "—"}</td>
+                <td data-testid={`agentd-version-${a.name}`}>
+                  {compareToUi(a.version) === "differs" ? (
+                    <span className={styles.stale} title="Differs from the UI build — redeploy agentd if UI features fail">
+                      {shortVersion(a.version)} ⚠
+                    </span>
+                  ) : (
+                    shortVersion(a.version)
+                  )}
+                </td>
                 <td>{hostLabel(a)}</td>
                 <td>{formatLastSeen(a.lastSeen)}</td>
                 <td data-testid={`agentd-sessions-${a.name}`}>{liveCount(a.name)}</td>

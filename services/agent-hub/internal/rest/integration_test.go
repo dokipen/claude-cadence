@@ -46,14 +46,14 @@ func testConfig(apiToken, agentToken string) *config.Config {
 
 // startIntegrationServer creates a hub, REST server, starts them, and returns
 // the hub, base URL, and cleanup function.
-func startIntegrationServer(t *testing.T, cfg *config.Config) (*hub.Hub, string) {
+func startIntegrationServer(t *testing.T, cfg *config.Config, opts ...rest.Option) (*hub.Hub, string) {
 	t.Helper()
 
 	h := hub.New(cfg.Heartbeat.Interval, cfg.Heartbeat.Timeout, cfg.Heartbeat.KeepaliveInterval, cfg.AgentTTL, 0)
 	h.Start()
 	t.Cleanup(h.Stop)
 
-	srv := rest.New(h, cfg)
+	srv := rest.New(h, cfg, opts...)
 	go srv.Start()
 	t.Cleanup(srv.Stop)
 
