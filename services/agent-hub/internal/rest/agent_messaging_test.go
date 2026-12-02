@@ -1264,6 +1264,34 @@ func TestSendAgentMessage_RotatingFromHitsIPLimit(t *testing.T) {
 	}
 }
 
+// Behind a trusted proxy, the messaging IP flood cap keys on the forwarded
+// client IP, so callers behind the proxy get separate buckets (#750).
+func TestSendAgentMessage_IPLimitUsesResolvedClientIP(t *testing.T) {
+	h, _ := setupTwoAgents(t, nil)
+	limits := generousLimiter()
+	limits.ip = newKeyedLimiter(rate.Every(time.Hour), 1, 100)
+	handler := clientIPMiddleware(mustTrusted(t, "10.0.0.1"))(messagingMux(h, limits))
+	const body = `{"from":"s-other","text":"hi"}`
+	send := func(xff string) *httptest.ResponseRecorder {
+		rw := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/api/v1/sessions/s-lead/messages", strings.NewReader(body))
+		req.RemoteAddr = "10.0.0.1:1234"
+		req.Header.Set(sessionTokenHeader, tokenForBody(body))
+		req.Header.Set("X-Forwarded-For", xff)
+		handler.ServeHTTP(rw, req)
+		return rw
+	}
+	if rw := send("203.0.113.9"); rw.Code != http.StatusAccepted {
+		t.Fatalf("client A: expected 202, got %d: %s", rw.Code, rw.Body.String())
+	}
+	if rw := send("198.51.100.9"); rw.Code != http.StatusAccepted {
+		t.Fatalf("client B: expected 202 (own bucket), got %d: %s", rw.Code, rw.Body.String())
+	}
+	if rw := send("203.0.113.9"); rw.Code != http.StatusTooManyRequests {
+		t.Fatalf("client A again: expected 429, got %d", rw.Code)
+	}
+}
+
 func TestSendAgentMessage_ExactlyMaxTextAccepted(t *testing.T) {
 	h, calls := setupTwoAgents(t, nil)
 	text := strings.Repeat("a", MaxAgentMessageTextSize)

@@ -476,10 +476,11 @@ func TestWSKeepaliveLoop_Disabled(t *testing.T) {
 // TestWSKeepaliveLoop_KeepsAgentOnline verifies that protocol-level keepalive pings
 // are sent and the agent remains online when responding normally.
 func TestWSKeepaliveLoop_KeepsAgentOnline(t *testing.T) {
-	// Use a short keepalive interval to trigger multiple pings in the test window.
-	// The ping timeout is half the interval, so keep it wide enough (50ms) that a
-	// pong delayed by a loaded test machine does not read as a dead connection.
-	h, url := startTestHubWithKeepalive(t, 30*time.Second, 5*time.Second, 100*time.Millisecond)
+	// Short enough for several pings in the test window, long enough that the
+	// pong deadline (keepaliveInterval/2 = 100ms) survives scheduler delays
+	// under a loaded -race run. At 20ms (10ms deadline) this flaked (#784).
+	const keepalive = 200 * time.Millisecond
+	h, url := startTestHubWithKeepalive(t, 30*time.Second, 5*time.Second, keepalive)
 
 	connectAgent(t, url, "test-agent")
 	agent := waitForAgent(t, h, "test-agent")
@@ -489,7 +490,7 @@ func TestWSKeepaliveLoop_KeepsAgentOnline(t *testing.T) {
 	}
 
 	// Wait long enough for several keepalive pings to have fired.
-	time.Sleep(350 * time.Millisecond)
+	time.Sleep(7 * keepalive / 2)
 
 	// Agent should still be online — keepalive pings must not cause spurious offline marking.
 	if agent.Status() != StatusOnline {

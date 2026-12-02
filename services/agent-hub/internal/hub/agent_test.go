@@ -8,6 +8,28 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestTouchIfOnline(t *testing.T) {
+	a := NewConnectedAgent("a", nil, &RegisterParams{Name: "a"})
+	past := time.Now().Add(-time.Hour)
+
+	a.mu.Lock()
+	a.lastSeen = past
+	a.mu.Unlock()
+	a.TouchIfOnline()
+	if !a.LastSeen().After(past) {
+		t.Fatalf("online agent: LastSeen not refreshed")
+	}
+
+	a.SetStatus(StatusOffline)
+	a.mu.Lock()
+	a.lastSeen = past
+	a.mu.Unlock()
+	a.TouchIfOnline()
+	if !a.LastSeen().Equal(past) {
+		t.Fatalf("offline agent: LastSeen refreshed to %v", a.LastSeen())
+	}
+}
+
 func TestRegisterTerminalRelay_StaleCleanupDoesNotClobberLiveRegistration(t *testing.T) {
 	sessionUUID := uuid.MustParse("12345678-1234-1234-1234-123456789abc")
 

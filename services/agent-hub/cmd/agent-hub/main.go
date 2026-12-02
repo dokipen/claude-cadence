@@ -103,7 +103,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		slog.Info("starting agent-hub", "addr", srv.Addr())
+		slog.Info("starting agent-hub", "addr", srv.Addr(), "trusted_proxies", cfg.TrustedProxies)
 		warnIfAuthDisabled(slog.Default(), cfg.Auth.Mode, srv.Addr())
 		errCh <- srv.Start()
 	}()
