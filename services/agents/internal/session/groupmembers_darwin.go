@@ -4,7 +4,6 @@ package session
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -50,13 +49,13 @@ func listMembersOfDefault(leaders []int) (map[int][]sessionMember, error) {
 		pids = append(pids, strconv.Itoa(pid))
 	}
 	// ps exits 1 when some listed pids have exited; its output for the rest
-	// is still complete, so an exit error with output is not a failure.
+	// is still complete, so an exit error with output is not a failure. With
+	// no output at all, report an error rather than "no members": every pid
+	// exiting between the two calls is indistinguishable from a ps failure,
+	// and an error keeps the previous anchors instead of wiping them.
 	out, err = runPS("-o", "pid=,stat=,lstart=", "-p", strings.Join(pids, ","))
-	if err != nil && out == "" {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) {
-			return nil, err
-		}
+	if err != nil && strings.TrimSpace(out) == "" {
+		return nil, fmt.Errorf("ps -p: %w", err)
 	}
 	return groupMembers(out, owner), nil
 }
