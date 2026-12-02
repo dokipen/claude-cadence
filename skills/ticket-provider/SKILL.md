@@ -119,7 +119,7 @@ The two providers use different terminology in some areas:
 | Estimate | Label (`estimate:5`) | Story points field (`--points 5`) |
 | Priority | Not native (use labels) | Native field (`--priority HIGH`) |
 | Labels | By name | By ID (use `issues label list --json` to resolve) |
-| Claim/start work | Add `in-progress` label | Transition to `IN_PROGRESS` |
+| Claim/start work | Assign `@me` + add `in-progress` label | Assign self + transition to `IN_PROGRESS` |
 | Mark refined | Add `refined` label | Transition to `REFINED` |
 | Blocking | GitHub dependencies API | `issues block add/remove --blocker X --blocked Y --json` |
 
@@ -229,29 +229,39 @@ EOF
   --json
 ```
 
-### Claim Ticket (transition to IN_PROGRESS)
+### Claim Ticket (assign + transition to IN_PROGRESS)
 
-Check the ticket's current state first, then transition through required intermediate states:
+Claiming a ticket takes **both** steps: assign it to yourself, then move it to `IN_PROGRESS`. Do not skip the assign step. `/lead-watch` skips tickets assigned to someone else, so an unassigned ticket can still be picked up by a second session on the same ticket and branch.
 
-- If `BACKLOG`: transition BACKLOG → REFINED → IN_PROGRESS
-- If `REFINED`: transition → IN_PROGRESS
-- If already `IN_PROGRESS`: skip
-- If `CLOSED`: transition CLOSED → BACKLOG → REFINED → IN_PROGRESS
+1. **Assign** the ticket to the current user (always, even if it is already `IN_PROGRESS`).
+2. **Transition** to `IN_PROGRESS`. Check the ticket's current state first, then go through the required intermediate states:
+   - If `BACKLOG`: transition BACKLOG → REFINED → IN_PROGRESS
+   - If `REFINED`: transition → IN_PROGRESS
+   - If already `IN_PROGRESS`: skip
+   - If `CLOSED`: transition CLOSED → BACKLOG → REFINED → IN_PROGRESS
 
 **GitHub (default):**
 ```bash
-gh issue edit [NUMBER] --add-label "in-progress"
+gh issue edit [NUMBER] --add-assignee @me --add-label "in-progress"
 ```
 
 **Issues API (MCP preferred):**
-Chain `mcp__issues__ticket_transition` calls as needed:
+Assign first, then chain `mcp__issues__ticket_transition` calls as needed. `ticket_assign` needs your user CUID, which the `issues` CLI prints:
+```bash
+issues auth whoami --json | jq -r '.id'
 ```
-# Step 1 — only if currently BACKLOG (skip if already REFINED):
+```
+# Step 1 — assign to yourself:
+mcp__issues__ticket_assign
+  ticketId: "<TICKET_CUID>"   # Required: CUID from ticket view (e.g. "cmn…")
+  userId: "<USER_CUID>"       # Required: from `issues auth whoami --json | jq -r '.id'`
+
+# Step 2 — only if currently BACKLOG (skip if already REFINED):
 mcp__issues__ticket_transition
   id: "<TICKET_CUID>"   # Required: CUID from ticket view (e.g. "cmn…")
   to: "REFINED"         # Required: BACKLOG | REFINED | IN_PROGRESS | CLOSED
 
-# Step 2:
+# Step 3:
 mcp__issues__ticket_transition
   id: "<TICKET_CUID>"   # Required: CUID from ticket view (e.g. "cmn…")
   to: "IN_PROGRESS"     # Required: BACKLOG | REFINED | IN_PROGRESS | CLOSED
@@ -259,7 +269,8 @@ mcp__issues__ticket_transition
 
 **Issues API (CLI fallback):**
 ```bash
-issues ticket transition TICKET_ID --to REFINED --json      # if currently BACKLOG
+issues assign TICKET_ID --project "$PROJECT" --user me --json   # --user accepts me, your login, or a user CUID
+issues ticket transition TICKET_ID --to REFINED --json          # if currently BACKLOG
 issues ticket transition TICKET_ID --to IN_PROGRESS --json
 ```
 
