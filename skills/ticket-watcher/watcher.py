@@ -891,6 +891,85 @@ def _is_nudge_text(unsent):
     return bool(flat) and re.sub(r"\s+", "", NUDGE_TEXT).startswith(flat)
 
 
+CODE_UPDATED_MSG = "CODE UPDATED on disk: restart the watcher to pick up changes"
+CODE_REMOVED_MSG = ("CODE UPDATED on disk (source removed): restart the "
+                    "watcher from the repo root to pick up changes")
+CWD_GONE_MSG = "CWD GONE: restart the watcher from the repo root"
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class StaleCheck:
+    """Notice when this running process no longer matches the disk (#773).
+
+    A long-running watcher keeps executing the code it started with, so
+    fixes merged later never reach it; and if it was started from a feature
+    worktree that is later removed, every subprocess inherits a deleted cwd.
+    check() returns the set of problems seen now: "code" (source changed or
+    removed), "cwd" (the start directory is gone or replaced)."""
+
+    def __init__(self, source, cwd=None):
+        self.source = os.path.abspath(source)
+        self.cwd = cwd if cwd is not None else os.getcwd()
+        st = os.stat(self.source)
+        self._stat = (st.st_mtime_ns, st.st_size)
+        self._hash = _sha256(self.source)
+        cst = os.stat(self.cwd)
+        self._cwd_id = (cst.st_dev, cst.st_ino)
+
+    def code_changed(self):
+        """'removed', 'changed' or None. A touch alone is not a change."""
+        try:
+            st = os.stat(self.source)
+        except FileNotFoundError:
+            return "removed"
+        if (st.st_mtime_ns, st.st_size) == self._stat:
+            return None
+        try:
+            h = _sha256(self.source)
+        except FileNotFoundError:
+            return "removed"
+        if h == self._hash:
+            self._stat = (st.st_mtime_ns, st.st_size)  # touched only
+            return None
+        return "changed"
+
+    def cwd_gone(self):
+        try:
+            st = os.stat(self.cwd)
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        # Same path, new directory (worktree removed and re-created): the
+        # process still sits in the deleted one.
+        return (st.st_dev, st.st_ino) != self._cwd_id
+
+    def check(self):
+        found = set()
+        if self.code_changed():
+            found.add("code")
+        if self.cwd_gone():
+            found.add("cwd")
+        return found
+
+    def reexec_ready(self):
+        """True when the new source is present, compiles and the cwd is
+        intact, so re-executing it is safe."""
+        if self.code_changed() != "changed" or self.cwd_gone():
+            return False
+        try:
+            with open(self.source, "rb") as f:
+                compile(f.read(), self.source, "exec")
+        except (OSError, SyntaxError, ValueError):
+            return False
+        return True
+
+
 class Watcher:
     def __init__(self, mode, hub, issues, host, profile, prefix, state_dir,
                  max_sessions=None, include=(), include_all=False,
@@ -898,7 +977,12 @@ class Watcher:
                  nudge_after=10, sleep=time.sleep, refine_idle_reap=5,
                  orphan_grace=10, merged_pr=None, worked=None,
                  self_login=None, hold=DEFAULT_HOLD, local_work=None,
-                 activity_window=30, repo=None):
+                 activity_window=30, repo=None, selfcheck=None,
+                 reexec_on_update=False):
+        # selfcheck: StaleCheck (or None); logs CODE UPDATED / CWD GONE (#773)
+        self.selfcheck = selfcheck
+        self.reexec_on_update = reexec_on_update
+        self.reexec_failed = False
         if merged_pr is None and orphans and mode == "lead":
             merged_pr = gh_merged_pr
         if worked is None and mode == "lead":
@@ -1028,10 +1112,41 @@ class Watcher:
                 self.auth_logged = False
         finally:
             self._update_net()
+            self._check_self()
             try:
                 self.save()
             except Exception as e:
                 self.log("save error: %r" % (e,))
+
+    def _check_self(self):
+        """Log once per process when the source or cwd changed (#773)."""
+        if not self.selfcheck:
+            return
+        try:
+            found = self.selfcheck.check()
+        except Exception as e:  # never die
+            self.log_once(("selfcheck", repr(e)),
+                          "self-check error: %r" % (e,))
+            return
+        if "code" in found and not self.will_reexec():
+            removed = not os.path.exists(self.selfcheck.source)
+            self.log_once(("selfcheck", "code"),
+                          CODE_REMOVED_MSG if removed else CODE_UPDATED_MSG)
+        if "cwd" in found:
+            self.log_once(("selfcheck", "cwd"),
+                          "%s (started in %s)" % (CWD_GONE_MSG,
+                                                  self.selfcheck.cwd))
+
+    def will_reexec(self):
+        """True when main() should re-exec now (--reexec-on-update). Then
+        the restart prompt is not logged: the watcher restarts itself, and
+        a human restart would race it. A failed exec is never retried."""
+        if not (self.reexec_on_update and self.selfcheck) or self.reexec_failed:
+            return False
+        try:
+            return self.selfcheck.reexec_ready()
+        except Exception:
+            return False
 
     def _note_net(self, e):
         """Record a network error seen anywhere in this tick."""
@@ -2401,6 +2516,10 @@ def main(argv=None):
     ap.add_argument("--no-default-hold", action="store_true",
                     help="drop the built-in hold list (sudo, rm -rf, "
                          "--force, kill, ...); only --hold patterns apply")
+    ap.add_argument("--reexec-on-update", action="store_true",
+                    help="re-exec with the same argv when watcher.py changes "
+                         "on disk and still compiles (state persists; the "
+                         "PID stays the same)")
     args = ap.parse_args(argv)
     if args.cmd == "peek":
         return cmd_peek(args)
@@ -2467,12 +2586,35 @@ def main(argv=None):
                 self_login=(args.self_login or issues_self_login())
                 if args.mode == "lead" else None,
                 hold=hold,
-                peek=lambda h, s: peek_screen(hub_url, h, s))
+                peek=lambda h, s: peek_screen(hub_url, h, s),
+                selfcheck=StaleCheck(__file__),
+                reexec_on_update=args.reexec_on_update)
     w.log("watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds"
           % (project, args.mode, host, profile, prefix, w.max, args.poll))
+    if "/.worktrees/" in os.getcwd() + "/":
+        w.log("warning: started from a worktree (%s); start the watcher from "
+              "the repo root so removing the worktree cannot strand it"
+              % os.getcwd())
     while True:
         w.tick()
+        if w.will_reexec():
+            reexec(w, argv)
         time.sleep(args.poll)
+
+
+def reexec(w, argv=None, execv=os.execv):
+    """Replace this process with the updated watcher.py, same argv (#773).
+    tick() has already saved state; the PID is unchanged. A failed exec
+    is logged once with the restart prompt and never retried."""
+    args = sys.argv[1:] if argv is None else list(argv)
+    cmd = [sys.executable, "-u", w.selfcheck.source] + args
+    w.log("CODE UPDATED on disk: re-executing %s" % w.selfcheck.source)
+    try:
+        execv(sys.executable, cmd)
+    except OSError as e:
+        w.reexec_failed = True
+        w._once.add(("selfcheck", "code"))  # this line carries the prompt
+        w.log("re-exec failed: %r; %s" % (e, CODE_UPDATED_MSG))
 
 
 if __name__ == "__main__":
