@@ -4472,4 +4472,35 @@ def test_reexec_uses_same_argv_and_logs_failure(tmp_path, stale):
     def fail(p, a):
         raise OSError("nope")
     w.reexec(wt, [], execv=fail)
-    assert any("re-exec failed" in m for m in logs)
+    assert any("re-exec failed" in m and w.CODE_UPDATED_MSG in m
+               for m in logs)
+    assert wt.reexec_failed
+
+
+def test_reexec_on_update_suppresses_restart_prompt_and_never_retries(
+        tmp_path, stale):
+    src, _, sc = stale
+    mk, iss, hub, clk, logs = make(tmp_path / "state", selfcheck=sc,
+                                   reexec_on_update=True)
+    wt = mk()
+    assert not wt.will_reexec()  # nothing changed
+    src.write_text("def broken(:\n")
+    wt.tick()  # does not compile: no re-exec, so the prompt is logged
+    assert not wt.will_reexec()
+    assert [m for m in logs if "CODE UPDATED" in m] == [w.CODE_UPDATED_MSG]
+
+    logs.clear()
+    wt._once.clear()
+    src.write_text("x = 4\n")
+    wt.tick()  # compiles: main() re-execs; a human restart would race it
+    assert wt.will_reexec()
+    assert not [m for m in logs if "CODE UPDATED" in m]
+
+    def fail(p, a):
+        raise OSError("nope")
+    w.reexec(wt, [], execv=fail)
+    assert not wt.will_reexec()  # never retried
+    wt.tick()
+    wt.tick()
+    assert len([m for m in logs if "re-executing" in m]) == 1
+    assert len([m for m in logs if w.CODE_UPDATED_MSG in m]) == 1

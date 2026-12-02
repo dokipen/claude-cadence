@@ -969,9 +969,12 @@ class Watcher:
                  nudge_after=10, sleep=time.sleep, refine_idle_reap=5,
                  orphan_grace=10, merged_pr=None, worked=None,
                  self_login=None, hold=DEFAULT_HOLD, local_work=None,
-                 activity_window=30, repo=None, selfcheck=None):
+                 activity_window=30, repo=None, selfcheck=None,
+                 reexec_on_update=False):
         # selfcheck: StaleCheck (or None); logs CODE UPDATED / CWD GONE (#773)
         self.selfcheck = selfcheck
+        self.reexec_on_update = reexec_on_update
+        self.reexec_failed = False
         if merged_pr is None and orphans and mode == "lead":
             merged_pr = gh_merged_pr
         if worked is None and mode == "lead":
@@ -1117,7 +1120,7 @@ class Watcher:
             self.log_once(("selfcheck", repr(e)),
                           "self-check error: %r" % (e,))
             return
-        if "code" in found:
+        if "code" in found and not self.will_reexec():
             removed = not os.path.exists(self.selfcheck.source)
             self.log_once(("selfcheck", "code"),
                           CODE_REMOVED_MSG if removed else CODE_UPDATED_MSG)
@@ -1125,6 +1128,17 @@ class Watcher:
             self.log_once(("selfcheck", "cwd"),
                           "%s (started in %s)" % (CWD_GONE_MSG,
                                                   self.selfcheck.cwd))
+
+    def will_reexec(self):
+        """True when main() should re-exec now (--reexec-on-update). Then
+        the restart prompt is not logged: the watcher restarts itself, and
+        a human restart would race it. A failed exec is never retried."""
+        if not (self.reexec_on_update and self.selfcheck) or self.reexec_failed:
+            return False
+        try:
+            return self.selfcheck.reexec_ready()
+        except Exception:
+            return False
 
     def _note_net(self, e):
         """Record a network error seen anywhere in this tick."""
@@ -2563,7 +2577,8 @@ def main(argv=None):
                 if args.mode == "lead" else None,
                 hold=hold,
                 peek=lambda h, s: peek_screen(hub_url, h, s),
-                selfcheck=StaleCheck(__file__))
+                selfcheck=StaleCheck(__file__),
+                reexec_on_update=args.reexec_on_update)
     w.log("watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds"
           % (project, args.mode, host, profile, prefix, w.max, args.poll))
     if "/.worktrees/" in os.getcwd() + "/":
@@ -2572,22 +2587,24 @@ def main(argv=None):
               % os.getcwd())
     while True:
         w.tick()
-        if args.reexec_on_update and w.selfcheck.reexec_ready():
+        if w.will_reexec():
             reexec(w, argv)
         time.sleep(args.poll)
 
 
 def reexec(w, argv=None, execv=os.execv):
     """Replace this process with the updated watcher.py, same argv (#773).
-    tick() has already saved state; the PID is unchanged."""
+    tick() has already saved state; the PID is unchanged. A failed exec
+    is logged once with the restart prompt and never retried."""
     args = sys.argv[1:] if argv is None else list(argv)
     cmd = [sys.executable, "-u", w.selfcheck.source] + args
     w.log("CODE UPDATED on disk: re-executing %s" % w.selfcheck.source)
     try:
         execv(sys.executable, cmd)
     except OSError as e:
-        w.log_once(("reexec", repr(e)), "re-exec failed: %r; %s"
-                   % (e, CODE_UPDATED_MSG))
+        w.reexec_failed = True
+        w._once.add(("selfcheck", "code"))  # this line carries the prompt
+        w.log("re-exec failed: %r; %s" % (e, CODE_UPDATED_MSG))
 
 
 if __name__ == "__main__":
