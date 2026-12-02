@@ -100,22 +100,54 @@ const shortSeparators = ";&|()`\n"
 // backslash escapes and line continuations, and tracks which known commands
 // appeared in the current command segment. State carries across scan calls, so
 // an argv list can be fed element by element.
+//
+// A quoted word that holds whitespace ("sh -c 'mysql -p x'") is scanned again
+// as a command line of its own, up to maxShortDepth levels. A quote that is
+// never closed is read as a literal character so that it cannot hide the rest
+// of the input ("echo it's done; mysql -p x"). After one, the segment bounds
+// are unreliable, so separators no longer forget the commands seen ("mysql -e
+// "select 1; -p x" stays redacted). ANSI-C $'...' quoting is read as plain
+// single quotes.
 type shortScanner struct {
-	seen    map[string]bool // short flags whose command is in the segment
-	pending bool            // the previous word was a bare secret short flag
+	seen     map[string]bool // short flags whose command is in the segment
+	pending  bool            // the previous word was a bare secret short flag
+	depth    int             // nesting level of quoted command lines
+	unclosed bool            // an unclosed quote was seen
 }
 
-func (sc *shortScanner) reset() { sc.seen, sc.pending = nil, false }
+const maxShortDepth = 4
+
+func (sc *shortScanner) reset() {
+	if !sc.unclosed {
+		sc.seen = nil
+	}
+	sc.pending = false
+}
+
+// continuation returns the length of a backslash line continuation ("\\\n"
+// or "\\\r\n") at s[i], or 0.
+func continuation(s string, i int) int {
+	switch {
+	case s[i] != '\\' || i+1 >= len(s):
+		return 0
+	case s[i+1] == '\n':
+		return 2
+	case s[i+1] == '\r' && i+2 < len(s) && s[i+2] == '\n':
+		return 3
+	}
+	return 0
+}
 
 func (sc *shortScanner) scan(s string) string {
 	var out strings.Builder
 	last := 0
 	for i := 0; i < len(s); {
 		c := s[i]
-		switch {
-		case c == '\\' && i+1 < len(s) && s[i+1] == '\n': // line continuation
-			i += 2
+		if n := continuation(s, i); n > 0 {
+			i += n
 			continue
+		}
+		switch {
 		case c == ' ' || c == '\t' || c == '\r':
 			i++
 			continue
@@ -125,10 +157,21 @@ func (sc *shortScanner) scan(s string) string {
 			continue
 		}
 		start := i
-		var w strings.Builder
+		var w []byte
 		var quote byte
+		quoted := false
+		qStart, qLen := 0, 0 // where the open quote began, and len(w) then
 	word:
-		for ; i < len(s); i++ {
+		for {
+			if i >= len(s) {
+				if quote == 0 {
+					break
+				}
+				// Unclosed quote: take it as a literal and rescan after it.
+				w = append(w[:qLen], quote)
+				i, quote, sc.unclosed = qStart+1, 0, true
+				continue
+			}
 			c := s[i]
 			switch {
 			case quote != 0:
@@ -136,25 +179,29 @@ func (sc *shortScanner) scan(s string) string {
 					quote = 0
 				} else if c == '\\' && quote == '"' && i+1 < len(s) {
 					i++
-					w.WriteByte(s[i])
+					w = append(w, s[i])
 				} else {
-					w.WriteByte(c)
+					w = append(w, c)
 				}
 			case c == '\'' || c == '"':
-				quote = c
+				quote, quoted, qStart, qLen = c, true, i, len(w)
+			case continuation(s, i) > 0:
+				break word
 			case c == '\\' && i+1 < len(s):
-				if s[i+1] == '\n' { // line continuation ends the word
-					break word
-				}
 				i++
-				w.WriteByte(s[i])
+				w = append(w, s[i])
 			case c == ' ' || c == '\t' || c == '\r' || strings.IndexByte(shortSeparators, c) >= 0:
 				break word
 			default:
-				w.WriteByte(c)
+				w = append(w, c)
 			}
+			i++
 		}
-		if red, ok := sc.word(w.String()); ok {
+		red, ok := sc.word(string(w))
+		if !ok && quoted {
+			red, ok = sc.nested(string(w), s[start:i])
+		}
+		if ok {
 			out.WriteString(s[last:start])
 			out.WriteString(red)
 			last = i
@@ -198,6 +245,23 @@ func (sc *shortScanner) word(w string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// nested scans w, the unquoted text of the quoted word raw, as a command line
+// of its own and returns raw rewritten if that redacted anything.
+func (sc *shortScanner) nested(w, raw string) (string, bool) {
+	if sc.depth >= maxShortDepth || !strings.ContainsAny(w, " \t\n") {
+		return "", false
+	}
+	inner := shortScanner{depth: sc.depth + 1}
+	res := inner.scan(w)
+	if res == w {
+		return "", false
+	}
+	if q := raw[0]; (q == '\'' || q == '"') && len(raw) > 1 && raw[len(raw)-1] == q {
+		return string(q) + res + string(q), true
+	}
+	return res, true
 }
 
 // scrubShortFlags redacts the value of -p/-a/-b after a command that uses it
@@ -266,7 +330,7 @@ func scrubHeader(m []string) string {
 // arguments, env assignments, URLs, headers, well-known token formats).
 func scrubString(s string) string {
 	// Short flags first: later rules can consume a ';' or '&' that
-	// shortFlagCommand needs to find command boundaries.
+	// shortScanner needs to find command boundaries.
 	s = scrubShortFlags(s)
 	s = userinfoRe.ReplaceAllString(s, "${1}"+RedactedPlaceholder+"@")
 	s = literalRe.ReplaceAllString(s, RedactedPlaceholder)

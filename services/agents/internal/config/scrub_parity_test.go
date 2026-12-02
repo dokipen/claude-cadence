@@ -13,15 +13,14 @@ import (
 // hubRedactSource is the authoritative copy that scrub.go mirrors.
 const hubRedactSource = "../../../agent-hub/internal/redact/redact.go"
 
-// mirroredDecls are the declarations scrub.go copies from the hub redactor.
-// They must match exactly once RedactedPlaceholder is read as Placeholder and
-// scrubString as String.
-var mirroredDecls = []string{
-	"normalizeKey", "substrKeyRe", "segmentKeys", "weakSegments", "qualifiedSegments",
-	"benignTails", "keyClass", "userinfoRe", "literalRe", "bearerRe", "headerQRe",
-	"headerRe", "userRe", "flagRe", "assignRe", "secretHeaderRe", "scrubHeader",
-	"shortFlagCmds", "shortSeparators", "shortScanner", "shortScanner.reset",
-	"shortScanner.scan", "shortScanner.word", "scrubShortFlags",
+// hubOnlyDecls are the hub redactor's declarations that scrub.go does not
+// mirror: the JSON tree walk and the argv list rules (agentd's config report
+// has no list-valued fields). Every other hub declaration must appear in
+// scrub.go and match exactly once RedactedPlaceholder is read as Placeholder
+// and scrubString as String.
+var hubOnlyDecls = map[string]bool{
+	"maxDepth": true, "IsSecretKey": true, "Tree": true, "tree": true, "isEmpty": true,
+	"bareFlagRe": true, "argvValue": true, "shortScanner.element": true,
 }
 
 // declSources prints each top-level declaration of a file, without comments,
@@ -69,6 +68,13 @@ func declSources(t *testing.T, path string) map[string]string {
 			}
 		}
 	}
+	// agentd's names for the two renamed declarations.
+	for from, to := range map[string]string{"scrubString": "String", "RedactedPlaceholder": "Placeholder"} {
+		if v, ok := out[from]; ok {
+			delete(out, from)
+			out[to] = v
+		}
+	}
 	return out
 }
 
@@ -77,10 +83,16 @@ func declSources(t *testing.T, path string) map[string]string {
 func TestScrubMirrorsHubRedactor(t *testing.T) {
 	hub := declSources(t, hubRedactSource)
 	mine := declSources(t, "scrub.go")
-	for _, name := range mirroredDecls {
-		h, ok := hub[name]
-		if !ok {
-			t.Errorf("hub redactor has no %s; update mirroredDecls", name)
+	for name := range hubOnlyDecls {
+		if _, ok := hub[name]; !ok {
+			t.Errorf("hub redactor has no %s; update hubOnlyDecls", name)
+		}
+	}
+	if _, ok := hub["String"]; !ok {
+		t.Fatal("hub redactor has no String; the parity test is reading the wrong file")
+	}
+	for name, h := range hub {
+		if hubOnlyDecls[name] {
 			continue
 		}
 		if m, ok := mine[name]; !ok {

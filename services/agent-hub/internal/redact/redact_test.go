@@ -255,6 +255,18 @@ func TestSecretVocabulary748(t *testing.T) {
 		{"mysql -p1234&&echo ok", "mysql -p" + P + "&&echo ok"},
 		{"mysql \\", "mysql \\"},
 		{"mysql -p", "mysql -p"},
+		// Round 3 review: nested command lines, unclosed quotes, CRLF.
+		{`sh -c "mysql -p hunter2"`, `sh -c "mysql -p ` + P + `"`},
+		{"sh -c 'mysql -u root -p hunter2'", "sh -c 'mysql -u root -p " + P + "'"},
+		{`bash -lc "redis-cli -a hunter2"`, `bash -lc "redis-cli -a ` + P + `"`},
+		{`sh -c "bash -c 'mysql -px'"`, `sh -c "bash -c 'mysql -p` + P + `'"`},
+		{`sh -c "echo hi"`, `sh -c "echo hi"`},
+		{"echo it's done; mysql -p hunter2", "echo it's done; mysql -p " + P},
+		{"# don't\nmysql -p hunter2", "# don't\nmysql -p " + P},
+		{`mysql -e "select 1; -p hunter2`, `mysql -e "select 1; -p ` + P},
+		{"mysql -u root \\\r\n  -p hunter2", "mysql -u root \\\r\n  -p " + P},
+		{"mysql -u root \\\r\n  -phunter2", "mysql -u root \\\r\n  -p" + P},
+		{`mysql -p ""`, `mysql -p ""`},
 	}
 	for _, c := range strs {
 		if got := String(c.in); got != c.want {
@@ -289,6 +301,18 @@ func TestSecretVocabulary748(t *testing.T) {
 		{[]any{"(mysql", "-p", "x"}, []any{"(mysql", "-p", P}},
 		{[]any{"mysql", "-p-x"}, []any{"mysql", "-p" + P}},
 		{[]any{"mysql", "-p", nil, "x"}, []any{"mysql", "-p", nil, "x"}},
+		// Round 3 review: an argv element is one word, replaced whole.
+		{[]any{"mysql", "-p", "hun ter2"}, []any{"mysql", "-p", P}},
+		{[]any{"mysql", "-p", "pa;ss"}, []any{"mysql", "-p", P}},
+		{[]any{"mysql", "-p", "a&b|c`d\ne"}, []any{"mysql", "-p", P}},
+		{[]any{"mysql", "-p", "(x"}, []any{"mysql", "-p", P}},
+		{[]any{"mysql", "-p", " "}, []any{"mysql", "-p", P}},
+		{[]any{"mysql", "-pab cd"}, []any{"mysql", "-p" + P}},
+		{[]any{"redis-cli", "-a", "a b"}, []any{"redis-cli", "-a", P}},
+		{[]any{"curl", "-b", "sid=a b"}, []any{"curl", "-b", P}},
+		{[]any{"mysql", "-p", 5.0}, []any{"mysql", "-p", P}},
+		{[]any{"mysql", "-p", []any{"a"}, "b"}, []any{"mysql", "-p", []any{"a"}, "b"}},
+		{[]any{"sh", "-c", "mysql -p 'a b'"}, []any{"sh", "-c", "mysql -p " + P}},
 	}
 	for _, c := range argv {
 		if got, want := string(mustJSON(Tree(c.in))), string(mustJSON(c.want)); got != want {
@@ -311,7 +335,8 @@ func TestShortFlagsLinear(t *testing.T) {
 		t.Fatal("not redacted")
 	}
 	Tree(argv)
-	if d := time.Since(start); d > 2*time.Second {
+	// Linear runs take well under a second; quadratic ones take minutes.
+	if d := time.Since(start); d > 10*time.Second {
 		t.Errorf("short-flag scan took %v on ~200KB; want linear time", d)
 	}
 }

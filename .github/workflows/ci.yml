@@ -47,6 +47,8 @@ jobs:
               - 'services/agent-hub/proto/**'
             agent-service:
               - 'services/agents/**'
+              # agentd's scrub_parity_test.go checks scrub.go against this file.
+              - 'services/agent-hub/internal/redact/redact.go'
             agent-hub:
               - 'services/agent-hub/**'
             # The MCP filters also match ci.yml so that workflow edits exercise these jobs.

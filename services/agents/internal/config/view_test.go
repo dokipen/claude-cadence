@@ -182,6 +182,18 @@ func TestSecretVocabulary748(t *testing.T) {
 		{"mysql -p1234&&echo ok", "mysql -p" + P + "&&echo ok"},
 		{"mysql \\", "mysql \\"},
 		{"mysql -p", "mysql -p"},
+		// Round 3 review: nested command lines, unclosed quotes, CRLF.
+		{`sh -c "mysql -p hunter2"`, `sh -c "mysql -p ` + P + `"`},
+		{"sh -c 'mysql -u root -p hunter2'", "sh -c 'mysql -u root -p " + P + "'"},
+		{`bash -lc "redis-cli -a hunter2"`, `bash -lc "redis-cli -a ` + P + `"`},
+		{`sh -c "bash -c 'mysql -px'"`, `sh -c "bash -c 'mysql -p` + P + `'"`},
+		{`sh -c "echo hi"`, `sh -c "echo hi"`},
+		{"echo it's done; mysql -p hunter2", "echo it's done; mysql -p " + P},
+		{"# don't\nmysql -p hunter2", "# don't\nmysql -p " + P},
+		{`mysql -e "select 1; -p hunter2`, `mysql -e "select 1; -p ` + P},
+		{"mysql -u root \\\r\n  -p hunter2", "mysql -u root \\\r\n  -p " + P},
+		{"mysql -u root \\\r\n  -phunter2", "mysql -u root \\\r\n  -p" + P},
+		{`mysql -p ""`, `mysql -p ""`},
 	}
 	for _, c := range cases {
 		if got := scrubString(c.in); got != c.want {
