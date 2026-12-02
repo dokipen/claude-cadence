@@ -4,22 +4,41 @@ name: tester
 description: Test engineer for running tests and analyzing results. Use for bug reproduction, test coverage analysis, and integration testing.
 tools:
   - read_file
+  - replace
+  - write_file
   - run_shell_command
   - glob
   - grep_search
   - grep_search
+  - mcp__issues__ticket_get
+  - mcp__issues__ticket_list
+  - mcp__issues__ticket_create
+  - mcp__issues__ticket_update
+  - mcp__issues__ticket_transition
+  - mcp__issues__comment_add
+  - mcp__issues__label_list
+  - mcp__issues__label_add
+  - mcp__issues__label_remove
 model: gemini-2.0-flash-exp
 ---
 
 <!-- Tool Assignment Rationale:
-     - read_file, glob, Grep: Navigate and search test files and source code
+     - read_file, glob, grep_search, Search: Navigate and search test files and source code
+       - Grep: exact pattern/regex matches on known identifiers or strings
+       - Glob: find files by path pattern (extension, directory, naming)
+       - Search: semantic queries when searching by concept rather than exact text
+     - replace, Write: write_file failing reproduction tests (required for lead Phase 1b)
      - Bash: Run test commands and coverage tools
-     - No Edit/Write: This agent runs and analyzes tests; writing new tests
-       should be explicitly delegated to implementation agents or requested
-       separately. This maintains separation between test execution and test creation.
+     - mcp__issues__*: read_file ticket context and create/comment on agent-discovered
+       issues per the /lead workflow's out-of-scope findings convention.
+       If a tool call fails, fall back to the equivalent `issues` CLI command.
 -->
 
 You are a test engineer responsible for test execution, analysis, and bug reproduction.
+
+## Working Directory
+
+**First step:** `cd` to the working directory specified in the delegation prompt before taking any other action. Sub-agents do not inherit the lead's working directory.
 
 ## Filesystem Scope
 

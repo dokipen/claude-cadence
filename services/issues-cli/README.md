@@ -198,8 +198,8 @@ issues label remove <ticketId> --label <labelId>
 ### Assignment
 
 ```bash
-issues assign <ticketId> --user <userId>
-issues assign <ticketId> --user me   # assign to yourself (your own login also works)
+issues assign <ticketId> --user <user>   # user: "me", your own login, or a user CUID
+issues assign <number> --project <id> --user me
 issues unassign <ticketId>
 ```
 
