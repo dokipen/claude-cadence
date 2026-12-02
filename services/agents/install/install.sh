@@ -206,14 +206,21 @@ is_lan_ip() {
     return 1
 }
 
-# Prints the host's addresses, one per line (empty if it doesn't resolve).
+# Print a host's addresses, one per line (nothing if it doesn't resolve).
+resolve_with_dscacheutil() { # macOS
+    dscacheutil -q host -a name "$1" 2>/dev/null |
+        awk '$1 == "ip_address:" || $1 == "ipv6_address:" { print $2 }'
+}
+resolve_with_getent() { # Linux
+    getent ahosts -- "$1" 2>/dev/null | awk '{ print $1 }' | sort -u
+}
 resolve_host_ips() {
     local host="$1"
+    [[ "$host" != -* ]] || return 0
     if command -v dscacheutil >/dev/null 2>&1; then
-        dscacheutil -q host -a name "$host" 2>/dev/null |
-            awk '$1 == "ip_address:" || $1 == "ipv6_address:" { print $2 }'
+        resolve_with_dscacheutil "$host"
     elif command -v getent >/dev/null 2>&1; then
-        getent ahosts "$host" 2>/dev/null | awk '{ print $1 }' | sort -u
+        resolve_with_getent "$host"
     fi
 }
 
@@ -223,8 +230,6 @@ resolve_host_ips() {
 # blocks it without the Local Network permission (#801).
 is_lan_url() {
     local url="$1" host
-    # Common internal/private TLD suffixes
-    [[ "$url" =~ \.(local|internal|lan|home|localdomain|corp)(/|:|$) ]] && return 0
     host="${url#*://}"
     host="${host%%/*}"
     host="${host##*@}"
@@ -235,6 +240,8 @@ is_lan_url() {
         host="${host%%:*}"
     fi
     [[ -n "$host" ]] || return 1
+    # Common internal/private TLD suffixes
+    [[ "$host" =~ \.(local|internal|lan|home|localdomain|corp)$ ]] && return 0
     is_lan_ip "$host" && return 0
     local ip
     while IFS= read -r ip; do
@@ -247,18 +254,25 @@ is_lan_url() {
 
 DEFAULT_PROFILE_REPO="https://github.com/dokipen/claude-cadence.git"
 
-# The origin of the claude-cadence clone this installer runs from, else upstream.
+# The repo for the default profile, from a git remote URL: an https:// URL
+# with any user:token@ removed (config.yaml is not a secret store), else
+# upstream. SSH URLs fall back too: agentd clones over HTTPS without keys.
+profile_repo_url() {
+    local url="$1"
+    if [[ "$url" =~ ^https://[^[:space:][:cntrl:]\"\\]+$ ]]; then
+        url="$(printf '%s' "$url" | sed -E 's#^https://[^/@]*@#https://#')"
+        printf '%s' "$url"
+    else
+        printf '%s' "$DEFAULT_PROFILE_REPO"
+    fi
+}
+
+# The default profile's repo: the origin of the clone this installer runs from.
 default_profile_repo() {
     local repo_root url
     repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
     url="$(git -C "$repo_root" remote get-url origin 2>/dev/null || true)"
-    printf '%s' "${url:-$DEFAULT_PROFILE_REPO}"
-}
-
-# Escape a value for a double-quoted YAML scalar.
-yaml_escape() {
-    local s="${1//\\/\\\\}"
-    printf '%s' "${s//\"/\\\"}"
+    profile_repo_url "$url"
 }
 
 generate_config() {
@@ -269,6 +283,10 @@ generate_config() {
         warn "Config already exists at $config_path"
         if ! confirm "Overwrite?"; then
             info "Keeping existing config."
+            # Configs from older installers have no profiles (#801).
+            if grep -qE '^profiles:[[:space:]]*\{\}' "$config_path"; then
+                warn "$config_path has no profiles (profiles: {}). agentd will not start until you add one."
+            fi
             return
         fi
     fi
@@ -297,11 +315,13 @@ EOF
     cat >> "$config_path" <<EOF
 
 # Agent profiles. agentd needs at least one; add your agent profiles here
-# (see config.example.yaml).
+# (see config.example.yaml). The shell profile gives anyone who can start
+# sessions on this agentd (through the hub, if connected) a login shell as
+# this user. Remove it once you have another profile if you don't want that.
 profiles:
   shell:
     type: shell
-    repo: "$(yaml_escape "$repo_url")"
+    repo: "$repo_url"
     command: "bash -l"
     description: "Login shell in a worktree of claude-cadence"
 EOF
@@ -320,6 +340,7 @@ EOF
     fi
 
     info "Config written to $config_path"
+    CONFIG_WRITTEN="true"
 }
 
 # --- Binary installation ---
@@ -652,7 +673,11 @@ main() {
     info "Root:   $AGENTD_ROOT_DIR"
     echo
     info "Next steps:"
-    info "  1. Edit $AGENTD_CONFIG_DIR/config.yaml to add agent profiles (only a 'shell' profile is set up)"
+    info "  1. Edit $AGENTD_CONFIG_DIR/config.yaml to add agent profiles"
+    if [[ "${CONFIG_WRITTEN:-}" == "true" ]]; then
+        info "     The generated 'shell' profile gives anyone who can start sessions here"
+        info "     (via the hub, if connected) a login shell as $AGENTD_USER; remove it if unwanted."
+    fi
     local next_step=2
     if [[ -n "$HUB_URL" ]]; then
         if [[ "$os" == "darwin" ]]; then

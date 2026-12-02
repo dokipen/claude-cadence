@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -45,8 +46,15 @@ func TestInstallGeneratedConfigLoads(t *testing.T) {
 				data, _ := os.ReadFile(path)
 				t.Fatalf("agentd rejects the generated config: %v\n%s", err, data)
 			}
-			if len(cfg.Profiles) == 0 {
-				t.Fatal("generated config has no profiles")
+			shell, ok := cfg.Profiles["shell"]
+			if !ok {
+				t.Fatalf("generated config has no shell profile: %+v", cfg.Profiles)
+			}
+			if shell.Type != "shell" || shell.Command == "" {
+				t.Fatalf("shell profile: type=%q command=%q", shell.Type, shell.Command)
+			}
+			if !strings.HasPrefix(shell.Repo, "https://") || strings.Contains(shell.Repo, "@") {
+				t.Fatalf("shell profile repo %q: want an https URL without credentials", shell.Repo)
 			}
 			if tc.hubURL != "" && (cfg.Hub == nil || cfg.Hub.URL != tc.hubURL) {
 				t.Fatalf("hub url not written: %+v", cfg.Hub)

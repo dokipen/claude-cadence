@@ -140,6 +140,49 @@ check "hostname resolving to IPv6 ULA is LAN" "lan" "$(lan wss://cadence.example
 check "hostname resolving to public IP is not LAN" "wan" "$(lan wss://cadence.example.com/ws/agent STUB_IPS=203.0.113.9)"
 check "172.32.x is not LAN" "wan" "$(lan wss://cadence.example.com/ws/agent STUB_IPS=172.32.0.1)"
 check "unresolvable hostname is not LAN" "wan" "$(lan wss://cadence.example.com/ws/agent STUB_IPS=)"
+check "literal 172.32.x is not LAN" "wan" "$(lan wss://172.32.0.1/ws/agent STUB_IPS=)"
+check ".internal name is LAN" "lan" "$(lan wss://hub.corp.internal:8443/ws STUB_IPS=)"
+check "internal TLD in the path is not LAN" "wan" "$(lan https://example.com/x.home/ STUB_IPS=203.0.113.9)"
+check "hostname resolving to 169.254.x is LAN" "lan" "$(lan wss://cadence.example.com/ws/agent STUB_IPS=169.254.10.1)"
+check "hostname resolving to fe80:: is LAN" "lan" "$(lan wss://cadence.example.com/ws/agent STUB_IPS=fe80::1%en0)"
+check "bracketed IPv6 ULA literal is LAN" "lan" "$(lan wss://[fd12::1]:8080/ws STUB_IPS=)"
+check "user@host is resolved by host" "lan" "$(lan wss://u:p@cadence.example.com/ws STUB_IPS=192.168.0.2)"
+check "host starting with - is not looked up" "wan" "$(lan wss://-q/ws STUB_IPS=192.168.0.2)"
+# The Linux resolver: PATH has dscacheutil on macOS, so call it directly.
+check "getent resolver lists addresses" "10.1.2.3" \
+    "$(env PATH="$STUBS:$PATH" STUB_IPS=10.1.2.3 bash -c 'source "$1"; resolve_with_getent cadence.example.com' _ "$HERE/install.sh")"
+check "dscacheutil resolver lists v4 and v6" "192.168.1.1 fd00::2" \
+    "$(env PATH="$STUBS:$PATH" STUB_IPS="192.168.1.1 fd00::2" bash -c 'source "$1"; resolve_with_dscacheutil cadence.example.com | paste -sd " " -' _ "$HERE/install.sh")"
+
+# The default profile's repo (#801): https origins without credentials, else upstream.
+repo() { bash -c 'source "$1"; profile_repo_url "$2"' _ "$HERE/install.sh" "$1"; }
+check "https origin kept" "https://github.com/me/claude-cadence.git" "$(repo https://github.com/me/claude-cadence.git)"
+check "credentials stripped" "https://github.com/me/claude-cadence.git" "$(repo 'https://me:ghp_x@github.com/me/claude-cadence.git')"
+check "ssh origin falls back to upstream" "https://github.com/dokipen/claude-cadence.git" "$(repo git@github.com:me/claude-cadence.git)"
+check "no origin falls back to upstream" "https://github.com/dokipen/claude-cadence.git" "$(repo '')"
+check "quote in origin falls back to upstream" "https://github.com/dokipen/claude-cadence.git" "$(repo 'https://x/a"b')"
+
+# The cleanup script missing from the tree is a clear error, not a silent skip.
+mkdir -p "$TMP/lone"
+cp "$HERE/install.sh" "$HERE/lib-sessions.sh" "$TMP/lone/"
+out="$(env PATH="$STUBS:$PATH" SUDO_LOG="$TMP/sudo2.log" bash -c '
+    source "$1"; INSTALL_DIR=/usr/local/bin CLEANUP_BINARY_NAME=agentd-cleanup; install_cleanup_binary
+' _ "$TMP/lone/install.sh" 2>&1)" || true
+has "missing cleanup script errors" "Cleanup script not found" "$out"
+
+# Keeping an old config with no profiles warns that agentd won't start.
+mkdir -p "$TMP/oldcfg"
+printf 'root_dir: "/x"\nprofiles: {}\n' > "$TMP/oldcfg/config.yaml"
+out="$(printf 'n\n' | AGENTD_CONFIG_DIR="$TMP/oldcfg" bash -c 'source "$1"; generate_config darwin' _ "$HERE/install.sh" 2>&1)" || true
+has "kept empty-profile config warns" "agentd will not start until you add one" "$out"
+
+# The macOS bootstrap explains how to run it when stdin is not a terminal.
+printf '#!/usr/bin/env bash\necho Darwin\n' > "$STUBS/uname"
+chmod +x "$STUBS/uname"
+out="$(PATH="$STUBS:$PATH" bash "$HERE/../../issues-ui/public/install-agentd-macos.sh" </dev/null 2>&1)" && rc=0 || rc=$?
+check "bootstrap without a TTY exits 1" "1" "$rc"
+has "bootstrap without a TTY says to use Terminal.app" "Open Terminal.app" "$out"
+has "bootstrap without a TTY names the ! prefix" "Claude Code's ! prefix" "$out"
 
 if [[ $fails -gt 0 ]]; then echo "$fails failure(s)"; exit 1; fi
 echo "all passed"
