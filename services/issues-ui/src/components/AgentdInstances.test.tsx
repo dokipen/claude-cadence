@@ -90,6 +90,16 @@ describe("AgentdInstances", () => {
     expect(json.textContent).toContain("[REDACTED]");
   });
 
+  it("labels the pane and refetches on Refresh", async () => {
+    mockFetchConfig.mockResolvedValue(report());
+    render(<AgentdInstances sessions={sessions} />);
+    fireEvent.click(screen.getByRole("button", { name: "a1" }));
+    expect((await screen.findByTestId("agentd-config-asof")).textContent).toContain("Config as of last registration");
+    expect(mockFetchConfig).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId("agentd-config-refresh"));
+    await waitFor(() => expect(mockFetchConfig).toHaveBeenCalledTimes(2));
+  });
+
   it("has no edit controls", async () => {
     mockFetchConfig.mockResolvedValue(report());
     render(<AgentdInstances sessions={sessions} />);

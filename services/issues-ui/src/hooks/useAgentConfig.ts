@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { fetchAgentConfig, HubError } from "../api/agentHubClient";
 import type { AgentConfigReport } from "../api/agentHubClient";
 
@@ -8,11 +8,15 @@ interface UseAgentConfigResult {
   error: string | null;
   /** True when the hub reports the agent as unknown/evicted (404). */
   notFound: boolean;
+  /** Re-fetches the config (read-only). */
+  refresh: () => void;
 }
 
-/** Fetches the redacted config for the named agent once per selection. */
+/** Fetches the redacted config for the named agent on selection and on refresh(). */
 export function useAgentConfig(name: string | null): UseAgentConfigResult {
-  const [state, setState] = useState<{ name: string; result: Omit<UseAgentConfigResult, "loading"> } | null>(null);
+  const [state, setState] = useState<{ name: string; result: Omit<UseAgentConfigResult, "loading" | "refresh"> } | null>(null);
+  const [tick, setTick] = useState(0);
+  const refresh = useCallback(() => setTick((n) => n + 1), []);
 
   useEffect(() => {
     if (!name) return;
@@ -36,9 +40,9 @@ export function useAgentConfig(name: string | null): UseAgentConfigResult {
     return () => {
       cancelled = true;
     };
-  }, [name]);
+  }, [name, tick]);
 
-  if (!name) return { report: null, loading: false, error: null, notFound: false };
-  if (!state || state.name !== name) return { report: null, loading: true, error: null, notFound: false };
-  return { ...state.result, loading: false };
+  if (!name) return { report: null, loading: false, error: null, notFound: false, refresh };
+  if (!state || state.name !== name) return { report: null, loading: true, error: null, notFound: false, refresh };
+  return { ...state.result, loading: false, refresh };
 }

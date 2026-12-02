@@ -7,8 +7,8 @@ import (
 )
 
 func TestIsSecretKey(t *testing.T) {
-	yes := []string{"token", "Token", "auth_token", "client_secret", "password", "passwd", "credentials", "api_key", "api-key", "apikey", "private_key", "key", "ssh_key", "key_id", "role_id", "vault_secret"}
-	no := []string{"token_env_var", "secret_id_env_var", "SOME_ENV", "name", "keyboard", "monkey", "mode", "url", "command"}
+	yes := []string{"token", "Token", "auth_token", "client_secret", "password", "passwd", "credentials", "api_key", "api-key", "apikey", "private_key", "key", "ssh_key", "key_id", "role_id", "vault_secret", "auth", "Authorization", "cookie", "Set-Cookie", "pass", "pwd", "pat", "dsn", "accessKey", "apiKey", "access_key", "access-key", "AccessKeyId", "privateKey"}
+	no := []string{"token_env_var", "secret_id_env_var", "SOME_ENV", "name", "keyboard", "monkey", "path", "passthrough", "auth_mode", "patch", "dispatch", "accessKeyEnv", "mode", "url", "command"}
 	for _, k := range yes {
 		if !IsSecretKey(k) {
 			t.Errorf("%q should be secret", k)
@@ -54,19 +54,75 @@ func TestTree(t *testing.T) {
 
 func TestStringCases(t *testing.T) {
 	cases := map[string]string{
-		"run --token abc123 now":              "run --token " + Placeholder + " now",
-		"run --token=abc123":                  "run --token=" + Placeholder,
-		"x --api-key=zzz":                     "x --api-key=" + Placeholder,
-		"FOO_SECRET=abc cmd":                  "FOO_SECRET=" + Placeholder + " cmd",
-		"Authorization: Bearer abc.def":       "Authorization: Bearer " + Placeholder,
-		"curl -H 'Authorization: Bearer abc'": "curl -H 'Authorization: Bearer " + Placeholder + "'",
-		"TOKEN_ENV_VAR=MY_VAR run":            "TOKEN_ENV_VAR=MY_VAR run",
-		"plain command --flag value":          "plain command --flag value",
+		"run --token abc123 now":                                             "run --token " + Placeholder + " now",
+		"run --token=abc123":                                                 "run --token=" + Placeholder,
+		"x --api-key=zzz":                                                    "x --api-key=" + Placeholder,
+		"FOO_SECRET=abc cmd":                                                 "FOO_SECRET=" + Placeholder + " cmd",
+		"Authorization: Bearer abc.def":                                      "Authorization: Bearer " + Placeholder,
+		"curl -H 'Authorization: Bearer abc'":                                "curl -H 'Authorization: Bearer " + Placeholder + "'",
+		"TOKEN_ENV_VAR=MY_VAR run":                                           "TOKEN_ENV_VAR=MY_VAR run",
+		"git clone https://user:pw123@host/x":                                "git clone https://" + Placeholder + "@host/x",
+		"git clone https://ghtok@github.com/x":                               "git clone https://" + Placeholder + "@github.com/x",
+		"ghp_" + strings.Repeat("a", 36):                                     Placeholder,
+		"x github_pat_" + strings.Repeat("A1_", 10):                          "x " + Placeholder,
+		"gho_" + strings.Repeat("b", 30) + " ghs_" + strings.Repeat("c", 30): Placeholder + " " + Placeholder,
+		"k sk-" + strings.Repeat("z", 24):                                    "k " + Placeholder,
+		"xoxb-1234567890-abcdef":                                             Placeholder,
+		"id AKIAABCDEFGHIJKLMNOP":                                            "id " + Placeholder,
+		"jwt eyJhbGciOi.eyJzdWIiOiIx.sig_nat-ure":                            "jwt " + Placeholder,
+		"curl -H 'X-Api-Key: abc123' url":                                    "curl -H 'X-Api-Key: " + Placeholder + "' url",
+		`curl --header "X-Auth-Token: abc" u`:                                `curl --header "X-Auth-Token: ` + Placeholder + `" u`,
+		"curl -H X-Secret:abc u":                                             "curl -H X-Secret:" + Placeholder + " u",
+		"curl -H 'Accept: json' u":                                           "curl -H 'Accept: json' u",
+		"curl -u bob:hunter2 u":                                              "curl -u " + Placeholder + " u",
+		"curl --user=bob:hunter2 u":                                          "curl --user=" + Placeholder + " u",
+		"sed -u file":                                                        "sed -u file",
+		"--token --verbose":                                                  "--token --verbose",
+		"--password --foo bar":                                               "--password --foo bar",
+		"--auth abc":                                                         "--auth " + Placeholder,
+		"--pass=abc":                                                         "--pass=" + Placeholder,
+		"--pat abc":                                                          "--pat " + Placeholder,
+		"--dsn=postgres-x":                                                   "--dsn=" + Placeholder,
+		"--access-key AK1":                                                   "--access-key " + Placeholder,
+		"--cookie c=1":                                                       "--cookie " + Placeholder,
+		"--path /x --passthrough y":                                          "--path /x --passthrough y",
+		"--token-env MYTOK run":                                              "--token-env MYTOK run",
+		"AUTH=abc PATH=/bin":                                                 "AUTH=" + Placeholder + " PATH=/bin",
+		"plain command --flag value":                                         "plain command --flag value",
 	}
 	for in, want := range cases {
 		if got := String(in); got != want {
 			t.Errorf("String(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestTreeDepthGuard(t *testing.T) {
+	var v any = "leaf-ghp_" + strings.Repeat("a", 30)
+	for i := 0; i < 100; i++ {
+		v = map[string]any{"n": v}
+	}
+	out := string(mustJSON(Tree(v)))
+	if strings.Contains(out, "ghp_") || !strings.Contains(out, Placeholder) {
+		t.Errorf("deep subtree not replaced: %.200s", out)
+	}
+	if got := Tree(map[string]any{"a": map[string]any{"b": "x"}}); !strings.Contains(string(mustJSON(got)), `"x"`) {
+		t.Error("shallow tree altered")
+	}
+}
+
+func TestTreeAuthContainerAndCamel(t *testing.T) {
+	out := string(mustJSON(Tree(map[string]any{
+		"auth":      map[string]any{"mode": "token", "token": "lit"},
+		"authToken": "lit2", "accessKey": "lit3", "tokenEnv": "MY_ENV", "dsn": "pg://u:p@h/db",
+	})))
+	for _, lit := range []string{"lit", "pg://"} {
+		if strings.Contains(out, lit) {
+			t.Errorf("leaked %s: %s", lit, out)
+		}
+	}
+	if !strings.Contains(out, `"mode":"token"`) || !strings.Contains(out, "MY_ENV") {
+		t.Errorf("over-redacted: %s", out)
 	}
 }
 

@@ -1,47 +1,125 @@
 // Package redact scrubs secrets from generic JSON-like trees before they leave
 // the hub. It is applied to agent-reported configuration regardless of any
 // redaction the agent already performed.
+//
+// This package is AUTHORITATIVE. services/agents/internal/config/scrub.go keeps
+// a copy of the key/string rules so agentd redacts before sending; any change
+// here must be mirrored there.
 package redact
 
 import (
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // Placeholder replaces secret values.
 const Placeholder = "[REDACTED]"
 
-// keyRe matches object keys whose values are secrets.
-var keyRe = regexp.MustCompile(`(?i)(token|secret|password|passwd|credential|api[_-]?key|private[_-]?key|role[_-]?id|(^|_)key($|_))`)
+// maxDepth bounds Tree recursion; deeper subtrees are replaced wholesale.
+const maxDepth = 64
+
+// normalizeKey lowercases a key, splits camelCase and turns '-', '.' and ' '
+// into '_' so accessKey, access-key and ACCESS_KEY all become access_key.
+func normalizeKey(key string) string {
+	var b strings.Builder
+	rs := []rune(key)
+	for i, r := range rs {
+		if unicode.IsUpper(r) && i > 0 && (unicode.IsLower(rs[i-1]) || unicode.IsDigit(rs[i-1])) {
+			b.WriteByte('_')
+		}
+		switch r {
+		case '-', '.', ' ':
+			b.WriteByte('_')
+		default:
+			b.WriteRune(unicode.ToLower(r))
+		}
+	}
+	return b.String()
+}
+
+// substrKeyRe matches secret words anywhere in a normalized key.
+var substrKeyRe = regexp.MustCompile(`token|secret|passwd|password|credential|private_?key|api_?key|access_?key|role_?id`)
+
+// segmentKeys are secret words matched only as whole '_'-separated segments, so
+// benign keys such as path, passthrough or keyboard are not redacted.
+var segmentKeys = map[string]bool{
+	"key": true, "pass": true, "pwd": true, "pat": true, "dsn": true,
+	"auth": true, "authorization": true, "cookie": true, "cookies": true,
+}
+
+// weakSegments only mark the key secret when it is the final segment, e.g.
+// "auth" or "proxy_authorization" but not "auth_mode".
+var weakSegments = map[string]bool{"auth": true, "authorization": true, "cookie": true, "cookies": true}
+
+// keyClass reports whether a key names a secret and whether it is "weak"
+// (container values such as an "auth" object are recursed into, not replaced).
+func keyClass(key string) (secret, weak bool) {
+	k := normalizeKey(key)
+	if strings.HasSuffix(k, "_env_var") || strings.HasSuffix(k, "_env") {
+		return false, false
+	}
+	if substrKeyRe.MatchString(k) {
+		return true, false
+	}
+	segs := strings.Split(k, "_")
+	for i, s := range segs {
+		if !segmentKeys[s] {
+			continue
+		}
+		if weakSegments[s] {
+			if i == len(segs)-1 {
+				weak = true
+			}
+			continue
+		}
+		return true, false
+	}
+	return weak, weak
+}
 
 var (
-	flagRe   = regexp.MustCompile(`(?i)(\s|^)(--?[a-z0-9_.-]*(?:token|secret|password|passwd|credential|api[_-]?key|private[_-]?key)[a-z0-9_.-]*)(=|\s+)("[^"]*"|'[^']*'|\S+)`)
-	assignRe = regexp.MustCompile(`(?i)\b([a-z0-9_.]*(?:token|secret|password|passwd|credential|api_?key|private_?key|_key)[a-z0-9_.]*)=("[^"]*"|'[^']*'|\S+)`)
-	bearerRe = regexp.MustCompile(`(?i)\b(authorization\s*:\s*(?:bearer|basic|token)?\s*|bearer\s+)("[^"]*"|'[^']*'|[^\s"']+)`)
+	userinfoRe = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)[^\s/"'@]+(?:@[^\s/"'@]+)*@`)
+	literalRe  = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)`)
+	bearerRe   = regexp.MustCompile(`(?i)\b(authorization\s*:\s*(?:bearer|basic|token)?\s*|bearer\s+)("[^"]*"|'[^']*'|[^\s"']+)`)
+	headerQRe  = regexp.MustCompile(`(?i)((?:-H|--header)(?:=|\s+)["'])([a-z][a-z0-9-]*)(\s*:\s*)([^"']*)`)
+	headerRe   = regexp.MustCompile(`(?i)((?:-H|--header)(?:=|\s+))([a-z][a-z0-9-]*)(\s*:\s*)(\S+)`)
+	userRe     = regexp.MustCompile(`(\s|^)(-u|--user)(=|\s+)([^\s-]\S*:\S*)`)
+	// flagRe matches any flag with a value; the flag name is checked in Go. The
+	// value must not start with '-' so a following flag is never swallowed.
+	flagRe   = regexp.MustCompile(`(\s|^)(--?[A-Za-z0-9_.-]+)(=|\s+)("[^"]*"|'[^']*'|[^\s'"-]\S*)`)
+	assignRe = regexp.MustCompile(`\b([A-Za-z0-9_.]+)=("[^"]*"|'[^']*'|\S+)`)
 )
 
-// IsSecretKey reports whether a value under this key must be redacted.
-// Keys ending in _env_var or _env name environment variables and are kept.
-func IsSecretKey(key string) bool {
-	k := strings.ToLower(key)
-	if strings.HasSuffix(k, "_env_var") || strings.HasSuffix(k, "_env") {
-		return false
+var secretHeaderRe = regexp.MustCompile(`key|token|auth|secret|passw|cookie|credential`)
+
+func scrubHeader(m []string) string {
+	if !secretHeaderRe.MatchString(strings.ToLower(m[2])) || strings.Contains(m[4], Placeholder) {
+		return m[0]
 	}
-	return keyRe.MatchString(k)
+	return m[1] + m[2] + m[3] + Placeholder
 }
 
 // String scrubs secrets embedded in a free-form string (command lines,
-// arguments, env assignments, Authorization headers).
+// arguments, env assignments, URLs, headers, well-known token formats).
 func String(s string) string {
+	s = userinfoRe.ReplaceAllString(s, "${1}"+Placeholder+"@")
+	s = literalRe.ReplaceAllString(s, Placeholder)
 	s = bearerRe.ReplaceAllString(s, "${1}"+Placeholder)
-	s = flagRe.ReplaceAllString(s, "${1}${2}${3}"+Placeholder)
-	s = assignRe.ReplaceAllStringFunc(s, func(m string) string {
-		sub := assignRe.FindStringSubmatch(m)
-		name := strings.ToLower(sub[1])
-		if strings.HasSuffix(name, "_env_var") || strings.HasSuffix(name, "_env") {
+	for _, re := range []*regexp.Regexp{headerQRe, headerRe} {
+		s = re.ReplaceAllStringFunc(s, func(m string) string { return scrubHeader(re.FindStringSubmatch(m)) })
+	}
+	s = userRe.ReplaceAllString(s, "${1}${2}${3}"+Placeholder)
+	s = flagRe.ReplaceAllStringFunc(s, func(m string) string {
+		sub := flagRe.FindStringSubmatch(m)
+		if sec, _ := keyClass(strings.TrimLeft(sub[2], "-")); !sec || strings.Contains(sub[4], Placeholder) {
 			return m
 		}
-		if strings.Contains(sub[2], Placeholder) {
+		return sub[1] + sub[2] + sub[3] + Placeholder
+	})
+	s = assignRe.ReplaceAllStringFunc(s, func(m string) string {
+		sub := assignRe.FindStringSubmatch(m)
+		if sec, _ := keyClass(sub[1]); !sec || strings.Contains(sub[2], Placeholder) {
 			return m
 		}
 		return sub[1] + "=" + Placeholder
@@ -49,25 +127,42 @@ func String(s string) string {
 	return s
 }
 
+// IsSecretKey reports whether a value under this key must be redacted.
+// Keys ending in _env_var or _env name environment variables and are kept.
+func IsSecretKey(key string) bool {
+	sec, _ := keyClass(key)
+	return sec
+}
+
 // Tree returns a deep-copied tree (map[string]any / []any / scalars) with
 // secrets redacted. The input is not modified. Empty strings and nil under a
-// secret key are left as-is since there is nothing to protect.
-func Tree(v any) any {
+// secret key are left as-is since there is nothing to protect. Subtrees nested
+// deeper than 64 levels are replaced with the placeholder.
+func Tree(v any) any { return tree(v, 0) }
+
+func tree(v any, depth int) any {
+	if depth > maxDepth {
+		return Placeholder
+	}
 	switch t := v.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(t))
 		for k, val := range t {
-			if IsSecretKey(k) && !isEmpty(val) {
-				out[k] = Placeholder
-				continue
+			if sec, weak := keyClass(k); sec && !isEmpty(val) {
+				_, isMap := val.(map[string]any)
+				_, isList := val.([]any)
+				if !(weak && (isMap || isList)) {
+					out[k] = Placeholder
+					continue
+				}
 			}
-			out[k] = Tree(val)
+			out[k] = tree(val, depth+1)
 		}
 		return out
 	case []any:
 		out := make([]any, len(t))
 		for i, val := range t {
-			out[i] = Tree(val)
+			out[i] = tree(val, depth+1)
 		}
 		return out
 	case string:

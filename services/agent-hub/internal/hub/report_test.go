@@ -44,3 +44,15 @@ func TestNewConnectedAgentIgnoresOversizedOrMalformedReport(t *testing.T) {
 		}
 	}
 }
+
+func TestNewConnectedAgentRedactsMetaStrings(t *testing.T) {
+	a := NewConnectedAgent("a", nil, &RegisterParams{
+		Name:       "a",
+		Hostname:   "https://u:pw@host",
+		ConfigPath: "/etc/x --token=lit9",
+	})
+	rep := a.Config()
+	if strings.Contains(rep.Meta.Hostname, "pw") || strings.Contains(rep.Path, "lit9") {
+		t.Errorf("meta not redacted: %+v", rep)
+	}
+}

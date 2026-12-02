@@ -3,15 +3,17 @@
 BINARY := agentd
 BINARY_LINUX := agentd-linux
 MODULE := github.com/dokipen/claude-cadence/services/agents
+VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS := -ldflags "-X $(MODULE)/internal/hub.Version=$(VERSION)"
 
 # NAME is required for deploy-agent (e.g., make deploy-agent NAME=bootsy)
 NAME ?=
 
 build:
-	go build -o $(BINARY) ./cmd/agentd
+	go build $(LDFLAGS) -o $(BINARY) ./cmd/agentd
 
 build-linux:
-	GOOS=linux GOARCH=amd64 go build -o $(BINARY_LINUX) ./cmd/agentd
+	GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o $(BINARY_LINUX) ./cmd/agentd
 
 deploy-agent:
 ifndef NAME

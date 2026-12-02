@@ -48,7 +48,7 @@ function ConfigView({ value }: { value: unknown }) {
 }
 
 function ConfigPane({ name }: { name: string }) {
-  const { report, loading, error, notFound } = useAgentConfig(name);
+  const { report, loading, error, notFound, refresh } = useAgentConfig(name);
 
   if (loading) return <p data-testid="agentd-config-loading">Loading config…</p>;
   if (notFound) {
@@ -65,6 +65,11 @@ function ConfigPane({ name }: { name: string }) {
           This agent is offline. Showing last-known config.
         </p>
       )}
+      <p className={styles.notice} data-testid="agentd-config-asof">
+        Config as of last registration
+        {" "}
+        <button type="button" onClick={refresh} data-testid="agentd-config-refresh">Refresh</button>
+      </p>
       <p className={styles.path}>
         Config path: <code data-testid="agentd-config-path">{report.path || "—"}</code>
       </p>

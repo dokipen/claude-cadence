@@ -59,3 +59,64 @@ hub:
 		t.Error("no placeholder in output")
 	}
 }
+
+func TestScrubStringForms(t *testing.T) {
+	P := RedactedPlaceholder
+	cases := map[string]string{
+		"git clone https://user:pw123@host/x":       "git clone https://" + P + "@host/x",
+		"git clone https://ghtok@github.com/x":      "git clone https://" + P + "@github.com/x",
+		"ghp_" + strings.Repeat("a", 36):            P,
+		"x github_pat_" + strings.Repeat("A1_", 10): "x " + P,
+		"gho_" + strings.Repeat("b", 30):            P,
+		"ghs_" + strings.Repeat("c", 30):            P,
+		"k sk-" + strings.Repeat("z", 24):           "k " + P,
+		"xoxb-1234567890-abcdef":                    P,
+		"id AKIAABCDEFGHIJKLMNOP":                   "id " + P,
+		"jwt eyJhbGciOi.eyJzdWIiOiIx.sig_nat-ure":   "jwt " + P,
+		"curl -H 'X-Api-Key: abc123' url":           "curl -H 'X-Api-Key: " + P + "' url",
+		`curl --header "X-Auth-Token: abc" u`:       `curl --header "X-Auth-Token: ` + P + `" u`,
+		"curl -H X-Secret:abc u":                    "curl -H X-Secret:" + P + " u",
+		"curl -H 'Accept: json' u":                  "curl -H 'Accept: json' u",
+		"curl -H 'Authorization: Bearer abc'":       "curl -H 'Authorization: Bearer " + P + "'",
+		"curl -u bob:hunter2 u":                     "curl -u " + P + " u",
+		"curl --user=bob:hunter2 u":                 "curl --user=" + P + " u",
+		"sed -u file":                               "sed -u file",
+		"--token --verbose":                         "--token --verbose",
+		"--auth abc":                                "--auth " + P,
+		"--pass=abc":                                "--pass=" + P,
+		"--pat abc":                                 "--pat " + P,
+		"--dsn=pg":                                  "--dsn=" + P,
+		"--access-key AK1":                          "--access-key " + P,
+		"--cookie c=1":                              "--cookie " + P,
+		"--path /x --passthrough y":                 "--path /x --passthrough y",
+		"--token-env MYTOK run":                     "--token-env MYTOK run",
+		"AUTH=abc PATH=/bin":                        "AUTH=" + P + " PATH=/bin",
+		"accessKey=abc TOKEN_ENV_VAR=X":             "accessKey=" + P + " TOKEN_ENV_VAR=X",
+	}
+	for in, want := range cases {
+		if got := scrubString(in); got != want {
+			t.Errorf("scrubString(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestIsSecretKeyAligned(t *testing.T) {
+	for _, k := range []string{"token", "auth", "Authorization", "cookie", "pass", "pwd", "pat", "dsn", "accessKey", "apiKey", "access-key", "key_id", "role_id"} {
+		if sec, _ := keyClass(k); !sec {
+			t.Errorf("%q should be secret", k)
+		}
+	}
+	for _, k := range []string{"path", "passthrough", "auth_mode", "keyboard", "token_env_var", "token_env", "accessKeyEnv", "patch"} {
+		if sec, _ := keyClass(k); sec {
+			t.Errorf("%q should not be secret", k)
+		}
+	}
+}
+
+func TestRedactedScrubsURLUserinfo(t *testing.T) {
+	cfg := &Config{Hub: &HubConfig{URL: "wss://u:pw9@hub/ws"}}
+	b, _ := json.Marshal(cfg.Redacted())
+	if strings.Contains(string(b), "pw9") {
+		t.Errorf("leaked: %s", b)
+	}
+}

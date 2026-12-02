@@ -103,8 +103,8 @@ func (a *ConnectedAgent) Meta() AgentMeta {
 func (a *ConnectedAgent) setReport(params *RegisterParams) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.meta = AgentMeta{Version: params.Version, Hostname: params.Hostname, OS: params.OS, Arch: params.Arch}
-	a.configPath = params.ConfigPath
+	a.meta = AgentMeta{Version: redact.String(params.Version), Hostname: redact.String(params.Hostname), OS: redact.String(params.OS), Arch: redact.String(params.Arch)}
+	a.configPath = redact.String(params.ConfigPath)
 	a.configReport = nil
 	if len(params.Config) == 0 {
 		return

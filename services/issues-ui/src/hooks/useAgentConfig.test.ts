@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { renderHook, waitFor } from "@testing-library/react";
+import { renderHook, waitFor, act } from "@testing-library/react";
 
 // Rejecting results are kept out of vi.fn() so the spy does not register an unhandled derived rejection.
 const { mockFetch, impl } = vi.hoisted(() => ({
@@ -53,5 +53,13 @@ describe("useAgentConfig", () => {
     const { result } = renderHook(() => useAgentConfig("a1"));
     await waitFor(() => expect(result.current.error).toBe("boom"));
     expect(result.current.notFound).toBe(false);
+  });
+
+  it("refetches on refresh()", async () => {
+    resolveWith(report);
+    const { result } = renderHook(() => useAgentConfig("a1"));
+    await waitFor(() => expect(result.current.report).toEqual(report));
+    act(() => result.current.refresh());
+    await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(2));
   });
 });

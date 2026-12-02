@@ -208,7 +208,7 @@ deploy_local() {
         # Try building
         if command -v go >/dev/null 2>&1 && [[ -f "$SERVICE_DIR/go.mod" ]]; then
             info "Building agentd from source..."
-            (cd "$SERVICE_DIR" && go build -o agentd ./cmd/agentd)
+            (cd "$SERVICE_DIR" && go build -ldflags "-X github.com/dokipen/claude-cadence/services/agents/internal/hub.Version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)" -o agentd ./cmd/agentd)
         else
             error "No agentd binary found. Run 'make build' first."
         fi
