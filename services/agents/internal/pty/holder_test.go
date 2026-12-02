@@ -608,7 +608,7 @@ func TestHolder_OverflowBeforeWriteLoopKeepsHello(t *testing.T) {
 	for {
 		typ, _, err := readFrame(r)
 		if err != nil {
-			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			if !errors.Is(err, io.EOF) { // clean EOF at a frame boundary, not a truncated frame
 				t.Fatalf("after the queued frames: %v, want EOF", err)
 			}
 			break

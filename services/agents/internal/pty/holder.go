@@ -173,11 +173,17 @@ type holderClient struct {
 // holderWriteTimeout, then closes conn. Dropping a lagging client this way,
 // rather than closing conn at once, means a client dropped before its write
 // loop ran still gets its hello, sees the drop as a lost connection and
-// redials, instead of failing the dial with "read hello: EOF".
+// redials, instead of failing the dial with "read hello: EOF". The flush
+// window is absolute from stop: a write loop not scheduled for a whole
+// holderWriteTimeout fails its writes, which is accepted as pathological.
+// serve's read loop deliberately outlives stop, until writeLoop closes conn.
 // Caller holds h.mu (it is the only sender on out).
 func (c *holderClient) stop() {
 	c.stopOnce.Do(func() {
-		c.flushBy.Store(time.Now().Add(holderWriteTimeout).UnixNano())
+		by := time.Now().Add(holderWriteTimeout)
+		c.flushBy.Store(by.UnixNano())
+		// Also bound a write already in flight; this does not block.
+		_ = c.conn.SetWriteDeadline(by)
 		close(c.out)
 	})
 }
@@ -332,6 +338,9 @@ func (h *holder) serve(conn *net.UnixConn) {
 		HolderPID: os.Getpid(),
 		Exited:    fd < 0,
 	})
+	// The hello, the only frame with an fd, must be queued first: writeLoop
+	// closes each frame's fd as it writes it, and a client it gives up on
+	// (write error) leaves the rest of its queue unwritten.
 	c.out <- clientFrame{data: encodeFrame(frameHello, hello), hasFD: fd >= 0, fd: fd}
 	c.out <- clientFrame{data: encodeFrame(frameSnapshot, h.rb.Snapshot())}
 	if h.exited {
