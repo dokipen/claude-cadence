@@ -57,15 +57,11 @@ echo ""
 echo "2. Running verification..."
 VERIFY_CMD=""
 
-# Look for verification command in CLAUDE.md (skipping headings inside fenced code blocks)
+# Look for verification command in CLAUDE.md (bare line or fenced block under
+# the real "## Verification" heading; headings inside fenced examples are ignored)
+PREFLIGHT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -f "CLAUDE.md" ]; then
-  VERIFY_CMD=$(awk '
-    BEGIN { in_verify=0; in_code=0 }
-    /^## Verification[[:space:]]*$/ { in_verify=1; next }
-    in_verify && /^## / { exit }
-    in_verify && /^```/ { if (!in_code) { in_code=1; next } else { exit } }
-    in_verify && in_code && /[^[:space:]]/ { print; exit }
-  ' CLAUDE.md)
+  VERIFY_CMD=$(bash "$PREFLIGHT_DIR/extract-verify-cmd.sh" CLAUDE.md)
 fi
 
 if [ -n "$VERIFY_CMD" ]; then

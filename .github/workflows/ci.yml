@@ -337,6 +337,8 @@ jobs:
         run: |
           shopt -s globstar
           shellcheck commands/**/*.sh skills/**/*.sh scripts/**/*.sh
+      - name: Test pr-preflight verify-command parsing
+        run: bash skills/create-pr/scripts/tests/test-pr-preflight-parsing.sh
       - name: Cleanup workspace
         if: always()
         run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
