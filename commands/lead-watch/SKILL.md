@@ -14,7 +14,11 @@ Start a detached background watcher for this repo's issues-api cadence project. 
 
 ## Start
 
-1. `cd` to the repo root first (the watcher reads `CLAUDE.md` and the git origin from its cwd): `cd "$(git rev-parse --show-toplevel)"`. Resolve `$CADENCE_ROOT` (same steps as `/refine`).
+1. `cd` to the **main checkout's** root first, never a feature worktree (the watcher reads `CLAUDE.md` and the git origin from its cwd, and a worktree removed after its branch merges strands a running watcher in a deleted directory): `cd "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"` (`--show-toplevel` would return the worktree). Resolve `$CADENCE_ROOT` (same steps as `/refine`). If it lies under a `.worktrees/` directory, resolve it again from the main checkout instead:
+
+```bash
+case "$CADENCE_ROOT" in */.worktrees/*) echo "ERROR: CADENCE_ROOT is a feature worktree; use the main checkout" >&2; exit 1 ;; esac
+```
 2. Use a state dir under your session scratchpad, e.g. `REFINED=<scratchpad>/lead-watch`; `mkdir -p "$REFINED"`. The watcher creates it mode 0700 if missing.
 3. If `"$REFINED/pid"` exists and that PID is alive, the watcher is already running — report that and stop.
 4. Optional but recommended, so the watcher can see prompts in sessions whose `prompt_context` is empty (and tell a dead `stopped` session from a live one): a `websockets` venv in the state dir. Never `pip install` globally.
@@ -34,7 +38,7 @@ nohup "$PY" -u "$CADENCE_ROOT/skills/ticket-watcher/watcher.py" --mode lead --st
 echo $! > "$REFINED/pid"
 ```
 
-Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project`, `--hub`, `--include 733,734` (also launch these already-REFINED tickets) or `--include all` (launch every existing REFINED ticket; cap and blocker rules still apply). Pass through anything the user supplied.
+Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project`, `--hub`, `--include 733,734` (also launch these already-REFINED tickets) or `--include all` (launch every existing REFINED ticket; cap and blocker rules still apply), `--reexec-on-update` (re-exec itself on the same PID when `watcher.py` changes on disk and still compiles). Pass through anything the user supplied.
 
 **Orphans and nudges.** Besides REFINED tickets, the watcher relaunches an IN_PROGRESS ticket that has no live session. That means no hub session named `<prefix>-lead-N`, or only a hub-`stopped` one whose peeked screen is a shell prompt on two consecutive ticks (a blank peek or a Claude screen is never dead). The ticket must also not be tracked or adopted, must have fewer than 3 launches, must have been an orphan for `--orphan-grace` minutes (default 10), and must have no merged PR that closes it (branch `N-…` or a closing keyword). A merged-PR ticket is logged (`#N orphaned but PR #X is already merged`) so you can close it. The scan is skipped, never read as "no sessions", when the hub session list is unavailable (404) or empty while sessions are tracked. A startup note says it is enabled, and `--no-orphans` disables it. This is lead mode only (refine mode has no IN_PROGRESS stage). A session renamed by a human is never replaced. A lead must keep its `<prefix>-lead-N` name. An orphan is also not relaunched while it looks worked outside a watcher-launched session (#762). That covers a live session on any agentd host whose name or worktree references `N` (e.g. `qa-761`, worktree `.worktrees/761-…`). On the watcher's machine it also covers the ticket's worktree having uncommitted changes, a file changed within `--activity-window` minutes (default 30), or a process running from it (by command line or cwd), and the branch having a commit in that window. The watcher logs `#N looks worked outside a lead session (<reason>), not relaunching` once and restarts the grace, so a relaunch comes at most window + grace minutes after the outside work stops. With orphan relaunch on, the watcher must run inside the repo checkout. **Do not run with `--orphan-grace 0` while other sessions or people work tickets by hand:** work on another machine with nothing pushed yet is invisible to these checks, and a zero grace relaunches it after one tick. Keep the default grace, or pass `--no-orphans`. The watcher also nudges a tracked lead that has sat idle for more than `--nudge-after` minutes (default 10; at most once per 10 min per session; logs `nudged #N`) with: "Follow the /lead skill prompt through every remaining phase without stopping for confirmation. You own CI and QA: …". Nudges are sent as text, then a separate Enter input one second later. They are never sent to question menus or permission prompts. Prompt suggestions (dim ghost text) are never submitted or treated as human input. Hub `stopped` is never treated as liveness.
 
@@ -55,7 +59,7 @@ Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project
 
 ## Monitor (required after starting)
 
-Starting the watcher is not the end of the command. Immediately arm a `Monitor` that tails the log for events **and** checks every 2 minutes that the watcher is alive, so a quiet queue can be told apart from a dead or hung watcher (re-arm each time it expires, until the user stops the watcher):
+Starting the watcher is not the end of the command. Immediately arm a `Monitor` that tails the log for events **and** checks every 2 minutes that the watcher is alive, so a quiet queue can be told apart from a dead or hung watcher (re-arm each time it expires, until the user stops the watcher). After a plugin update, or a `CODE UPDATED` event, re-read this command file before re-arming, so the current Monitor command is used:
 
 ```bash
 ( mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
@@ -74,7 +78,7 @@ Starting the watcher is not the end of the command. Immediately arm a `Monitor` 
     else stale=0; fi
     sleep 120
   done ) &
-tail -n 0 -F "$STATE/watcher.log" | awk '/launched|approved|needs human|HELD|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored|orphan|nudged|being worked|BLOCKED|unblocked|on hold|launches resumed/ { gsub(/[[:cntrl:]]/, " "); print substr($0, 1, 300); fflush() }'
+tail -n 0 -F "$STATE/watcher.log" | awk '/launched|approved|needs human|HELD|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored|orphan|nudged|being worked|BLOCKED|unblocked|on hold|launches resumed|CODE UPDATED|CWD GONE/ { gsub(/[[:cntrl:]]/, " "); print substr($0, 1, 300); fflush() }'
 ```
 
 Every stage must flush per line: do not add `cut`, `head`, or `sed` without `-u` to this pipeline, since they buffer when writing to a pipe and the Monitor then receives nothing. `awk` qualifies because it calls `fflush()` after each match (it also strips control characters and truncates to 300 chars). This works as-is with BSD awk (macOS) and gawk. **mawk** (the default `awk` on Debian/Ubuntu) also buffers its *input*, so there use `mawk -W interactive` or install gawk.
@@ -92,6 +96,7 @@ React to events:
 - `#N HELD (dialog top not found): <visible text>` — the watcher could not read the whole command (too long for the hub's 15-line context and no full-screen peek), so it did not approve. Peek the session and treat it like any other `HELD` prompt.
 - `AUTH EXPIRED` — tell the user to run `gh auth token | issues auth login --pat -`; the watcher keeps polling.
 - `NETWORK DOWN` — the watcher has failed 3 ticks in a row on connection errors (`fetch failed`, connection refused, …), almost always because the session that launched it is gone. Restart it from this live session: kill the saved PID and relaunch with the same `--state-dir` (see Warnings). Tell the user if a restart does not log `network restored` or new events. `network restored` on its own means the outage cleared; no action needed.
+- `CODE UPDATED on disk` / `CWD GONE` — the running watcher is executing outdated code (a fix merged or the plugin updated since it started), or the directory it started in was removed. Restart it from this live session: re-read this command file first (it may have changed too), stop the old Monitor (`TaskStop`), confirm the saved PID is still `watcher.py`, kill it, and relaunch from step 1 (main checkout root) with the same `--state-dir`. Then arm the Monitor from the re-read command. `CODE UPDATED on disk: re-executing …` (with `--reexec-on-update`) means it restarted itself on the same PID; re-read this command file and re-arm the Monitor only if it changed.
 - `error` / `Traceback` — read the log, diagnose, and report. If the watcher died, restart it with the same `--state-dir` (state persists, so nothing is relaunched).
 - `orphan ...` / `nudged #N` — informational. You (the monitoring agent) are in charge of stalled leads. If a lead stops and hands QA, CI-watching or the merge back ("tell me when the PR is green", "does QA pass?"), nudge it yourself with the same wording. Send the text and the Enter as two separate inputs (`{"text":"<msg>"}`, wait ~1 s, then `{"text":"\r"}`). Never send a nudge to a question menu or permission prompt, and never submit or answer greyed ghost text in the input box. Never hand QA, CI checks, or merging back to the user; those belong to the lead sessions and to you. Escalate to the user only genuine product decisions.
 - `orphaned but PR #X is already merged` — the ticket should be closed; check and close it.

@@ -4348,3 +4348,128 @@ def test_refine_hub_working_permission_approved_and_idle_reaped(tmp_path):
     wt.tick()
     assert hub.deleted == [sid]
     assert any("refine finished but ticket still BACKLOG" in m for m in logs)
+
+
+# ------------------------------------------------- stale code / cwd (#773)
+
+@pytest.fixture
+def stale(tmp_path):
+    src = tmp_path / "watcher_src.py"
+    src.write_text("x = 1\n")
+    cwd = tmp_path / "wt"
+    cwd.mkdir()
+    old = os.getcwd()
+    os.chdir(cwd)
+    try:
+        yield src, cwd, w.StaleCheck(str(src), str(cwd))
+    finally:
+        os.chdir(old)
+
+
+def test_stale_fresh_is_clean(stale):
+    _, _, sc = stale
+    assert sc.check() == set()
+
+
+def test_stale_code_changed(stale):
+    src, _, sc = stale
+    src.write_text("x = 2  # merged fix\n")
+    assert sc.check() == {"code"}
+    assert sc.code_changed() == "changed"
+
+
+def test_stale_code_touch_only_is_not_change(stale):
+    src, _, sc = stale
+    st = os.stat(src)
+    os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    assert sc.check() == set()
+
+
+def test_stale_code_removed(stale):
+    src, _, sc = stale
+    src.unlink()
+    assert sc.code_changed() == "removed"
+    assert sc.check() == {"code"}
+
+
+def test_stale_cwd_removed(stale):
+    _, cwd, sc = stale
+    os.rmdir(cwd)
+    assert sc.check() == {"cwd"}
+
+
+def test_stale_cwd_recreated_same_path_still_gone(stale):
+    _, cwd, sc = stale
+    os.rmdir(cwd)
+    cwd.mkdir()
+    assert sc.cwd_gone()
+
+
+def test_stale_reexec_ready_only_when_changed_compiles_and_cwd_ok(stale):
+    src, cwd, sc = stale
+    assert not sc.reexec_ready()  # unchanged
+    src.write_text("def broken(:\n")
+    assert not sc.reexec_ready()  # mid-write / syntax error
+    src.write_text("x = 3\n")
+    assert sc.reexec_ready()
+    os.rmdir(cwd)
+    assert not sc.reexec_ready()  # cwd gone: new process could not start
+    src.unlink()
+    assert not sc.reexec_ready()
+
+
+def test_watcher_logs_code_updated_and_cwd_gone_once(tmp_path, stale):
+    src, cwd, sc = stale
+    mk, iss, hub, clk, logs = make(tmp_path / "state", selfcheck=sc)
+    wt = mk()
+    wt.tick()
+    assert not [m for m in logs if "CODE UPDATED" in m or "CWD GONE" in m]
+    src.write_text("x = 9\n")
+    wt.tick()
+    wt.tick()
+    assert [m for m in logs if "CODE UPDATED" in m] == [w.CODE_UPDATED_MSG]
+    os.rmdir(cwd)
+    wt.tick()
+    wt.tick()
+    gone = [m for m in logs if "CWD GONE" in m]
+    assert len(gone) == 1 and gone[0].startswith(w.CWD_GONE_MSG)
+    assert str(cwd) in gone[0]
+
+
+def test_watcher_logs_code_removed(tmp_path, stale):
+    src, _, sc = stale
+    mk, iss, hub, clk, logs = make(tmp_path / "state", selfcheck=sc)
+    wt = mk()
+    src.unlink()
+    wt.tick()
+    assert [m for m in logs if "CODE UPDATED" in m] == [w.CODE_REMOVED_MSG]
+
+
+def test_watcher_selfcheck_error_never_kills_tick(tmp_path):
+    class Boom:
+        source = "/nonexistent"
+
+        def check(self):
+            raise OSError("boom")
+    mk, iss, hub, clk, logs = make(tmp_path, selfcheck=Boom())
+    wt = mk()
+    wt.tick()
+    wt.tick()
+    assert len([m for m in logs if "self-check error" in m]) == 1
+    assert os.path.exists(os.path.join(str(tmp_path), "state.json"))
+
+
+def test_reexec_uses_same_argv_and_logs_failure(tmp_path, stale):
+    src, _, sc = stale
+    mk, iss, hub, clk, logs = make(tmp_path / "state", selfcheck=sc)
+    wt = mk()
+    calls = []
+    w.reexec(wt, ["--mode", "lead", "--state-dir", "S"],
+             execv=lambda p, a: calls.append((p, a)))
+    assert calls == [(sys.executable, [sys.executable, "-u", str(src),
+                                       "--mode", "lead", "--state-dir", "S"])]
+
+    def fail(p, a):
+        raise OSError("nope")
+    w.reexec(wt, [], execv=fail)
+    assert any("re-exec failed" in m for m in logs)
