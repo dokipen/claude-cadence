@@ -165,6 +165,14 @@ class Hub:
         r = self._req("GET", "/agents/%s/sessions" % _q(host)) or {}
         return r.get("sessions", [])
 
+    def sessions_strict(self, host):
+        """Like sessions() but never maps a 404 / malformed reply to "no
+        sessions": raises instead (used for orphan decisions)."""
+        r = self._req("GET", "/agents/%s/sessions" % _q(host))
+        if not isinstance(r, dict) or not isinstance(r.get("sessions"), list):
+            raise RuntimeError("hub sessions unavailable for host %r" % host)
+        return r["sessions"]
+
     def session(self, host, sid):
         r = self._req("GET", "/agents/%s/sessions/%s" % (_q(host), _q(sid)))
         return unwrap_session(r)
@@ -306,12 +314,22 @@ IDLE, WORKING, PERMISSION, HUMAN, UNKNOWN = (
     "idle", "working", "permission", "human", "unknown")
 MAX_PEEKS_PER_TICK = 10
 NUDGE_INTERVAL = 10 * 60  # seconds between nudges to one session
+MAX_IDLE_AGE = 6 * 3600  # idle_since older than this is implausible
 NUDGE_TEXT = (
     "Nudge from the lead-watch session (it is in charge): follow the /lead "
     "skill prompt through to the end. Check CI yourself (gh pr checks <PR> "
     "--watch); run the required QA yourself; merge when green. Stop only for "
     "a genuine product decision. Cross-session coordination (messages from "
     "other sessions) never blocks the ticket work.")
+
+
+class EnterUnsent(Exception):
+    """Text was sent but the separate Enter input failed (after retry)."""
+
+
+def _is_nudge_text(unsent):
+    flat = re.sub(r"\s+", "", unsent)
+    return bool(flat) and re.sub(r"\s+", "", NUDGE_TEXT).startswith(flat)
 
 
 class Watcher:
@@ -339,7 +357,8 @@ class Watcher:
         self._once = set()
         self._peeks = 0
         self.s = {"seen": [], "queue": [], "tracked": {}, "launches": {},
-                  "baselined": False, "orphans": []}
+                  "baselined": False, "orphans": [],
+                  "orphan_candidates": []}
         self.load()
 
     # -- persistence / logging
@@ -361,6 +380,14 @@ class Watcher:
                 self.s.update(json.load(f))
         except FileNotFoundError:
             pass
+        self.s.setdefault("orphans", [])
+        if not isinstance(self.s.get("orphan_candidates"), list):
+            self.s["orphan_candidates"] = []
+        now = self.clock()
+        for tr in self.s["tracked"].values():
+            ids = tr.get("idle_since")
+            if ids is not None and now - ids > MAX_IDLE_AGE:
+                tr["idle_since"] = now
 
     def save(self):
         if not os.path.isdir(self.state_dir):
@@ -428,6 +455,10 @@ class Watcher:
                     self._enqueue(n)
         extra = {}
         if self.orphans:
+            self.log_once(("orphan-startup",),
+                          "orphan relaunch enabled (IN_PROGRESS tickets with "
+                          "no session are relaunched after 2 consecutive "
+                          "ticks; disable with --no-orphans)")
             try:
                 extra = self._find_orphans()
             except AuthExpired:
@@ -457,29 +488,67 @@ class Watcher:
                 if n in self.s["queue"]:
                     self.s["queue"].remove(n)
         self.s["orphans"] = keep
-        names = None
-        for n in sorted(ip):
-            if str(n) in self.s["tracked"] or n in self.s["queue"]:
-                continue
-            if self.s["launches"].get(str(n), 0) >= 3:
-                continue
-            if names is None:
-                names = {x["name"] for x in self.hub.sessions(self.host)}
+        eligible = [n for n in sorted(ip)
+                    if str(n) not in self.s["tracked"]
+                    and n not in self.s["queue"]
+                    and self.s["launches"].get(str(n), 0) < 3]
+        if not eligible:
+            self.s["orphan_candidates"] = []
+            return {n: ip[n] for n in self.s["orphans"] if n in ip}
+        # Fail closed: any problem listing sessions skips the scan.
+        try:
+            names = {x["name"] for x in self.hub.sessions_strict(self.host)}
+        except AuthExpired:
+            raise
+        except Exception as e:
+            self.s["orphan_candidates"] = []
+            self.log_once(("orphan-skip", "err"),
+                          "orphan scan skipped (hub sessions: %r)" % (e,))
+            return {n: ip[n] for n in self.s["orphans"] if n in ip}
+        if not names and self.s["tracked"]:
+            self.s["orphan_candidates"] = []
+            self.log_once(("orphan-skip", "empty"),
+                          "orphan scan skipped (hub reports no sessions "
+                          "but %d are tracked)" % len(self.s["tracked"]))
+            return {n: ip[n] for n in self.s["orphans"] if n in ip}
+        prev = set(self.s["orphan_candidates"])
+        cands = []
+        for n in eligible:
             if self.name(n) in names:
                 self.log_once(("notours", n),
                               "#%d has session %s (not ours), not relaunching"
                               % (n, self.name(n)))
                 continue
-            self.s["orphans"].append(n)
-            self._enqueue(n)
+            if n in prev:
+                self.log("orphan #%d confirmed (2 ticks), queued for "
+                         "relaunch" % n)
+                self.s["orphans"].append(n)
+                self._enqueue(n)
+            else:
+                cands.append(n)
+                self.log_once(("cand", n), "orphan candidate #%d" % n)
+        self.s["orphan_candidates"] = cands
         return {n: ip[n] for n in self.s["orphans"] if n in ip}
 
     def send_message(self, host, sid, text):
         """Text and Enter as two separate inputs (a single input with a
-        trailing newline is not submitted by Claude's TUI)."""
+        trailing newline is not submitted by Claude's TUI). A failed Enter
+        is retried once. Raises the text-send error as-is; raises
+        EnterUnsent if the text went in but Enter failed twice."""
         self.hub.send(host, sid, text)
         self.sleep(1)
-        self.hub.send(host, sid, "\r")
+        try:
+            self.hub.send(host, sid, "\r")
+        except AuthExpired:
+            raise
+        except Exception:
+            self.sleep(1)
+            try:
+                self.hub.send(host, sid, "\r")
+            except AuthExpired:
+                raise
+            except Exception as e:
+                raise EnterUnsent(e)
 
     def _enqueue(self, n):
         if n not in self.s["queue"]:
@@ -696,7 +765,9 @@ class Watcher:
                 tr["human_logged"] = True
                 self.log("#%d needs human: %s" % (n, snippet(ctx)))
         elif kind == IDLE and unsent:
-            if tr.get("unsent") != unsent:
+            if tr.get("nudge_unsent") and _is_nudge_text(unsent):
+                pass  # our own nudge text, not a human
+            elif tr.get("unsent") != unsent:
                 tr["unsent"] = unsent
                 self.log("#%d needs human: unsent text in input box: %s"
                          % (n, unsent[:160]))
@@ -705,6 +776,7 @@ class Watcher:
             tr["human_logged"] = False
         if kind != IDLE or not unsent:
             tr["unsent"] = None
+            tr["nudge_unsent"] = False
 
         # done check
         try:
@@ -744,9 +816,23 @@ class Watcher:
         last = tr.get("last_nudge")
         if last is not None and now - last < NUDGE_INTERVAL:
             return
+        try:
+            self.send_message(self.host, tr["sid"], NUDGE_TEXT)
+        except EnterUnsent as e:
+            self.log_once(("nudge-unsent", n),
+                          "nudge text left unsent in #%d input (%r)"
+                          % (n, e.args[0]))
+            tr["nudge_unsent"] = True
+        except AuthExpired:
+            raise
+        except Exception as e:
+            self.log_once(("nudgeerr", n, repr(e)),
+                          "#%d nudge send failed: %r" % (n, e))
+            return
+        idle_min = (now - tr["idle_since"]) // 60
         tr["last_nudge"] = now
-        self.send_message(self.host, tr["sid"], NUDGE_TEXT)
-        self.log("nudged #%d (idle %d min)" % (n, (now - tr["idle_since"]) // 60))
+        tr["idle_since"] = now  # next nudge needs a fresh idle period
+        self.log("nudged #%d (idle %d min)" % (n, idle_min))
 
     def _handle_stopped(self, n, key, tr, now, dead, state):
         """Hub says `stopped`/`error` (unreliable). Returns True if the session

@@ -71,6 +71,15 @@ class FakeHub:
         self.sess = {}
         self.created, self.sent, self.deleted = [], [], []
         self.n = 0
+        self.strict_error = None
+        self.strict_override = None
+
+    def sessions_strict(self, host):
+        if self.strict_error:
+            raise self.strict_error
+        if self.strict_override is not None:
+            return list(self.strict_override)
+        return list(self.sess.values())
 
     def add(self, name, **kw):
         self.n += 1
@@ -1030,6 +1039,9 @@ def test_orphan_relaunched_once_and_logged(tmp_path):
     mk, wt, iss, hub, clk, logs = _lead(tmp_path)
     iss.set(5, "IN_PROGRESS")
     wt.tick()
+    assert hub.created == []  # first tick: candidate only
+    assert any("orphan candidate #5" in m for m in logs)
+    wt.tick()
     assert hub.created == [("PID-lead-5", "/lead 5")]
     assert sum("orphan #5 (IN_PROGRESS, no session): relaunching" in m
                for m in logs) == 1
@@ -1066,6 +1078,7 @@ def test_orphan_respects_cap(tmp_path):
     wt.tick()
     iss.set(2, "IN_PROGRESS")
     wt.tick()
+    wt.tick()
     assert [c[0] for c in hub.created] == ["PID-lead-1"]
     assert 2 in wt.s["queue"]
     sid = wt.s["tracked"]["1"]["sid"]
@@ -1090,6 +1103,7 @@ def test_orphan_dropped_when_no_longer_in_progress(tmp_path):
     iss.set(1, "REFINED")
     wt.tick()
     iss.set(2, "IN_PROGRESS")
+    wt.tick()
     wt.tick()
     assert 2 in wt.s["queue"]
     iss.set(2, "CLOSED")
@@ -1200,6 +1214,37 @@ def test_send_message_two_inputs_in_order(tmp_path):
                      ("send", "sx", "\r")]
 
 
+def test_send_message_retries_enter_once(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    calls = []
+
+    def send(h, s, t):
+        calls.append(t)
+        if t == "\r" and calls.count("\r") == 1:
+            raise RuntimeError("blip")
+    hub.send = send
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.send_message("mac", "sx", "hello")
+    assert calls == ["hello", "\r", "\r"]
+
+
+def test_send_message_enter_fails_twice_raises(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    calls = []
+
+    def send(h, s, t):
+        calls.append(t)
+        if t == "\r":
+            raise RuntimeError("down")
+    hub.send = send
+    wt = mk()
+    wt.sleep = lambda s: None
+    with pytest.raises(w.EnterUnsent):
+        wt.send_message("mac", "sx", "hello")
+    assert calls == ["hello", "\r", "\r"]
+
+
 def test_approval_stays_single_enter(tmp_path):
     mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
     wt = mk()
@@ -1210,3 +1255,157 @@ def test_approval_stays_single_enter(tmp_path):
     hub.sess[sid].update(waiting_for_input=True, prompt_context=PERM)
     wt.tick()
     assert hub.sent == [(sid, "\r")]
+
+
+# ------------------------------------------- orphan fail-closed / 2-tick
+
+def test_orphan_404_on_sessions_no_relaunch(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    hub.strict_error = RuntimeError("hub sessions unavailable")
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(4):
+        wt.tick()
+    assert hub.created == [] and wt.s["orphan_candidates"] == []
+    assert sum("orphan scan skipped" in m for m in logs) == 1
+
+
+def test_orphan_empty_list_with_tracked_skips(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    iss.set(1, "REFINED")
+    wt.tick()
+    assert len(hub.created) == 1
+    iss.set(5, "IN_PROGRESS")
+    hub.strict_override = []
+    for _ in range(3):
+        wt.tick()
+    assert len(hub.created) == 1
+    assert any("orphan scan skipped" in m for m in logs)
+
+
+def test_hub_sessions_strict_raises_on_404_and_missing_key():
+    class H(w.Hub):
+        def __init__(self, resp):
+            self.resp = resp
+
+        def _req(self, *a, **k):
+            return self.resp
+    for bad in (None, {}, {"agents": []}):
+        with pytest.raises(Exception):
+            H(bad).sessions_strict("h")
+    assert H({"sessions": []}).sessions_strict("h") == []
+
+
+def test_orphan_needs_two_consecutive_ticks_and_clears(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    assert wt.s["orphan_candidates"] == [5] and hub.created == []
+    iss.set(5, "REFINED")  # stops being orphan (not in IN_PROGRESS)
+    wt.s["launches"]["5"] = 3
+    wt.tick()
+    assert wt.s["orphan_candidates"] == []
+    wt.s["launches"].pop("5")
+    wt.s["queue"] = []
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()  # candidate again, not relaunched (counter reset)
+    assert hub.created == []
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    assert sum("orphan candidate #5" in m for m in logs) == 1
+    assert any("orphan relaunch enabled" in m for m in logs)
+
+
+def test_old_state_file_loads(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    wt.save()
+    import json as _j
+    st = _j.load(open(wt.state_path))
+    st.pop("orphan_candidates")
+    st.pop("orphans")
+    _j.dump(st, open(wt.state_path, "w"))
+    wt2 = mk()
+    assert wt2.s["orphan_candidates"] == [] and wt2.s["orphans"] == []
+    wt2.tick()
+
+
+# ---------------------------------------------------- nudge send failures
+
+class FlakyHub(FakeHub):
+    def __init__(self):
+        super().__init__()
+        self.fail_on = set()  # indexes of send calls that raise
+        self.calls = 0
+
+    def send(self, host, sid, text):
+        i = self.calls
+        self.calls += 1
+        if i in self.fail_on:
+            raise RuntimeError("boom")
+        super().send(host, sid, text)
+
+
+def _flaky_idle(tmp_path, fail_on):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    hub2 = FlakyHub()
+    hub2.fail_on = fail_on
+    wt = mk()
+    wt.hub = hub2
+    wt.sleep = lambda s: None
+    wt.tick()
+    iss.set(1, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    hub2.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    wt.tick()
+    clk.t += 11 * 60
+    return wt, hub2, clk, logs, sid
+
+
+def test_nudge_text_send_fails_no_last_nudge(tmp_path):
+    wt, hub, clk, logs, sid = _flaky_idle(tmp_path, {0})
+    wt.tick()
+    assert wt.s["tracked"]["1"]["last_nudge"] is None
+    assert hub.sent == []
+
+
+def test_nudge_enter_retry_succeeds(tmp_path):
+    wt, hub, clk, logs, sid = _flaky_idle(tmp_path, {1})
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+    assert wt.s["tracked"]["1"]["last_nudge"] is not None
+
+
+def test_nudge_enter_fails_twice_sets_last_nudge_logs_once(tmp_path):
+    wt, hub, clk, logs, sid = _flaky_idle(tmp_path, {1, 2})
+    wt.tick()
+    tr = wt.s["tracked"]["1"]
+    assert tr["last_nudge"] is not None
+    assert hub.sent == [(sid, w.NUDGE_TEXT)]
+    assert sum("nudge text left unsent in #1 input" in m for m in logs) == 1
+    # the screen now shows our own text in the input: not a human
+    hub.sess[sid]["prompt_context"] = (
+        "\u276f " + w.NUDGE_TEXT[:60] + "\n" + IDLE_BOX)
+    assert w._is_nudge_text(w.idle_input_text(hub.sess[sid]["prompt_context"]))
+    wt.tick()
+    assert not any("needs human: unsent" in m for m in logs)
+
+
+def test_idle_since_reset_after_nudge(tmp_path):
+    wt, hub, clk, logs, sid = _flaky_idle(tmp_path, set())
+    now = clk.t
+    wt.tick()
+    assert wt.s["tracked"]["1"]["idle_since"] == now
+    clk.t += 5 * 60
+    wt.tick()
+    assert len(hub.sent) == 2
+
+
+def test_idle_since_implausible_reset_on_load(tmp_path):
+    wt, hub, clk, logs, sid = _flaky_idle(tmp_path, set())
+    wt.save()
+    wt.s["tracked"]["1"]["idle_since"] = clk.t - 7 * 3600
+    wt.save()
+    wt.load()
+    assert wt.s["tracked"]["1"]["idle_since"] == clk.t
