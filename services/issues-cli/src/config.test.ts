@@ -1,5 +1,15 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
-import { mkdtempSync, rmSync, readdirSync, statSync, writeFileSync, utimesSync, existsSync } from "node:fs";
+import {
+  mkdtempSync,
+  rmSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+  utimesSync,
+  existsSync,
+  chmodSync,
+} from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -33,6 +43,12 @@ describe("setAuthTokens (#766)", () => {
     expect(statSync(join(configDir, "auth.json")).mode & 0o777).toBe(0o600);
     expect(readdirSync(configDir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
   });
+
+  it("tightens a pre-existing looser config dir to 0700", () => {
+    chmodSync(configDir, 0o755);
+    config.setAuthTokens("access-3", "refresh-3");
+    expect(statSync(configDir).mode & 0o777).toBe(0o700);
+  });
 });
 
 describe("withAuthLock (#766)", () => {
@@ -62,6 +78,45 @@ describe("withAuthLock (#766)", () => {
     expect(existsSync(join(configDir, "auth.lock"))).toBe(false);
   });
 
+  it("waits for a live lock held by another process", async () => {
+    const lock = join(configDir, "auth.lock");
+    writeFileSync(lock, "other-process\n");
+    setTimeout(() => rmSync(lock, { force: true }), 300);
+
+    const started = Date.now();
+    await expect(config.withAuthLock(async () => "after-wait")).resolves.toBe("after-wait");
+    expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it("does not remove a lock another process took over while it was held", async () => {
+    const lock = join(configDir, "auth.lock");
+    await config.withAuthLock(async () => {
+      // Simulate a takeover: another process now owns the lock.
+      rmSync(lock);
+      writeFileSync(lock, "new-owner\n");
+    });
+    expect(readFileSync(lock, "utf-8")).toBe("new-owner\n");
+    rmSync(lock);
+  });
+
+  it("does not take over a live lock", async () => {
+    const lock = join(configDir, "auth.lock");
+    writeFileSync(lock, "live-owner\n");
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      const p = config.withAuthLock(async () => "ran");
+      // Let a few poll cycles run while the lock is fresh.
+      await vi.advanceTimersByTimeAsync(500);
+      expect(readFileSync(lock, "utf-8")).toBe("live-owner\n");
+      rmSync(lock);
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(p).resolves.toBe("ran");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("takes over a stale lock left by a crashed process", async () => {
     const lock = join(configDir, "auth.lock");
     writeFileSync(lock, "99999\n");
@@ -72,5 +127,6 @@ describe("withAuthLock (#766)", () => {
     await expect(config.withAuthLock(async () => "ran")).resolves.toBe("ran");
     expect(Date.now() - started).toBeLessThan(config.AUTH_LOCK_WAIT_MS);
     expect(existsSync(lock)).toBe(false);
+    expect(readdirSync(configDir).filter((f) => f.endsWith(".stale"))).toEqual([]);
   });
 });

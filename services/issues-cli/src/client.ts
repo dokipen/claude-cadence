@@ -1,6 +1,13 @@
 import { GraphQLClient } from "graphql-request";
 import { gql } from "graphql-request";
-import { getApiUrl, getAuthToken, getRefreshToken, setAuthTokens, withAuthLock } from "./config.js";
+import {
+  getApiUrl,
+  getAuthToken,
+  getStoredAuthToken,
+  getRefreshToken,
+  setAuthTokens,
+  withAuthLock,
+} from "./config.js";
 
 const REFRESH_TOKEN_MUTATION = gql`
   mutation RefreshToken($refreshToken: String!) {
@@ -50,8 +57,10 @@ function createRawClient(url: string, token?: string): GraphQLClient {
  * the stored token if another process has already rotated it.
  */
 async function tryRefresh(url: string, rejectedToken: string | undefined): Promise<string | null> {
+  // Not getAuthToken(): with ISSUES_AUTH_TOKEN set it keeps returning the env
+  // token that was just rejected. getStoredAuthToken() is undefined then.
   const rotatedByOther = (): string | null => {
-    const stored = getAuthToken();
+    const stored = getStoredAuthToken();
     return stored && stored !== rejectedToken ? stored : null;
   };
 

@@ -12,14 +12,28 @@ import { runCli, setupTestSuite, type TestSuite } from "./helpers.js";
  * almost never collide. Against the real remote API, network round trips make
  * the window wide enough to hit regularly.
  */
-function startBarrierProxy(target: string, size: number, maxWaitMs: number): Promise<{ url: string; server: Server }> {
+interface BarrierProxy {
+  url: string;
+  server: Server;
+  /** Size of each released batch, in order: shows whether the race was really set up. */
+  batches: number[];
+}
+
+function startBarrierProxy(
+  target: string,
+  size: number,
+  firstWaitMs: number,
+  maxWaitMs: number,
+): Promise<BarrierProxy> {
   let batch: Array<() => void> = [];
+  const batches: number[] = [];
   let timer: NodeJS.Timeout | undefined;
   const release = () => {
     clearTimeout(timer);
     timer = undefined;
     const go = batch;
     batch = [];
+    batches.push(go.length);
     for (const fn of go) fn();
   };
 
@@ -42,14 +56,14 @@ function startBarrierProxy(target: string, size: number, maxWaitMs: number): Pro
         }
       });
       if (batch.length >= size) release();
-      else if (!timer) timer = setTimeout(release, maxWaitMs);
+      else if (!timer) timer = setTimeout(release, batches.length === 0 ? firstWaitMs : maxWaitMs);
     });
   });
 
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const { port } = server.address() as AddressInfo;
-      resolve({ url: `http://127.0.0.1:${port}${new URL(target).pathname.replace(/\/$/, "")}`, server });
+      resolve({ url: `http://127.0.0.1:${port}${new URL(target).pathname.replace(/\/$/, "")}`, server, batches });
     });
   });
 }
@@ -63,17 +77,20 @@ function startBarrierProxy(target: string, size: number, maxWaitMs: number): Pro
  */
 describe("concurrent token refresh across CLI processes (#766)", () => {
   let suite: TestSuite;
-  let proxy: { url: string; server: Server };
+  let proxy: BarrierProxy;
   const PROCESSES = 6;
 
   beforeAll(async () => {
     suite = await setupTestSuite();
-    // Hold requests until all processes have sent one, or 5 s (well under the
-    // CLI's 15 s auth-lock wait, so a lock holder's held request still lands).
-    proxy = await startBarrierProxy(suite.url, PROCESSES, 5_000);
+    // The first batch (every process's initial call) waits up to 60 s for all
+    // processes, so slow CI startup cannot split it; the test asserts it was
+    // full. Later batches are smaller (the CLI serializes refreshes) and
+    // release after 3 s, well under the CLI's 15 s auth-lock wait.
+    proxy = await startBarrierProxy(suite.url, PROCESSES, 60_000, 3_000);
   });
 
   afterAll(() => {
+    proxy?.server.closeAllConnections();
     proxy?.server.close();
     suite?.cleanup();
   });
@@ -94,6 +111,9 @@ describe("concurrent token refresh across CLI processes (#766)", () => {
         runCli(proxy.url, ["auth", "whoami", "--json"], { home: suite.home }),
       ),
     );
+
+    // The race was really set up: every process's first call hit the server together.
+    expect(proxy.batches[0]).toBe(PROCESSES);
 
     for (const r of results) {
       expect(r.stderr).not.toContain("session has expired");
