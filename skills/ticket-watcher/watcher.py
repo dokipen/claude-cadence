@@ -397,7 +397,7 @@ class Watcher:
     def __init__(self, mode, hub, issues, host, profile, prefix, state_dir,
                  max_sessions=None, include=(), include_all=False,
                  clock=time.time, log=None, peek=None, orphans=True,
-                 nudge_after=10, sleep=time.sleep):
+                 nudge_after=10, sleep=time.sleep, refine_idle_reap=5):
         assert mode in ("refine", "lead")
         self.mode, self.hub, self.issues = mode, hub, issues
         self.host, self.profile, self.prefix = host, profile, prefix
@@ -408,6 +408,7 @@ class Watcher:
         self.clock = clock
         self.orphans = orphans and mode == "lead"
         self.nudge_after = nudge_after  # minutes
+        self.refine_idle_reap = refine_idle_reap  # minutes
         self.sleep = sleep
         self.peek = peek  # peek(host, sid) -> raw screen; may raise PeekUnavailable
         self.state_dir = state_dir
@@ -858,8 +859,12 @@ class Watcher:
         # cannot be read: never nudge unless a peek shows a readable box.
         nudge_ok = kind == IDLE and bool(
             _FOOTER.search(_clean_tail(ctx)[-600:]))
-        due = (self.mode == "lead" and tr.get("idle_since") is not None
-               and now - tr["idle_since"] >= self.nudge_after * 60)
+        idle_for = (now - tr["idle_since"]
+                    if tr.get("idle_since") is not None else None)
+        due = idle_for is not None and (
+            (self.mode == "lead" and idle_for >= self.nudge_after * 60)
+            or (self.mode == "refine"
+                and idle_for >= self.refine_idle_reap * 60))
         if kind == IDLE and not from_peek and (unsent or (due and not nudge_ok)):
             # Hub context is ANSI-stripped, so a dim prompt suggestion
             # (ghost text) looks typed. Confirm on a raw peek, ghost removed;
@@ -937,8 +942,35 @@ class Watcher:
         else:
             tr["done_since"] = None
             tr["stuck_since"] = None
+            # nudge_ok: the input box is readable (empty or not is `unsent`)
+            if nudge_ok and self._maybe_reap_idle_refine(
+                    n, key, tr, now, kind, unsent, tstate, ctx):
+                return
             if nudge_ok:
                 self._maybe_nudge(n, tr, now, kind, unsent)
+
+    def _maybe_reap_idle_refine(self, n, key, tr, now, kind, unsent, tstate,
+                                ctx):
+        """A refine can legitimately finish leaving its ticket in BACKLOG
+        (e.g. blocked). Once the session has sat at an empty idle input box
+        for `refine_idle_reap` minutes with the ticket still BACKLOG, delete
+        and untrack it. It is never relaunched: the ticket is already in
+        `seen` and `launches`. Question menus / free-text prompts (HUMAN) and
+        unsent input text are never IDLE-with-empty-box, so they are left
+        alone. Returns True if the session was removed."""
+        if self.mode != "refine" or tstate != "BACKLOG":
+            return False
+        if kind != IDLE or unsent or tr.get("idle_since") is None:
+            return False
+        if now - tr["idle_since"] < self.refine_idle_reap * 60:
+            return False
+        self.hub.delete(self.host, tr["sid"])
+        del self.s["tracked"][key]
+        self.log("#%d refine finished but ticket still BACKLOG: %s"
+                 % (n, snippet(ctx)))
+        self.log("#%d deleted %s (idle %d min), not relaunching"
+                 % (n, tr["name"], (now - tr["idle_since"]) // 60))
+        return True
 
     def _maybe_nudge(self, n, tr, now, kind, unsent):
         if self.mode != "lead" or kind != IDLE or unsent:
@@ -1089,6 +1121,10 @@ def main(argv=None):
                          "that have no session")
     ap.add_argument("--nudge-after", type=float, default=10,
                     help="lead mode: minutes idle before nudging (default 10)")
+    ap.add_argument("--refine-idle-reap", type=float, default=5,
+                    help="refine mode: minutes a session may sit idle with "
+                         "its ticket still BACKLOG before it is deleted "
+                         "(default 5)")
     args = ap.parse_args(argv)
     if args.cmd == "peek":
         return cmd_peek(args)
@@ -1137,6 +1173,7 @@ def main(argv=None):
     w = Watcher(args.mode, hub, Issues(project), host, profile, prefix,
                 args.state_dir, args.max, inc, include_all=inc_all,
                 orphans=not args.no_orphans, nudge_after=args.nudge_after,
+                refine_idle_reap=args.refine_idle_reap,
                 peek=lambda h, s: peek_screen(hub_url, h, s))
     w.log("watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds"
           % (project, args.mode, host, profile, prefix, w.max, args.poll))

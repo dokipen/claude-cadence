@@ -34,7 +34,7 @@ nohup "$PY" -u "$CADENCE_ROOT/skills/ticket-watcher/watcher.py" --mode refine --
 echo $! > "$BACKLOG/pid"
 ```
 
-Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project`, `--hub`, `--include 733,734` (also launch these already-BACKLOG tickets) or `--include all` (launch every existing BACKLOG ticket; cap and blocker rules still apply). Pass through anything the user supplied.
+Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project`, `--hub`, `--refine-idle-reap MIN` (minutes a finished refine may sit idle with its ticket still BACKLOG before its session is deleted and not relaunched; default 5), `--include 733,734` (also launch these already-BACKLOG tickets) or `--include all` (launch every existing BACKLOG ticket; cap and blocker rules still apply). Pass through anything the user supplied.
 
 **Baseline notice.** Tickets already in BACKLOG at first start are the baseline and are **not** launched unless listed in `--include`. After starting, read the first log lines and tell the user prominently: "N existing BACKLOG tickets were NOT launched; restart with `--include a,b,c` (or `--include all`) to work them." Restarting with the same `--state-dir` is safe: tracked tickets are never relaunched.
 

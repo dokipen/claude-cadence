@@ -1792,3 +1792,118 @@ def test_done_line_idle_nudged_when_peek_shows_empty_box(tmp_path):
     clk.t += 11 * 60
     wt.tick()
     assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+
+
+# ------------------------------------------------- #717 idle refine reap
+
+def _refine_launched(tmp_path, **kw):
+    mk, iss, hub, clk, logs = make(tmp_path, **kw)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    return mk, iss, hub, clk, logs, wt, sid
+
+
+def test_refine_idle_backlog_reaped_after_5min_not_relaunched(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context="added blocked label\n" + IDLE_BOX)
+    wt.tick()  # first seen idle
+    clk.t += 4 * 60
+    wt.tick()
+    assert hub.deleted == []
+    clk.t += 61
+    wt.tick()
+    assert hub.deleted == [sid]
+    assert "1" not in wt.s["tracked"]
+    fin = [m for m in logs if "refine finished but ticket still BACKLOG" in m]
+    assert len(fin) == 1 and fin[0].startswith("#1 ")
+    assert "added blocked label" in fin[0]
+    for _ in range(3):
+        clk.t += 60
+        wt.tick()
+    mk().tick()  # restart keeps it un-relaunched
+    assert hub.created == [("PID-refine-1", "/refine 1")]
+    assert wt.s["queue"] == []
+
+
+def test_refine_idle_reap_not_relaunched_with_include_all(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(
+        tmp_path, include_all=True)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    wt.tick()
+    clk.t += 6 * 60
+    wt.tick()
+    assert hub.deleted == [sid]
+    clk.t += 60
+    wt.tick()
+    mk().tick()
+    assert len(hub.created) == 1
+
+
+def test_refine_idle_reap_minutes_configurable(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(
+        tmp_path, refine_idle_reap=1)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    wt.tick()
+    clk.t += 61
+    wt.tick()
+    assert hub.deleted == [sid]
+
+
+@pytest.mark.parametrize("ctx", [
+    "Which approach?\n❯ 1. A\n  2. B\nEnter to select · Esc to cancel",
+    "Name?\n> \nEnter to select",
+])
+def test_refine_question_or_free_text_never_reaped(tmp_path, ctx):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    for _ in range(5):
+        wt.tick()
+        clk.t += 10 * 60
+    assert hub.deleted == []
+    assert "1" in wt.s["tracked"]
+    assert not any("refine finished" in m for m in logs)
+
+
+def test_refine_idle_with_unsent_text_never_reaped(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(
+        waiting_for_input=True,
+        prompt_context="done\n❯ please also check #712\n" + IDLE_BOX)
+    for _ in range(5):
+        wt.tick()
+        clk.t += 10 * 60
+    assert hub.deleted == []
+    assert not any("refine finished" in m for m in logs)
+
+
+def test_refine_idle_reap_skips_foreign_session(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    foreign = hub.add("PID-refine-1")
+    hub.sess[foreign].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    for _ in range(4):
+        wt.tick()
+        clk.t += 10 * 60
+    assert hub.created == [] and hub.deleted == [] and hub.sent == []
+    assert foreign in hub.sess
+
+
+def test_lead_idle_not_reaped_by_refine_rule(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", nudge_after=10 ** 6)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["5"]["sid"]
+    iss.set(5, "IN_PROGRESS")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    for _ in range(4):
+        wt.tick()
+        clk.t += 10 * 60
+    assert hub.deleted == []
