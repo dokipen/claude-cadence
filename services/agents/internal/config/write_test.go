@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -560,4 +561,45 @@ func TestWrite_RemoteCanDisableConfigWrite(t *testing.T) {
 	if cfg.Hub.AllowConfigWrite {
 		t.Error("allow_config_write should be off")
 	}
+}
+
+// TestRedacted_CoversEveryYAMLField guards the Write round trip: the hub edits
+// the Redacted view and sends it back, so any yaml field missing from the view
+// would be silently dropped from the config on the next write.
+func TestRedacted_CoversEveryYAMLField(t *testing.T) {
+	cfg := &Config{
+		Vault:    &VaultConfig{},
+		Hub:      &HubConfig{},
+		Profiles: map[string]Profile{"p": {}},
+	}
+	view := cfg.Redacted()
+
+	var walk func(rt reflect.Type, m map[string]any, prefix string)
+	walk = func(rt reflect.Type, m map[string]any, prefix string) {
+		for i := 0; i < rt.NumField(); i++ {
+			f := rt.Field(i)
+			key := strings.Split(f.Tag.Get("yaml"), ",")[0]
+			if key == "" || key == "-" {
+				continue
+			}
+			v, ok := m[key]
+			if !ok {
+				t.Errorf("Redacted() is missing %s%s", prefix, key)
+				continue
+			}
+			ft := f.Type
+			if ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			switch {
+			case ft.Kind() == reflect.Struct:
+				walk(ft, v.(map[string]any), prefix+key+".")
+			case ft.Kind() == reflect.Map && ft.Elem().Kind() == reflect.Struct:
+				for name, pv := range v.(map[string]any) {
+					walk(ft.Elem(), pv.(map[string]any), prefix+key+"."+name+".")
+				}
+			}
+		}
+	}
+	walk(reflect.TypeOf(Config{}), view, "")
 }
