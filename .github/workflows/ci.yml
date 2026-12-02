@@ -337,6 +337,16 @@ jobs:
         run: |
           shopt -s globstar
           shellcheck commands/**/*.sh skills/**/*.sh scripts/**/*.sh
+      - name: Run script test suites
+        run: |
+          shopt -s globstar nullglob
+          status=0
+          for t in commands/**/scripts/tests/test-*.sh skills/**/scripts/tests/test-*.sh; do
+            echo "::group::$t"
+            bash "$t" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
       - name: Cleanup workspace
         if: always()
         run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete

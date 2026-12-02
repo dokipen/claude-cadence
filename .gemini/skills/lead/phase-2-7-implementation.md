@@ -1,0 +1,205 @@
+### Phase 2: Implementation
+
+**The lead orchestrates — it does NOT write implementation code directly** (with one narrow exception, below).
+
+> **Direct-edit exception:** The lead may use `replace` directly for mechanical value changes (config literals, wording, version strings) touching a single file. Any change that introduces or removes logic — regardless of line count — must be delegated to an agent. Multi-file changes always require delegation.
+
+For each task from the Phase 1 breakdown, delegate to an agent:
+
+1. **Choose the right agent for each task:**
+   - `general-purpose` agent (a built-in generalist agent, not a custom agent definition) for implementation tasks (feature code, refactoring, configuration changes)
+   - `tester` for writing or updating tests
+   - Other specialists for domain-specific work matching their expertise
+2. **Assign clear file-ownership boundaries** — no two agents modify the same file in the same phase. If overlap is needed, sequence the tasks.
+3. **Parallelize independent tasks** — launch concurrent sub-agent delegation for tasks with no dependencies between them. Limit to 3–4 concurrent agents to avoid write contention.
+4. **Sequence dependent tasks** — wait for one agent to complete before starting the next when outputs feed into subsequent work
+5. **Use the Delegation Template** (see [Coordination Protocol](coordination-protocol.md)) for every delegation — include worktree path, issue context, scope, constraints, expected output, and completion signal
+6. **Verify incrementally** after each completed task using the project's verification command (from CLAUDE.md). This catches issues early; Phase 3 runs the full verification as the final gate before PR creation.
+7. For bug fixes: the fix should make the reproduction test pass
+8. **Post implementation summary to issue** (see ticket-provider skill — **Comment** operation):
+   ```
+   ## Implementation complete
+
+   [Summary of changes made and files modified]
+
+   Moving to verification.
+   ```
+
+### Phase 3: Pre-PR Verification
+
+1. Run the project's full verification command (from CLAUDE.md)
+2. For bug fixes: verify the reproduction test now passes
+3. Fix failures, re-run until all pass
+
+### Phase 4: PR Creation
+
+1. Use `/create-pr` to create the pull request. Link to the issue with `Fixes #[NUMBER]`.
+2. **Post PR link to issue** (see ticket-provider skill — **Comment** operation):
+   > PR created: #[PR-NUMBER] ([PR-URL])
+
+### Phase 5: Code Review Gate
+
+**All review feedback goes to the PR, not the issue.**
+
+> **Note:** Do NOT use GitHub's approval system. Post review status as comments.
+
+1. Delegate ALL applicable reviews simultaneously using parallel sub-agent delegation:
+   - `code-reviewer` — always
+   - `security-engineer` — always for PRs that add or modify code, scripts, agent definitions, or workflow instructions; skip for purely informational doc changes
+   - `performance-engineer` — when the PR touches DB queries, HTTP handlers, file I/O, memory allocation, resource lifecycle, async patterns, or loop-heavy algorithms; **skip** for docs-only, config-only, or agent/skill definition changes
+   - `tester` — when the PR adds or modifies tests (validate test quality and coverage)
+2. Collect all findings, then triage by severity (Critical/Warning block merge, Suggestions don't)
+3. Fix-review loop: assign fixes, push, re-review (max 3 cycles before escalation)
+4. Handle deferred findings using the convention below
+5. Once all blocking findings are resolved, proceed directly to Phase 7 (skip Phase 6 unless the PR touches paths listed in the project's `## QA Triggers` CLAUDE.md section)
+
+#### Deferred Findings Convention
+
+Before deferring a finding, ask: **is this quick to fix right now?** If a finding is low priority and low effort (a few lines of code, based on context the reviewer already has), fix it in the current PR rather than creating a ticket. Creating and tracking an issue costs more than a simple in-place fix.
+
+When a finding genuinely needs to be deferred (not blocking the current PR and not trivial to fix), decide where to track it:
+
+- **Add to an existing issue** when the finding naturally fits within a planned phase's scope (e.g., a missing validation that belongs in the API hardening ticket). Add it as a new acceptance criterion on that issue.
+- **Create a new issue** when the finding is independent work that doesn't fit any existing ticket. Label it `agent-discovered` and assign a priority using the project's ticket provider:
+  - **GitHub:** Add a priority label (`priority:high`, `priority:medium`, or `priority:low`)
+  - **Issues API:** Set the native priority field (`--priority HIGH`, `MEDIUM`, or `LOW`)
+
+  Deferred findings default to low priority unless the reviewer indicates higher severity.
+
+In both cases:
+- Link back to the originating review: include "Discovered in #[PR-NUMBER] review" in the finding description
+- Review agents should recommend a target (existing ticket or new issue) and a priority in their review output — the lead makes the final call
+
+### Phase 6: Manual QA (visual changes or agent-service changes)
+
+> **This phase applies only when the project's CLAUDE.md contains a `## QA Triggers` section AND the PR touches paths listed there.** If the section is absent, proceed directly from Phase 5 to Phase 7.
+
+Before running the detection below, read the `## QA Triggers` section from the project's CLAUDE.md and extract:
+- **Agent-service paths**: lines under `### Agent-service changes` (stop at next `###` or `##` heading). Each line is a single-line ERE path prefix.
+- **Visual/UI paths**: lines under `### Visual/UI changes` (stop at next `###` or `##` heading). Each line is a single-line ERE path prefix.
+
+If the `## QA Triggers` section is absent or empty, skip this phase entirely. If only one subsection is defined, treat the other trigger category as inactive and omit its grep call.
+
+Detect the PR type using the extracted paths:
+```bash
+# Substitute the extracted path patterns from CLAUDE.md's ## QA Triggers section
+# Example using cadence defaults — replace with actual paths from the project's CLAUDE.md:
+AGENT_PATTERN='^services/(agents|agent-hub)/'   # from ### Agent-service changes
+VISUAL_PATTERN='^services/issues-ui/'            # from ### Visual/UI changes
+
+# Only run each check if the corresponding subsection is defined
+[ -n "$AGENT_PATTERN" ] && git diff origin/main...HEAD --name-only | grep -qE "$AGENT_PATTERN" && echo "agent-service changes detected"
+[ -n "$VISUAL_PATTERN" ] && git diff origin/main...HEAD --name-only | grep -qE "$VISUAL_PATTERN" && echo "visual changes detected"
+```
+
+Run **both** applicable sub-sections below. A PR that touches both agent-service and UI code requires both setup paths.
+
+#### Visual/UI changes
+
+1. **Run the QA environment setup script** from the worktree:
+   ```bash
+   bash "$CADENCE_ROOT/commands/lead/scripts/start-qa-env.sh" "$WORKTREE_DIR"
+   ```
+   The script handles `.env.dev` setup, port discovery, and compose stack startup. It prints the QA URL (`http://HOST_IP:PORT/`) and opens it in the browser. If `.env.dev` is missing, the script copies `.env.dev.example` and continues automatically — no manual secret editing needed for UI-only QA.
+
+   **What requires a rebuild vs. what picks up automatically:**
+   - Changes to `services/issues-ui/` (frontend) are reflected immediately via Vite HMR — no rebuild needed.
+   - Changes to `services/issues/` (backend) require a container rebuild. Note the project name printed by the script (e.g. `cadence-qa-5173`) and substitute it below:
+     ```bash
+     docker compose -p <PROJECT_NAME> up --build issues
+     ```
+2. Wait for user feedback (user intervention required)
+3. Address issues if reported, return to Phase 5 after fixes
+
+#### Agent-service changes
+
+> **Throwaway instances only.** The lead runs agent-service QA itself, on a throwaway agentd + agent-hub pair built from the branch. **Never** build, install, restart or redeploy the installed agentd (`com.cadence.agentd`), bootsy's agentd or the production hub as QA, and never create, kill or signal real sessions. Restarting the installed agentd kills every live session on the host, including this lead and any other leads or watchers. Do not offer the human a "you run it / you redeploy it, I merge after" option for these services.
+
+1. **Start the throwaway pair** from the worktree:
+   ```bash
+   bash "$CADENCE_ROOT/commands/lead/scripts/qa-agent-services.sh" up "$WORKTREE_DIR"
+   ```
+   The script builds `agentd` and `agent-hub` from the worktree into `$WORKTREE_DIR/.qa-agents/` (gitignored) and runs them as plain background processes. They are not launchd/systemd services. The pair gets its own config, a free loopback port (starting at 14200), freshly generated tokens, and its own `root_dir`, session dir and logs. agentd registers with the QA hub as `qa-<port>` and has a `shell` profile for throwaway sessions. The processes start with an allowlisted environment, so the caller's `AGENTD_SESSION_ID`, production tokens and other credentials are not inherited. If the start fails, the script stops whatever did come up.
+
+2. **Exercise the change against the pair** with throwaway sessions only. The API token is in `.qa-agents/curl.cfg` (mode 600). Pass it with `curl -K` so it never shows on a command line or lands in your shell environment:
+   ```bash
+   QA="$WORKTREE_DIR/.qa-agents"
+   QA_HUB_URL=$(cat "$QA/hub_url"); QA_AGENT_NAME=$(cat "$QA/agent_name")
+   curl -K "$QA/curl.cfg" -X POST -H 'Content-Type: application/json' \
+     -d '{"agent_profile":"shell","session_name":"qa-1"}' "$QA_HUB_URL/api/v1/agents/$QA_AGENT_NAME/sessions"
+   ```
+   - **Logs** are in `.qa-agents/logs/`.
+   - **Restart or crash behaviour:** stop or kill only the QA pids, which `qa-agent-services.sh status` prints.
+   - **Config:** edit `.qa-agents/agentd.yaml` or `.qa-agents/hub.yaml`, then run `qa-agent-services.sh restart "$WORKTREE_DIR"`. `restart` rebuilds both binaries and keeps the configs, tokens and sessions dir. `up` always starts from fresh state.
+   - **UI:** if the UI needs to talk to the pair, point the `start-qa-env.sh` stack (below) at `$QA_HUB_URL` and the QA token. Never give it the production hub URL or production tokens.
+
+3. **Install/deploy-script changes** (`services/agents/install/`, `deploy-agent`/`deploy-hub` make targets) are QA'd with PATH stubs, never with a real deploy. Follow the pattern in [`services/agents/install/test-deploy.sh`](../../services/agents/install/test-deploy.sh):
+   - Copy the service tree into a temp dir.
+   - Stub `launchctl`, `systemctl`, `systemd-run`, `ssh`, `scp`, `pgrep`, `pkill` and `make` on `PATH`, with a canary that checks every stub resolves first.
+   - Set all of `deploy.sh`'s sandbox overrides to throwaway values. It refuses a partial set. The list is `AGENTD_LABEL`, `AGENTD_BIN_DIR`, `AGENTD_CONFIG_DIR`, `AGENTD_ROOT_DIR` and `AGENTD_PLIST_DIR`, plus `AGENTD_DEPLOY_LABEL` and `AGENTD_DEPLOY_LOG_DIR`, which otherwise default to real names.
+   - Copy `run()` in `test-deploy.sh`, which already does all of this.
+
+   Extend that test, or add a sibling, for the new behaviour, and run it.
+
+4. **If the UI also changed**, start the compose stack. If the Visual/UI section above already ran `start-qa-env.sh`, that stack is already running, so reuse it. Otherwise:
+   ```bash
+   bash "$CADENCE_ROOT/commands/lead/scripts/start-qa-env.sh" "$WORKTREE_DIR"
+   ```
+
+5. **Post the QA results on the PR** (`gh pr comment`): what you ran, against which throwaway instance, and the observed vs. expected behaviour. Only escalate to the user if QA cannot be done on a throwaway instance, and explain why rather than asking them to deploy.
+
+6. Address any failures and return to Phase 5 after fixes.
+
+#### Teardown (after QA is confirmed)
+
+Stop the throwaway agent-service pair. This destroys its sessions through the QA hub, stops the QA hub and agentd (matched by pidfile and `.qa-agents/bin/` path), stops any session processes that survived, and removes the state dir:
+
+```bash
+bash "$CADENCE_ROOT/commands/lead/scripts/qa-agent-services.sh" down "$WORKTREE_DIR"
+```
+
+If `start-qa-env.sh` ran, stop the compose stack using the project name it printed:
+
+```bash
+docker compose -p <PROJECT_NAME> down
+```
+
+### Phase 7: Merge and Cleanup
+
+1. Wait for PR checks to pass, then merge. Use a 10-minute timeout to avoid blocking on stuck checks (`--watch` returns immediately if checks are already green):
+   ```bash
+   bash "$CADENCE_ROOT/commands/lead/scripts/wait-for-checks-and-merge.sh"
+   ```
+   The script auto-selects `gtimeout` (macOS with GNU coreutils) or `timeout` (Linux) internally. It first waits up to 60s (`CHECKS_REGISTER_TIMEOUT`) for checks to register, so it is safe to run right after a push. It merges without `--delete-branch` (which fails inside a worktree) and deletes the remote branch with `git push origin --delete` instead.
+
+   - If checks pass: the merge proceeds automatically
+   - Exit code 1 covers several causes (no checks registered, failed checks, a failed merge); read the script's stderr to tell them apart
+   - If no checks register in time: report "no checks reported" to the user (check that CI is configured for the branch)
+   - If checks fail: report the specific failed check(s) to the user
+   - If timeout is exceeded: report the timeout and the still-pending check(s) to the user
+2. Close the ticket (see ticket-provider skill — **Close Ticket** operation):
+   - **GitHub:** The PR's `Fixes #N` auto-closes it; remove the `in-progress` label: `gh issue edit [NUMBER] --remove-label "in-progress"`
+3. Sync blocked labels using the `update-blocked-labels.sh` script in this command's `scripts/` directory
+4. Return to default branch and pull latest (skip if `WORKTREE_PREEXISTING` — the worktree is not ours to clean up):
+   ```bash
+   _COMMON_DIR="$(git rev-parse --git-common-dir)"
+   cd "${_COMMON_DIR}/.."
+   DEFAULT_BRANCH="$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||')"
+   git checkout "${DEFAULT_BRANCH:-main}" && git pull
+   ```
+5. Clean up worktree using the `project-ops` skill's `cleanup-worktree.sh` script (skip if `WORKTREE_PREEXISTING`):
+   ```bash
+   bash "$CADENCE_ROOT/skills/project-ops/scripts/cleanup-worktree.sh" "$BRANCH"
+   ```
+6. **Post completion to issue** (see ticket-provider skill — **Comment** operation):
+
+   Include the session ID if `$AGENTD_SESSION_ID` is set:
+
+   ```
+   Completed #[NUMBER]: [TITLE]. Merged via PR #[PR-NUMBER].
+
+   **Session ID:** `[AGENTD_SESSION_ID]`
+   ```
+7. Report completion to the user, including the ticket number, title, and PR link (e.g., "Completed #42: Add user authentication. Merged via PR #[PR-NUMBER].")
+
+> **Note:** If this phase is skipped (e.g., conversation ends early), cleanup happens automatically the next time `/new-work` creates a worktree — the `cleanup-merged-worktrees.sh` pre-flight detects merged PRs and cleans up their worktrees, branches, and labels.

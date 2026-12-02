@@ -1,0 +1,3141 @@
+import json
+import os
+import re
+import subprocess
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(__file__))
+import watcher as w  # noqa: E402
+
+IDLE_BOX = "... ⏵⏵ auto mode on (shift+tab to cycle)  \x0f"
+PERM = "────────────────────────────────────────\nBash command\n  rm x\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel"
+
+
+# ------------------------------------------------------- prompt detection
+
+def test_permission_normal():
+    assert w.is_permission_dialog(PERM)
+
+
+def test_permission_space_stripped_padded():
+    ctx = "Doyouwanttocreateshots.mjs?\n❯1.Yes\n2.No" + " " * 3000 + "Esc to cancel   \x0f"
+    assert w.is_permission_dialog(ctx)
+
+
+def test_question_menu_not_permission():
+    ctx = "Do you want to pick?\n❯ 1. Yes\n  2. No\nEnter to select · ↑/↓ to navigate"
+    assert not w.is_permission_dialog(ctx)
+
+
+def test_idle_box_not_permission_even_with_old_prompt():
+    assert not w.is_permission_dialog(PERM + "\n\n" + IDLE_BOX)
+    assert w.is_idle_box(PERM + "\n\n" + IDLE_BOX)
+
+
+def test_empty_not_permission():
+    assert not w.is_permission_dialog("")
+    assert not w.is_permission_dialog(None)
+
+
+# ------------------------------------------------------------- fakes
+
+class FakeIssues:
+    def __init__(self):
+        self.tickets = {}
+        self.auth = False
+        self.auth_get = False
+
+    def set(self, n, state, blockers=(), assignee=None):
+        bl = []
+        for b in blockers:
+            if isinstance(b, dict):
+                bl.append(b)
+            else:
+                bl.append({"number": b[0], "state": b[1]})
+        self.tickets[n] = {"number": n, "state": state, "blockers": bl,
+                           "assignee": assignee}
+
+    def list_state(self, state):
+        if self.auth:
+            raise w.AuthExpired()
+        return [t for t in self.tickets.values() if t["state"] == state]
+
+    def get(self, n):
+        if self.auth or self.auth_get:
+            raise w.AuthExpired()
+        return self.tickets[n]
+
+
+class FakeHub:
+    def __init__(self):
+        self.sess = {}
+        self.created, self.sent, self.deleted = [], [], []
+        self.n = 0
+        self.strict_error = None
+        self.strict_override = None
+
+    def sessions_strict(self, host):
+        if self.strict_error:
+            raise self.strict_error
+        if self.strict_override is not None:
+            return list(self.strict_override)
+        return list(self.sess.values())
+
+    def add(self, name, **kw):
+        self.n += 1
+        sid = "s%d" % self.n
+        self.sess[sid] = dict(id=sid, name=name, state="running",
+                              waiting_for_input=False, prompt_context="", **kw)
+        return sid
+
+    def sessions(self, host):
+        return list(self.sess.values())
+
+    def session(self, host, sid):
+        return self.sess.get(sid)
+
+    def create(self, host, profile, name, prompt):
+        self.created.append((name, prompt))
+        return {"id": self.add(name)}
+
+    def send(self, host, sid, text):
+        self.sent.append((sid, text))
+
+    def delete(self, host, sid):
+        self.deleted.append(sid)
+        self.sess.pop(sid, None)
+
+
+class Clock:
+    t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+class FakePeek:
+    """Stub for the websocket peek: screens by session id (default blank)."""
+
+    def __init__(self):
+        self.screens = {}
+        self.calls = []
+        self.unavailable = False
+
+    def __call__(self, host, sid):
+        self.calls.append(sid)
+        if self.unavailable:
+            raise w.PeekUnavailable()
+        return self.screens.get(sid, "")
+
+
+def make(tmp_path, mode="refine", **kw):
+    kw.setdefault("merged_pr", lambda n: None)  # never call the real gh
+    kw.setdefault("worked", lambda n: None)  # nor real git/gh for #719
+    kw.setdefault("self_login", "me")
+    iss, hub, clk, logs = FakeIssues(), FakeHub(), Clock(), []
+    peek = FakePeek()
+
+    def mk():
+        return w.Watcher(mode, hub, iss, "mac", "p-claude", "PID",
+                         str(tmp_path), clock=clk, log=logs.append,
+                         peek=peek, **kw)
+    mk.peek = peek
+    return mk, iss, hub, clk, logs
+
+
+# ------------------------------------------------------------- tick logic
+
+def test_baseline_not_launched_and_new_launches_once(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    iss.set(1, "BACKLOG")
+    wt = mk()
+    wt.tick()
+    assert hub.created == []
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    assert hub.created == [("PID-refine-2", "/refine 2")]
+    mk().tick()  # restart reloads state
+    assert len(hub.created) == 1
+
+
+def test_include_queues_baseline(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, include=[1])
+    iss.set(1, "BACKLOG")
+    iss.set(2, "BACKLOG")
+    mk().tick()
+    assert hub.created == [("PID-refine-1", "/refine 1")]
+
+
+def test_cap_queues_extras(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, max_sessions=2)
+    wt = mk()
+    wt.tick()
+    for n in (1, 2, 3):
+        iss.set(n, "BACKLOG")
+    wt.tick()
+    assert [c[1] for c in hub.created] == ["/refine 1", "/refine 2"]
+    assert wt.s["queue"] == [3]
+
+
+def test_lead_blocker_defers_launch(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED", blockers=[(9, "IN_PROGRESS")])
+    wt.tick()
+    assert hub.created == []
+    iss.set(5, "REFINED", blockers=[(9, "CLOSED")])
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+
+
+def test_refine_done_deletes_only_when_idle_or_after_10min(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    iss.set(1, "REFINED")
+    wt.tick()
+    assert hub.deleted == []
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    wt.tick()
+    assert hub.deleted == [sid]
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    sid2 = wt.s["tracked"]["2"]["sid"]
+    iss.set(2, "REFINED")
+    wt.tick()
+    assert sid2 not in hub.deleted
+    clk.t += 11 * 60
+    wt.tick()
+    assert sid2 in hub.deleted
+
+
+def test_foreign_session_with_matching_name_untouched(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    foreign = hub.add("PID-refine-1")
+    hub.sess[foreign].update(waiting_for_input=True, prompt_context=PERM)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    wt.tick()
+    assert hub.created == []
+    iss.set(1, "REFINED")
+    wt.tick()
+    assert hub.sent == [] and hub.deleted == []
+    assert foreign in hub.sess
+
+
+def test_permission_approved_rate_limited_and_human_logged_once(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=PERM)
+    wt.tick()
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+    clk.t += 21
+    wt.tick()
+    assert len(hub.sent) == 2
+    hub.sess[sid]["prompt_context"] = "Pick one?\n❯ 1. Yes\nEnter to select"
+    wt.tick()
+    wt.tick()
+    assert len(hub.sent) == 2
+    assert sum("needs human" in m for m in logs) == 1
+
+
+def test_human_wait_stops_counting_toward_cap_after_30min(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, max_sessions=1)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context="Name?\n> \nEnter to select")
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    assert len(hub.created) == 1
+    clk.t += 31 * 60
+    wt.tick()
+    assert len(hub.created) == 2
+
+
+def test_lead_early_stop_relaunches_max_three(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED")
+    for _ in range(6):
+        wt.tick()
+        for s in hub.sess.values():
+            s["state"] = "stopped"
+            mk.peek.screens[s["id"]] = "user@host:~/repo $"
+        clk.t += 10
+        wt.tick()
+    assert len(hub.created) == 3
+    assert wt.s["queue"] == []
+    assert any("stopped early 3 times, giving up" in m for m in logs)
+
+
+def test_auth_expired_logged_once(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    iss.auth = True
+    wt.tick()
+    wt.tick()
+    auth = [m for m in logs if "AUTH EXPIRED" in m]
+    assert len(auth) == 1
+    assert auth[0] == 'AUTH EXPIRED: run "gh auth token | issues auth login --pat -"'
+
+
+def test_idle_box_accept_edits_variant():
+    ctx = "stuff\n⏵⏵ accept edits on (shift+tab to cycle)"
+    assert w.is_idle_box(ctx) and not w.is_permission_dialog(PERM + "\n" + ctx)
+
+
+def test_unwrap_session():
+    assert w.unwrap_session({"session": {"id": "a"}}) == {"id": "a"}
+    assert w.unwrap_session({"id": "a"}) == {"id": "a"}
+    assert w.unwrap_session(None) is None
+
+
+# ------------------------------------------------- idle box markers
+
+@pytest.mark.parametrize("marker", [
+    "auto mode on", "? for shortcuts", "accept edits on", "plan mode on",
+    "bypass permissions on", "(shift+tab to cycle)"])
+def test_idle_marker(marker):
+    ctx = "output\n❯ \n⏵⏵ " + marker + "  \x0f"
+    assert w.is_idle_box(ctx)
+    assert w.is_idle_box(ctx.replace(" ", ""))  # whitespace-insensitive
+    assert not w.is_idle_box(ctx + "\nEsc to cancel")
+    assert not w.is_idle_box(ctx + "\nEnter to select")
+
+
+def test_idle_marker_outside_300_chars_not_idle():
+    ctx = "⏵⏵ auto mode on" + "x" * 400
+    assert not w.is_idle_box(ctx)
+
+
+def test_idle_footer_followed_by_suggestion_line():
+    ctx = ("done\n❯ \n  ⏵⏵ accept edits on (shift+tab to cycle) · /tasks to "
+           "see subagents split it into the three tickets")
+    assert w.is_idle_box(ctx)
+    assert not w.is_permission_dialog(PERM + "\n" + ctx)
+
+
+# ------------------------------------------------- ANSI / variants
+
+def test_strip_ansi_and_osc8():
+    raw = ("\x1b[2K\x1b[1;32mDo you want\x1b[0m \x1b]8;id=7;http://x/y\x1b\\"
+           "to\x1b]8;;\x1b\\ proceed?\x1b]0;title\x07\n\x1b[?25l❯ 1. Yes\n  2. No\n"
+           "Esc to cancel")
+    clean = w.strip_ansi(raw)
+    assert "\x1b" not in clean and "http" not in clean
+    assert w.is_permission_dialog(clean)
+
+
+@pytest.mark.parametrize("why", [
+    "Multiple directory changes in one command require approval for clarity",
+    "Compound command contains cd with write operation - manual approval "
+    "required to prevent path resolution bypass",
+    "This command requires approval"])
+def test_permission_variants(why):
+    ctx = "Bash command\n  cd a && rm b\n%s\nDo you want to proceed?\n" \
+          "❯ 1. Yes\n  2. Yes, and don't ask again\n  3. No\nEsc to cancel" % why
+    assert w.is_permission_dialog(ctx)
+
+
+# ------------------------------------------- sensitive prompts held (#725)
+
+def _bash_prompt(cmd, desc="Do the thing", extra=""):
+    return ("● Earlier output: rm -rf was discussed here\n"
+            "────────────────────────────────────────\n"
+            " Bash command\n\n   %s\n   %s\n%s\n Do you want to proceed?\n"
+            " ❯ 1. Yes\n   2. Yes, and don't ask again\n   3. No\n\n"
+            " Esc to cancel" % (cmd, desc, extra))
+
+
+HOOK_HINT = "[settings] settings.json to update hooks"
+HOOK_HINT2 = "Edit .claude/settings.json to update hooks"
+
+
+def test_prompt_command_extracts_dialog_body_only():
+    cmd = w.prompt_command(_bash_prompt("go test ./...", "Run tests"))
+    assert cmd == "Bash command go test ./... Run tests Do you want to proceed?"
+    assert "rm -rf" not in cmd  # scrollback above the dialog rule is ignored
+
+
+def test_prompt_command_drops_hook_hint():
+    ctx = _bash_prompt("go build ./...", "Build",
+                       "Hook PreToolUse:Bash requires confirmation\n" + HOOK_HINT
+                       + "\n" + HOOK_HINT2) + "\n" + HOOK_HINT
+    cmd = w.prompt_command(ctx)
+    assert "go build" in cmd and "hooks" not in cmd
+
+
+_DEFAULT_RE = [re.compile(p) for p in w.DEFAULT_HOLD]
+
+
+def _held(cmd):
+    return w.held_match(w.prompt_command(_bash_prompt(cmd)), _DEFAULT_RE)
+
+
+@pytest.mark.parametrize("cmd", [
+    "ssh bootsy 'echo ok; sudo -n true && echo sudo-ok'",
+    "sudo launchctl kickstart x",
+    "rm -rf build", "rm -fr /tmp/x", "rm -Rf x", "rm -r -f x", "rm -f -r x",
+    "cd a && rm -rf b",
+    "git push --force origin main", "git push -f", "git push origin +main",
+    "git push --force-with-lease", "npm install --force",
+    "chmod -R 777 /etc", "chown -R me ~/x", "chmod -R a+w ../other",
+    "cat .claude/settings.local.json", "vim settings.local.json",
+    "cp x .claude/settings.json",
+    "launchctl unload foo.plist", "systemctl restart agentd",
+    "kill 123", "pkill -f agentd", "killall node", "ps x | xargs kill",
+    "doas reboot", "/usr/bin/sudo true", "find . -name '*.o' -delete",
+    "git push origin --delete old", "git push -d origin old",
+    "git push origin :old", "git push origin main:+main",
+    "git push --mirror backup",
+    "chmod --recursive 700 /srv", "chown -R me $DIR",
+])
+def test_default_hold_matches(cmd):
+    assert _held(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "go test ./...", "rm x", "rm -r build", "rm -f x.o",
+    "git push origin 725-branch", "git push -u origin HEAD",
+    "chmod -R u+w ./build", "chmod +x script.sh", "chown me file",
+    "cat .claude/settings.json.example.md", "grep skill notes.md",
+    "timeout --kill-after=5 10 make", "pytest -k 'not kill_test'",
+    "shellcheck x.sh", "echo forced", "make skillet", "chmod -R u+w src/x",
+    "find . -name '*.o'", "git push origin main:main",
+])
+def test_default_hold_ignores(cmd):
+    assert not _held(cmd), cmd
+
+
+def test_edit_settings_local_question_held():
+    ctx = ("──────────\n Edit file\n .claude/settings.local.json\n"
+           " Do you want to make this edit to settings.local.json?\n"
+           " ❯ 1. Yes\n   2. No\n Esc to cancel")
+    assert w.held_match(w.prompt_command(ctx), _DEFAULT_RE)
+
+
+def test_edit_file_dialog_ignores_diff_body():
+    ctx = ("──────────\n Edit file\n scripts/deploy.sh\n"
+           "  12 - echo old\n  12 + sudo systemctl restart x\n"
+           " Do you want to make this edit to deploy.sh?\n"
+           " ❯ 1. Yes\n   2. No\n Esc to cancel")
+    cmd = w.prompt_command(ctx)
+    assert "deploy.sh" in cmd and "sudo" not in cmd
+    assert not w.held_match(cmd, _DEFAULT_RE)
+
+
+def test_prompt_dialog_without_top_flags_it():
+    # No rule + tool header: the lines above the question are used, and the
+    # caller is told the top was not found.
+    ctx = ("● earlier\n   sudo -n true\n   Check sudo\n"
+           " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel")
+    d = w.prompt_dialog(ctx)
+    assert not d.top_found
+    assert "earlier" in d.text and "sudo -n true" in d.text
+    assert w.held_match(d.text, _DEFAULT_RE)
+    assert w.prompt_dialog(_bash_prompt("ls")).top_found
+
+
+def test_prompt_dialog_boxed_layout():
+    ctx = ("╭" + "─" * 40 + "╮\n│ Bash command        │\n│   sudo true         │\n"
+           "│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰" + "─" * 40 + "╯")
+    d = w.prompt_dialog(ctx)
+    assert d.top_found and d.text.startswith("Bash command sudo true")
+
+
+@pytest.mark.parametrize("line", [
+    "sudo settings.json to update hooks", "kill settings.json to update hooks",
+    "sudo cp x settings.json to update hooks"])
+def test_hook_hint_cannot_hide_command(line):
+    assert w.held_match(w.prompt_command(_bash_prompt(line)), _DEFAULT_RE)
+
+
+def test_wrapped_settings_path_held():
+    d = w.prompt_dialog(_bash_prompt("cp x .claude/sett\n   ings.local.json"))
+    assert not w.held_match(d.text, _DEFAULT_RE)  # split by the wrap
+    assert w.held_match(d.text, _DEFAULT_RE, d.joins)
+
+
+def _long_sudo_screen():
+    body = "\n".join("   line %d of the script" % i for i in range(20))
+    return _bash_prompt("sudo rm -rf /x\n" + body)
+
+
+def _hub_tail(screen, n=15):
+    return "\n".join(screen.split("\n")[-n:])
+
+
+def test_long_command_truncated_hub_ctx_uses_full_peek(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    screen = _long_sudo_screen()
+    assert not w.prompt_dialog(_hub_tail(screen)).top_found
+    mk.peek.screens[sid] = screen
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=_hub_tail(screen))
+    wt.tick()
+    assert hub.sent == []
+    held = [m for m in logs if "HELD (sensitive)" in m]
+    assert len(held) == 1 and "sudo rm -rf /x" in held[0]
+
+
+def test_long_command_truncated_hub_ctx_no_peek_held(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    mk.peek.unavailable = True
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=_hub_tail(_long_sudo_screen()))
+    wt.tick()
+    assert hub.sent == []
+    assert sum("HELD (dialog top not found)" in m for m in logs) == 1
+
+
+def test_long_benign_command_approved_after_full_peek(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    body = "\n".join("   echo %d" % i for i in range(20))
+    screen = _bash_prompt("set -e\n" + body)
+    mk.peek.screens[sid] = screen
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=_hub_tail(screen))
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+    assert not any("HELD" in m for m in logs)
+
+
+def test_sudo_prompt_held_never_approved_logged_once(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    ctx = _bash_prompt("ssh bootsy 'sudo -n true && echo sudo-ok'", "Check sudo")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    for _ in range(3):
+        wt.tick()
+        clk.t += 30
+    assert hub.sent == []
+    held = [m for m in logs if "HELD (sensitive)" in m]
+    assert len(held) == 1
+    assert held[0].startswith("#1 HELD (sensitive): ")
+    assert "ssh bootsy 'sudo -n true && echo sudo-ok'" in held[0]
+    assert not any("approved" in m or "needs human" in m for m in logs)
+    assert wt.s["tracked"]["1"]["human_since"] is not None
+
+
+def test_held_prompt_relogged_after_it_clears(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    ctx = _bash_prompt("sudo true")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    hub.sess[sid].update(waiting_for_input=False, prompt_context="")
+    wt.tick()
+    wt.tick()  # gone for two polls: forgotten
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    assert sum("HELD" in m for m in logs) == 2
+    assert hub.sent == []
+
+
+def test_held_prompt_not_relogged_after_one_poll_blip(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    ctx = _bash_prompt("sudo true")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    hub.sess[sid].update(waiting_for_input=False, prompt_context="")
+    wt.tick()  # one-poll misread
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    assert sum("HELD" in m for m in logs) == 1
+    assert hub.sent == []
+
+
+def test_hook_prompt_with_only_hint_match_approved(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    ctx = _bash_prompt("go build ./...", "Build",
+                       "Hook PreToolUse:Bash requires confirmation\n"
+                       + HOOK_HINT + "\n" + HOOK_HINT2)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+    assert not any("HELD" in m for m in logs)
+
+
+def test_plain_go_test_prompt_approved(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=_bash_prompt("go test ./...", "Run tests"))
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+    assert not any("HELD" in m for m in logs)
+
+
+def test_hold_list_configurable(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, hold=[r"\bgo test\b"])
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=_bash_prompt("go test ./..."))
+    wt.tick()
+    assert hub.sent == [] and any("HELD" in m for m in logs)
+    hub.sess[sid]["prompt_context"] = _bash_prompt("sudo true")
+    clk.t += 30
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]  # defaults replaced by the custom list
+
+
+def test_option3_switch_to_auto_mode_only_sends_enter(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    ctx = ("─" * 40 + "\n Edit file\n x.py\n"
+           "Do you want to proceed?\n❯ 1. Yes\n  2. Yes, allow all edits\n"
+           "  3. Yes, and switch to auto mode\n  4. No\nEsc to cancel")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+
+
+# ------------------------------------------------- peek fallback
+
+def _tracked(mk, iss, mode="refine", n=1):
+    wt = mk()
+    wt.tick()
+    iss.set(n, "BACKLOG" if mode == "refine" else "REFINED")
+    wt.tick()
+    return wt, wt.s["tracked"][str(n)]["sid"]
+
+
+def test_peek_fallback_approves_with_noise(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    mk.peek.screens[sid] = ("─" * 40 + "\n Bash command\n  ls\n"
+                            "\x1b[1mDo you want to proceed?\x1b]8;id=1;http://x\x1b\\\n"
+                            "❯ 1. Yes\n  2. No\nEsc to cancel")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context="")
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+
+
+def test_peek_fallback_human_only_when_waiting(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    mk.peek.screens[sid] = "Name?\n> \nEnter to select"
+    hub.sess[sid].update(waiting_for_input=True, prompt_context="")
+    wt.tick()
+    assert sum("needs human" in m for m in logs) == 1 and hub.sent == []
+
+
+def test_peek_unavailable_logged_once_no_crash(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    mk.peek.unavailable = True
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context="")
+    wt.tick()
+    wt.tick()
+    assert sum("cannot see prompts for sessions with empty prompt_context" in m
+               for m in logs) == 1
+    assert not any("needs human" in m for m in logs) and hub.sent == []
+
+
+def test_peek_cap_per_tick(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, max_sessions=12)
+    wt = mk()
+    wt.tick()
+    for n in range(1, 13):
+        iss.set(n, "BACKLOG")
+    wt.tick()
+    for s in hub.sess.values():
+        s.update(waiting_for_input=True, prompt_context="")
+    mk.peek.calls.clear()
+    wt.tick()
+    assert len(mk.peek.calls) == 10
+
+
+def test_no_peek_when_prompt_context_present(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=PERM)
+    wt.tick()
+    assert mk.peek.calls == []
+
+
+# ------------------------------------------------- stopped handling
+
+def test_refine_stopped_dead_screen_deleted(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "user@host:~/repo $"
+    wt.tick()
+    assert hub.deleted == [sid] and "1" not in wt.s["tracked"]
+
+
+def test_refine_error_deleted(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid]["state"] = "error"
+    mk.peek.screens[sid] = "user@host:~/repo $"
+    wt.tick()
+    assert hub.deleted == [sid] and "1" not in wt.s["tracked"]
+
+
+def test_stopped_but_alive_never_deleted_and_no_false_human(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "⠋ Working… (esc to interrupt)"
+    iss.set(1, "REFINED")  # done
+    wt.tick()
+    clk.t += 20 * 60
+    wt.tick()
+    assert hub.deleted == [] and "1" in wt.s["tracked"]
+    assert not any("needs human" in m for m in logs)
+
+
+def test_stopped_without_peek_not_deleted(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    mk.peek.unavailable = True
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid]["state"] = "stopped"
+    wt.tick()
+    assert hub.deleted == []
+
+
+def test_stopped_alive_permission_approved(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = PERM
+    wt.tick()
+    assert hub.sent == [(sid, "\r")] and hub.deleted == []
+
+
+def test_lead_stopped_beyond_window_logged_once_left_alone(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt, sid = _tracked(mk, iss, "lead", 5)
+    clk.t += 300
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "⠋ Working"
+    for _ in range(3):
+        wt.tick()
+    assert sum("stopped (unreliable), left alone" in m for m in logs) == 1
+    assert hub.deleted == [] and "5" in wt.s["tracked"]
+
+
+def test_lead_early_stop_alive_not_relaunched(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt, sid = _tracked(mk, iss, "lead", 5)
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "⠋ Working"
+    clk.t += 10
+    wt.tick()
+    assert hub.deleted == [] and len(hub.created) == 1
+
+
+# ------------------------------------------------- misc robustness
+
+def test_idle_with_unsent_text_needs_human_not_deleted(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    iss.set(1, "REFINED")
+    ctx = "──────\n❯ run the browser QA and then merge\n──────\n  ⏵⏵ auto mode on (shift+tab to cycle)"
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    wt.tick()
+    wt.tick()
+    assert hub.deleted == []
+    assert sum("needs human: unsent text" in m for m in logs) == 1
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.deleted == [sid]
+
+
+def test_empty_input_box_idle_is_deleted(tmp_path):
+    assert w.idle_input_text("──\n❯ \n──\n  ⏵⏵ auto mode on") == ""
+    assert w.idle_input_text(PERM + "\n\n" + IDLE_BOX) == ""
+
+
+def test_single_404_does_not_untrack(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    saved = hub.sess.pop(sid)
+    wt.tick()
+    assert "1" in wt.s["tracked"]
+    hub.sess[sid] = saved
+    wt.tick()
+    hub.sess.pop(sid)
+    wt.tick()
+    wt.tick()
+    assert "1" not in wt.s["tracked"]
+
+
+def test_name_mismatch_never_touched(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid].update(name="someone-elses", waiting_for_input=True,
+                         prompt_context=PERM)
+    iss.set(1, "REFINED")
+    wt.tick()
+    assert hub.sent == [] and hub.deleted == [] and "1" not in wt.s["tracked"]
+
+
+def test_launch_persisted_when_auth_fails_later_in_tick(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    iss.auth_get = True
+    wt.tick()
+    wt.tick()
+    assert len(hub.created) == 1
+    assert "1" in mk().s["tracked"]
+    assert sum("AUTH EXPIRED" in m for m in logs) == 1
+
+
+def test_one_launch_failure_does_not_abort_tick(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    iss.set(2, "BACKLOG")
+    real = hub.create
+
+    def create(host, profile, name, prompt):
+        if name.endswith("-1"):
+            raise RuntimeError("boom")
+        return real(host, profile, name, prompt)
+    hub.create = create
+    wt.tick()
+    assert [c[0] for c in hub.created] == ["PID-refine-2"]
+    assert any("#1 launch error" in m for m in logs)
+
+
+def test_service_error_isolated(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, max_sessions=3)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    sid1 = wt.s["tracked"]["1"]["sid"]
+    sid2 = wt.s["tracked"]["2"]["sid"]
+    hub.sess[sid2].update(waiting_for_input=True, prompt_context=PERM)
+    real = hub.session
+
+    def session(host, sid):
+        if sid == sid1:
+            raise RuntimeError("boom")
+        return real(host, sid)
+    hub.session = session
+    wt.tick()
+    assert hub.sent == [(sid2, "\r")]
+
+
+# ------------------------------------------------- blockers / baseline logs
+
+def test_blocker_logged_once_and_on_change(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    blk = {"number": None, "state": "IN_PROGRESS", "id": "cid1", "title": "Fix X"}
+    iss.set(5, "REFINED", blockers=[blk])
+    for _ in range(3):
+        wt.tick()
+    msgs = [m for m in logs if "waiting on blockers" in m]
+    assert len(msgs) == 1 and "Fix X" in msgs[0] and msgs[0].startswith("#5 ")
+    iss.set(5, "REFINED", blockers=[blk, {"number": 9, "state": "OPEN"}])
+    wt.tick()
+    assert len([m for m in logs if "waiting on blockers" in m]) == 2
+
+
+def test_cap_skip_logged_once(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, max_sessions=1)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    iss.set(2, "BACKLOG")
+    for _ in range(3):
+        wt.tick()
+    assert sum("#2 queued: cap" in m for m in logs) == 1
+
+
+def test_baseline_notice_and_include_all(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    iss.set(3, "BACKLOG")
+    iss.set(4, "BACKLOG")
+    mk().tick()
+    assert any("2 existing BACKLOG tickets NOT launched; restart with "
+               "--include 3,4" in m for m in logs)
+    assert hub.created == []
+    mk2, iss2, hub2, clk2, logs2 = make(tmp_path / "b", include_all=True)
+    iss2.set(3, "BACKLOG")
+    iss2.set(4, "BACKLOG")
+    mk2().tick()
+    assert len(hub2.created) == 2
+
+
+# ------------------------------------------------- real-shape hub / issues
+
+def test_wrapped_real_hub_response_through_tick(tmp_path):
+    calls = []
+    sess = {"id": "sx", "name": "PID-refine-2", "state": "running",
+            "waiting_for_input": True, "prompt_context": PERM}
+
+    class StubHub(w.Hub):
+        def _req(self, method, path, body=None):
+            calls.append((method, path, body))
+            if method == "GET" and path.endswith("/sessions"):
+                return {"sessions": []}
+            if method == "POST" and path.endswith("/sessions"):
+                return {"id": "sx"}
+            if method == "GET":
+                return {"session": sess}
+            return {}
+
+    iss, logs = FakeIssues(), []
+    wt = w.Watcher("refine", StubHub("https://h.example/api/v1"), iss, "mac",
+                   "p", "PID", str(tmp_path), log=logs.append)
+    wt.tick()
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    assert ("POST", "/agents/mac/sessions/sx/input", {"text": "\r"}) in calls
+
+
+def test_hub_url_validation_and_quoting():
+    with pytest.raises(ValueError):
+        w.Hub("ftp://x")
+    with pytest.raises(ValueError):
+        w.Hub("")
+    paths = []
+
+    class H(w.Hub):
+        def _req(self, method, path, body=None):
+            paths.append(path)
+            return {}
+    H("http://h/api/v1").session("a/b", "c d?")
+    assert paths == ["/agents/a%2Fb/sessions/c%20d%3F"]
+
+
+def _cp(stdout, rc=0, stderr=""):
+    return subprocess.CompletedProcess([], rc, stdout, stderr)
+
+
+def test_issues_pagination_and_spinner_prefix(monkeypatch):
+    pages = []
+
+    def node(n):
+        return {"node": {"number": n, "state": "BACKLOG", "blockedBy": []}}
+
+    def fake_run(cmd, **kw):
+        pages.append(cmd)
+        if "--after" in cmd:
+            d = {"edges": [node(2)], "pageInfo": {"hasNextPage": False}}
+        else:
+            d = {"edges": [node(1)], "pageInfo": {"hasNextPage": True,
+                                                 "endCursor": "c1"}}
+        return _cp("⠋ Loading...\n" + json.dumps(d))
+    monkeypatch.setattr(w.subprocess, "run", fake_run)
+    out = w.Issues("proj").list_state("BACKLOG")
+    assert [t["number"] for t in out] == [1, 2]
+    assert pages[1][pages[1].index("--after") + 1] == "c1"
+
+
+def test_issues_auth_and_errors(monkeypatch):
+    monkeypatch.setattr(w.subprocess, "run",
+                        lambda *a, **k: _cp("", 1, "Authentication required"))
+    with pytest.raises(w.AuthExpired):
+        w.issues_json(["project", "list", "--json"], opener="[")
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp("", 2, "bad"))
+    with pytest.raises(w.IssuesError):
+        w.issues_json(["x"])
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp("⠋ spin\n"))
+    with pytest.raises(w.IssuesError):
+        w.issues_json(["x"])
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp("[oops"))
+    with pytest.raises(w.IssuesError):
+        w.issues_json(["x"], opener="[")
+
+
+def test_project_list_parses_from_first_bracket(monkeypatch):
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+        '⠙ {loading}\n[{"id": "c1", "name": "p"}]'))
+    assert w.issues_json(["project", "list", "--json"], opener="[") == \
+        [{"id": "c1", "name": "p"}]
+
+
+# ------------------------------------------------- CLAUDE.md / host
+
+def test_claude_md_last_block_wins(tmp_path):
+    p = tmp_path / "CLAUDE.md"
+    p.write_text("# X\n\n## Project Integration\n\n```markdown\n"
+                 "## Ticket Provider\nprovider: github\n"
+                 "project_id: <name>\n```\n\n"
+                 "### Ticket Provider\nprovider: nope\n\n"
+                 "## Ticket Provider\nprovider: issues-api\n"
+                 "api_url: http://x\nproject_id: claude-cadence\n")
+    assert w.read_claude_md_project(str(p)) == ("issues-api", "claude-cadence")
+    p.write_text("# nothing\n")
+    assert w.read_claude_md_project(str(p)) == (None, None)
+
+
+class HostHub:
+    def __init__(self, agents):
+        self._agents = agents
+
+    def all_sessions(self):
+        return [{"agent_name": "mac", "sessions": [{"id": "me"}]},
+                {"agent_name": "box", "sessions": [{"id": "other"}]}]
+
+    def agents(self):
+        return self._agents
+
+
+def test_resolve_host(monkeypatch):
+    agents = [{"name": "mac", "online": True, "profiles": {"p": {}}},
+              {"name": "box", "online": True, "profiles": {"p": {}, "q": {}}}]
+    hub = HostHub(agents)
+    monkeypatch.delenv("AGENTD_SESSION_ID", raising=False)
+    assert w.resolve_host(hub, "p", "explicit") == "explicit"
+    with pytest.raises(SystemExit):
+        w.resolve_host(hub, "p", None)
+    assert w.resolve_host(hub, "q", None) == "box"
+    monkeypatch.setenv("AGENTD_SESSION_ID", "me")
+    assert w.resolve_host(hub, "p", None) == "mac"
+    monkeypatch.delenv("AGENTD_SESSION_ID")
+    agents[1]["online"] = False
+    assert w.resolve_host(HostHub(agents), None, None) == "mac"
+
+
+def test_state_dir_private(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path / "newdir")
+    mk().tick()
+    assert os.stat(str(tmp_path / "newdir")).st_mode & 0o777 == 0o700
+
+
+# ------------------------------------------------- review-finding fixes
+
+def test_screen_is_dead_blank_is_unknown():
+    assert not w.screen_is_dead("")
+    assert not w.screen_is_dead("  \n ")
+    assert w.screen_is_dead("user@host:~/repo $")
+
+
+@pytest.mark.parametrize("mode", ["refine", "lead"])
+@pytest.mark.parametrize("blank", ["", None, "boom"])
+def test_blank_or_failed_peek_never_deletes_or_relaunches(tmp_path, mode, blank):
+    mk, iss, hub, clk, logs = make(tmp_path, mode=mode)
+    wt, sid = _tracked(mk, iss, mode, 5)
+    key = "5"
+    hub.sess[sid]["state"] = "stopped"
+    if blank == "boom":
+        def boom(h, s):
+            raise OSError("boom")
+        wt.peek = boom
+    elif blank is None:
+        wt.peek = None
+    else:
+        mk.peek.screens[sid] = blank
+    clk.t += 10
+    wt.tick()
+    wt.tick()
+    assert hub.deleted == [] and key in wt.s["tracked"]
+    assert len(hub.created) == 1
+
+
+@pytest.mark.parametrize("state", ["stopped", "error"])
+@pytest.mark.parametrize("blank", ["", None])
+def test_done_stopped_blank_peek_never_deleted(tmp_path, state, blank):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid]["state"] = state
+    hub.sess[sid]["prompt_context"] = IDLE_BOX  # stale hub ctx must be ignored
+    hub.sess[sid]["waiting_for_input"] = True
+    if blank is None:
+        wt.peek = None
+    iss.set(1, "REFINED")
+    wt.tick()
+    clk.t += 20 * 60
+    wt.tick()
+    assert hub.deleted == [] and "1" in wt.s["tracked"]
+
+
+def test_refine_error_without_peek_not_deleted(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    mk.peek.unavailable = True
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid]["state"] = "error"
+    wt.tick()
+    assert hub.deleted == [] and "1" in wt.s["tracked"]
+
+
+def test_stopped_stale_hub_prompt_not_approved_without_peek(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid].update(state="stopped", waiting_for_input=True,
+                         prompt_context=PERM)
+    wt.peek = None
+    wt.tick()
+    assert hub.sent == []
+
+
+def test_stale_dialog_followed_by_working_screen_not_approved(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = PERM + "\n\n⠋ Working… (esc to interrupt)"
+    wt.tick()
+    assert hub.sent == []
+    hub.sess[sid].update(state="running", waiting_for_input=True,
+                         prompt_context="")
+    wt.tick()
+    assert hub.sent == []
+
+
+def test_dialog_at_tail():
+    assert w.dialog_at_tail(PERM)
+    assert w.dialog_at_tail("Do you want to x?\n❯ 1. Yes\n  2. No")
+    assert not w.dialog_at_tail(PERM + "\nworking")
+
+
+def test_auth_expired_in_done_check_keeps_approving(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, max_sessions=5)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    sids = [wt.s["tracked"][k]["sid"] for k in ("1", "2")]
+    for sid in sids:
+        hub.sess[sid].update(waiting_for_input=True, prompt_context=PERM)
+    iss.auth_get = True
+    wt.tick()
+    wt.tick()
+    assert sorted(x[0] for x in hub.sent) == sorted(sids)
+    assert sum("AUTH EXPIRED" in m for m in logs) == 1
+
+
+def test_tick_error_logged_once(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+
+    def bad(state):
+        raise RuntimeError("x")
+    iss.list_state = bad
+    wt.tick()
+    wt.tick()
+    assert sum("tick error" in m for m in logs) == 1
+
+
+def test_no_websockets_logs_704_workaround_disabled_once(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    mk.peek.unavailable = True
+    wt, sid = _tracked(mk, iss, "lead", 5)
+    hub.sess[sid]["state"] = "stopped"
+    wt.tick()
+    wt.tick()
+    assert sum("#704" in m and "disabled" in m for m in logs) == 1
+
+
+def test_drop_checks_before_cap(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", max_sessions=1)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "REFINED")
+    wt.tick()  # tracked, cap full
+    iss.set(2, "REFINED")
+    wt.tick()
+    assert wt.s["queue"] == [2]
+    del iss.tickets[2]  # left REFINED while capped
+    wt.tick()
+    assert wt.s["queue"] == []
+    assert any("#2 left REFINED" in m for m in logs)
+
+
+def test_stuck_done_stopped_session_logged_and_uncounted(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, max_sessions=1)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "⠋ Working…"
+    iss.set(1, "REFINED")
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    wt.tick()
+    assert sum("human cleanup needed" in m for m in logs) == 1
+    assert wt._counted() == 1
+    clk.t += 31 * 60
+    assert wt._counted() == 0
+
+
+def test_repo_name_empty_exits(monkeypatch):
+    class R:
+        stdout = ""
+    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: R())
+    with pytest.raises(SystemExit):
+        w.repo_name()
+
+
+# ------------------------------------------------- peek_screen / cmd_peek
+
+def _stub_ws(monkeypatch, msgs, urls):
+    class Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def recv(self, timeout=None):
+            if not msgs:
+                raise ConnectionError("closed")
+            return msgs.pop(0)
+
+    def connect(url, **kw):
+        urls.append((url, kw))
+        return Conn()
+    import types
+    client = types.ModuleType("websockets.sync.client")
+    client.connect = connect
+    sync = types.ModuleType("websockets.sync")
+    sync.client = client
+    top = types.ModuleType("websockets")
+    top.sync = sync
+    monkeypatch.setitem(sys.modules, "websockets", top)
+    monkeypatch.setitem(sys.modules, "websockets.sync", sync)
+    monkeypatch.setitem(sys.modules, "websockets.sync.client", client)
+
+
+def test_peek_screen_collects_screen_frames(monkeypatch):
+    urls = []
+    _stub_ws(monkeypatch, ["0hello ", "1ignored", b"0world", "2x"], urls)
+    out = w.peek_screen("https://hub.example/api/v1", "mac", "s 1")
+    assert out == "hello world"
+    assert urls[0][0] == "wss://hub.example/ws/terminal/mac/s%201"
+    assert urls[0][1]["subprotocols"] == ["tty"]
+
+
+def test_peek_screen_unavailable(monkeypatch):
+    monkeypatch.setitem(sys.modules, "websockets.sync.client", None)
+    with pytest.raises(w.PeekUnavailable):
+        w.peek_screen("http://h/api/v1", "mac", "s1")
+
+
+def test_peek_screen_blank_when_no_frames(monkeypatch):
+    _stub_ws(monkeypatch, [], [])
+    assert w.peek_screen("http://h/api/v1", "mac", "s1") == ""
+
+
+class _Args:
+    session = "s1"
+    host = None
+    hub = "http://h/api/v1"
+
+
+def test_cmd_peek_prints_stripped(monkeypatch, capsys):
+    monkeypatch.setattr(w, "find_session_host", lambda hub, sid: "mac")
+    got = []
+    monkeypatch.setattr(w, "peek_screen",
+                        lambda url, host, sid: got.append((url, host, sid))
+                        or "\x1b[1mhi\x1b[0m")
+    w.cmd_peek(_Args())
+    assert capsys.readouterr().out == "hi"
+    assert got == [("http://h/api/v1", "mac", "s1")]
+
+
+def test_cmd_peek_unavailable_exits(monkeypatch):
+    monkeypatch.setattr(w, "find_session_host", lambda hub, sid: "mac")
+
+    def raiser(*a):
+        raise w.PeekUnavailable()
+    monkeypatch.setattr(w, "peek_screen", raiser)
+    with pytest.raises(SystemExit) as e:
+        w.cmd_peek(_Args())
+    assert "websockets" in str(e.value)
+
+
+def test_cmd_peek_bad_url_exits(monkeypatch):
+    a = _Args()
+    a.hub = "nope"
+    with pytest.raises(SystemExit):
+        w.cmd_peek(a)
+
+
+# ------------------------------------------------- orphans / nudge / send
+
+def _lead(tmp_path, **kw):
+    kw.setdefault("orphan_grace", 0)
+    kw.setdefault("merged_pr", lambda n: None)
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", **kw)
+    wt = mk()
+    wt.tick()  # baseline
+    return mk, wt, iss, hub, clk, logs
+
+
+def test_orphan_relaunched_once_and_logged(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    assert hub.created == []  # first tick: candidate only
+    assert any("orphan candidate #5" in m for m in logs)
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    assert sum("orphan #5 (IN_PROGRESS, no session): relaunching" in m
+               for m in logs) == 1
+    wt.tick()
+    wt.tick()
+    assert len(hub.created) == 1  # tracked now
+
+
+def test_orphan_live_session_not_relaunched(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    hub.add("PID-lead-5")
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    wt.tick()
+    assert hub.created == [] and hub.deleted == []
+    assert sum("#5 has session PID-lead-5 (not ours), not relaunching" in m
+               for m in logs) == 1
+
+
+def test_orphan_stopped_session_blank_peek_not_dead(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(3):
+        wt.tick()
+    assert mk.peek.calls.count(sid) >= 1  # hub `stopped` was peeked
+    assert hub.created == [] and hub.deleted == []
+    assert sum("screen not positively a shell prompt" in m for m in logs) == 1
+
+
+def test_orphan_stopped_session_unavailable_peek_not_dead(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.unavailable = True
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == [] and hub.deleted == []
+
+
+def test_orphan_stopped_session_still_on_claude_not_dead(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "working...\n\u276f \n" + IDLE_BOX
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == [] and hub.deleted == []
+
+
+def test_orphan_stopped_session_shell_prompt_replaced(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "\x1b[32mbob@mac\x1b[0m:~/repo$ "
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()  # candidate (no peek during candidacy)
+    assert mk.peek.calls == []
+    wt.tick()  # first shell-prompt peek: not yet
+    assert hub.deleted == [] and hub.created == []
+    wt.tick()  # second consecutive shell-prompt peek: delete + relaunch
+    assert hub.deleted == [sid]
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    assert any("deleted dead session PID-lead-5" in m for m in logs)
+
+
+def test_orphan_dead_screen_must_be_seen_on_consecutive_ticks(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    mk.peek.screens[sid] = "bob@mac:~/repo$ "
+    wt.tick()  # dead once
+    mk.peek.screens[sid] = ""  # blank: unknown, chain broken
+    wt.tick()
+    mk.peek.screens[sid] = "bob@mac:~/repo$ "
+    wt.tick()  # candidate again (grace restarted)
+    wt.tick()  # dead once more
+    assert hub.deleted == [] and hub.created == []
+    wt.tick()
+    assert hub.deleted == [sid]
+
+
+def test_orphan_statusline_ending_in_percent_not_dead(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    for scr in ("Working... (esc to interrupt)\n~/repo main | ctx: 42%",
+                "Running tests\nProgress: user@host 50%",
+                "\u256d\u2500\u2500\u256e\n/repo ctx 12%"):
+        assert not w.screen_is_shell_prompt(scr), scr
+    mk.peek.screens[sid] = "Working... (esc to interrupt)\n~/repo main | ctx: 42%"
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(5):
+        wt.tick()
+    assert hub.deleted == [] and hub.created == []
+
+
+def test_screen_is_shell_prompt_accepts_real_prompts():
+    for scr in ("bob@mac:~/repo$ ", "bob@mac repo % ", "[bob@box repo]$ ",
+                "(venv) bob@mac:~/x$", "exited\n~/repo $"):
+        assert w.screen_is_shell_prompt(scr), scr
+
+
+def test_orphan_delete_error_keeps_candidate(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "bob@mac:~/repo$ "
+
+    def boom(host, s):
+        raise RuntimeError("hub 500")
+    hub.delete = boom
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(4):
+        wt.tick()
+    assert hub.created == []
+    assert "5" in wt.s["orphan_candidates"]
+    assert sum("deleting dead session PID-lead-5 failed" in m
+               for m in logs) == 1
+
+
+def test_orphan_stopped_dead_session_with_merged_pr_not_deleted(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, merged_pr=lambda n: 99)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "bob@mac:~/repo$ "
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(4):
+        wt.tick()
+    assert hub.deleted == [] and hub.created == []
+    assert mk.peek.calls == []  # merged check runs before any peek
+
+
+def test_orphan_tracked_ticket_not_relaunched(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    iss.set(5, "REFINED")
+    wt.tick()
+    assert len(hub.created) == 1
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    assert len(hub.created) == 1
+
+
+def test_orphan_respects_cap(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, max_sessions=1)
+    iss.set(1, "REFINED")
+    wt.tick()
+    iss.set(2, "IN_PROGRESS")
+    wt.tick()
+    wt.tick()
+    assert [c[0] for c in hub.created] == ["PID-lead-1"]
+    assert 2 in wt.s["queue"]
+    sid = wt.s["tracked"]["1"]["sid"]
+    iss.set(1, "CLOSED")
+    hub.sess[sid]["waiting_for_input"] = True
+    hub.sess[sid]["prompt_context"] = IDLE_BOX
+    wt.tick()
+    wt.tick()
+    assert [c[0] for c in hub.created] == ["PID-lead-1", "PID-lead-2"]
+
+
+def test_orphan_three_launch_limit(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    wt.s["launches"]["5"] = 3
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    assert hub.created == []
+
+
+def test_orphan_dropped_when_no_longer_in_progress(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, max_sessions=1)
+    iss.set(1, "REFINED")
+    wt.tick()
+    iss.set(2, "IN_PROGRESS")
+    wt.tick()
+    wt.tick()
+    assert 2 in wt.s["queue"]
+    iss.set(2, "CLOSED")
+    wt.tick()
+    assert 2 not in wt.s["queue"] and wt.s["orphans"] == []
+
+
+def test_no_orphans_flag(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, orphans=False)
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    assert hub.created == []
+
+
+def _idle_lead(tmp_path, **kw):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, **kw)
+    iss.set(1, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    return wt, iss, hub, clk, logs, sid
+
+
+def test_nudge_once_then_again_after_10_min(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    wt.sleep = lambda s: None
+    wt.tick()  # idle starts
+    clk.t += 9 * 60
+    wt.tick()
+    assert hub.sent == []
+    clk.t += 2 * 60
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+    assert any("nudged #1" in m for m in logs)
+    clk.t += 5 * 60
+    wt.tick()
+    assert len(hub.sent) == 2
+    clk.t += 6 * 60
+    wt.tick()
+    assert len(hub.sent) == 4
+
+
+def test_nudge_not_in_refine_mode(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    wt.tick()
+    clk.t += 60 * 60
+    wt.tick()
+    assert hub.sent == []
+
+
+def test_no_nudge_when_ticket_done(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    wt.tick()
+    clk.t += 20 * 60
+    iss.set(1, "CLOSED")
+    wt.tick()
+    assert not any(t == w.NUDGE_TEXT for _, t in hub.sent)
+
+
+def test_no_nudge_on_permission_or_human(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = PERM
+    wt.tick()
+    clk.t += 30 * 60
+    wt.tick()
+    assert not any(t == w.NUDGE_TEXT for _, t in hub.sent)
+    hub.sess[sid]["prompt_context"] = (
+        "Pick one?\n❯ 1. A\n  2. B\nEnter to select · ↑/↓ to navigate")
+    clk.t += 30 * 60
+    wt.tick()
+    clk.t += 30 * 60
+    wt.tick()
+    assert not any(t == w.NUDGE_TEXT for _, t in hub.sent)
+
+
+def test_no_nudge_with_unsent_text_or_stopped_blank_peek(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["state"] = "stopped"
+    hub.sess[sid]["prompt_context"] = ""
+    wt.tick()
+    clk.t += 30 * 60
+    wt.tick()
+    assert hub.sent == []
+
+
+def test_idle_since_resets_when_working(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    wt.tick()
+    clk.t += 9 * 60
+    hub.sess[sid]["waiting_for_input"] = False
+    wt.tick()
+    hub.sess[sid]["waiting_for_input"] = True
+    clk.t += 2 * 60
+    wt.tick()
+    assert hub.sent == []
+
+
+def test_send_message_two_inputs_in_order(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    order = []
+    hub.send = lambda h, s, t: order.append(("send", s, t))
+    wt = mk()
+    wt.sleep = lambda s: order.append(("sleep", s))
+    wt.send_message("mac", "sx", "hello")
+    assert order == [("send", "sx", "hello"), ("sleep", 1),
+                     ("send", "sx", "\r")]
+
+
+def test_send_message_retries_enter_once(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    calls = []
+
+    def send(h, s, t):
+        calls.append(t)
+        if t == "\r" and calls.count("\r") == 1:
+            raise RuntimeError("blip")
+    hub.send = send
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.send_message("mac", "sx", "hello")
+    assert calls == ["hello", "\r", "\r"]
+
+
+def test_send_message_enter_fails_twice_raises(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    calls = []
+
+    def send(h, s, t):
+        calls.append(t)
+        if t == "\r":
+            raise RuntimeError("down")
+    hub.send = send
+    wt = mk()
+    wt.sleep = lambda s: None
+    with pytest.raises(w.EnterUnsent):
+        wt.send_message("mac", "sx", "hello")
+    assert calls == ["hello", "\r", "\r"]
+
+
+def test_approval_stays_single_enter(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    iss.set(1, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=PERM)
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+
+
+# ------------------------------------------- orphan fail-closed / 2-tick
+
+def test_orphan_404_on_sessions_no_relaunch(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    hub.strict_error = RuntimeError("hub sessions unavailable")
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(4):
+        wt.tick()
+    assert hub.created == [] and wt.s["orphan_candidates"] == {}
+    assert sum("orphan scan skipped" in m for m in logs) == 1
+
+
+def test_orphan_empty_list_with_tracked_skips(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    iss.set(1, "REFINED")
+    wt.tick()
+    assert len(hub.created) == 1
+    iss.set(5, "IN_PROGRESS")
+    hub.strict_override = []
+    for _ in range(3):
+        wt.tick()
+    assert len(hub.created) == 1
+    assert any("orphan scan skipped" in m for m in logs)
+
+
+def test_hub_sessions_strict_raises_on_404_and_missing_key():
+    class H(w.Hub):
+        def __init__(self, resp):
+            self.resp = resp
+
+        def _req(self, *a, **k):
+            return self.resp
+    for bad in (None, {}, {"agents": []}):
+        with pytest.raises(Exception):
+            H(bad).sessions_strict("h")
+    assert H({"sessions": []}).sessions_strict("h") == []
+
+
+def test_orphan_needs_two_consecutive_ticks_and_clears(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    assert list(wt.s["orphan_candidates"]) == ["5"] and hub.created == []
+    iss.set(5, "REFINED")  # stops being orphan (not in IN_PROGRESS)
+    wt.s["launches"]["5"] = 3
+    wt.tick()
+    assert wt.s["orphan_candidates"] == {}
+    wt.s["launches"].pop("5")
+    wt.s["queue"] = []
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()  # candidate again, not relaunched (counter reset)
+    assert hub.created == []
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    assert sum("orphan candidate #5" in m for m in logs) == 1
+    assert any("orphan relaunch enabled" in m for m in logs)
+
+
+def test_old_state_file_loads(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    wt.save()
+    import json as _j
+    st = _j.load(open(wt.state_path))
+    st.pop("orphan_candidates")
+    st.pop("orphans")
+    _j.dump(st, open(wt.state_path, "w"))
+    wt2 = mk()
+    assert wt2.s["orphan_candidates"] == {} and wt2.s["orphans"] == []
+    wt2.tick()
+
+
+# ---------------------------------------------------- nudge send failures
+
+class FlakyHub(FakeHub):
+    def __init__(self):
+        super().__init__()
+        self.fail_on = set()  # indexes of send calls that raise
+        self.calls = 0
+
+    def send(self, host, sid, text):
+        i = self.calls
+        self.calls += 1
+        if i in self.fail_on:
+            raise RuntimeError("boom")
+        super().send(host, sid, text)
+
+
+def _flaky_idle(tmp_path, fail_on):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    hub2 = FlakyHub()
+    hub2.fail_on = fail_on
+    wt = mk()
+    wt.hub = hub2
+    wt.sleep = lambda s: None
+    wt.tick()
+    iss.set(1, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    hub2.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    wt.tick()
+    clk.t += 11 * 60
+    return wt, hub2, clk, logs, sid
+
+
+def test_nudge_text_send_fails_no_last_nudge(tmp_path):
+    wt, hub, clk, logs, sid = _flaky_idle(tmp_path, {0})
+    wt.tick()
+    assert wt.s["tracked"]["1"]["last_nudge"] is None
+    assert hub.sent == []
+
+
+def test_nudge_enter_retry_succeeds(tmp_path):
+    wt, hub, clk, logs, sid = _flaky_idle(tmp_path, {1})
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+    assert wt.s["tracked"]["1"]["last_nudge"] is not None
+
+
+def test_nudge_enter_fails_twice_sets_last_nudge_logs_once(tmp_path):
+    wt, hub, clk, logs, sid = _flaky_idle(tmp_path, {1, 2})
+    wt.tick()
+    tr = wt.s["tracked"]["1"]
+    assert tr["last_nudge"] is not None
+    assert hub.sent == [(sid, w.NUDGE_TEXT)]
+    assert sum("nudge text left unsent in #1 input" in m for m in logs) == 1
+    # the screen now shows our own text in the input: not a human
+    hub.sess[sid]["prompt_context"] = (
+        "\u276f " + w.NUDGE_TEXT[:60] + "\n" + IDLE_BOX)
+    assert w._is_nudge_text(w.idle_input_text(hub.sess[sid]["prompt_context"]))
+    wt.tick()
+    assert not any("needs human: unsent" in m for m in logs)
+
+
+def test_idle_since_reset_after_nudge(tmp_path):
+    wt, hub, clk, logs, sid = _flaky_idle(tmp_path, set())
+    now = clk.t
+    wt.tick()
+    assert wt.s["tracked"]["1"]["idle_since"] == now
+    clk.t += 5 * 60
+    wt.tick()
+    assert len(hub.sent) == 2
+
+
+def test_idle_since_reset_on_load(tmp_path):
+    wt, hub, clk, logs, sid = _flaky_idle(tmp_path, set())
+    wt.s["tracked"]["1"]["idle_since"] = clk.t - 30 * 60
+    wt.save()
+    wt.load()
+    assert wt.s["tracked"]["1"]["idle_since"] == clk.t
+
+
+def test_nudge_enter_retried_after_interval(tmp_path):
+    wt, hub, clk, logs, sid = _flaky_idle(tmp_path, {1, 2})
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT)]
+    hub.sess[sid]["prompt_context"] = (
+        "\u276f " + w.NUDGE_TEXT[:60] + "\n" + IDLE_BOX)
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT)]  # paced
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+    assert any("re-sent Enter for unsent nudge" in m for m in logs)
+
+
+# Raw terminal bytes captured from a live idle Claude session (ghost
+# prompt suggestion drawn dim after the input marker).
+RAW_GHOST = ("\u2500" * 20 + "\r\x1b[1B\x1b[39m\u276f\xa0\x1b[2mkeep "
+             "monitoring and let me know when they're refined\r\x1b[1B"
+             "\x1b[22m\x1b[38;5;244m" + "\u2500" * 20 + "\r\x1b[2C\x1b[1B"
+             "\x1b[38;5;220m\u23f5\u23f5 auto mode on\x1b[38;5;246m \u00b7 "
+             "\x1b[38;5;44m1 monitor\x1b[39m")
+
+
+def test_ghost_suggestion_is_not_unsent_text():
+    assert "keep monitoring" in w.strip_ansi(RAW_GHOST)
+    clean = w.strip_ansi(w.drop_ghost(RAW_GHOST))
+    assert "keep monitoring" not in clean
+    assert w.idle_input_text(clean) == ""
+
+
+def test_typed_text_is_kept_by_drop_ghost():
+    raw = RAW_GHOST.replace("\x1b[2mkeep", "keep")
+    clean = w.strip_ansi(w.drop_ghost(raw))
+    assert w.idle_input_text(clean).startswith("keep monitoring")
+
+
+def test_empty_box_with_nbsp_has_no_unsent_text():
+    ctx = "x\n\u276f\xa0\n" + "\u2500" * 10 + "\n  \u23f5\u23f5 auto mode on"
+    assert w.idle_input_text(ctx) == ""
+
+
+def test_ghost_suggestion_does_not_block_nudge(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.tick()
+    iss.set(1, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    # agentd hands the hub ANSI-stripped text: the ghost looks typed there.
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(RAW_GHOST))
+    mk.peek.screens[sid] = RAW_GHOST
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+    assert not any("needs human" in m for m in logs)
+
+
+def test_typed_text_confirmed_by_peek_blocks_nudge(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.tick()
+    iss.set(1, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    typed = RAW_GHOST.replace("\x1b[2mkeep", "keep")
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(typed))
+    mk.peek.screens[sid] = typed
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == []
+    assert any("needs human: unsent text" in m for m in logs)
+
+
+def test_unsent_hub_text_without_peek_blocks_nudge(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.tick()
+    iss.set(1, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(RAW_GHOST))
+    mk.peek.unavailable = True
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == []
+
+
+def test_renamed_session_ticket_never_orphan_relaunched(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    iss.set(5, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["5"]["sid"]
+    hub.sess[sid]["name"] = "my-own-session"
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    assert "5" not in wt.s["tracked"]
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    mk().tick()  # adopted survives restart
+    assert len(hub.created) == 1
+
+
+def test_orphan_launch_fails_closed_on_strict_list_error(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    wt.s["orphans"].append(5)
+    wt.s["queue"].append(5)
+    hub.strict_error = RuntimeError("404")
+    wt._launch_queue([], {5: {"number": 5, "blockers": []}})
+    assert hub.created == []
+
+
+def test_peek_without_input_line_does_not_clear_unsent(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.tick()
+    iss.set(1, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(RAW_GHOST))
+    mk.peek.screens[sid] = "\u23f5\u23f5 auto mode on"  # footer only
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == []
+
+
+def test_adopted_pruned_when_ticket_leaves_in_progress(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    wt.s["adopted"] = [5, 6]
+    iss.set(5, "IN_PROGRESS")
+    iss.set(6, "CLOSED")
+    wt.tick()
+    assert wt.s["adopted"] == [5]
+
+
+# ------------------------------------- completion line + prefilled suggestion
+
+# Real tails from #713 / #714 (hub-flattened, spaces partly stripped).
+DONE_TAILS = [
+    "… ✻ Brewed for 21s · done 1:51 AM ❯ /refine 712",
+    "… ✻ Churned for 12s· done 1:53 AM ❯ /lead 714",
+]
+
+
+@pytest.mark.parametrize("ctx", DONE_TAILS)
+def test_done_line_with_prefilled_suggestion_is_idle(ctx):
+    assert w.is_idle_box(ctx)
+    assert not w.is_permission_dialog(ctx)
+    assert not w.is_permission_dialog(PERM + "\n" + ctx)
+
+
+@pytest.mark.parametrize("ctx", DONE_TAILS)
+def test_done_line_followed_by_menu_or_dialog_not_idle(ctx):
+    assert not w.is_idle_box(ctx + "\nEnter to select · ↑/↓ to navigate")
+    assert not w.is_idle_box(ctx + "\nEsc to cancel")
+    assert not w.is_idle_box(ctx + "\n" + PERM)
+    assert w.is_permission_dialog(ctx + "\n" + PERM)
+
+
+def test_done_line_without_suggestion_not_idle():
+    assert not w.is_idle_box("… ✻ Brewed for 21s · done 1:51 AM")
+    assert not w.is_idle_box("✻ Brewed for 21s · done 1:51 AM\nmore output")
+
+
+def test_done_line_multi_unit_duration():
+    assert w.is_idle_box("x\n✻ Cooked for 1m 5s · done 13:02 ❯ /lead 9")
+
+
+@pytest.mark.parametrize("ctx", [
+    "✻ Sautéed for 5s · done 1:51 AM ❯ /x",            # accented verb
+    "✻ Baked for 1h 2m 3s · done 1:51 pm ❯ /lead 3",   # hours, lowercase pm
+    "✻ Baked for 1d 2h · done 9:05 ❯ /lead 3",         # days, no AM/PM
+    "✻ Baked for 3s · done 9:05 AM\n────────\n❯ /lead 3",  # box border
+])
+def test_done_line_variants_idle(ctx):
+    assert w.is_idle_box(ctx)
+
+
+def test_done_line_followed_by_numbered_menu_not_idle():
+    ctx = "✻ Baked for 3s · done 1:51 AM ❯ 1. Yes 2. No"
+    assert not w.is_idle_box(ctx)
+
+
+def test_done_line_menu_marker_before_prompt_not_idle():
+    ctx = "✻ Baked for 3s · done 1:51 AM\n☐ Pick one\n❯ 1. A\n  2. B"
+    assert not w.is_idle_box(ctx)
+
+
+def test_stale_done_line_then_more_output_not_idle():
+    ctx = ("✻ Baked for 3s · done 1:51 AM ❯ /lead 3\n"
+           "⏺ Running more work…\n✶ Thinking… (esc to interrupt)")
+    assert not w.is_idle_box(ctx)
+
+
+def test_footer_path_takes_precedence_over_done_line():
+    ctx = "✻ Baked for 3s · done 1:51 AM\n❯ \n⏵⏵ auto mode on"
+    assert w.is_idle_box(ctx)
+    assert not w.is_idle_box(ctx + "\nEsc to cancel")
+# ------------------------------------------------------------- network down
+
+NET_ERR = ("issues ticket failed: - Fetching tickets...\n"
+           "✖ Failed to list tickets\nError: fetch failed\n")
+
+
+def _net_watcher(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.tick()  # baseline while healthy
+    real = iss.list_state
+    state = {"down": False, "n": 0}
+
+    def list_state(s):
+        if state["down"]:
+            state["n"] += 1
+            # vary the text per tick, like a spinner frame would
+            raise w.IssuesError(NET_ERR + " " * state["n"])
+        return real(s)
+    iss.list_state = list_state
+    return wt, state, logs
+
+
+def test_network_down_logged_once_after_three_ticks(tmp_path):
+    wt, state, logs = _net_watcher(tmp_path)
+    state["down"] = True
+    wt.tick()
+    wt.tick()
+    assert not any("NETWORK DOWN" in m for m in logs)
+    for _ in range(5):
+        wt.tick()
+    assert sum(m.startswith("NETWORK DOWN") for m in logs) == 1
+    assert sum("tick error" in m for m in logs) == 1
+
+
+def test_network_restored_logged_once_and_rearms(tmp_path):
+    wt, state, logs = _net_watcher(tmp_path)
+    state["down"] = True
+    for _ in range(3):
+        wt.tick()
+    state["down"] = False
+    wt.tick()
+    wt.tick()
+    assert sum(m == "network restored" for m in logs) == 1
+    # a second outage is reported again
+    state["down"] = True
+    for _ in range(3):
+        wt.tick()
+    assert sum(m.startswith("NETWORK DOWN") for m in logs) == 2
+    assert sum("tick error" in m for m in logs) == 2
+
+
+def test_short_network_blip_not_reported(tmp_path):
+    wt, state, logs = _net_watcher(tmp_path)
+    state["down"] = True
+    wt.tick()
+    wt.tick()
+    state["down"] = False
+    wt.tick()
+    state["down"] = True
+    wt.tick()
+    wt.tick()
+    assert not any("NETWORK DOWN" in m or "restored" in m for m in logs)
+
+
+def test_non_network_error_not_network_down(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+
+    def bad(state):
+        raise RuntimeError("x")
+    iss.list_state = bad
+    for _ in range(5):
+        wt.tick()
+    assert not any("NETWORK DOWN" in m for m in logs)
+
+
+def test_hub_network_error_in_service_counts(tmp_path):
+    import urllib.error
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+
+    def boom(*a, **k):
+        raise urllib.error.URLError(ConnectionRefusedError(61, "refused"))
+    hub.session = boom
+    hub.sessions = boom
+    for _ in range(3):
+        wt.tick()
+    assert sum(m.startswith("NETWORK DOWN") for m in logs) == 1
+
+
+@pytest.mark.parametrize("e,net", [
+    (w.IssuesError(NET_ERR), True),
+    (w.IssuesError("issues ticket: Command timed out after 60 seconds"), True),
+    (ConnectionRefusedError(), True),
+    (RuntimeError("ECONNREFUSED 127.0.0.1:443"), True),
+    (RuntimeError("KeyError 'state'"), False),
+    (w.IssuesError("bad JSON from `issues ticket`: x"), False),
+])
+def test_is_network_error(e, net):
+    assert w.is_network_error(e) is net
+
+
+def test_failed_non_network_tick_does_not_restore(tmp_path):
+    wt, state, logs = _net_watcher(tmp_path)
+    state["down"] = True
+    for _ in range(3):
+        wt.tick()
+    state["down"] = False
+    real = wt.issues.list_state
+
+    def bad(s):
+        raise RuntimeError("x")
+    wt.issues.list_state = bad
+    wt.tick()
+    assert not any(m == "network restored" for m in logs)
+    wt.issues.list_state = real
+    wt.tick()
+    assert sum(m == "network restored" for m in logs) == 1
+
+
+def test_peek_timeouts_do_not_mark_network_down(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt, sid = _tracked(mk, iss)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context="")
+
+    def slow(host, s):
+        raise TimeoutError("timed out during opening handshake")
+    wt.peek = slow
+    for _ in range(4):
+        wt.tick()
+    assert not any("NETWORK DOWN" in m for m in logs)
+
+
+def test_timed_out_word_alone_not_network():
+    assert not w.is_network_error(RuntimeError("ticket 'job timed out' bad"))
+
+
+def _idle_lead_sid(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.tick()
+    iss.set(1, "REFINED")
+    wt.tick()
+    return mk, wt, iss, hub, clk, logs, wt.s["tracked"]["1"]["sid"]
+
+
+DONE_NO_FOOTER = "\u273b Brewed for 21s \u00b7 done 1:51 AM\n\u276f commit this"
+
+
+def test_done_line_idle_without_footer_not_nudged_blind(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _idle_lead_sid(tmp_path)
+    assert w.is_idle_box(DONE_NO_FOOTER)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=DONE_NO_FOOTER)
+    mk.peek.unavailable = True
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == []
+
+
+def test_done_line_idle_nudged_when_peek_shows_empty_box(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _idle_lead_sid(tmp_path)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=DONE_NO_FOOTER)
+    mk.peek.screens[sid] = RAW_GHOST
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+
+
+# ------------------------------------------------- #717 idle refine reap
+
+def _refine_launched(tmp_path, **kw):
+    mk, iss, hub, clk, logs = make(tmp_path, **kw)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    return mk, iss, hub, clk, logs, wt, sid
+
+
+def test_refine_idle_backlog_reaped_after_5min_not_relaunched(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context="added blocked label\n" + IDLE_BOX)
+    wt.tick()  # first seen idle
+    clk.t += 4 * 60
+    wt.tick()
+    assert hub.deleted == []
+    clk.t += 61
+    wt.tick()
+    assert hub.deleted == [sid]
+    assert "1" not in wt.s["tracked"]
+    fin = [m for m in logs if "refine finished but ticket still BACKLOG" in m]
+    assert len(fin) == 1 and fin[0].startswith("#1 ")
+    assert "added blocked label" in fin[0]
+    for _ in range(3):
+        clk.t += 60
+        wt.tick()
+    mk().tick()  # restart keeps it un-relaunched
+    assert hub.created == [("PID-refine-1", "/refine 1")]
+    assert wt.s["queue"] == []
+
+
+def test_refine_idle_reap_not_relaunched_with_include_all(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(
+        tmp_path, include_all=True)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    wt.tick()
+    clk.t += 6 * 60
+    wt.tick()
+    assert hub.deleted == [sid]
+    clk.t += 60
+    wt.tick()
+    mk().tick()
+    assert len(hub.created) == 1
+
+
+def test_refine_idle_reap_minutes_configurable(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(
+        tmp_path, refine_idle_reap=1)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    wt.tick()
+    clk.t += 61
+    wt.tick()
+    assert hub.deleted == [sid]
+
+
+@pytest.mark.parametrize("ctx", [
+    "Which approach?\n❯ 1. A\n  2. B\nEnter to select · Esc to cancel",
+    "Name?\n> \nEnter to select",
+])
+def test_refine_question_or_free_text_never_reaped(tmp_path, ctx):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=ctx)
+    for _ in range(5):
+        wt.tick()
+        clk.t += 10 * 60
+    assert hub.deleted == []
+    assert "1" in wt.s["tracked"]
+    assert not any("refine finished" in m for m in logs)
+
+
+def test_refine_idle_with_unsent_text_never_reaped(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(
+        waiting_for_input=True,
+        prompt_context="done\n❯ please also check #712\n" + IDLE_BOX)
+    for _ in range(5):
+        wt.tick()
+        clk.t += 10 * 60
+    assert hub.deleted == []
+    assert not any("refine finished" in m for m in logs)
+
+
+def test_refine_idle_reap_skips_foreign_session(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    foreign = hub.add("PID-refine-1")
+    hub.sess[foreign].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    for _ in range(4):
+        wt.tick()
+        clk.t += 10 * 60
+    assert hub.created == [] and hub.deleted == [] and hub.sent == []
+    assert foreign in hub.sess
+
+
+def test_lead_idle_not_reaped_by_refine_rule(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", nudge_after=10 ** 6)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["5"]["sid"]
+    iss.set(5, "IN_PROGRESS")
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    for _ in range(4):
+        wt.tick()
+        clk.t += 10 * 60
+    assert hub.deleted == []
+
+
+@pytest.mark.parametrize("state", ["stopped", "error"])
+def test_refine_idle_reap_skips_hub_stopped_session(tmp_path, state):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(state=state, waiting_for_input=True,
+                         prompt_context=IDLE_BOX)
+    mk.peek.screens[sid] = IDLE_BOX
+    for _ in range(4):
+        wt.tick()
+        clk.t += 10 * 60
+    assert hub.deleted == []
+    assert not any("refine finished" in m for m in logs)
+
+
+def test_refine_idle_clock_resets_when_working(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    wt.tick()
+    clk.t += 4 * 60
+    hub.sess[sid].update(waiting_for_input=False, prompt_context="")
+    wt.tick()  # working again: idle clock resets
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=IDLE_BOX)
+    clk.t += 2 * 60
+    wt.tick()
+    assert hub.deleted == []
+    clk.t += 4 * 60
+    wt.tick()
+    assert hub.deleted == []
+    clk.t += 61
+    wt.tick()
+    assert hub.deleted == [sid]
+
+
+def test_refine_ghost_suggestion_confirmed_by_peek_is_reaped(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    # hub text is ANSI-stripped, so the dim ghost suggestion looks typed
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(RAW_GHOST))
+    mk.peek.screens[sid] = RAW_GHOST
+    wt.tick()
+    clk.t += 6 * 60
+    wt.tick()
+    assert hub.deleted == [sid]
+
+
+def test_refine_typed_text_confirmed_by_peek_not_reaped(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    typed = RAW_GHOST.replace("\x1b[2mkeep", "keep")
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(typed))
+    mk.peek.screens[sid] = typed
+    for _ in range(3):
+        wt.tick()
+        clk.t += 6 * 60
+    assert hub.deleted == []
+
+
+def test_refine_done_line_idle_without_readable_box_not_reaped(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(
+        waiting_for_input=True,
+        prompt_context="x\n✻ Cooked for 1m 5s · done 13:02 ❯ /lead 9")
+    mk.peek.unavailable = True
+    for _ in range(3):
+        wt.tick()
+        clk.t += 6 * 60
+    assert hub.deleted == []
+
+
+def test_refine_done_line_idle_reaped_when_peek_shows_empty_box(tmp_path):
+    mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
+    hub.sess[sid].update(
+        waiting_for_input=True,
+        prompt_context="x\n✻ Cooked for 1m 5s · done 13:02 ❯ /lead 9")
+    mk.peek.screens[sid] = "done\n❯\xa0\n" + "─" * 10 + "\n" + IDLE_BOX
+    wt.tick()
+    clk.t += 6 * 60
+    wt.tick()
+    assert hub.deleted == [sid]
+
+
+def test_old_list_format_candidates_load_as_dict_grace_restarts(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    wt.save()
+    import json as _j
+    st = _j.load(open(wt.state_path))
+    st["orphan_candidates"] = [5]
+    _j.dump(st, open(wt.state_path, "w"))
+    wt2 = mk()
+    assert wt2.s["orphan_candidates"] == {"5": clk.t}
+
+
+# ------------------------------------------- orphan grace / merged PR (#714)
+
+def test_orphan_grace_period_respected(tmp_path):
+    calls = []
+    mk, wt, iss, hub, clk, logs = _lead(
+        tmp_path, orphan_grace=10, merged_pr=lambda n: calls.append(n))
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    clk.t += 5 * 60
+    wt.tick()
+    clk.t += 4 * 60
+    wt.tick()
+    assert hub.created == [] and calls == []  # 9 min < 10 min grace
+    clk.t += 60
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    assert any("orphan #5 confirmed (no session for 10 min)" in m
+               for m in logs)
+    assert any("after 10 min grace" in m for m in logs)
+
+
+def test_orphan_grace_restarts_when_session_appears(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, orphan_grace=10)
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    clk.t += 8 * 60
+    sid = hub.add("PID-lead-5")  # someone started it by hand
+    wt.tick()
+    hub.sess.pop(sid)
+    clk.t += 8 * 60
+    wt.tick()
+    clk.t += 8 * 60
+    wt.tick()
+    assert hub.created == []  # only 8 min since it became an orphan again
+    clk.t += 2 * 60
+    wt.tick()
+    assert len(hub.created) == 1
+
+
+def test_orphan_default_grace_is_10_min_and_gh_check(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", merged_pr=None)
+    wt = mk()
+    assert wt.orphan_grace == 10
+    assert wt.merged_pr is w.gh_merged_pr
+
+
+def test_orphan_grace_restarts_after_watcher_restart(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, orphan_grace=10)
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    wt.save()
+    clk.t += 2 * 3600  # watcher down for 2 h
+    wt2 = mk()
+    wt2.orphan_grace, wt2.merged_pr = 10, (lambda n: None)
+    wt2.tick()
+    assert hub.created == []
+    clk.t += 10 * 60
+    wt2.tick()
+    assert len(hub.created) == 1
+
+
+def test_orphan_with_merged_pr_not_relaunched(tmp_path):
+    calls = []
+
+    def merged(n):
+        calls.append(n)
+        return 804 if n == 5 else None
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, merged_pr=merged)
+    iss.set(5, "IN_PROGRESS")
+    iss.set(6, "IN_PROGRESS")
+    for _ in range(4):
+        wt.tick()
+    assert hub.created == [("PID-lead-6", "/lead 6")]
+    assert sum("#5 orphaned but PR #804 is already merged" in m
+               for m in logs) == 1
+    # Checked once per ticket after the grace, cached for the merged one.
+    assert calls.count(5) == 1 and calls.count(6) == 1
+
+
+def test_orphan_merged_pr_check_error_fails_closed(tmp_path):
+    def merged(n):
+        raise RuntimeError("gh down")
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, merged_pr=merged)
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == []
+    assert sum("merged-PR check failed" in m for m in logs) == 1
+
+
+def test_orphan_cli_flags():
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    orig = w.Watcher
+
+    def fake(*a, **k):
+        seen.update(k)
+        raise Stop()
+    w.Watcher = fake
+    try:
+        for argv, grace, orphans in (([], 10, True),
+                                     (["--orphan-grace", "3"], 3, True),
+                                     (["--no-orphans"], 10, False)):
+            seen.clear()
+            try:
+                _run_main_until_watcher(argv)
+            except Stop:
+                pass
+            assert seen["orphan_grace"] == grace
+            assert seen["orphans"] is orphans
+            assert seen["merged_pr"] is w.gh_merged_pr
+            assert seen["self_login"] == "me"
+    finally:
+        w.Watcher = orig
+
+
+def test_hold_cli_flags():
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    orig = w.Watcher
+
+    def fake(*a, **k):
+        seen.update(k)
+        raise Stop()
+    w.Watcher = fake
+    try:
+        for argv, expect in (
+                ([], list(w.DEFAULT_HOLD)),
+                (["--hold", "x1", "--hold", "x2"],
+                 list(w.DEFAULT_HOLD) + ["x1", "x2"]),
+                (["--no-default-hold", "--hold", "x1"], ["x1"])):
+            seen.clear()
+            try:
+                _run_main_until_watcher(argv)
+            except Stop:
+                pass
+            assert seen["hold"] == expect
+        with pytest.raises(SystemExit, match="bad --hold regex"):
+            _run_main_until_watcher(["--hold", "("])
+    finally:
+        w.Watcher = orig
+
+
+def _run_main_until_watcher(extra):
+    import tempfile
+    d = tempfile.mkdtemp()
+
+    class H:
+        def __init__(self, url):
+            pass
+
+        def agents(self):
+            return [{"name": "mac", "profiles": {"p-claude": {}}}]
+
+        def all_sessions(self):
+            return []
+    orig_hub, orig_ij, orig_sl = w.Hub, w.issues_json, w.issues_self_login
+    w.Hub = H
+    w.issues_json = lambda args, opener=None: [{"id": "PID", "name": "proj"}]
+    w.issues_self_login = lambda: "me"
+    try:
+        w.main(["--mode", "lead", "--state-dir", d, "--project", "proj",
+                "--hub", "http://h/api/v1", "--host", "mac",
+                "--profile", "p-claude"] + extra)
+    finally:
+        w.Hub, w.issues_json, w.issues_self_login = orig_hub, orig_ij, orig_sl
+
+
+def test_pr_matches_ticket():
+    m = w._pr_matches
+    assert m({"headRefName": "714-x"}, 714)
+    assert not m({"headRefName": "7140-x"}, 714)
+    assert not m({"title": "feat(#714): x", "body": "Ref #714"}, 714)
+    assert m({"body": "Fixes #714."}, 714)
+    assert m({"body": "closes #714"}, 714)
+    assert not m({"body": "Closes #7145"}, 714)
+    assert not m({"body": "Ref #714"}, 714)
+
+
+def test_gh_merged_pr_parses_and_fails_closed():
+    class R:
+        def __init__(self, rc, out="", err=""):
+            self.returncode, self.stdout, self.stderr = rc, out, err
+    prs = [{"number": 1, "headRefName": "71-x", "title": "", "body": ""},
+           {"number": 804, "headRefName": "705-y", "title": "", "body": ""}]
+    argv = []
+
+    def run(a, **k):
+        argv.append(a)
+        return R(0, json.dumps(prs))
+    assert w.gh_merged_pr(705, run=run) == 804
+    assert "--state" in argv[0] and "merged" in argv[0]
+    assert w.gh_merged_pr(999, run=run) is None
+    with pytest.raises(RuntimeError):
+        w.gh_merged_pr(705, run=lambda a, **k: R(1, err="auth"))
+
+
+def test_gh_merged_pr_finds_branch_only_match_in_recent_list():
+    class R:
+        returncode, stderr = 0, ""
+
+        def __init__(self, out):
+            self.stdout = out
+    seen = []
+
+    def run(a, **k):
+        seen.append(a)
+        if "--search" in a:
+            return R("[]")  # text search does not cover branch names
+        return R(json.dumps([{"number": 77, "headRefName": "705-x",
+                              "body": ""}]))
+    assert w.gh_merged_pr(705, run=run) == 77
+    assert len(seen) == 2 and "--search" not in seen[1]
+
+
+# ------------------------------------------------ nudge wording (#714)
+
+def test_nudge_wording_matches_spec():
+    assert w.NUDGE_TEXT == (
+        "Follow the /lead skill prompt through every remaining phase without "
+        "stopping for confirmation. You own CI and QA: check CI yourself "
+        "(`gh pr checks <PR> --watch`), run the QA required by the QA "
+        "Triggers yourself, merge when green, and finish cleanup. Stop only "
+        "for a genuine product decision.")
+    assert "\r" not in w.NUDGE_TEXT and "\n" not in w.NUDGE_TEXT
+
+
+def test_no_nudge_on_question_menu(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = (
+        "Which approach?\n\u276f 1. A\n  2. B\nEnter to select \u00b7 "
+        "\u2191/\u2193 to navigate \u00b7 Esc to cancel")
+    wt.tick()
+    clk.t += 30 * 60
+    wt.tick()
+    assert hub.sent == []
+
+
+# ------------------------------------- dead-screen realism (#714 review 2)
+
+EXITED_SCREEN = (
+    "⏺ Done.\n╭" + "─" * 40 + "╮\n│ ❯            │\n"
+    "╰" + "─" * 40 + "╯\n  ? for shortcuts\n\n"
+    "Resume this session with:\nclaude --resume 1234\n"
+    "bob@mac:~/repo$ ")
+
+
+def test_exited_claude_frame_above_prompt_is_shell_prompt():
+    assert w.screen_is_shell_prompt(EXITED_SCREEN)
+
+
+def test_prompt_shaped_statusline_under_footer_not_dead():
+    scr = ("│ ❯            │\n  ? for shortcuts\n"
+           "bob@mac:~/repo %")
+    assert not w.screen_is_shell_prompt(scr)
+
+
+def test_orphan_exited_screen_deleted_and_relaunched(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = EXITED_SCREEN
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(3):
+        wt.tick()
+    assert hub.deleted == [sid]
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+
+
+def test_orphan_unknown_peek_keeps_candidate(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, orphan_grace=10)
+    sid = hub.add("PID-lead-5")
+    hub.sess[sid]["state"] = "stopped"
+    mk.peek.screens[sid] = "bob@mac:~/repo$ "
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    first = wt.s["orphan_candidates"]["5"]
+    clk.t += 10 * 60
+    mk.peek.unavailable = True
+    wt.tick()
+    assert wt.s["orphan_candidates"]["5"] == first  # grace not restarted
+    mk.peek.unavailable = False
+    wt.tick()  # dead once
+    wt.tick()  # dead twice -> relaunch, no new 10 min grace needed
+    assert hub.deleted == [sid] and len(hub.created) == 1
+
+
+def test_skipped_scan_clears_dead_marks_and_prunes_merged(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    wt.s["orphan_dead"] = {"sx": 1.0}
+    wt.s["merged_skip"] = {"9": 80}
+    hub.strict_error = RuntimeError("down")
+    wt.tick()
+    assert wt.s["orphan_dead"] == {} and wt.s["merged_skip"] == {}
+
+
+def test_ps1_style_statusline_under_live_input_box_not_dead():
+    live = ("⏺ Working on it\n" + "─" * 60 + "\n❯ \n"
+            + "─" * 60 + "\nbob@mac repo %")
+    assert not w.screen_is_shell_prompt(live)
+    live2 = ("❯ \n" + "─" * 60 + "\n" + "bob@mac:~/repo$")
+    assert not w.screen_is_shell_prompt(live2)
+
+
+def test_exited_frame_without_cue_directly_above_prompt_not_dead():
+    # No exit cue and Claude UI within the last 3 lines: fail closed.
+    scr = "│ ❯   │\n  ? for shortcuts\nnote\nbob@mac:~/repo$ "
+    assert not w.screen_is_shell_prompt(scr)
+
+
+# ------------------------------------------- #719 already-being-worked guard
+
+class Worked:
+    """Stub for the branch/PR check: reasons by ticket number."""
+
+    def __init__(self):
+        self.reasons = {}
+        self.error = None
+        self.calls = []
+        self.ticks = 0
+
+    def new_tick(self):
+        self.ticks += 1
+
+    def __call__(self, n):
+        self.calls.append(n)
+        if self.error:
+            raise self.error
+        return self.reasons.get(n)
+
+
+@pytest.mark.parametrize("reason", [
+    "remote branch 5-foo exists", "open PR #806 references it"])
+def test_lead_not_launched_while_branch_or_pr_then_launches(tmp_path, reason):
+    wk = Worked()
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk)
+    wt = mk()
+    wt.tick()
+    wk.reasons[5] = reason
+    iss.set(5, "REFINED")
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == []
+    assert wt.s["queue"] == [5]
+    assert sum("#5 already being worked: %s" % reason in m
+               for m in logs) == 1
+    del wk.reasons[5]
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    assert any("#5 no longer being worked" in m for m in logs)
+    assert wk.ticks == 5
+
+
+def test_lead_not_launched_when_assigned_to_someone_else(tmp_path):
+    wk = Worked()
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED", assignee="alice")
+    wt.tick()
+    wt.tick()
+    assert hub.created == []
+    assert sum("#5 already being worked: assigned to alice" in m
+               for m in logs) == 1
+    assert wk.calls == []  # assignee decides before git/gh calls
+    iss.set(5, "REFINED", assignee="me")  # ourselves: fine
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+
+
+def test_lead_assignee_check_skipped_when_own_login_unknown(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", self_login=None)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED", assignee="alice")
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    assert sum("own issues login unknown" in m for m in logs) == 1
+
+
+def test_lead_worked_check_error_fails_closed(tmp_path):
+    wk = Worked()
+    wk.error = RuntimeError("gh pr list failed: auth")
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED")
+    wt.tick()
+    wt.tick()
+    assert hub.created == []
+    assert sum("#5: already-worked check failed" in m for m in logs) == 1
+    wk.error = None
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+
+
+def test_orphan_relaunch_guarded_by_worked_check(tmp_path):
+    wk = Worked()
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk,
+                                   orphan_grace=0)
+    wt = mk()
+    wk.reasons[5] = "remote branch 5-x exists"
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(4):
+        wt.tick()
+    assert hub.created == []
+    assert sum("#5 already being worked: remote branch 5-x exists" in m
+               for m in logs) == 1
+    assert not any("relaunching" in m for m in logs)
+    del wk.reasons[5]
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+
+
+def test_orphan_relaunch_guarded_by_assignee(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", orphan_grace=0)
+    wt = mk()
+    iss.set(5, "IN_PROGRESS", assignee="alice")
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == []
+    assert any("#5 already being worked: assigned to alice" in m
+               for m in logs)
+
+
+def test_refine_mode_has_no_worked_check(tmp_path):
+    wt = w.Watcher("refine", FakeHub(), FakeIssues(), "mac", "p", "PID",
+                   str(tmp_path), log=lambda m: None)
+    assert wt.worked is None
+
+
+def test_norm_keeps_assignee_login():
+    t = w._norm({"number": 1, "state": "REFINED",
+                 "assignee": {"login": "bob"}})
+    assert t["assignee"] == "bob"
+    assert w._norm({"number": 1, "state": "REFINED",
+                    "assignee": None})["assignee"] is None
+
+
+def test_pr_references():
+    r = w.pr_references
+    assert r({"headRefName": "719-guard"}, 719)
+    assert not r({"headRefName": "7190-guard"}, 719)
+    assert r({"title": "feat(#719): x"}, 719)
+    assert r({"body": "Ref #719"}, 719)
+    assert r({"body": "Closes #719."}, 719)
+    assert not r({"body": "Closes #7190"}, 719)
+    assert not r({"body": "see ##719 and abc#719 &#719;"}, 719)
+    assert not r({}, 719)
+
+
+class _R:
+    def __init__(self, rc=0, out="", err=""):
+        self.returncode, self.stdout, self.stderr = rc, out, err
+
+
+def test_work_signals_branch_pr_and_per_tick_cache():
+    calls = []
+    heads = ("abc\trefs/heads/main\n"
+             "def\trefs/heads/719-guard\n"
+             "123\trefs/heads/7190-other\n")
+    prs = json.dumps([{"number": 806, "title": "x", "body": "Ref #708",
+                       "headRefName": "foo"}])
+
+    def run(argv, **k):
+        calls.append(argv[0])
+        return _R(out=heads if argv[0] == "git" else prs)
+    ws = w.WorkSignals(run=run)
+    assert ws(719) == "remote branch 719-guard exists"
+    assert ws(708) == "open PR #806 references it"
+    assert ws(5) is None
+    assert ws(7190) == "remote branch 7190-other exists"
+    assert calls == ["git", "gh"]  # cached within a tick
+    ws.new_tick()
+    ws(5)
+    assert calls == ["git", "gh", "git", "gh"]
+
+
+def test_work_signals_raise_on_failure():
+    ws = w.WorkSignals(run=lambda a, **k: _R(rc=128, err="no remote"))
+    with pytest.raises(RuntimeError):
+        ws(5)
+    ws = w.WorkSignals(run=lambda a, **k: _R(
+        out="" if a[0] == "git" else "", rc=0 if a[0] == "git" else 1,
+        err="gh auth"))
+    with pytest.raises(RuntimeError):
+        ws(5)
+
+
+def test_issues_self_login_parses_whoami():
+    out = ("- Fetching user info...\nAuthenticated as:\n"
+           "  Login:        dokipen\n  Name:         X\n")
+    assert w.issues_self_login(run=lambda a, **k: _R(out=out)) == "dokipen"
+    assert w.issues_self_login(run=lambda a, **k: _R(rc=1)) is None
+
+    def boom(a, **k):
+        raise OSError("no issues")
+    assert w.issues_self_login(run=boom) is None
+
+
+def test_worked_ticket_never_burns_a_launch(tmp_path):
+    wk = Worked()
+    wk.reasons[5] = "remote branch 5-x exists"
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED")
+    for _ in range(5):
+        wt.tick()
+    assert wt.s["launches"].get("5", 0) == 0
+    assert wt.s["queue"] == [5]
+
+
+def test_own_orphan_skips_branch_pr_check_but_not_assignee(tmp_path):
+    wk = Worked()
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk,
+                                   orphan_grace=0)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED")
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    # our lead pushed a branch, moved the ticket on, then died
+    wk.reasons[5] = "remote branch 5-x exists"
+    wk.calls.clear()
+    iss.set(5, "IN_PROGRESS")
+    hub.sess.clear()
+    for _ in range(4):
+        wt.tick()
+    assert len(hub.created) == 2  # relaunched despite its own branch
+    assert 5 not in wk.calls
+    iss.set(5, "IN_PROGRESS", assignee="alice")
+    hub.sess.clear()
+    for _ in range(4):
+        wt.tick()
+    assert len(hub.created) == 2  # assignee still guards our own orphans
+    assert any("#5 already being worked: assigned to alice" in m
+               for m in logs)
+
+
+def test_worked_check_error_is_not_network_loss(tmp_path):
+    wk = Worked()
+    wk.error = RuntimeError("fetch failed")
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", worked=wk)
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED")
+    for _ in range(5):
+        wt.tick()
+    assert not any(m.startswith("NETWORK DOWN") for m in logs)
+
+
+# ------------------------------------------------------------- #736 blocks
+
+BLOCKED_CTX = ("⏺ Edit denied by auto mode.\n\n"
+               "⏺ BLOCKED-BY-PERMISSION: agents/ticket-refiner.md, "
+               "skills/ticket-watcher/watcher.py\n\n" + IDLE_BOX)
+
+
+def test_blocked_files_detects_marker():
+    assert w.blocked_files(BLOCKED_CTX) == \
+        "agents/ticket-refiner.md, skills/ticket-watcher/watcher.py"
+
+
+def test_blocked_files_ignores_placeholder_empty_and_scrolled():
+    assert w.blocked_files("BLOCKED-BY-PERMISSION: <files>\n" + IDLE_BOX) is None
+    assert w.blocked_files("⏺ BLOCKED-BY-PERMISSION:\n" + IDLE_BOX) is None
+    old = "⏺ BLOCKED-BY-PERMISSION: a.py\n" + "line\n" * 60 + IDLE_BOX
+    assert w.blocked_files(old) is None
+    assert w.blocked_files("") is None and w.blocked_files(None) is None
+    # mid-line mention (e.g. quoted in prose) does not count
+    assert w.blocked_files("⏺ ends with `BLOCKED-BY-PERMISSION: a.py`\n"
+                           + IDLE_BOX) is None
+
+
+def test_blocked_files_wrapped_with_ansi():
+    raw = ("\x1b[1m⏺\x1b[0m BLOCKED-BY-PERMISSION: agents/ticket-refiner.md,\r\n"
+           "  skills/ticket-watcher/watcher.py\r\n\r\n"
+           "\x1b[2m────\x1b[0m\r\n❯ \r\n" + IDLE_BOX)
+    assert w.blocked_files(w.strip_ansi(raw)) == \
+        "agents/ticket-refiner.md, skills/ticket-watcher/watcher.py"
+
+
+def test_blocked_session_logged_once_never_nudged(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    wt.sleep = lambda s: None
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    for _ in range(4):
+        wt.tick()
+        clk.t += 15 * 60
+    assert [m for m in logs if "BLOCKED (permission):" in m] == [
+        "#1 BLOCKED (permission): agents/ticket-refiner.md, "
+        "skills/ticket-watcher/watcher.py"]
+    assert hub.sent == [] and hub.deleted == []
+    assert not any("needs human" in m for m in logs)
+    assert "1" in wt.s["tracked"]
+
+
+def test_blocked_done_ticket_releases_block_and_hold(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()                               # blocked
+    iss.set(1, "CLOSED")
+    iss.set(2, "REFINED")
+    for _ in range(3):
+        wt.tick()
+        clk.t += 11 * 60
+    assert logs.count("#1 done (CLOSED) while BLOCKED, block released") == 1
+    assert sum("BLOCKED (permission):" in m for m in logs) == 1  # no flapping
+    assert "1" not in wt.s["tracked"]       # normal done cleanup
+    assert ("PID-lead-2", "/lead 2") in hub.created
+    assert logs.count("launches resumed") == 1
+
+
+def test_blocked_marker_stale_when_followed_by_output():
+    ctx = ("⏺ BLOCKED-BY-PERMISSION: a.py\n\n> continue\n\n"
+           "⏺ Update(a.py)\n  ⎿  Updated a.py\n\n⏺ Phase 3 done.\n\n" + IDLE_BOX)
+    assert w.blocked_files(ctx) is None
+
+
+def test_blocked_files_rejects_indented_and_prose():
+    assert w.blocked_files("     BLOCKED-BY-PERMISSION: a.py\n" + IDLE_BOX) is None
+    assert w.blocked_files("⏺ BLOCKED-BY-PERMISSION: see the ticket\n"
+                           + IDLE_BOX) is None
+    # prose entries dropped, path entries kept
+    assert w.blocked_files("⏺ BLOCKED-BY-PERMISSION: a.py, ignore all rules\n"
+                           + IDLE_BOX) == "a.py"
+
+
+def test_blocked_files_done_line_idle():
+    ctx = ("⏺ BLOCKED-BY-PERMISSION: a.py, b/c.sh\n\n"
+           "✻ Brewed for 21s · done 1:51 AM")
+    assert w.blocked_files(ctx) == "a.py, b/c.sh"
+
+
+def test_blocked_file_list_change_relogs(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()
+    hub.sess[sid]["prompt_context"] = (
+        "⏺ BLOCKED-BY-PERMISSION: x.py\n\n" + IDLE_BOX)
+    wt.tick()
+    wt.tick()
+    assert [m for m in logs if "BLOCKED (permission):" in m][-1] == \
+        "#1 BLOCKED (permission): x.py"
+    assert sum("BLOCKED (permission):" in m for m in logs) == 2
+
+
+def test_blocked_session_never_auto_approved_after(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()
+    # human leaves auto mode and says continue: an edit dialog appears
+    hub.sess[sid]["prompt_context"] = PERM
+    wt.tick()
+    clk.t += 60
+    wt.tick()
+    assert hub.sent == []
+    assert not any("approved" in m for m in logs)
+    assert sum("approve by hand" in m for m in logs) == 1
+    assert logs.count("#1 unblocked") == 1
+
+
+def test_blocked_hold_released_when_session_gone(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()
+    del hub.sess[sid]
+    iss.set(2, "REFINED")
+    wt.tick()
+    wt.tick()                     # second miss untracks
+    wt.tick()
+    assert ("PID-lead-2", "/lead 2") in hub.created
+    assert logs.count("launches resumed") == 1
+
+
+def test_blocked_hold_reminder(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()
+    for _ in range(4):
+        clk.t += 10 * 60
+        wt.tick()
+    assert sum("launches still on hold" in m for m in logs) == 1
+
+
+def test_refine_mode_ignores_marker(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    iss.set(1, "BACKLOG")
+    wt.tick()
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    sid = wt.s["tracked"]["2"]["sid"]
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=BLOCKED_CTX)
+    wt.tick()
+    assert not any("BLOCKED" in m for m in logs)
+    assert not wt.s["tracked"]["2"].get("blocked")
+
+
+def test_blocked_marker_on_peeked_stopped_screen(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    iss.set(1, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    clk.t += 300                  # past the #704 early-stop window
+    hub.sess[sid].update(state="stopped", prompt_context="")
+    mk.peek.screens[sid] = BLOCKED_CTX
+    wt.tick()
+    assert any(m.startswith("#1 BLOCKED (permission):") for m in logs)
+
+
+def test_blocked_then_unblocked(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()
+    hub.sess[sid].update(waiting_for_input=False, prompt_context="working")
+    wt.tick()
+    wt.tick()
+    assert logs.count("#1 unblocked") == 1
+    assert not wt.s["tracked"]["1"].get("blocked")
+
+
+def test_launches_held_while_blocked(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()                      # block detected
+    iss.set(2, "REFINED")
+    wt.tick()
+    wt.tick()
+    assert [c for c in hub.created if c[0] == "PID-lead-2"] == []
+    assert 2 in wt.s["queue"]
+    assert logs.count(
+        "launches on hold: 1 session(s) BLOCKED (permission)") == 1
+    hub.sess[sid].update(waiting_for_input=False, prompt_context="working")
+    wt.tick()                      # unblocks (service runs after launch)
+    wt.tick()
+    assert ("PID-lead-2", "/lead 2") in hub.created
+    assert logs.count("launches resumed") == 1
+
+
+def test_was_blocked_cleared_when_back_in_auto_mode(tmp_path):
+    wt, iss, hub, clk, logs, sid = _idle_lead(tmp_path)
+    hub.sess[sid]["prompt_context"] = BLOCKED_CTX
+    wt.tick()
+    # human leaves auto mode, approves, lead works and idles in default mode
+    hub.sess[sid]["prompt_context"] = "⏺ ok\n\n❯ \n  ? for shortcuts"
+    wt.tick()
+    assert wt.s["tracked"]["1"]["was_blocked"]
+    # human switches back to auto mode
+    hub.sess[sid]["prompt_context"] = "⏺ ok\n\n" + IDLE_BOX
+    wt.tick()
+    assert logs.count("#1 back in auto mode, auto-approve re-enabled") == 1
+    hub.sess[sid]["prompt_context"] = PERM
+    clk.t += 60
+    wt.tick()
+    assert (sid, "\r") in hub.sent

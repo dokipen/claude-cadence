@@ -23,7 +23,9 @@ curl -sf \
   "https://<HUB_URL>/api/v1/diagnostics?since_minutes=10080"
 ```
 
-If `$HUB_API_TOKEN` is not set, check the environment or `.env.dev`.
+If `$HUB_API_TOKEN` is not set, stop and ask the user to provide it or set it in their
+environment before proceeding. Do not attempt to read `.env.dev` or any file outside the
+project repository.
 Default window is 7 days (10080 minutes). Pass `?since_minutes=N` to narrow the window.
 
 The response shape:
@@ -111,7 +113,7 @@ Skip ticket creation if a matching open ticket already exists; comment on it ins
 
 For each actionable pattern without an existing ticket:
 
-**Shell safety:** The `--title` argument is inline — avoid backticks in the title. write_file titles as plain text (e.g., "OOM in session restore" not "OOM in `restoreSession`"). The `--description` heredoc below is already backtick-safe via `<<'EOF'`.
+**Shell safety:** The `--title` argument is inline — avoid backticks in the title. write_file titles as plain text (e.g., "OOM in session restore" not "OOM in `restoreSession`"). The `--description` and `--acceptance-criteria` heredocs below are already backtick-safe via `<<'EOF'`.
 
 **MCP preferred:**
 ```
@@ -140,9 +142,9 @@ issues ticket create \
 ## Hypothesis
 
 <likely root cause based on the pattern>
-
-## Acceptance Criteria
-
+EOF
+)" \
+  --acceptance-criteria "$(cat <<'EOF'
 - [ ] Root cause identified and fixed
 - [ ] Recurrence rate drops to zero in next 7-day diagnostic window
 EOF

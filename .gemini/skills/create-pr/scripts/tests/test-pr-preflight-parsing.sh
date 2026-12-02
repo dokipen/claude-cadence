@@ -35,8 +35,10 @@ run_awk() {
     (
         cd "$claude_dir" || exit 1
         VERIFY_CMD=""
+        # The awk program spans several lines: extract from the assignment
+        # through the closing "' CLAUDE.md)" line, not just the first line.
         # shellcheck disable=SC2094,SC2016
-        eval "$(grep 'VERIFY_CMD=\$(awk' "$PREFLIGHT")"
+        eval "$(sed -n '/VERIFY_CMD=\$(awk/,/CLAUDE\.md)/p' "$PREFLIGHT")"
         echo "$VERIFY_CMD"
     )
 }
@@ -213,6 +215,58 @@ if [[ -z "$result_t7" ]]; then
     ok "Test7: empty fenced block returns empty VERIFY_CMD (not closing fence marker)"
 else
     fail "Test7: expected empty string, got '$result_t7'"
+fi
+
+# ---------------------------------------------------------------------------
+# Test 8 — HTML comment before bare command: skips the comment
+# ---------------------------------------------------------------------------
+echo "--- Test 8: HTML comment before bare command: skips the comment ---"
+
+TMPDIR_T8="$(mktemp -d)"
+CLEANUP_DIRS+=("$TMPDIR_T8")
+CLAUDE_T8="$TMPDIR_T8/CLAUDE.md"
+
+cat > "$CLAUDE_T8" << 'EOF'
+# Project
+
+## Verification
+<!-- run before every PR -->
+make check
+
+## Build
+make
+EOF
+
+result_t8="$(run_awk "$CLAUDE_T8")"
+if [[ "$result_t8" = "make check" ]]; then
+    ok "Test8: skips HTML comment and extracts bare command"
+else
+    fail "Test8: expected 'make check', got '$result_t8'"
+fi
+
+# ---------------------------------------------------------------------------
+# Test 9 — Empty section: next heading is not taken as the command
+# ---------------------------------------------------------------------------
+echo "--- Test 9: Empty section: next heading is not taken as the command ---"
+
+TMPDIR_T9="$(mktemp -d)"
+CLEANUP_DIRS+=("$TMPDIR_T9")
+CLAUDE_T9="$TMPDIR_T9/CLAUDE.md"
+
+cat > "$CLAUDE_T9" << 'EOF'
+# Project
+
+## Verification
+
+## Build
+make
+EOF
+
+result_t9="$(run_awk "$CLAUDE_T9")"
+if [[ -z "$result_t9" ]]; then
+    ok "Test9: empty Verification section returns empty VERIFY_CMD"
+else
+    fail "Test9: expected empty string, got '$result_t9'"
 fi
 
 # ---------------------------------------------------------------------------

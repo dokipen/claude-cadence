@@ -206,10 +206,10 @@ Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `proj
 
 ### Configuration
 
-- `AGENT_HUB_URL` (e.g. `https://<HUB_URL>/api/v1`), or `CADENCE_API_URL` (`/api/v1` is appended).
+- `AGENT_HUB_URL` (e.g. `https://<HUB_URL>/api/v1`), or `CADENCE_API_URL` (`/api/v1` is appended). agentd injects `AGENT_HUB_URL` into sessions when it has a hub configured (from `hub.api_url`, or derived from `hub.url`).
 - `HUB_API_TOKEN`: optional bearer token (see Authentication above).
 - `AGENTD_SESSION_ID`: injected by agentd; used as the sender.
-- agentd does not yet inject `AGENT_HUB_URL` or `HUB_API_TOKEN` into sessions. Set them in the agentd profile's environment (or the shell that launches agentd) for the tools to work.
+- agentd does not inject `HUB_API_TOKEN` (secrets stay out of session env). If the hub's REST API needs a token, provide it to sessions yourself (Vault secret or agentd's service environment).
 - Build: `cd services/agent-hub-mcp && npm ci && npm run build`.
 
 ### Etiquette

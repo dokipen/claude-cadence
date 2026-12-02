@@ -1,0 +1,1785 @@
+#!/usr/bin/env python3
+"""Ticket watcher: launch agentd sessions for new cadence tickets.
+
+  --mode refine : ticket becomes BACKLOG -> session runs `/refine N`
+  --mode lead   : ticket becomes REFINED -> session runs `/lead N`
+
+Also auto-approves Claude *permission* prompts in sessions it launched.
+Python 3 stdlib only (optional `websockets` for `peek`).
+"""
+import argparse
+import collections
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+# ---------------------------------------------------------------- detection
+
+_JUNK = "".join(chr(c) for c in range(32) if c not in (10, 13)) + " \xa0\r\n"
+
+
+def _clean_tail(ctx):
+    return ctx.rstrip(_JUNK)
+
+
+# "✻ Brewed for 1m 21s · done 1:51 AM" with whitespace removed, lowercased.
+_DONE_LINE = re.compile(
+    r"✻[^\W\d_]+for(?:\d+[dhms])+·?done\d{1,2}:\d{2}(?:am|pm)?")
+
+
+def is_idle_box(ctx):
+    """True when the screen ends at Claude's input box: a footer hint is
+    present (possibly followed by a prompt-suggestion line), or a finished
+    turn's completion line is followed only by a prefilled `❯ <suggestion>`
+    with no footer at all."""
+    flat = re.sub(r"\s+", "", _clean_tail(ctx)[-300:]).lower()
+    markers = ("automodeon", "?forshortcuts", "accepteditson", "planmodeon",
+               "bypasspermissionson", "(shift+tabtocycle)")
+    i = max(flat.rfind(m) for m in markers)
+    if i < 0:
+        done = list(_DONE_LINE.finditer(flat))
+        if not done:
+            return False
+        rest = flat[done[-1].end():].lstrip("─│")
+        # A prefilled suggestion, not a numbered menu/dialog option.
+        if not rest.startswith("❯") or re.match(r"❯\d+\.", rest):
+            return False
+        # Stale done line: more output/activity followed the suggestion.
+        if any(k in rest[1:] for k in ("❯", "⏺", "esctointerrupt")):
+            return False
+        i = done[-1].start()
+    return not any(k in flat[i:] for k in ("entertoselect", "esctocancel"))
+
+
+_ANSI = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"      # OSC (incl. OSC-8 hyperlinks)
+    r"|\x1b\][^\x07\x1b]*$"                      # unterminated trailing OSC
+    r"|\x1b\[[0-9;?<>=!]*[ -/]*[@-~]"             # CSI
+    r"|\x1b[()][A-Za-z0-9]|\x1b[=>78MDEHc]", re.M)
+
+
+def strip_ansi(text):
+    """Remove ANSI CSI and OSC (incl. OSC-8) sequences from a peeked screen."""
+    return _ANSI.sub("", text or "").replace("\x07", "")
+
+
+# Claude's prompt suggestion ("ghost" text) is drawn dim (SGR 2) right after
+# the input marker, e.g. '❯\xa0\x1b[2mkeep monitoring...\x1b[22m'. Drop it
+# before ANSI is stripped so it is never read as unsent human text.
+_GHOST = re.compile(
+    r"([❯>][ \t\xa0]*(?:\x1b\[[0-9;]*m)*)\x1b\[2m[^\x1b\r\n]*")
+
+
+def drop_ghost(text):
+    """Remove dim prompt-suggestion text that follows the input marker."""
+    return _GHOST.sub(r"\1", text or "")
+
+
+_FOOTER = re.compile(
+    r"auto\s*mode\s*on|\?\s*for\s*shortcuts|accept\s*edits\s*on|"
+    r"plan\s*mode\s*on|bypass\s*permissions\s*on|\(shift\+tab\s*to\s*cycle\)",
+    re.I)
+_AUTO_ON = re.compile(r"auto\s*mode\s*on", re.I)
+_INPUT_LINE = re.compile(r"^[ \t]*[❯>][ \t\xa0]?(.*)$", re.M)
+
+
+def idle_input_text(ctx):
+    """Unsent text sitting in the input box of an idle screen ('' if none)."""
+    # TUIs redraw with CR + cursor moves; a bare CR starts a new screen line.
+    t = _clean_tail(ctx or "").replace("\r\n", "\n").replace("\r", "\n")[-600:]
+    ms = list(_FOOTER.finditer(t))
+    if not ms:
+        return ""
+    lines = _INPUT_LINE.findall(t[:ms[-1].start()])
+    if not lines:
+        return ""
+    txt = lines[-1].strip(" \t\xa0─│")
+    if not txt or txt.startswith('Try "') or re.match(r"\d+\.\s", txt):
+        return ""
+    return txt
+
+
+def _has_input_box(ctx):
+    """The idle screen shows a readable input line followed by the footer."""
+    t = _clean_tail(ctx or "").replace("\r\n", "\n").replace("\r", "\n")[-600:]
+    ms = list(_FOOTER.finditer(t))
+    return bool(ms) and bool(_INPUT_LINE.search(t[:ms[-1].start()]))
+
+
+def screen_is_dead(screen):
+    """Peeked screen positively shows a shell prompt (session really gone).
+    A blank screen is UNKNOWN (quiet live session / no frames), never dead."""
+    t = strip_ansi(screen).strip()
+    if not t:
+        return False
+    if is_idle_box(t):
+        return False
+    last = t.splitlines()[-1].strip()
+    return bool(re.search(r"[@:~/]", last)) and len(last) < 200 \
+        and last[-1] in "$%#"
+
+
+_CLAUDE_UI = ("\u276f", "forshortcuts", "esctointerrupt", "automodeon",
+              "accepteditson", "planmodeon", "bypasspermissionson",
+              "doyouwantto", "entertoselect", "\u256d", "\u2570", "\u2500",
+              "\u2502")
+_EXIT_CUE = ("resumethissessionwith", "claude--resume", "claude-r")
+_PROMPT_LINE = re.compile(
+    r"^(?:\([^)\s]*\)\s*)?\[?[\w.-]+@[\w.-]+(?::|\s)[^\s]*\]?\s?[$%#]$"
+    r"|^(?:\([^)\s]*\)\s*)?[~/][^\s]*\s?[$%#]$")
+
+
+def _has_claude_ui(lines):
+    flat = re.sub(r"\s+", "", "".join(lines)).lower()
+    return any(m in flat for m in _CLAUDE_UI)
+
+
+def screen_is_shell_prompt(screen):
+    """True only when a session's screen positively shows a shell, for
+    deleting a session the watcher did not launch. Stricter than
+    screen_is_dead and independent of is_idle_box (which also matches
+    Claude's last frame left above a shell after exit).
+
+    - the last line looks like a prompt (`user@host:path$`, `user@host dir
+      %`, `[user@host dir]$`, `~/path $`);
+    - neither it nor the line above holds Claude UI (incl. the input box
+      rules), so a PS1-style statusline under a live input box is rejected;
+    - and either Claude's exit cue ("Resume this session with" / `claude
+      --resume`) is in the last 6 lines, or the last 3 lines hold no
+      Claude UI at all."""
+    t = strip_ansi(screen or "").replace("\r\n", "\n").strip()
+    lines = [x for x in t.splitlines() if x.strip()]
+    if not lines or not _PROMPT_LINE.match(lines[-1].strip()):
+        return False
+    if _has_claude_ui(lines[-2:]):
+        return False
+    tail = re.sub(r"\s+", "", "".join(lines[-6:-1])).lower()
+    return any(c in tail for c in _EXIT_CUE) or not _has_claude_ui(lines[-3:])
+
+
+def is_permission_dialog(ctx):
+    if not ctx or is_idle_box(ctx):
+        return False
+    flat = re.sub(r"\s+", "", _clean_tail(ctx)[-6000:]).lower()
+    i = flat.rfind("doyouwantto")
+    if i < 0:
+        return False
+    after = flat[i:]
+    return "1.yes" in after and not any(
+        k in after for k in ("entertoselect", "automodeon", "?forshortcuts"))
+
+
+def dialog_at_tail(ctx):
+    """True when a permission dialog is the LAST thing on the screen (nothing
+    after 'Esc to cancel' / the options list), so it is not a stale one."""
+    t = _clean_tail(ctx or "")
+    flat = re.sub(r"\s+", "", t).lower()
+    j = flat.rfind("esctocancel")
+    if j >= 0:
+        return flat[j + len("esctocancel"):] == ""
+    lines = [x for x in t.splitlines() if x.strip()]
+    return bool(lines) and bool(re.match(r"^[\s❯>]*\d+\.", lines[-1]))
+
+
+# `/lead` ends its turn with this marker when Claude Code's auto-mode safety
+# check denied (or gave no verdict on) a Write/Edit (#736).
+# The line must start the message: `⏺ ` (or `● `) or at most 2 spaces, so an
+# indented example (e.g. a `cat` of the docs) does not match.
+_BLOCKED = re.compile(
+    r"^(?:[⏺●][ \t\xa0]+|[ \xa0]{0,2})BLOCKED-BY-PERMISSION:[ \t\xa0]*(.*)$")
+_BLOCKED_TAIL = 40  # lines; an earlier mention scrolled up does not count
+_BLOCKED_MAX = 300  # chars of the file list kept/logged
+# Lines that start Claude's input box / footer / done-line area.
+_BOX_START = ("❯", ">", "─", "│", "╭", "╰", "✻", "⏵")
+_WRAP_STOP = _BOX_START + ("⏺", "●", "⎿")
+_PATH = re.compile(r"^[\w./@+~-]+$")
+
+
+def blocked_files(ctx):
+    """The file list of a `BLOCKED-BY-PERMISSION: <files>` line that is the
+    session's final output: within the last 40 screen lines and followed
+    only by wrapped continuation lines, blank lines, and then the input box,
+    footer or done-line. A marker followed by any other output is stale (the
+    lead moved on) and does not count. Only path-like comma-separated entries
+    are kept (whitespace collapsed, max 300 chars); none left (empty,
+    `<files>`, prose) means None."""
+    t = _clean_tail(ctx or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = t.split("\n")[-_BLOCKED_TAIL:]
+    for i in range(len(lines) - 1, -1, -1):
+        m = _BLOCKED.match(lines[i])
+        if not m:
+            continue
+        parts = [m.group(1)]
+        j = i + 1
+        while j < len(lines):  # a long list wraps onto indented lines
+            s = lines[j].strip(" \t\xa0")
+            if not s or s.startswith(_WRAP_STOP) or _FOOTER.search(s):
+                break
+            parts.append(s)
+            j += 1
+        # Only blank lines may sit between the list and the input box area.
+        rest = [x.strip(" \t\xa0") for x in lines[j:]]
+        nxt = next((x for x in rest if x), None)
+        if nxt is not None and not (nxt.startswith(_BOX_START)
+                                    or _FOOTER.search(nxt)):
+            return None
+        # Any later assistant output (e.g. after a human `> continue`)
+        # means the lead moved on.
+        if any(x.startswith(("⏺", "●")) for x in rest):
+            return None
+        joined = " ".join(" ".join(parts).split())
+        entries = [e.strip() for e in joined.split(",")]
+        good = [e for e in entries if _PATH.match(e)]
+        if not good:
+            return None
+        return ", ".join(good)[:_BLOCKED_MAX]
+
+
+# Sensitive permission prompts are HELD for a human, never approved (#725).
+# Matched (case-sensitively) against the dialog body returned by
+# prompt_command(): the command/file shown and the question line, never the
+# PreToolUse hook hint ("... settings.json to update hooks"). Best effort:
+# a deny-list on screen text cannot see through quoting, eval or scripts.
+# Start of a command word: after a separator, or after a path ("/usr/bin/").
+_W = r"(?:(?<![\w./-])|(?<=/))"
+_SEP = r"[^|;&\n]*"   # rest of the same simple command
+DEFAULT_HOLD = (
+    _W + r"(?:sudo|doas)\b",
+    _W + r"rm\s" + _SEP + r"(?<!\S)-[a-zA-Z]*(?:[rR][a-zA-Z]*f|f[a-zA-Z]*[rR])",
+    _W + r"rm\s" + _SEP + r"(?<!\S)-[rR]\b" + _SEP + r"(?<!\S)-f\b",
+    _W + r"rm\s" + _SEP + r"(?<!\S)-f\b" + _SEP + r"(?<!\S)-[rR]\b",
+    # force push (-f, +ref, src:+dst) and remote ref deletion (--delete, :ref)
+    _W + r"git\s" + _SEP + r"\bpush\b" + _SEP
+    + r"(?<!\S)(?:-f\b|-d\b|--delete\b|--mirror\b|\+\S|:\S|\S*:\+\S)",
+    r"(?<!\S)--force\b",
+    # recursive chmod/chown on a path outside the repo (absolute, ~, $VAR, ..)
+    _W + r"ch(?:mod|own)\s" + _SEP + r"(?<!\S)(?:-[a-zA-Z]*R|--recursive\b)"
+    + _SEP + r"(?<!\S)['\"]?(?:/|~|\$|\.\.)",
+    _W + r"find\s" + _SEP + r"(?<!\S)-delete\b",
+    r"settings\.local\.json(?![\w.])",
+    r"\.claude/settings[\w.-]*\.json(?![\w.])",
+    _W + r"(?:launchctl|systemctl)\b",
+    _W + r"(?:kill|pkill|killall)(?![\w-])",
+)
+# A line that is ONLY the hook hint ("[settings] settings.json to update
+# hooks" or "Edit .claude/settings.json to update hooks"); a command that
+# merely contains the phrase is still matched. The only prefixes allowed are
+# a bracketed tag and the word "Edit", so the hint cannot hide a command.
+_HOOK_HINT = re.compile(
+    r"^\s*(?:\[\w+\]\s*)?(?:Edit\s+)?[\w./~-]*settings\.json\s+to\s+update"
+    r"\s+hooks\.?\s*$", re.I)
+# The dialog's top border: a long horizontal rule (or a rounded/boxed top
+# edge, as older Claude Code versions draw it), then a tool header.
+_RULE = re.compile(r"^\s*[╭┌]?[─━═]{10,}[╮┐]?\s*$")
+_HEADER = re.compile(
+    r"^\s*[│┃]?\s*(?:Bash command|Edit file|Create file|Write file|"
+    r"Overwrite file|Read file|Fetch|Web ?search|Tool use|Notebook edit|"
+    r"Hook)\b", re.I)
+_FILE_HEADER = re.compile(
+    r"^\s*[│┃]?\s*(?:Edit file|Create file|Write file|Overwrite file|"
+    r"Notebook edit)\b", re.I)
+
+
+Dialog = collections.namedtuple("Dialog", "text top_found joins")
+
+
+def prompt_dialog(ctx, max_lines=60):
+    """Dialog(text, top_found, joins) for the last permission dialog. `text`
+    is what the hold list is matched against, whitespace-collapsed: from the
+    dialog's top
+    (a long rule line followed by a tool header such as 'Bash command')
+    through the 'Do you want to …' question. Lines that are only the hook
+    hint are dropped. For file edit/create dialogs only the header, the path
+    line and the question are used, not the diff. When no top is found within
+    `max_lines` above the question, `top_found` is False and `text` is those
+    `max_lines` lines: the start of the command may be cut off (the hub's
+    prompt context is only the last lines of the screen), so the caller must
+    not approve on it alone. `joins` holds each pair of adjacent body lines
+    concatenated without a space, so a token the terminal hard-wrapped
+    (".claude/sett" + "ings.json") can still be matched."""
+    lines = _clean_tail(ctx or "").replace("\r\n", "\n").replace(
+        "\r", "\n").split("\n")
+    q = None
+    for i in range(len(lines) - 1, -1, -1):
+        if "doyouwantto" in re.sub(r"\s+", "", lines[i]).lower():
+            q = i
+            break
+    if q is None:
+        return Dialog("", False, [])
+    start = max(0, q - max_lines)
+    top = None
+    for i in range(q - 1, start - 1, -1):
+        if _HEADER.match(lines[i]) and i > 0 and _RULE.match(lines[i - 1]):
+            top = i
+            break
+    window = lines[(start if top is None else top):q + 1]
+    if top is not None and _FILE_HEADER.match(lines[top]):
+        rest = [x for x in lines[top + 1:q] if x.strip()]
+        window = [lines[top]] + rest[:1] + [lines[q]]
+    body = [x.strip(" │┃\t") for x in window if not _HOOK_HINT.match(x)]
+    body = [x for x in body if x]
+    joins = [a + b for a, b in zip(body, body[1:])]
+    return Dialog(re.sub(r"\s+", " ", " ".join(body)).strip(),
+                  top is not None, joins)
+
+
+def prompt_command(ctx, max_lines=60):
+    """The text of prompt_dialog(): what the hold list is matched against."""
+    return prompt_dialog(ctx, max_lines).text
+
+
+def held_match(command, patterns, extra=()):
+    """The first hold pattern that matches `command` or any of the `extra`
+    strings (e.g. Dialog.joins), or None."""
+    for p in patterns:
+        if p.search(command) or any(p.search(x) for x in extra):
+            return p.pattern
+    return None
+
+
+def snippet(ctx, n=160):
+    flat = re.sub(r"\s+", " ", _clean_tail(ctx or "")).strip()
+    return flat[-n:]
+
+
+# ---------------------------------------------------------------- real I/O
+
+def unwrap_session(r):
+    """The hub returns {"session": {...}}; tolerate a bare object."""
+    if isinstance(r, dict) and isinstance(r.get("session"), dict):
+        return r["session"]
+    return r
+
+
+def validate_hub_url(url):
+    u = urllib.parse.urlsplit(url or "")
+    if u.scheme not in ("http", "https") or not u.netloc:
+        raise ValueError("hub URL must be http(s)://host[/api/v1], got %r" % url)
+    return url.rstrip("/")
+
+
+def _q(x):
+    return urllib.parse.quote(str(x), safe="")
+
+
+class Hub:
+    """Agent-hub REST API (no token needed)."""
+
+    def __init__(self, base):
+        self.base = validate_hub_url(base)
+
+    def _req(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(
+            self.base + path, data=data, method=method,
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read()
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            raise
+        return json.loads(raw) if raw else {}
+
+    def agents(self):
+        return (self._req("GET", "/agents") or {}).get("agents", [])
+
+    def all_sessions(self):
+        return (self._req("GET", "/sessions") or {}).get("agents", [])
+
+    def sessions(self, host):
+        r = self._req("GET", "/agents/%s/sessions" % _q(host)) or {}
+        return r.get("sessions", [])
+
+    def sessions_strict(self, host):
+        """Like sessions() but never maps a 404 / malformed reply to "no
+        sessions": raises instead (used for orphan decisions)."""
+        r = self._req("GET", "/agents/%s/sessions" % _q(host))
+        if not isinstance(r, dict) or not isinstance(r.get("sessions"), list):
+            raise RuntimeError("hub sessions unavailable for host %r" % host)
+        return r["sessions"]
+
+    def session(self, host, sid):
+        r = self._req("GET", "/agents/%s/sessions/%s" % (_q(host), _q(sid)))
+        return unwrap_session(r)
+
+    def create(self, host, profile, name, prompt):
+        return self._req("POST", "/agents/%s/sessions" % _q(host), {
+            "agent_profile": profile, "session_name": name,
+            "extra_args": [prompt]})
+
+    def send(self, host, sid, text):
+        return self._req("POST", "/agents/%s/sessions/%s/input"
+                         % (_q(host), _q(sid)), {"text": text})
+
+    def delete(self, host, sid):
+        # 404 -> None -> treated as success
+        return self._req("DELETE", "/agents/%s/sessions/%s?force=true"
+                         % (_q(host), _q(sid)))
+
+
+class PeekUnavailable(Exception):
+    """The optional `websockets` package is not installed."""
+
+
+def peek_screen(hub_url, host, sid, seconds=3.0):
+    """Read-only terminal peek: returns raw screen text (frames starting '0').
+    Sends nothing, not even a resize."""
+    try:
+        import websockets.sync.client as ws
+    except ImportError:
+        raise PeekUnavailable()
+    base = validate_hub_url(hub_url)
+    base = base.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
+    base = base.rsplit("/api/v1", 1)[0]
+    url = "%s/ws/terminal/%s/%s" % (base, _q(host), _q(sid))
+    out, deadline = [], time.time() + seconds
+    with ws.connect(url, subprotocols=["tty"], open_timeout=seconds) as c:
+        while time.time() < deadline:
+            try:
+                m = c.recv(timeout=1)
+            except TimeoutError:
+                continue
+            except Exception:  # connection closed
+                break
+            if isinstance(m, bytes):
+                m = m.decode("utf-8", "replace")
+            if m.startswith("0"):
+                out.append(m[1:])
+    return "".join(out)
+
+
+class AuthExpired(Exception):
+    pass
+
+
+class IssuesError(RuntimeError):
+    pass
+
+
+AUTH_MSG = 'AUTH EXPIRED: run "gh auth token | issues auth login --pat -"'
+NET_MSG = ("NETWORK DOWN: restart the watcher from the live session "
+           "(kill the saved PID, relaunch with the same --state-dir)")
+NET_RESTORED_MSG = "network restored"
+NET_DOWN_AFTER = 3  # consecutive ticks with a network error
+
+# Substrings (lowercased) that mark a connection-level failure, from the
+# `issues` CLI (node fetch) or urllib.
+_NET_MARKERS = (
+    "fetch failed", "econnrefused", "econnreset", "enotfound", "etimedout",
+    "eai_again", "enetunreach", "ehostunreach", "connection refused",
+    "connection reset", "network is unreachable", "no route to host",
+    "name or service not known", "nodename nor servname",
+    "temporary failure in name resolution",
+    "timed out after",  # subprocess.TimeoutExpired on the issues CLI
+)
+
+
+def is_network_error(e):
+    """True if `e` looks like a lost network/proxy rather than a bug."""
+    if isinstance(e, urllib.error.HTTPError):
+        return False
+    if isinstance(e, (urllib.error.URLError, ConnectionError, TimeoutError)):
+        return True
+    text = str(e).lower()
+    return any(m in text for m in _NET_MARKERS)
+
+
+def issues_json(args, opener=None):
+    """Run the `issues` CLI and parse its JSON (preceded by a spinner line).
+    `opener` forces the first JSON char ('{' or '['); default: whichever
+    comes first."""
+    try:
+        p = subprocess.run(["issues", *args], capture_output=True, text=True,
+                           timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise IssuesError("issues %s: %s" % (args[0], e))
+    out = (p.stdout or "") + (p.stderr or "")
+    if "Authentication required" in out:
+        raise AuthExpired()
+    if p.returncode != 0:
+        raise IssuesError("issues %s failed: %s" % (" ".join(args[:2]), out[-300:]))
+    stdout = p.stdout or ""
+    if opener:
+        i = stdout.find(opener)
+    else:
+        i = min([x for x in (stdout.find("{"), stdout.find("[")) if x >= 0],
+                default=-1)
+    if i < 0:
+        raise IssuesError("no JSON in `issues %s` output: %s"
+                          % (" ".join(args[:2]), stdout[-200:]))
+    try:
+        return json.loads(stdout[i:])
+    except ValueError as e:
+        raise IssuesError("bad JSON from `issues %s`: %s"
+                          % (" ".join(args[:2]), e))
+
+
+class Issues:
+    """Thin wrapper over the `issues` CLI."""
+
+    def __init__(self, project):
+        self.project = project
+
+    def _run(self, *args):
+        return issues_json(args)
+
+    def list_state(self, state):
+        """Return [{number, state, blockers:[...]}] for a state."""
+        out, after = [], None
+        for _ in range(10):
+            args = ["ticket", "list", "--project", self.project,
+                    "--state", state, "--json", "-l", "100"]
+            if after:
+                args += ["--after", after]
+            d = self._run(*args)
+            for e in d.get("edges", []):
+                out.append(_norm(e["node"]))
+            pi = d.get("pageInfo") or {}
+            if not pi.get("hasNextPage"):
+                break
+            after = pi.get("endCursor")
+        return out
+
+    def get(self, number):
+        return _norm(self._run("ticket", "get", str(number),
+                               "--project", self.project, "--json"))
+
+
+def _norm(t):
+    return {"number": t["number"], "state": t["state"],
+            "assignee": (t.get("assignee") or {}).get("login"),
+            "blockers": [{"number": b.get("number"), "state": b.get("state"),
+                          "id": b.get("id"), "title": b.get("title")}
+                         for b in (t.get("blockedBy") or [])]}
+
+
+def blocker_label(b):
+    if b.get("number") is not None:
+        return "#%s" % b["number"]
+    return str(b.get("title") or b.get("id") or "?")
+
+
+# ---------------------------------------------------------------- watcher
+
+IDLE, WORKING, PERMISSION, HUMAN, UNKNOWN = (
+    "idle", "working", "permission", "human", "unknown")
+MAX_PEEKS_PER_TICK = 10
+NUDGE_INTERVAL = 10 * 60  # seconds between nudges to one session
+HOLD_REMIND = 30 * 60  # seconds between "launches still on hold" reminders
+NUDGE_TEXT = (
+    "Follow the /lead skill prompt through every remaining phase without "
+    "stopping for confirmation. You own CI and QA: check CI yourself "
+    "(`gh pr checks <PR> --watch`), run the QA required by the QA Triggers "
+    "yourself, merge when green, and finish cleanup. Stop only for a genuine "
+    "product decision.")
+
+
+class EnterUnsent(Exception):
+    """Text was sent but the separate Enter input failed (after retry)."""
+
+
+def _is_nudge_text(unsent):
+    flat = re.sub(r"\s+", "", unsent)
+    return bool(flat) and re.sub(r"\s+", "", NUDGE_TEXT).startswith(flat)
+
+
+class Watcher:
+    def __init__(self, mode, hub, issues, host, profile, prefix, state_dir,
+                 max_sessions=None, include=(), include_all=False,
+                 clock=time.time, log=None, peek=None, orphans=True,
+                 nudge_after=10, sleep=time.sleep, refine_idle_reap=5,
+                 orphan_grace=10, merged_pr=None, worked=None,
+                 self_login=None, hold=DEFAULT_HOLD):
+        if merged_pr is None and orphans and mode == "lead":
+            merged_pr = gh_merged_pr
+        if worked is None and mode == "lead":
+            worked = WorkSignals()
+        assert mode in ("refine", "lead")
+        self.mode, self.hub, self.issues = mode, hub, issues
+        self.host, self.profile, self.prefix = host, profile, prefix
+        self.source = "BACKLOG" if mode == "refine" else "REFINED"
+        self.max = max_sessions or (3 if mode == "refine" else 5)
+        self.include = set(include)
+        self.include_all = include_all
+        self.clock = clock
+        self.orphans = orphans and mode == "lead"
+        self.nudge_after = nudge_after  # minutes
+        self.refine_idle_reap = refine_idle_reap  # minutes
+        self.orphan_grace = orphan_grace  # minutes
+        self.merged_pr = merged_pr  # merged_pr(n) -> merged PR number or None
+        # worked(n) -> reason string when a remote `n-*` branch or an open PR
+        # for #n exists, else None. Raises when unknown (fail closed).
+        self.worked = worked
+        self.self_login = self_login  # our issues login (assignee check)
+        # regexes; a permission prompt whose command matches is never approved
+        self.hold = [re.compile(p) for p in hold]
+        self._worked_reason = {}  # n -> reason last logged (in memory)
+        self.sleep = sleep
+        self.peek = peek  # peek(host, sid) -> raw screen; may raise PeekUnavailable
+        self.state_dir = state_dir
+        self.state_path = os.path.join(state_dir, "state.json")
+        self._log = log or self._file_log
+        self.auth_logged = False
+        self._auth_hit = False
+        self._net_hit = False
+        self._net_unknown = False
+        self._net_fails = 0
+        self.net_logged = False
+        self._once = set()
+        self._peeks = 0
+        self._hold = False  # launches held: a session is BLOCKED (#736)
+        self._hold_logged = 0.0
+        self.s = {"seen": [], "queue": [], "tracked": {}, "launches": {},
+                  "baselined": False, "orphans": [],
+                  "orphan_candidates": {}, "adopted": [],
+                  "orphan_dead": {}, "merged_skip": {}}
+        self.load()
+
+    # -- persistence / logging
+    def _file_log(self, msg):
+        line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+        print(line, flush=True)
+
+    def log(self, msg):
+        self._log(msg)
+
+    def log_once(self, key, msg):
+        if key not in self._once:
+            self._once.add(key)
+            self.log(msg)
+
+    def load(self):
+        try:
+            with open(self.state_path) as f:
+                self.s.update(json.load(f))
+        except FileNotFoundError:
+            pass
+        self.s.setdefault("orphans", [])
+        # Candidate times and dead-screen marks from before a restart say
+        # nothing about now: the grace and the 2-peek rule start afresh.
+        oc = self.s.get("orphan_candidates")
+        if not isinstance(oc, (list, dict)):
+            oc = []
+        self.s["orphan_candidates"] = {str(n): self.clock() for n in oc}
+        self.s["orphan_dead"] = {}
+        if not isinstance(self.s.get("merged_skip"), dict):
+            self.s["merged_skip"] = {}
+        if not isinstance(self.s.get("adopted"), list):
+            self.s["adopted"] = []
+        # Idle time from before a restart is unknown: start counting afresh.
+        now = self.clock()
+        for tr in self.s["tracked"].values():
+            if tr.get("idle_since") is not None:
+                tr["idle_since"] = now
+
+    def save(self):
+        if not os.path.isdir(self.state_dir):
+            os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+            os.chmod(self.state_dir, 0o700)
+        tmp = self.state_path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.s, f)
+        os.replace(tmp, self.state_path)
+
+    def name(self, n):
+        return "%s-%s-%d" % (self.prefix, self.mode, n)
+
+    # -- tick
+    def tick(self):
+        self._peeks = 0
+        new_tick = getattr(self.worked, "new_tick", None)
+        if new_tick:
+            new_tick()
+        self._auth_hit = False
+        self._net_hit = False
+        self._net_unknown = False
+        try:
+            self._tick()
+        except AuthExpired:
+            self._log_auth()
+        except Exception as e:  # never die
+            if self._note_net(e):
+                # One line per outage: error text may vary between ticks.
+                self.log_once(("tickerr", "net"), "tick error: %r" % (e,))
+            else:
+                self._net_unknown = True  # tick did not succeed
+                self.log_once(("tickerr", repr(e)), "tick error: %r" % (e,))
+        else:
+            if not self._auth_hit:
+                self.auth_logged = False
+        finally:
+            self._update_net()
+            try:
+                self.save()
+            except Exception as e:
+                self.log("save error: %r" % (e,))
+
+    def _note_net(self, e):
+        """Record a network error seen anywhere in this tick."""
+        if is_network_error(e):
+            self._net_hit = True
+            return True
+        return False
+
+    def _update_net(self):
+        if self._net_hit:
+            self._net_fails += 1
+            if self._net_fails >= NET_DOWN_AFTER and not self.net_logged:
+                self.net_logged = True
+                self.log(NET_MSG)
+            return
+        if self._net_unknown:
+            return
+        self._net_fails = 0
+        self._once.discard(("tickerr", "net"))
+        if self.net_logged:
+            self.net_logged = False
+            self.log(NET_RESTORED_MSG)
+
+    def _log_auth(self):
+        self._auth_hit = True
+        if not self.auth_logged:
+            self.auth_logged = True
+            self.log(AUTH_MSG)
+
+    def _tick(self):
+        src = self.issues.list_state(self.source)
+        nums = sorted(t["number"] for t in src)
+        seen = set(self.s["seen"])
+        inc = set(nums) if self.include_all else self.include
+        if not self.s["baselined"]:
+            self.s["baselined"] = True
+            self.s["seen"] = sorted(nums)
+            self.log("baseline (not launched): %s" % nums)
+            skipped = [n for n in nums if n not in inc]
+            if skipped:
+                self.log("%d existing %s tickets NOT launched; restart with "
+                         "--include %s (or --include all)"
+                         % (len(skipped), self.source,
+                            ",".join(str(n) for n in skipped)))
+            for n in sorted(inc & set(nums)):
+                self._enqueue(n)
+        else:
+            for n in nums:
+                if n not in seen:
+                    seen.add(n)
+                    self._enqueue(n)
+            self.s["seen"] = sorted(seen)
+            for n in sorted(inc & set(nums)):
+                if str(n) not in self.s["launches"] and n not in self.s["queue"] \
+                        and str(n) not in self.s["tracked"]:
+                    self._enqueue(n)
+        extra = {}
+        if self.orphans:
+            self.log_once(("orphan-startup",),
+                          "orphan relaunch enabled (IN_PROGRESS tickets with "
+                          "no session are relaunched after %g min grace; "
+                          "disable with --no-orphans)" % self.orphan_grace)
+            try:
+                extra = self._find_orphans()
+            except AuthExpired:
+                raise
+            except Exception as e:
+                self.log_once(("orphanerr", repr(e)),
+                              "orphan scan error: %r" % (e,))
+        try:
+            self._launch_queue(src, extra)
+        except AuthExpired:
+            raise
+        except Exception as e:
+            self._note_net(e)
+            self.log_once(("launchq", repr(e)), "launch error: %r" % (e,))
+        self._service_tracked()
+
+    def _find_orphans(self):
+        """IN_PROGRESS tickets with no tracked entry and no live hub session of
+        the expected name are queued for a normal relaunch once they have been
+        orphan candidates for `orphan_grace` minutes (and on at least two
+        consecutive ticks). Returns {n: ticket} for every queued orphan.
+
+        Hub `stopped` is never trusted: a same-name session that is not
+        hub-stopped means not an orphan; a hub-stopped one is peeked and only
+        counts as dead when the screen positively shows a shell prompt (a
+        blank or unavailable peek is unknown = not an orphan). A ticket whose
+        PR is already merged is never relaunched."""
+        ip = {t["number"]: t for t in self.issues.list_state("IN_PROGRESS")}
+        keep = []
+        for n in self.s["orphans"]:
+            if n in ip and str(n) not in self.s["tracked"]:
+                keep.append(n)
+            else:
+                if n in self.s["queue"]:
+                    self.s["queue"].remove(n)
+        self.s["orphans"] = keep
+        self.s["adopted"] = [n for n in self.s["adopted"] if n in ip]
+        self.s["merged_skip"] = {k: v for k, v in self.s["merged_skip"].items()
+                                 if int(k) in ip}
+        prev_dead = self.s["orphan_dead"]
+        self.s["orphan_dead"] = {}
+
+        def queued():
+            return {n: ip[n] for n in self.s["orphans"] if n in ip}
+        eligible = [n for n in sorted(ip)
+                    if str(n) not in self.s["tracked"]
+                    and n not in self.s["queue"]
+                    and n not in self.s["adopted"]
+                    and self.s["launches"].get(str(n), 0) < 3]
+        if not eligible:
+            self.s["orphan_candidates"] = {}
+            return queued()
+        # Fail closed: any problem listing sessions skips the scan.
+        try:
+            sessions = self.hub.sessions_strict(self.host)
+        except AuthExpired:
+            raise
+        except Exception as e:
+            self.s["orphan_candidates"] = {}
+            self.log_once(("orphan-skip", "err"),
+                          "orphan scan skipped (hub sessions: %r)" % (e,))
+            return queued()
+        if not sessions and self.s["tracked"]:
+            self.s["orphan_candidates"] = {}
+            self.log_once(("orphan-skip", "empty"),
+                          "orphan scan skipped (hub reports no sessions "
+                          "but %d are tracked)" % len(self.s["tracked"]))
+            return queued()
+        by_name = {}
+        for x in sessions:
+            by_name.setdefault(x.get("name"), []).append(x)
+        prev = self.s["orphan_candidates"]
+        now = self.clock()
+        cands = {}
+        for n in eligible:
+            same = by_name.get(self.name(n)) or []
+            if any(x.get("state") not in ("stopped", "error") for x in same):
+                self.log_once(("notours", n),
+                              "#%d has session %s (not ours), not relaunching"
+                              % (n, self.name(n)))
+                continue
+            first = prev.get(str(n))
+            if first is None:
+                cands[str(n)] = now
+                self.log_once(("cand", n), "orphan candidate #%d" % n)
+                continue
+            cands[str(n)] = first
+            if now - first < self.orphan_grace * 60:
+                continue  # grace period (no peeks, no gh calls)
+            if not self._orphan_not_merged(n):
+                continue
+            if same:
+                res = self._orphan_clear_dead(n, same, prev_dead, now)
+                if res == "alive":
+                    del cands[str(n)]  # not dead: restart the grace
+                if res != "free":
+                    continue
+            del cands[str(n)]
+            self.log("orphan #%d confirmed (%s for %d min), queued for "
+                     "relaunch" % (n, "dead session" if same else "no session",
+                                   (now - first) // 60))
+            self.s["orphans"].append(n)
+            self._enqueue(n)
+        self.s["orphan_candidates"] = cands
+        return queued()
+
+    def _orphan_not_merged(self, n):
+        """True when ticket n has no merged PR. Unknown (gh error) = False."""
+        pr = self.s["merged_skip"].get(str(n))
+        if pr is None:
+            try:
+                pr = self.merged_pr(n) if self.merged_pr else None
+            except AuthExpired:
+                raise
+            except Exception as e:  # fail closed: unknown = do not relaunch
+                self.log_once(("mergederr", n, repr(e)),
+                              "#%d orphan: merged-PR check failed (%r), not "
+                              "relaunching" % (n, e))
+                return False
+        if pr:
+            self.s["merged_skip"][str(n)] = pr  # no more gh calls for it
+            self.log_once(("merged", n),
+                          "#%d orphaned but PR #%s is already merged, not "
+                          "relaunching (close the ticket)" % (n, pr))
+            return False
+        return True
+
+    def _orphan_clear_dead(self, n, same, prev_dead, now):
+        """Hub-stopped same-name sessions of an orphan (hub `stopped` is not
+        trusted). Each is peeked; only a screen that is positively a shell
+        prompt (screen_is_shell_prompt) on two consecutive ticks counts as
+        dead. Then they are deleted so the name is free. Returns "free"
+        (deleted, relaunch), "wait" (keep the candidate: dead once, peek
+        unavailable, delete failed) or "alive" (blank/Claude screen or no
+        id: restart the grace)."""
+        sids = [x.get("id") for x in same]
+        if not all(sids):
+            self.log_once(("noid", n), "#%d: session %s has no id, not "
+                          "relaunching" % (n, self.name(n)))
+            return "alive"
+        for sid in sids:
+            screen = self._peek({"sid": sid, "name": self.name(n)})
+            if screen is None:
+                # Unknown (peek cap / no websockets / error): keep the
+                # candidate (no dead marks carried over), retry next tick.
+                self.log_once(("orphan-nopeek", n),
+                              "#%d: cannot peek session %s yet, keeping it "
+                              "as an orphan candidate" % (n, self.name(n)))
+                return "wait"
+            if not screen_is_shell_prompt(screen):
+                self.log_once(("notours-stopped", n),
+                              "#%d has session %s (hub stopped, screen not "
+                              "positively a shell prompt), not relaunching"
+                              % (n, self.name(n)))
+                return "alive"
+        for sid in sids:
+            self.s["orphan_dead"][sid] = prev_dead.get(sid, now)
+        if not all(sid in prev_dead for sid in sids):
+            self.log_once(("deadonce", n), "#%d: session %s shows a shell "
+                          "prompt; confirming on the next tick"
+                          % (n, self.name(n)))
+            return "wait"
+        for sid in sids:
+            try:
+                self.hub.delete(self.host, sid)
+            except AuthExpired:
+                raise
+            except Exception as e:
+                self.log_once(("delerr", sid, repr(e)),
+                              "#%d: deleting dead session %s failed: %r"
+                              % (n, self.name(n), e))
+                return "wait"
+            self.s["orphan_dead"].pop(sid, None)
+            self.log("#%d: deleted dead session %s (shell prompt on screen "
+                     "twice) before orphan relaunch" % (n, self.name(n)))
+        return "free"
+
+    def send_message(self, host, sid, text):
+        """Text and Enter as two separate inputs (a single input with a
+        trailing newline is not submitted by Claude's TUI). A failed Enter
+        is retried once. Raises the text-send error as-is; raises
+        EnterUnsent if the text went in but Enter failed twice."""
+        self.hub.send(host, sid, text)
+        self.sleep(1)
+        try:
+            self.hub.send(host, sid, "\r")
+        except AuthExpired:
+            raise
+        except Exception:
+            self.sleep(1)
+            try:
+                self.hub.send(host, sid, "\r")
+            except AuthExpired:
+                raise
+            except Exception as e:
+                raise EnterUnsent(e)
+
+    def _enqueue(self, n):
+        if n not in self.s["queue"]:
+            self.s["queue"].append(n)
+            self.log("queued #%d" % n)
+
+    # -- launching
+    def _counted(self):
+        now = self.clock()
+        c = 0
+        for t in self.s["tracked"].values():
+            h = t.get("human_since")
+            if h is not None and now - h >= 30 * 60:
+                continue
+            st = t.get("stuck_since")
+            if st is not None and now - st >= 30 * 60:
+                continue
+            c += 1
+        return c
+
+    def _launch_hold(self):
+        """Lead mode: while any tracked session is BLOCKED by the permission
+        check (a broad auto-mode outage stalls every new lead at its first
+        edit), launch nothing. Logged once when the hold starts and ends."""
+        blocked = [k for k, t in self.s["tracked"].items() if t.get("blocked")]
+        if self.mode == "lead" and blocked:
+            now = self.clock()
+            if not self._hold:
+                self._hold = True
+                self._hold_logged = now
+                self.log("launches on hold: %d session(s) BLOCKED (permission)"
+                         % len(blocked))
+            elif now - self._hold_logged >= HOLD_REMIND:
+                self._hold_logged = now
+                self.log("launches still on hold: BLOCKED (permission) %s"
+                         % ", ".join("#%s" % k for k in sorted(blocked, key=int)))
+            return True
+        if self._hold:
+            self._hold = False
+            self.log("launches resumed")
+        return False
+
+    def _launch_queue(self, src, extra=None):
+        if self._launch_hold():
+            return  # everything stays queued
+        by_num = dict(extra or {})
+        by_num.update({t["number"]: t for t in src})
+        existing = None
+        for n in list(sorted(self.s["queue"])):
+            try:
+                if existing is None:
+                    if any(q in self.s["orphans"] for q in self.s["queue"]):
+                        lst = self.hub.sessions_strict(self.host)  # fail closed
+                    else:
+                        lst = self.hub.sessions(self.host)
+                    existing = {x["name"] for x in lst}
+                self._launch_one(n, by_num, existing)
+            except AuthExpired:
+                raise
+            except Exception as e:
+                self._note_net(e)
+                self.log_once(("launcherr", n, repr(e)),
+                              "#%d launch error: %r" % (n, e))
+
+    def _launch_one(self, n, by_num, existing):
+        name = self.name(n)
+        if name in existing:
+            self.log("#%d: session %s already exists, dropping" % (n, name))
+            self.s["queue"].remove(n)
+            self._drop_orphan(n)
+            return
+        t = by_num.get(n)
+        if self.mode == "lead" and t is None:  # left REFINED
+            self.log("#%d left REFINED, dropping" % n)
+            self.s["queue"].remove(n)
+            self._drop_orphan(n)
+            return
+        if self._counted() >= self.max:
+            self.log_once(("cap", n), "#%d queued: cap of %d sessions reached"
+                          % (n, self.max))
+            return
+        if self.mode == "lead":
+            open_b = [blocker_label(b) for b in t["blockers"]
+                      if b["state"] != "CLOSED"]
+            if open_b:
+                self.log_once(("blk", n, tuple(sorted(open_b))),
+                              "#%d waiting on blockers: %s" % (n, open_b))
+                return
+            if self.s["launches"].get(str(n), 0) >= 3:
+                self.log("#%d: 3 launches used, giving up" % n)
+                self.s["queue"].remove(n)
+                self._drop_orphan(n)
+                return
+            if self._being_worked(n, t):
+                return  # stays queued; re-checked every tick
+        r = self.hub.create(self.host, self.profile, name,
+                            "/%s %d" % (self.mode, n))
+        sid = (r or {}).get("id") or ((r or {}).get("session") or {}).get("id")
+        if not sid:
+            self.log_once(("noid", n), "#%d: launch returned no id: %r" % (n, r))
+            return
+        self.s["queue"].remove(n)
+        if n in self.s["orphans"]:
+            self.log("orphan #%d (IN_PROGRESS, no session): relaunching" % n)
+            self._drop_orphan(n)
+        self.s["launches"][str(n)] = self.s["launches"].get(str(n), 0) + 1
+        self.s["tracked"][str(n)] = {
+            "sid": sid, "name": name, "launched": self.clock(),
+            "last_approve": 0, "human_since": None, "human_logged": False,
+            "done_since": None, "misses": 0, "idle_since": None,
+            "last_nudge": None}
+        existing.add(name)
+        self.log("launched #%d as %s (%s)" % (n, name, sid))
+
+    def _being_worked(self, n, t):
+        """True when ticket n is already being worked outside this watcher:
+        a remote `n-*` branch, an open PR referencing #n, or an assignee
+        other than us. Logged once per reason; once it clears the ticket
+        launches normally. An error in the branch/PR check fails closed.
+        A ticket this watcher launched before (an orphan of our own lead)
+        skips the branch/PR check: those are its own leftovers."""
+        reason = None
+        who = t.get("assignee")
+        if who:
+            if not self.self_login:
+                self.log_once(("noself",), "own issues login unknown: the "
+                              "assignee check is skipped (pass --self-login)")
+            elif who != self.self_login:
+                reason = "assigned to %s" % who
+        ours = self.s["launches"].get(str(n), 0) > 0
+        if reason is None and self.worked and not ours:
+            try:
+                reason = self.worked(n)
+            except AuthExpired:
+                raise
+            except Exception as e:  # git/gh trouble is not hub/issues loss
+                self.log_once(("workederr", n, repr(e)),
+                              "#%d: already-worked check failed (%r), not "
+                              "launching" % (n, e))
+                return True
+        prev = self._worked_reason.get(n)
+        if reason is None:
+            if prev is not None:
+                del self._worked_reason[n]
+                self.log("#%d no longer being worked (%s cleared)"
+                         % (n, prev))
+            return False
+        if reason != prev:
+            self._worked_reason[n] = reason
+            self.log("#%d already being worked: %s, not launching"
+                     % (n, reason))
+        return True
+
+    def _drop_orphan(self, n):
+        if n in self.s["orphans"]:
+            self.s["orphans"].remove(n)
+
+    # -- tracked session servicing
+    def _is_done(self, ticket_state):
+        if self.mode == "refine":
+            return ticket_state != "BACKLOG"
+        return ticket_state == "CLOSED"
+
+    def _classify(self, sess, ctx, stopped):
+        waiting = bool(sess.get("waiting_for_input"))
+        if not waiting and not stopped:
+            return WORKING
+        if not ctx.strip():
+            return UNKNOWN if waiting else WORKING
+        if is_idle_box(ctx):
+            return IDLE
+        if is_permission_dialog(ctx):
+            return PERMISSION
+        # Only the hub's waiting flag justifies "needs human"; a hub-stopped
+        # session showing a spinner is just working.
+        return HUMAN if waiting else WORKING
+
+    def _peek(self, tr):
+        """Peek a session's screen. Returns cleaned text, or None when it
+        could not be read (no websockets, cap hit, error)."""
+        if self.peek is None:
+            self._no_peek_notice(tr)
+            return None
+        if self._peeks >= MAX_PEEKS_PER_TICK:
+            return None
+        self._peeks += 1
+        try:
+            return strip_ansi(drop_ghost(self.peek(self.host, tr["sid"])))
+        except PeekUnavailable:
+            self._no_peek_notice(tr)
+        except Exception as e:
+            self.log_once(("peekerr", tr["sid"], repr(e)),
+                          "%s: peek failed: %r" % (tr["name"], e))
+        return None
+
+    def _no_peek_notice(self, tr):
+        self.log_once(("nopeek", tr["sid"]),
+                      "%s: cannot see prompts for sessions with empty "
+                      "prompt_context (install `websockets`)" % tr["name"])
+        if self.mode == "lead":
+            self.log_once("nopeek704",
+                          "websockets missing: agentd #704 early-stop "
+                          "relaunch workaround is disabled")
+
+    def _service_tracked(self):
+        for key in list(self.s["tracked"]):
+            tr = self.s["tracked"].get(key)
+            if tr is None:
+                continue
+            try:
+                self._service_one(key, tr)
+            except AuthExpired:
+                raise
+            except Exception as e:
+                self._note_net(e)
+                self.log_once(("svcerr", key, repr(e)),
+                              "#%s service error: %r" % (key, e))
+
+    def _service_one(self, key, tr):
+        now = self.clock()
+        n = int(key)
+        sess = self.hub.session(self.host, tr["sid"])
+        if sess is None:
+            tr["misses"] = tr.get("misses", 0) + 1
+            if tr["misses"] >= 2:
+                self.log("#%d: session gone, untracking" % n)
+                del self.s["tracked"][key]
+            return
+        tr["misses"] = 0
+        if sess.get("name") not in (None, tr["name"]):
+            self.log("#%d: session %s now named %r, untracking without touching"
+                     % (n, tr["name"], sess.get("name")))
+            del self.s["tracked"][key]
+            if n not in self.s["adopted"]:  # human-owned: never relaunch
+                self.s["adopted"].append(n)
+            return
+        state = sess.get("state")
+        hub_ctx = strip_ansi(drop_ghost(sess.get("prompt_context") or ""))
+        waiting = bool(sess.get("waiting_for_input"))
+        stopped = state == "stopped"
+
+        down = state in ("stopped", "error")  # hub state is unreliable
+
+        screen = None
+        if down or (waiting and not hub_ctx.strip()):
+            screen = self._peek(tr)
+        from_peek = False
+        if down:
+            # Act only on a peeked, non-blank screen; never on stale hub ctx.
+            if screen is not None and screen.strip():
+                ctx, from_peek = screen, True
+            else:
+                ctx = ""
+                self.log_once(("nopeekact", key),
+                              "#%d hub says %s but screen unavailable/blank; "
+                              "no action" % (n, state))
+        elif screen is not None and not hub_ctx.strip():
+            ctx, from_peek = screen, True
+        else:
+            ctx = hub_ctx
+        dead = screen is not None and screen_is_dead(screen)
+
+        if down:
+            if self._handle_stopped(n, key, tr, now, dead, state):
+                return
+
+        kind = self._classify(sess, ctx, down)
+        if kind == PERMISSION and from_peek and not dialog_at_tail(ctx):
+            kind = HUMAN if waiting else WORKING
+        unsent = idle_input_text(ctx) if kind == IDLE else ""
+        # Idle via the done-line path (#716) has no footer, so the input box
+        # cannot be read: never nudge unless a peek shows a readable box.
+        nudge_ok = kind == IDLE and bool(
+            _FOOTER.search(_clean_tail(ctx)[-600:]))
+        idle_for = (now - tr["idle_since"]
+                    if tr.get("idle_since") is not None else None)
+        due = idle_for is not None and (
+            (self.mode == "lead" and idle_for >= self.nudge_after * 60)
+            or (self.mode == "refine"
+                and idle_for >= self.refine_idle_reap * 60))
+        if kind == IDLE and not from_peek and (unsent or (due and not nudge_ok)):
+            # Hub context is ANSI-stripped, so a dim prompt suggestion
+            # (ghost text) looks typed. Confirm on a raw peek, ghost removed;
+            # if the peek is unavailable, keep the hub reading.
+            raw = self._peek(tr)
+            if raw is not None and is_idle_box(raw) and _has_input_box(raw):
+                unsent = idle_input_text(raw)
+                nudge_ok = True
+        if kind == IDLE:
+            if tr.get("idle_since") is None:
+                tr["idle_since"] = now
+        else:
+            tr["idle_since"] = None
+        files = (blocked_files(ctx)
+                 if kind == IDLE and self.mode == "lead" else None)
+        if files:
+            # Sticky: a human now drives this session's approvals (#736).
+            tr["was_blocked"] = True
+            # A done ticket (done_since set) never re-blocks: see done check.
+            if tr.get("blocked") != files and tr.get("done_since") is None:
+                tr["blocked"] = files
+                self.log("#%d BLOCKED (permission): %s" % (n, files))
+        elif tr.get("blocked") and ctx.strip() and kind != UNKNOWN:
+            tr["blocked"] = None
+            self.log("#%d unblocked" % n)
+        if tr.get("was_blocked") and not tr.get("blocked") and kind == IDLE \
+                and _AUTO_ON.search(_clean_tail(ctx)[-600:]):
+            # The human put the session back in auto mode: its prompts are
+            # ordinary again.
+            tr["was_blocked"] = False
+            self.log("#%d back in auto mode, auto-approve re-enabled" % n)
+        held = None
+        held_why = "sensitive"
+        if kind == PERMISSION:
+            dlg = prompt_dialog(ctx)
+            if not dlg.top_found and not from_peek:
+                # The hub context is only the screen's last lines; a long
+                # command pushes the dialog top (and its first lines, e.g.
+                # "sudo ...") off it. Read the full screen before deciding.
+                full = screen if screen is not None else self._peek(tr)
+                if full is not None:
+                    fdlg = prompt_dialog(full)
+                    if fdlg.top_found:
+                        dlg = fdlg
+            if held_match(dlg.text, self.hold, dlg.joins):
+                held = dlg.text
+            elif not dlg.top_found:
+                # Fail closed: the whole command could not be read.
+                held, held_why = dlg.text, "dialog top not found"
+        if held is None and tr.get("held") is not None:
+            # Forget the held prompt only after two polls without it, so a
+            # one-poll misread (stale peek) does not log it again.
+            tr["held_miss"] = tr.get("held_miss", 0) + 1
+            if tr["held_miss"] >= 2:
+                tr["held"] = None
+        if kind == PERMISSION and tr.get("was_blocked"):
+            # The human took this session out of auto mode to approve what
+            # the safety check refused: never auto-approve for them.
+            if tr["human_since"] is None:
+                tr["human_since"] = now
+            if not tr["human_logged"]:
+                tr["human_logged"] = True
+                self.log("#%d needs human: permission prompt in a session "
+                         "that was BLOCKED, approve by hand: %s"
+                         % (n, snippet(ctx)))
+        elif held is not None:
+            # Sensitive: never approved; left for the human / monitoring
+            # agent. Counts as a human wait; logged once per distinct prompt.
+            tr["held_miss"] = 0
+            if tr.get("human_since") is None:
+                tr["human_since"] = now
+            if tr.get("held") != held:
+                tr["held"] = held
+                self.log("#%d HELD (%s): %s" % (n, held_why, held[:500]))
+        elif kind == PERMISSION:
+            tr["human_since"] = None
+            tr["human_logged"] = False
+            if now - tr["last_approve"] >= 20:
+                self.hub.send(self.host, tr["sid"], "\r")
+                tr["last_approve"] = now
+                self.log("#%d approved: %s" % (n, snippet(ctx)))
+        elif files:
+            # BLOCKED replaces "needs human"; send nothing to the session.
+            tr["human_since"] = None
+            tr["human_logged"] = False
+        elif kind == HUMAN:
+            if tr["human_since"] is None:
+                tr["human_since"] = now
+            if not tr["human_logged"]:
+                tr["human_logged"] = True
+                self.log("#%d needs human: %s" % (n, snippet(ctx)))
+        elif kind == IDLE and unsent:
+            if tr.get("nudge_unsent") and _is_nudge_text(unsent):
+                # Our own nudge text, not a human: retry its Enter, paced.
+                if now - (tr.get("last_nudge") or 0) >= NUDGE_INTERVAL:
+                    tr["last_nudge"] = now
+                    try:
+                        self.hub.send(self.host, tr["sid"], "\r")
+                        self.log("#%d: re-sent Enter for unsent nudge" % n)
+                    except AuthExpired:
+                        raise
+                    except Exception as e:
+                        self.log_once(("nudge-enter", n, repr(e)),
+                                      "#%d: Enter retry failed: %r" % (n, e))
+            elif tr.get("unsent") != unsent:
+                tr["unsent"] = unsent
+                self.log("#%d needs human: unsent text in input box: %s"
+                         % (n, unsent[:160]))
+        else:
+            tr["human_since"] = None
+            tr["human_logged"] = False
+        if kind != IDLE or not unsent:
+            tr["unsent"] = None
+            tr["nudge_unsent"] = False
+
+        # done check
+        try:
+            tstate = self.issues.get(n)["state"]
+        except AuthExpired:
+            self._log_auth()
+            return
+        if self._is_done(tstate):
+            if tr.get("blocked"):
+                # The ticket is closed: nothing left to approve, and a
+                # forgotten session must not hold launches forever.
+                tr["blocked"] = None
+                self.log("#%d done (%s) while BLOCKED, block released"
+                         % (n, tstate))
+            if tr["done_since"] is None:
+                tr["done_since"] = now
+            timed_out = now - tr["done_since"] >= 10 * 60
+            idle_ok = kind == IDLE and not unsent
+            # never delete a hub-stopped/error session on timeout alone
+            if idle_ok or (timed_out and state not in ("stopped", "error")) \
+                    or (timed_out and kind == IDLE):
+                self.hub.delete(self.host, tr["sid"])
+                del self.s["tracked"][key]
+                self.log("#%d done (%s), deleted %s" % (n, tstate, tr["name"]))
+            elif timed_out and down:
+                if tr.get("stuck_since") is None:
+                    tr["stuck_since"] = now
+                self.log_once(("stuck", key),
+                              "#%d done but session %s stuck (hub %s, not "
+                              "idle), human cleanup needed" % (n, tr["name"],
+                                                              state))
+        else:
+            tr["done_since"] = None
+            tr["stuck_since"] = None
+            if files:
+                return  # BLOCKED: never reaped for idleness, never nudged
+            # nudge_ok: the input box is readable (empty or not is `unsent`)
+            if nudge_ok and not down and self._maybe_reap_idle_refine(
+                    n, key, tr, now, kind, unsent, tstate, ctx):
+                return
+            if nudge_ok:
+                self._maybe_nudge(n, tr, now, kind, unsent)
+
+    def _maybe_reap_idle_refine(self, n, key, tr, now, kind, unsent, tstate,
+                                ctx):
+        """A refine can legitimately finish leaving its ticket in BACKLOG
+        (e.g. blocked). Once the session has sat at an empty idle input box
+        for `refine_idle_reap` minutes with the ticket still BACKLOG, delete
+        and untrack it. It is never relaunched: the ticket is already in
+        `seen` and `launches`. Question menus / free-text prompts (HUMAN) and
+        unsent input text are never IDLE-with-empty-box, so they are left
+        alone. Hub-stopped/error sessions are not reaped here (the caller
+        skips them). Returns True if the session was removed."""
+        if self.mode != "refine" or tstate != "BACKLOG":
+            return False
+        if kind != IDLE or unsent or tr.get("idle_since") is None:
+            return False
+        if now - tr["idle_since"] < self.refine_idle_reap * 60:
+            return False
+        self.hub.delete(self.host, tr["sid"])
+        del self.s["tracked"][key]
+        self.log("#%d refine finished but ticket still BACKLOG: %s"
+                 % (n, snippet(ctx)))
+        self.log("#%d deleted %s (idle %d min), not relaunching"
+                 % (n, tr["name"], (now - tr["idle_since"]) // 60))
+        return True
+
+    def _maybe_nudge(self, n, tr, now, kind, unsent):
+        if self.mode != "lead" or kind != IDLE or unsent:
+            return
+        if tr.get("idle_since") is None \
+                or now - tr["idle_since"] < self.nudge_after * 60:
+            return
+        last = tr.get("last_nudge")
+        if last is not None and now - last < NUDGE_INTERVAL:
+            return
+        try:
+            self.send_message(self.host, tr["sid"], NUDGE_TEXT)
+        except EnterUnsent as e:
+            self.log_once(("nudge-unsent", n),
+                          "nudge text left unsent in #%d input (%r)"
+                          % (n, e.args[0]))
+            tr["nudge_unsent"] = True
+        except AuthExpired:
+            raise
+        except Exception as e:
+            self.log_once(("nudgeerr", n, repr(e)),
+                          "#%d nudge send failed: %r" % (n, e))
+            return
+        idle_min = (now - tr["idle_since"]) // 60
+        tr["last_nudge"] = now
+        tr["idle_since"] = now  # next nudge needs a fresh idle period
+        self.log("nudged #%d (idle %d min)" % (n, idle_min))
+
+    def _handle_stopped(self, n, key, tr, now, dead, state):
+        """Hub says `stopped`/`error` (unreliable). Returns True if the session
+        was removed. Never deletes without a peek positively showing a dead
+        (shell prompt) screen; blank/unavailable peeks are unknown."""
+        if self.mode == "refine":
+            if dead:
+                self.hub.delete(self.host, tr["sid"])
+                del self.s["tracked"][key]
+                self.log("#%d session %s and screen is dead, deleted and "
+                         "untracked" % (n, state))
+                return True
+            self.log_once(("stop", key), "#%d %s (unreliable), left alone"
+                          % (n, state))
+            return False
+        if state == "stopped" and now - tr["launched"] <= 120:
+            if dead:
+                self.hub.delete(self.host, tr["sid"])
+                del self.s["tracked"][key]
+                if self.s["launches"].get(key, 0) < 3:
+                    self.log("#%d stopped early (agentd #704), relaunching" % n)
+                    self._enqueue(n)
+                else:
+                    self.log("#%d stopped early 3 times, giving up" % n)
+                return True
+            return False
+        self.log_once(("stop", key), "#%d %s (unreliable), left alone"
+                      % (n, state))
+        return False
+
+
+# ---------------------------------------------------------------- startup
+
+def read_claude_md_project(path="CLAUDE.md"):
+    with open(path) as f:
+        text = f.read()
+    # Last block wins: docs may show a sample block earlier in a code fence.
+    ms = re.findall(r"^##\s*Ticket Provider\s*\n(.*?)(?=^##\s|\Z)", text,
+                    re.S | re.M)
+    if not ms:
+        return None, None
+    blk = ms[-1]
+    prov = re.search(r"^provider:\s*(\S+)", blk, re.M)
+    proj = re.search(r"^project_id:\s*(\S+)", blk, re.M)
+    return (prov.group(1) if prov else "github",
+            proj.group(1) if proj else None)
+
+
+def repo_name():
+    url = subprocess.run(["git", "remote", "get-url", "origin"],
+                         capture_output=True, text=True).stdout.strip()
+    name = re.sub(r"\.git$", "", url.rstrip("/")).rsplit("/", 1)[-1] \
+        .rsplit(":", 1)[-1]
+    if not name:
+        sys.exit("cannot determine git repo name (no origin remote?); "
+                 "pass --profile")
+    return name
+
+
+def resolve_host(hub, profile, explicit):
+    """Host owning $AGENTD_SESSION_ID, else the single online agent (having
+    `profile` when one is given)."""
+    if explicit:
+        return explicit
+    sid = os.environ.get("AGENTD_SESSION_ID")
+    if sid:
+        for a in hub.all_sessions():
+            if any(s["id"] == sid for s in a.get("sessions", [])):
+                return a["agent_name"]
+    cands = [a["name"] for a in hub.agents()
+             if a.get("online", True)
+             and (not profile or profile in (a.get("profiles") or {}))]
+    if len(cands) == 1:
+        return cands[0]
+    sys.exit("cannot determine host (%d candidates: %s); pass --host"
+             % (len(cands), cands))
+
+
+def find_session_host(hub, sid):
+    for a in hub.all_sessions():
+        if any(s["id"] == sid for s in a.get("sessions", [])):
+            return a["agent_name"]
+    return None
+
+
+def _pr_matches(pr, n):
+    """PR closes ticket n: branch `n-...` or a closing keyword for #n in the
+    body. A `(#n)` title alone is not enough (partial-work PRs use it with
+    `Ref #n`)."""
+    if re.match(r"%d-" % n, pr.get("headRefName") or ""):
+        return True
+    return bool(re.search(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#%d"
+                          r"(?!\d)" % n, pr.get("body") or "", re.I))
+
+
+def gh_merged_pr(n, run=subprocess.run):
+    """Number of a merged PR that closes ticket n (see _pr_matches), else
+    None. Looks at a text search for n and at the 100 most recently merged
+    PRs (search does not cover branch names). Raises when gh fails, so
+    callers fail closed."""
+    n = int(n)
+    base = ["gh", "pr", "list", "--state", "merged", "--json",
+            "number,headRefName,body"]
+    for extra in (["--search", str(n), "--limit", "50"], ["--limit", "100"]):
+        r = run(base + extra, capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError("gh pr list failed: %s"
+                               % (r.stderr or "").strip()[:200])
+        for pr in json.loads(r.stdout or "[]"):
+            if _pr_matches(pr, n):
+                return pr.get("number")
+    return None
+
+
+def _ticket_branch_num(branch):
+    m = re.match(r"(?:refs/heads/)?(\d+)-", branch or "")
+    return int(m.group(1)) if m else None
+
+
+def pr_references(pr, n):
+    """An open PR is working ticket n: branch `n-...`, or `#n` anywhere in
+    its title or body (any reference, closing or not)."""
+    if _ticket_branch_num(pr.get("headRefName")) == n:
+        return True
+    text = "%s\n%s" % (pr.get("title") or "", pr.get("body") or "")
+    return bool(re.search(r"(?<![\w#&])#%d(?!\d)" % n, text))
+
+
+class WorkSignals:
+    """worked(n) for lead mode: a remote branch `n-*` (`git ls-remote
+    --heads origin`) or an open PR referencing #n (`gh pr list`). Both are
+    fetched at most once per tick (new_tick() drops the cache). Raises when
+    git or gh fails, so callers fail closed."""
+
+    def __init__(self, run=subprocess.run):
+        self.run = run
+        self._branches = None
+        self._prs = None
+
+    def new_tick(self):
+        self._branches = self._prs = None
+
+    def _call(self, argv):
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")  # never hang on auth
+        r = self.run(argv, capture_output=True, text=True, timeout=60,
+                     env=env)
+        if r.returncode != 0:
+            raise RuntimeError("%s failed: %s" % (" ".join(argv[:3]),
+                               (r.stderr or "").strip()[:200]))
+        return r.stdout or ""
+
+    def branches(self):
+        if self._branches is None:
+            out = {}
+            for line in self._call(["git", "ls-remote", "--heads",
+                                    "origin"]).splitlines():
+                ref = line.split("\t", 1)[-1].strip()
+                num = _ticket_branch_num(ref)
+                if num is not None:
+                    out.setdefault(num, ref[len("refs/heads/"):]
+                                   if ref.startswith("refs/heads/") else ref)
+            self._branches = out
+        return self._branches
+
+    def prs(self):
+        if self._prs is None:
+            self._prs = json.loads(self._call(
+                ["gh", "pr", "list", "--state", "open", "--limit", "1000",
+                 "--json", "number,title,body,headRefName"]) or "[]")
+        return self._prs
+
+    def __call__(self, n):
+        br = self.branches().get(n)
+        if br:
+            return "remote branch %s exists" % br
+        for pr in self.prs():
+            if pr_references(pr, n):
+                return "open PR #%s references it" % pr.get("number")
+        return None
+
+
+def issues_self_login(run=subprocess.run):
+    """Our issues-api login (from `issues auth whoami`), or None."""
+    try:
+        r = run(["issues", "auth", "whoami"], capture_output=True, text=True,
+                timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"^\s*Login:\s*(\S+)", r.stdout or "", re.M)
+    return m.group(1) if m else None
+
+
+def cmd_peek(args):
+    api = os.environ.get("CADENCE_API_URL", "").rstrip("/")
+    hub_url = args.hub or (api + "/api/v1" if api else "")
+    try:
+        hub = Hub(hub_url)
+        host = args.host or find_session_host(hub, args.session) \
+            or resolve_host(hub, None, None)
+        text = peek_screen(hub_url, host, args.session)
+    except PeekUnavailable:
+        sys.exit("peek needs the optional `websockets` package "
+                 "(use a venv, e.g. python3 -m venv V && V/bin/pip install websockets)")
+    except ValueError as e:
+        sys.exit(str(e))
+    sys.stdout.write(strip_ansi(text))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest="cmd")
+    pk = sub.add_parser("peek", help="read-only screen peek of a session")
+    pk.add_argument("session")
+    pk.add_argument("--host")
+    pk.add_argument("--hub")
+    ap.add_argument("--mode", choices=["refine", "lead"])
+    ap.add_argument("--state-dir")
+    ap.add_argument("--project")
+    ap.add_argument("--hub")
+    ap.add_argument("--host")
+    ap.add_argument("--profile")
+    ap.add_argument("--max", type=int)
+    ap.add_argument("--poll", type=int, default=30)
+    ap.add_argument("--include", default="",
+                    help="comma-separated baseline ticket numbers, or 'all'")
+    ap.add_argument("--no-orphans", action="store_true",
+                    help="lead mode: do not relaunch IN_PROGRESS tickets "
+                         "that have no session")
+    ap.add_argument("--orphan-grace", type=float, default=10,
+                    help="lead mode: minutes a ticket must be an orphan "
+                         "before it is relaunched (default 10)")
+    ap.add_argument("--self-login",
+                    help="lead mode: our issues login; tickets assigned to "
+                         "anyone else are not launched (default: from "
+                         "`issues auth whoami`)")
+    ap.add_argument("--nudge-after", type=float, default=10,
+                    help="lead mode: minutes idle before nudging (default 10)")
+    ap.add_argument("--refine-idle-reap", type=float, default=5,
+                    help="refine mode: minutes a session may sit idle with "
+                         "its ticket still BACKLOG before it is deleted "
+                         "(default 5)")
+    ap.add_argument("--hold", action="append", default=[], metavar="REGEX",
+                    help="extra regex for permission prompts to HOLD (never "
+                         "approve); matched against the command shown in the "
+                         "dialog. Repeatable")
+    ap.add_argument("--no-default-hold", action="store_true",
+                    help="drop the built-in hold list (sudo, rm -rf, "
+                         "--force, kill, ...); only --hold patterns apply")
+    args = ap.parse_args(argv)
+    if args.cmd == "peek":
+        return cmd_peek(args)
+    if not args.mode or not args.state_dir:
+        ap.error("--mode and --state-dir are required")
+
+    project = args.project
+    if not project:
+        prov, project = read_claude_md_project()
+        if prov != "issues-api" or not project:
+            sys.exit("ticket provider is not issues-api (or project_id missing) "
+                     "in CLAUDE.md; this watcher only supports issues-api")
+    api = os.environ.get("CADENCE_API_URL", "").rstrip("/")
+    hub_url = args.hub or (api + "/api/v1" if api else "")
+    if not hub_url:
+        sys.exit("set CADENCE_API_URL or pass --hub")
+    try:
+        hub = Hub(hub_url)
+    except ValueError as e:
+        sys.exit(str(e))
+    profile = args.profile or repo_name() + "-claude"  # exits if no repo
+    host = resolve_host(hub, profile, args.host)
+    agent = next((a for a in hub.agents() if a["name"] == host), None)
+    if not agent or profile not in (agent.get("profiles") or {}):
+        sys.exit("profile %s not found on host %s" % (profile, host))
+    try:
+        projects = issues_json(["project", "list", "--json"], opener="[")
+    except AuthExpired:
+        sys.exit(AUTH_MSG)
+    except IssuesError as e:
+        sys.exit("cannot list projects: %s" % e)
+    prefix = next((p["id"] for p in projects
+                   if p["name"] == project or p["id"] == project), None)
+    if not prefix:
+        sys.exit("project %s not found in `issues project list`" % project)
+    inc_all = args.include.strip().lower() == "all"
+    try:
+        inc = [] if inc_all else [int(x) for x in args.include.split(",")
+                                  if x.strip()]
+    except ValueError:
+        sys.exit("--include takes comma-separated ticket numbers or 'all'")
+    hold = ([] if args.no_default_hold else list(DEFAULT_HOLD)) + args.hold
+    try:
+        for p in args.hold:
+            re.compile(p)
+    except re.error as e:
+        sys.exit("bad --hold regex: %s" % e)
+    if not os.path.isdir(args.state_dir):
+        os.makedirs(args.state_dir, mode=0o700, exist_ok=True)
+    with open(os.path.join(args.state_dir, "pid"), "w") as f:
+        f.write(str(os.getpid()))
+    w = Watcher(args.mode, hub, Issues(project), host, profile, prefix,
+                args.state_dir, args.max, inc, include_all=inc_all,
+                orphans=not args.no_orphans, nudge_after=args.nudge_after,
+                refine_idle_reap=args.refine_idle_reap,
+                orphan_grace=args.orphan_grace, merged_pr=gh_merged_pr,
+                self_login=(args.self_login or issues_self_login())
+                if args.mode == "lead" else None,
+                hold=hold,
+                peek=lambda h, s: peek_screen(hub_url, h, s))
+    w.log("watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds"
+          % (project, args.mode, host, profile, prefix, w.max, args.poll))
+    while True:
+        w.tick()
+        time.sleep(args.poll)
+
+
+if __name__ == "__main__":
+    main()

@@ -94,20 +94,20 @@ The table below shows the CLI fallback commands. When `mcp__issues__*` tools are
 
 | Operation | MCP tool (preferred) | CLI fallback |
 |-----------|----------------------|-------------|
-| List tickets | `mcp__issues__ticket_list` | `issues ticket list --project $PROJECT [filters] --json` |
-| View ticket | `mcp__issues__ticket_get` | `issues ticket view N --project $PROJECT --json` |
-| Create ticket | `mcp__issues__ticket_create` | `issues ticket create --project $PROJECT --title "..." [options] --json` |
+| List tickets | `mcp__issues__ticket_list` | `issues ticket list --project "$PROJECT" [filters] --json` |
+| View ticket | `mcp__issues__ticket_get` | `issues ticket view N --project "$PROJECT" --json` |
+| Create ticket | `mcp__issues__ticket_create` | `issues ticket create --project "$PROJECT" --title "..." [options] --json` |
 | Update ticket | `mcp__issues__ticket_update` | `issues ticket update TICKET_ID [options] --json` |
 | Add label | `mcp__issues__label_add` | `issues label add TICKET_ID --label LABEL_ID --json` |
 | Remove label | `mcp__issues__label_remove` | `issues label remove TICKET_ID --label LABEL_ID --json` |
 | Comment | `mcp__issues__comment_add` | `issues comment add TICKET_ID --body "$(cat <<'EOF' ... EOF)" --json` |
 | Close ticket | `mcp__issues__ticket_transition` | `issues ticket transition TICKET_ID --to CLOSED --json` |
-| Check blockers | `mcp__issues__ticket_get` (read `blockedBy`) | `issues ticket view N --project $PROJECT --json` (read `blockedBy` array) |
-| Check state | `mcp__issues__ticket_get` (read `state`) | `issues ticket view N --project $PROJECT --json` (read `state` field) |
-| Assign to self | `mcp__issues__ticket_assign` (`userId` from `issues auth whoami --json`) | `issues assign N --project $PROJECT --user me --json` |
+| Check blockers | `mcp__issues__ticket_get` (read `blockedBy`) | `issues ticket view N --project "$PROJECT" --json` (read `blockedBy` array) |
+| Check state | `mcp__issues__ticket_get` (read `state`) | `issues ticket view N --project "$PROJECT" --json` (read `state` field) |
+| Assign to self | `mcp__issues__ticket_assign` (`userId` from `issues auth whoami --json`) | `issues assign N --project "$PROJECT" --user me --json` |
 | Who am I | — | `issues auth whoami --json` (read `id`, `login`) |
-| Check assignee | `mcp__issues__ticket_get` (read `assignee`) | `issues ticket view N --project $PROJECT --json` (read `assignee` field) |
-| Check estimate | `mcp__issues__ticket_get` (read `storyPoints`) | `issues ticket view N --project $PROJECT --json` (read `storyPoints` field) |
+| Check assignee | `mcp__issues__ticket_get` (read `assignee`) | `issues ticket view N --project "$PROJECT" --json` (read `assignee` field) |
+| Check estimate | `mcp__issues__ticket_get` (read `storyPoints`) | `issues ticket view N --project "$PROJECT" --json` (read `storyPoints` field) |
 
 **Important:** Always use `--json` on `issues` CLI commands. This outputs structured JSON instead of chalk-formatted text, making output reliable for programmatic parsing. See the `issues-api` skill for details.
 
@@ -132,7 +132,7 @@ The two providers use different terminology in some areas:
 - **Default is `github`** — existing projects work without any configuration changes
 - When using `issues-api`, the API URL from `CLAUDE.md` must be reachable
 - When using `issues-api`, `project_id` is required for `ticket list`, `ticket create`, and `ticket view` (when using ticket numbers). Other commands take a CUID ticket ID and don't need `--project`.
-- **Issues API identifier two-step**: The display number (`#42`) can only be used with lookup operations (`ticket view N --project $PROJECT` or `mcp__issues__ticket_get` with `number`). Mutation operations — update, transition, label add/remove, comment — require the CUID from the response. Always call `ticket view` (or `mcp__issues__ticket_get`) first to obtain the CUID, then pass it to subsequent mutations.
+- **Issues API identifier two-step**: The display number (`#42`) can only be used with lookup operations (`ticket view N --project "$PROJECT"` or `mcp__issues__ticket_get` with `number`). Mutation operations — update, transition, label add/remove, comment — require the CUID from the response. Always call `ticket view` (or `mcp__issues__ticket_get`) first to obtain the CUID, then pass it to subsequent mutations.
 - The `issues` CLI must be installed and authenticated (`gh auth token | issues auth login --pat -`)
 - **Global default via `~/.claude/cadence.json`**: Set top-level `provider`, `project_id`, and/or `api_url` fields in `~/.claude/cadence.json` to define a machine-wide default. These apply when the project's `CLAUDE.md` has no `## Ticket Provider` section. This is useful for users who work across many repos all using the same provider. CLAUDE.md always takes precedence over global defaults.
 - **Per-repo machine-local overrides**: Set `provider` and/or `project_id` for a specific repo in `~/.claude/cadence.json` (keyed by `owner/repo`). Values there take precedence over `CLAUDE.md` and apply across all clones and worktrees of that repo on the machine. See `README.md` for the file format.
@@ -239,8 +239,8 @@ Claiming a ticket is two actions: **assign it to yourself** and **move it to in-
 **Assign to yourself** (only yourself: if the ticket is already assigned to someone else, ask the user rather than reassigning it):
 
 - **GitHub:** `gh issue edit [NUMBER] --add-assignee @me`
-- **Issues API (MCP preferred):** look up your user CUID once with `issues auth whoami --json | jq -r '.id'` (take only `.id`; don't paste raw whoami output into tickets or PRs), then call `mcp__issues__ticket_assign` with `ticketId: "<TICKET_CUID>"` and `userId: "<YOUR_USER_CUID>"`.
-- **Issues API (CLI fallback):** `issues assign [NUMBER] --project $PROJECT --user me --json`. `--user` takes `me`, your own login, or a user CUID; a ticket CUID works in place of the number and needs no `--project`.
+- **Issues API (MCP preferred):** look up your user CUID once with `issues auth whoami --json | jq -r '.id'` (needs `jq`, or read the `id` field by eye; take only `.id`; don't paste raw whoami output into tickets or PRs), then call `mcp__issues__ticket_assign` with `ticketId: "<TICKET_CUID>"` and `userId: "<YOUR_USER_CUID>"`.
+- **Issues API (CLI fallback):** `issues assign [NUMBER] --project "$PROJECT" --user me --json`. `--user` takes `me`, your own login, or a user CUID; a ticket CUID works in place of the number and needs no `--project`.
 
 **Move to in-progress:** check the ticket's current state first, then transition through required intermediate states:
 

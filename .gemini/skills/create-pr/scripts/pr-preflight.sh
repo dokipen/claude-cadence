@@ -57,14 +57,21 @@ echo ""
 echo "2. Running verification..."
 VERIFY_CMD=""
 
-# Look for verification command in CLAUDE.md (skipping headings inside fenced code blocks)
+# Look for verification command in CLAUDE.md. Accepts either the first line of a
+# fenced code block in the section, or (as in the documented template) a bare
+# command as the section's first non-blank line. HTML comments are skipped, and
+# a "## Verification" heading inside a fenced example block is ignored.
 if [ -f "CLAUDE.md" ]; then
   VERIFY_CMD=$(awk '
-    BEGIN { in_verify=0; in_code=0 }
+    BEGIN { in_verify=0; in_code=0; outer_code=0 }
+    !in_verify && /^```/ { outer_code=!outer_code; next }
+    !in_verify && outer_code { next }
     /^## Verification[[:space:]]*$/ { in_verify=1; next }
     in_verify && /^## / { exit }
     in_verify && /^```/ { if (!in_code) { in_code=1; next } else { exit } }
     in_verify && in_code && /[^[:space:]]/ { print; exit }
+    in_verify && !in_code && /^[[:space:]]*<!--/ { next }
+    in_verify && !in_code && /[^[:space:]]/ { print; exit }
   ' CLAUDE.md)
 fi
 
