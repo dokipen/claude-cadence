@@ -27,10 +27,15 @@ def _clean_tail(ctx):
 
 
 def is_idle_box(ctx):
-    t = _clean_tail(ctx)[-120:]
-    return any(k in t for k in ("auto mode on", "? for shortcuts",
-                                 "accept edits on", "plan mode on",
-                                 "bypass permissions on"))
+    """True when the screen ends at Claude's input box (footer hint present,
+    possibly followed by a prompt-suggestion line)."""
+    flat = re.sub(r"\s+", "", _clean_tail(ctx)[-300:]).lower()
+    markers = ("automodeon", "?forshortcuts", "accepteditson", "planmodeon",
+               "bypasspermissionson", "(shift+tabtocycle)")
+    i = max(flat.rfind(m) for m in markers)
+    if i < 0:
+        return False
+    return not any(k in flat[i:] for k in ("entertoselect", "esctocancel"))
 
 
 def is_permission_dialog(ctx):
