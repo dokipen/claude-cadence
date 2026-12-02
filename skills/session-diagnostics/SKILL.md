@@ -85,7 +85,10 @@ For hub disconnects: `hub_disconnect_count` counts every `hub_disconnect` event.
 `stable_period: true` came from a connection that had been up for a while and then dropped:
 laptop sleep/wake, a hub restart, a network blip. They are expected, so don't count them
 toward the heuristic; count only the agent's other `hub_disconnect` events (dial failures and
-connections that dropped before stabilizing). Many `stable_period` events close together
+connections that dropped before stabilizing). There is no summary field for that count:
+take the agent's `diagnostics.events` (agentd-side events, not the hub's `hub_events`) and
+count those with `type == "hub_disconnect"` and no `stable_period` field. Per agent:
+`jq '.agents | map_values([.diagnostics.events[]? | select(.type=="hub_disconnect" and (.stable_period|not))] | length)'` Many `stable_period` events close together
 can still point to a hub that keeps restarting, so check `hub_events` around them.
 
 For hard crashes: agentd was OOM-killed or SIGKILL'd. Look for `hub_timeout` events in

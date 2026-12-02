@@ -1092,14 +1092,22 @@ const trapWinchScript = `trap 'printf "[%s]" "$(stty size)"' WINCH; echo TRAP_RE
 // exists are dropped.
 func waitForTrapReady(t *testing.T, m *internalpty.PTYManager, id string) {
 	t.Helper()
+	waitForBufferMarker(t, m, id, "TRAP_READY")
+}
+
+// waitForBufferMarker polls the session's ring buffer until it contains marker,
+// failing the test after 10s. Use it instead of a fixed sleep to wait for a
+// shell script to reach a known point (e.g. after installing a trap).
+func waitForBufferMarker(t *testing.T, m *internalpty.PTYManager, id, marker string) {
+	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		if b, _ := m.ReadBuffer(id); strings.Contains(string(b), "TRAP_READY") {
+		if b, _ := m.ReadBuffer(id); strings.Contains(string(b), marker) {
 			return
 		}
 		if time.Now().After(deadline) {
 			b, _ := m.ReadBuffer(id)
-			t.Fatalf("timed out waiting for TRAP_READY; buffer: %q", b)
+			t.Fatalf("timed out waiting for %s; buffer: %q", marker, b)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -1186,7 +1194,9 @@ func TestServeTerminal_ShellSession_NoRepaint(t *testing.T) {
 		t.Fatalf("Create failed: %v", err)
 	}
 	t.Cleanup(func() { m.Destroy("repaint-shell-test") })
-	time.Sleep(200 * time.Millisecond)
+	// SNAPSHOT_MARK is printed after the trap is installed; wait for it so the
+	// snapshot holds it and a stray WINCH can't be missed (no fixed sleep).
+	waitForBufferMarker(t, m, "repaint-shell-test", "SNAPSHOT_MARK")
 
 	conn, ctx := startRepaintTestServer(t, m, "repaint-shell-test", false)
 
