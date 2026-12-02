@@ -10,16 +10,30 @@
 # hub are never contacted, restarted or redeployed.
 #
 # Usage:
-#   qa-agent-services.sh up      <worktree-dir>  # fresh state: build, configure, start
+#   qa-agent-services.sh up      [--config-write] <worktree-dir>  # fresh state: build, configure, start
 #   qa-agent-services.sh restart <worktree-dir>  # stop, rebuild, start; keeps configs, tokens, sessions dir
 #   qa-agent-services.sh status  <worktree-dir>  # show pids and agent registration
 #   qa-agent-services.sh down    <worktree-dir>  # destroy QA sessions, stop, remove state
+#
+# up --config-write also enables agentd config writes on the pair: the hub
+# gets a config_write principal "qa-writer" with its own generated token and
+# an audit log under .qa-agents/audit/, and agentd sets
+# hub.allow_config_write: true. restart keeps it enabled.
+#
+# Tokens reach the processes only through their environment, never through a
+# command line, and are never exported into the caller's environment.
 #
 # State lives in <worktree-dir>/.qa-agents/ (gitignored):
 #   hub_url, agent_name   plain values for scripting
 #   curl.cfg              curl config carrying the API token (mode 600); use
 #                         `curl -K .qa-agents/curl.cfg ...` so the token never
 #                         appears on a command line
+#   write.cfg             (--config-write only) curl config carrying the
+#                         config-write principal's token (mode 600), for
+#                         PUT .../config and POST .../config/revert
+#   audit/                (--config-write only, mode 700) the hub's config
+#                         audit log: config-audit.jsonl and
+#                         config-audit.jsonl.denied
 #   agentd.yaml, hub.yaml configs; edit them, then `restart`
 #   holder_dir            only when <state>/sessions/holders is too long for
 #                         unix sockets: the short private /tmp/cqa.* dir used
@@ -34,24 +48,40 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 up|restart|status|down <worktree-dir>" >&2
+    echo "Usage: $0 up [--config-write] <worktree-dir>" >&2
+    echo "       $0 restart|status|down <worktree-dir>" >&2
     exit 2
 }
 
+CONFIG_WRITE=""
+if [[ $# -eq 3 && "$1" == "up" && "$2" == "--config-write" ]]; then
+    CONFIG_WRITE=1
+    set -- "$1" "$3"
+fi
 [[ $# -eq 2 ]] || usage
 CMD="$1"
 WORKTREE_DIR="$2"
+[[ "$WORKTREE_DIR" != -* ]] || usage
 
-# The path is interpolated into YAML and curl config, so keep it plain.
-if [[ "$WORKTREE_DIR" =~ (^|/)\.\.(/|$) || "$WORKTREE_DIR" == *[\"\\]* || "$WORKTREE_DIR" == *$'\n'* ]]; then
-    echo "ERROR: worktree dir must not contain '..' components, quotes, backslashes or newlines" >&2
+# The path is interpolated into YAML and curl config, and printed inside
+# double quotes for copy-paste, so keep it plain. Checked on the argument and
+# again once resolved, since "." can resolve to anything.
+plain_path() {
+    [[ ! "$1" =~ (^|/)\.\.(/|$) && "$1" != *[\"\\\$\`]* && "$1" != *$'\n'* && "$1" != *$'\r'* ]]
+}
+plain_path "$WORKTREE_DIR" || {
+    echo "ERROR: worktree dir must not contain '..' components, quotes, backslashes, \$, backticks or line breaks" >&2
     exit 1
-fi
+}
 [[ -d "$WORKTREE_DIR/services/agents" && -d "$WORKTREE_DIR/services/agent-hub" ]] || {
     echo "ERROR: $WORKTREE_DIR does not contain services/agents and services/agent-hub" >&2
     exit 1
 }
 WORKTREE_DIR="$(cd "$WORKTREE_DIR" && pwd)"
+plain_path "$WORKTREE_DIR" || {
+    echo "ERROR: resolved worktree dir must not contain quotes, backslashes, \$, backticks or line breaks" >&2
+    exit 1
+}
 QA="$WORKTREE_DIR/.qa-agents"
 
 for tool in go curl jq od; do
@@ -60,8 +90,6 @@ done
 
 port_in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
-# pid_is_ours <name>: prints the pid from $QA/<name>.pid if that process is
-# alive and was started from $QA/bin/<binary> (guards against pid reuse).
 pid_started_alive() {
     # pid_started_alive <name>: true while the pid just launched into
     # $QA/<name>.pid is alive. Use only during startup, before the binary
@@ -72,6 +100,8 @@ pid_started_alive() {
     [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
 }
 
+# pid_is_ours <name>: prints the pid from $QA/<name>.pid if that process is
+# alive and was started from $QA/bin/<binary> (guards against pid reuse).
 pid_is_ours() {
     local name="$1" bin pid cmdline
     case "$name" in
@@ -118,17 +148,30 @@ stop_processes() {
 
 # Run a QA binary with an allowlisted environment, so the caller's agentd
 # session id, production tokens and other credentials are not inherited.
-# Extra VAR=value pairs are passed through.
+# Extra VAR=value pairs are passed through. The environment is built in a
+# subshell with builtins only (export/unset), not with `env -i VAR=value`,
+# so tokens never appear in any process's argv (visible to ps).
 run_clean() { # logname binary args... -- VAR=value...
     local log="$1"; shift
     local -a args=() extra=()
     while [[ $# -gt 0 && "$1" != "--" ]]; do args+=("$1"); shift; done
     [[ $# -gt 0 ]] && shift
     extra=("$@")
-    nohup env -i PATH="$PATH" HOME="$HOME" USER="${USER:-}" LOGNAME="${LOGNAME:-}" \
-        SHELL="${SHELL:-/bin/bash}" LANG="${LANG:-C}" TERM="${TERM:-xterm-256color}" \
-        TMPDIR="${TMPDIR:-/tmp}" "${extra[@]}" "${args[@]}" \
-        >>"$QA/logs/$log.out" 2>&1 </dev/null &
+    (
+        keep=" PATH HOME USER LOGNAME SHELL LANG TERM TMPDIR "
+        export PATH HOME USER="${USER:-}" LOGNAME="${LOGNAME:-}" \
+            SHELL="${SHELL:-/bin/bash}" LANG="${LANG:-C}" \
+            TERM="${TERM:-xterm-256color}" TMPDIR="${TMPDIR:-/tmp}"
+        for v in $(compgen -e); do
+            [[ "$keep" == *" $v "* ]] || unset "$v" 2>/dev/null || true
+        done
+        # Exported shell functions travel in the environment too.
+        for v in $(compgen -A function); do export -n -f "${v?}"; done
+        for v in ${extra[@]+"${extra[@]}"}; do export "${v?}"; done
+        # SHELLOPTS and BASHOPTS are readonly, so unset above fails on them;
+        # env -u drops them if the caller exported them (no values in argv).
+        exec env -u SHELLOPTS -u BASHOPTS nohup "${args[@]}" >>"$QA/logs/$log.out" 2>&1 </dev/null
+    ) &
     echo $!
 }
 
@@ -144,13 +187,19 @@ start_processes() {
         return 1
     fi
 
-    run_clean hub "$QA/bin/agent-hub" --config "$QA/hub.yaml" -- \
-        QA_HUB_API_TOKEN="$api_token" QA_HUB_AGENT_TOKEN="$agent_token" > "$QA/hub.pid"
+    # The config-write principal's token, when up --config-write made one.
+    # Passed on every start, so restart keeps config writes working.
+    local -a hub_env=(QA_HUB_API_TOKEN="$api_token" QA_HUB_AGENT_TOKEN="$agent_token")
+    if [[ -f "$QA/write.token" ]]; then
+        hub_env+=(QA_HUB_WRITE_TOKEN="$(cat "$QA/write.token")")
+    fi
+
+    run_clean hub "$QA/bin/agent-hub" --config "$QA/hub.yaml" -- "${hub_env[@]}" > "$QA/hub.pid"
 
     # The hub is up when it answers an authenticated request with our token,
     # which also proves the listener on this port is our hub. While waiting,
     # stop only if the launched pid has died. Right after launch its command
-    # line can still read "nohup ..." or "env ...", before exec, so
+    # line can still read this script's, "env ..." or "nohup ...", before exec, so
     # pid_is_ours would wrongly fail. Seen on Linux.
     for _ in $(seq 1 50); do
         pid_started_alive hub || break
@@ -185,9 +234,20 @@ QA pair is up.
   curl -K "$QA/curl.cfg" "\$QA_HUB_URL/api/v1/agents/\$QA_AGENT_NAME/sessions"
   curl -K "$QA/curl.cfg" -X POST -H 'Content-Type: application/json' \\
     -d '{"agent_profile":"shell","session_name":"qa-1"}' "\$QA_HUB_URL/api/v1/agents/\$QA_AGENT_NAME/sessions"
+EOF
+    if [[ -f "$QA/write.cfg" ]]; then
+        cat <<EOF
 
-Restart after edits/rebuild: $0 restart $WORKTREE_DIR
-Tear down with:              $0 down $WORKTREE_DIR
+Config writes enabled (principal qa-writer; audit log in $QA/audit/):
+  (umask 077; curl -K "$QA/curl.cfg" "\$QA_HUB_URL/api/v1/agents/\$QA_AGENT_NAME/config" | jq '{config: .config}' > "$QA/cfg.json")
+  curl -K "$QA/write.cfg" -X PUT -H 'Content-Type: application/json' \\
+    --data @"$QA/cfg.json" "\$QA_HUB_URL/api/v1/agents/\$QA_AGENT_NAME/config"
+EOF
+    fi
+    cat <<EOF
+
+Restart after edits/rebuild: "$0" restart "$WORKTREE_DIR"
+Tear down with:              "$0" down "$WORKTREE_DIR"
 EOF
 }
 
@@ -245,8 +305,8 @@ cmd_up() {
     fi
     [[ -d "$QA" ]] && remove_holder_dir
     rm -rf "$QA"
+    mkdir -m 700 "$QA"
     mkdir -p "$QA/bin" "$QA/root" "$QA/sessions" "$QA/logs"
-    chmod 700 "$QA"
     build
 
     local port="${QA_HUB_PORT:-14200}"
@@ -262,6 +322,11 @@ cmd_up() {
         new_token > "$QA/api.token"
         new_token > "$QA/agent.token"
         printf 'header = "Authorization: Bearer %s"\n' "$(cat "$QA/api.token")" > "$QA/curl.cfg"
+        if [[ -n "$CONFIG_WRITE" ]]; then
+            new_token > "$QA/write.token"
+            printf 'header = "Authorization: Bearer %s"\n' "$(cat "$QA/write.token")" > "$QA/write.cfg"
+            mkdir -m 700 "$QA/audit"
+        fi
     )
     printf 'http://127.0.0.1:%s\n' "$port" > "$QA/hub_url"
     printf '%s\n' "$name" > "$QA/agent_name"
@@ -284,6 +349,19 @@ log:
   path: "$QA/logs/hub.out"
 EOF
 
+    local allow_write_yaml=""
+    if [[ -n "$CONFIG_WRITE" ]]; then
+        cat >> "$QA/hub.yaml" <<EOF
+config_write:
+  principals:
+    - name: "qa-writer"
+      token_env_var: "QA_HUB_WRITE_TOKEN"
+audit:
+  path: "$QA/audit/config-audit.jsonl"
+EOF
+        allow_write_yaml="  allow_config_write: true"
+    fi
+
     local holder_dir pty_yaml=""
     holder_dir="$(make_holder_dir)"
     [[ -n "$holder_dir" ]] && pty_yaml=$'pty:\n  holder_dir: "'"$holder_dir"'"'
@@ -301,6 +379,7 @@ hub:
   url: "ws://127.0.0.1:$port/ws/agent"
   name: "$name"
   token_env_var: "QA_HUB_AGENT_TOKEN"
+$allow_write_yaml
 profiles:
   shell:
     type: "shell"

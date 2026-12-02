@@ -131,6 +131,14 @@ Run **both** applicable sub-sections below. A PR that touches both agent-service
    - **Restart or crash behaviour:** stop or kill only the QA pids, which `qa-agent-services.sh status` prints.
    - **Hub outage or sleep/wake:** freeze the QA hub with `kill -STOP <hub pid>` and resume it with `kill -CONT`; don't kill it. A killed hub frees its port, another session's `up` can take it, and your `restart` then fails with "port already in use". To simulate a laptop sleep, freeze agentd the same way.
    - **Config:** edit `.qa-agents/agentd.yaml` or `.qa-agents/hub.yaml`, then run `qa-agent-services.sh restart "$WORKTREE_DIR"`. `restart` rebuilds both binaries and keeps the configs, tokens and sessions dir. `up` always starts from fresh state.
+   - **Config writes and audit** (agent-hub `config_write`/`audit`, agentd `hub.allow_config_write`): start the pair with `qa-agent-services.sh up --config-write "$WORKTREE_DIR"`. The hub gets a `qa-writer` principal with its own generated token, and the config audit log goes in `.qa-agents/audit/`. agentd gets `hub.allow_config_write: true`. The write token is in `.qa-agents/write.cfg` (mode 600), so pass it with `curl -K` as you do with `curl.cfg`. `restart` keeps writes enabled. Don't relaunch the hub by hand to add tokens.
+     ```bash
+     (umask 077; curl -K "$QA/curl.cfg" "$QA_HUB_URL/api/v1/agents/$QA_AGENT_NAME/config" | jq '{config: .config}' > "$QA/cfg.json")
+     # edit $QA/cfg.json, then:
+     curl -K "$QA/write.cfg" -X PUT -H 'Content-Type: application/json' \
+       --data @"$QA/cfg.json" "$QA_HUB_URL/api/v1/agents/$QA_AGENT_NAME/config"
+     ```
+     A written config takes effect at the next agentd start, so run `restart`. While QA sessions are live, writes return 409 unless you pass `?force=true`.
    - **UI:** if the UI needs to talk to the pair, point the `start-qa-env.sh` stack (below) at `$QA_HUB_URL` and the QA token. Never give it the production hub URL or production tokens.
 
 3. **Install/deploy-script changes** (`services/agents/install/`, `deploy-agent`/`deploy-hub` make targets) are QA'd with PATH stubs, never with a real deploy. Follow the pattern in [`services/agents/install/test-deploy.sh`](../../services/agents/install/test-deploy.sh):
