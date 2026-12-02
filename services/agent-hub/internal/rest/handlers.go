@@ -136,7 +136,7 @@ func handleListAllSessions(h *hub.Hub, overallDeadline time.Duration) http.Handl
 		// The overall deadline keeps worst-case latency, ceil(N/16) *
 		// listAllSessionsTimeout (e.g. 160 agents -> 50s), under the HTTP
 		// server's WriteTimeout.
-		fo := fanOutListSessions(r.Context(), h, fanOutOptions{deadline: overallDeadline, params: params})
+		fo := fanOutListSessions(r.Context(), h, fanOutOptions{deadline: overallDeadline, params: params, rawOnly: true})
 		if fo.timedOut {
 			writeJSONError(w, http.StatusGatewayTimeout, "fan-out deadline exceeded")
 			return

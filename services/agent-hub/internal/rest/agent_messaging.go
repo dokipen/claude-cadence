@@ -202,6 +202,11 @@ type fanOutOptions struct {
 	// agents restricts the fan-out to these agent names; nil means every
 	// registered agent.
 	agents []string
+	// exclude skips these agent names (already asked by the caller).
+	exclude []string
+	// rawOnly skips decoding sessions into wireSession: results carry only
+	// raw, exactly as the agent sent it (GET /api/v1/sessions passthrough).
+	rawOnly bool
 	// stopOnIDs cancels the fan-out as soon as every one of these session
 	// IDs has been seen; agents not yet answered are then reported as
 	// errors, which callers that found what they wanted ignore.
@@ -227,14 +232,21 @@ type fanOutResult struct {
 // GET /api/v1/agent-sessions and agent message delivery.
 func fanOutListSessions(ctx context.Context, h *hub.Hub, opts fanOutOptions) fanOutResult {
 	agents := h.List()
-	if opts.agents != nil {
-		only := make(map[string]bool, len(opts.agents))
-		for _, name := range opts.agents {
-			only[name] = true
+	if opts.agents != nil || len(opts.exclude) > 0 {
+		var only map[string]bool
+		if opts.agents != nil {
+			only = make(map[string]bool, len(opts.agents))
+			for _, name := range opts.agents {
+				only[name] = true
+			}
 		}
-		filtered := agents[:0]
+		skip := make(map[string]bool, len(opts.exclude))
+		for _, name := range opts.exclude {
+			skip[name] = true
+		}
+		filtered := agents[:0] // h.List returns a fresh slice
 		for _, info := range agents {
-			if only[info.Name] {
+			if (only == nil || only[info.Name]) && !skip[info.Name] {
 				filtered = append(filtered, info)
 			}
 		}
@@ -303,7 +315,7 @@ loop:
 				addErr(info.Name, "invalid listSessions response")
 				return nil
 			}
-			if len(parsed.Sessions) > 0 {
+			if !opts.rawOnly && len(parsed.Sessions) > 0 {
 				if err := json.Unmarshal(parsed.Sessions, &sessions); err != nil {
 					addErr(info.Name, "invalid listSessions response")
 					return nil
@@ -533,6 +545,20 @@ func findSession(results []agentSessionsResult, id string) (*agentSessionsResult
 	return nil, nil
 }
 
+// countSession returns how many agents reported session id.
+func countSession(results []agentSessionsResult, id string) int {
+	n := 0
+	for i := range results {
+		for j := range results[i].sessions {
+			if results[i].sessions[j].ID == id {
+				n++
+				break
+			}
+		}
+	}
+	return n
+}
+
 // writeDeliveryError maps a sendInput failure. Agent-reported "not found",
 // "failed precondition" and "invalid argument" keep their usual mapping; any
 // other failure to deliver is an upstream problem (502), as is an
@@ -622,6 +648,11 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 		}
 		results, errs := dir.locate(ctx, messageFanOutDeadline, wanted...)
 
+		if countSession(results, sessionID) > 1 {
+			// Two agents claim the same session ID: refuse rather than guess.
+			writeJSONError(w, http.StatusConflict, "session id is reported by more than one agent")
+			return
+		}
 		res, target := findSession(results, sessionID)
 		if target == nil {
 			if len(errs) > 0 {
@@ -666,9 +697,11 @@ func handleSendAgentMessage(h *hub.Hub, dir *sessionDirectory, limits *messageLi
 			return
 		}
 
-		agent, ok := h.Get(agentName)
-		if !ok || agent.Status() != hub.StatusOnline {
-			writeJSONError(w, http.StatusBadGateway, "agent offline")
+		// Deliver over the exact connection that just confirmed the target:
+		// a reconnect under the same name since then has not confirmed it.
+		agent := res.agent
+		if cur, ok := h.Get(agentName); !ok || cur != agent || agent.Status() != hub.StatusOnline {
+			writeJSONError(w, http.StatusBadGateway, "agent offline or reconnected")
 			return
 		}
 

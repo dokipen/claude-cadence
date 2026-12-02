@@ -68,7 +68,9 @@ func TestSessionDirectory_DiscoveryCacheHit(t *testing.T) {
 	h, wsURL := newMessagingTestHub(t)
 	a := &mutableAgent{sessions: cadenceSessions}
 	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, a.handler())
-	mux := directoryMux(h, newSessionDirectory(h))
+	dir := newSessionDirectory(h)
+	dir.ttl = time.Hour // independent of wall-clock speed
+	mux := directoryMux(h, dir)
 
 	for i := 0; i < 3; i++ {
 		code, resp := doDiscovery(t, mux, "")
@@ -400,4 +402,311 @@ func TestListAllSessions_DeadlineIs504(t *testing.T) {
 	if rw.Code != http.StatusGatewayTimeout {
 		t.Fatalf("expected 504, got %d: %s", rw.Code, rw.Body.String())
 	}
+}
+
+// ---- review follow-ups ----
+
+// flakyAgent fails the first failFirst listSessions calls, then serves sessions.
+func flakyAgent(sessions []wireSession, failFirst int32, lists *atomic.Int32) fakeAgentHandler {
+	return func(method string, _ json.RawMessage) (any, *hub.RPCError) {
+		switch method {
+		case "listSessions":
+			if lists.Add(1) <= failFirst {
+				return nil, &hub.RPCError{Code: hub.RPCErrInternal, Message: "transient"}
+			}
+			return map[string]any{"sessions": sessions}, nil
+		case "sendInput":
+			return map[string]bool{"ok": true}, nil
+		}
+		return nil, &hub.RPCError{Code: hub.RPCErrInternal, Message: "unexpected method " + method}
+	}
+}
+
+func TestSessionDirectory_LocateFallbackSkipsAgentsAlreadyAsked(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	a := &mutableAgent{sessions: cadenceSessions}
+	b := &mutableAgent{sessions: otherSessions}
+	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, a.handler())
+	_, bCalls := connectFakeAgent(t, h, wsURL, "agent-b", cadenceProfiles, b.handler())
+	dir := newSessionDirectory(h)
+	mux := directoryMux(h, dir)
+	doDiscovery(t, mux, "")
+
+	a.set(cadenceSessions[1:])
+	b.set(append([]wireSession{cadenceSessions[0]}, otherSessions...))
+	aBefore := a.lists.Load()
+
+	if rw := doMessage(t, mux, "s-lead", `{"text":"hi"}`); rw.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", rw.Code, rw.Body.String())
+	}
+	if got := a.lists.Load() - aBefore; got != 1 {
+		t.Errorf("fallback must not re-ask the indexed agent; agent-a got %d listSessions", got)
+	}
+	if n := len(sendInputs(bCalls)); n != 2 {
+		t.Errorf("expected delivery on agent-b, got %d sendInput calls", n)
+	}
+}
+
+func TestSessionDirectory_LocateTargetedFailureIsNotRetriedThenRecovers(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	var aLists atomic.Int32
+	// agent-a's first listSessions (the targeted call) fails, later ones succeed.
+	_, aCalls := connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, flakyAgent(cadenceSessions, 1, &aLists))
+	b := &mutableAgent{sessions: otherSessions}
+	connectFakeAgent(t, h, wsURL, "agent-b", otherProfiles, b.handler())
+	dir := newSessionDirectory(h)
+	mux := directoryMux(h, dir)
+
+	// Index s-other (agent-b) and s-lead (agent-a) without spending agent-a's
+	// failure on discovery.
+	aConn, _ := h.Get("agent-a")
+	bConn, _ := h.Get("agent-b")
+	dir.record([]agentSessionsResult{
+		{agentName: "agent-a", agent: aConn, sessions: cadenceSessions},
+		{agentName: "agent-b", agent: bConn, sessions: otherSessions},
+	})
+
+	// Target s-other (indexed on agent-b, healthy), sender s-lead (indexed
+	// on agent-a, whose targeted call fails): the sender cannot be verified
+	// and agent-a is not re-asked, so the answer is 502.
+	rw := doMessage(t, mux, "s-other", `{"from":"s-lead","text":"hi"}`)
+	if rw.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when the sender's agent fails, got %d: %s", rw.Code, rw.Body.String())
+	}
+	if n := aLists.Load(); n != 1 {
+		t.Errorf("expected exactly one (failed) listSessions on agent-a, got %d", n)
+	}
+	// The failure is transient: the next message succeeds via a fresh fan-out.
+	if rw := doMessage(t, mux, "s-other", `{"from":"s-lead","text":"hi"}`); rw.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 after recovery, got %d: %s", rw.Code, rw.Body.String())
+	}
+	if n := len(sendInputs(aCalls)); n != 0 {
+		t.Errorf("nothing should be sent to the sender's agent, got %d", n)
+	}
+}
+
+func TestSessionDirectory_DuplicateSessionIDIsAmbiguous(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	dup := wireSession{ID: "s-dup", Name: "dup", AgentProfile: "cadence", State: "running"}
+	a := &mutableAgent{sessions: []wireSession{dup}}
+	b := &mutableAgent{sessions: []wireSession{dup}}
+	_, aCalls := connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, a.handler())
+	bConn, bCalls := connectFakeAgent(t, h, wsURL, "agent-b", cadenceProfiles, b.handler())
+	dir := newSessionDirectory(h)
+	mux := directoryMux(h, dir)
+
+	doDiscovery(t, mux, "")
+	if _, ok := dir.lookup([]string{"s-dup"}); ok {
+		t.Fatal("an ID reported by two agents must not resolve from the index")
+	}
+	if dir.indexLen() != 1 {
+		t.Errorf("expected 1 indexed ID, got %d", dir.indexLen())
+	}
+
+	results := []agentSessionsResult{
+		{agentName: "agent-a", sessions: []wireSession{dup}},
+		{agentName: "agent-b", sessions: []wireSession{dup}},
+	}
+	if countSession(results, "s-dup") != 2 {
+		t.Fatal("countSession should see both agents")
+	}
+
+	// Dropping one owner leaves the other as the sole, resolvable owner.
+	bConn.Close(websocket.StatusNormalClosure, "going offline")
+	waitOffline(t, h, "agent-b")
+	doDiscovery(t, mux, "") // stamp changed: fresh fan-out and record
+	agents, ok := dir.lookup([]string{"s-dup"})
+	if !ok || len(agents) != 1 || agents[0] != "agent-a" {
+		t.Fatalf("expected s-dup to resolve to agent-a alone, got %v %v", agents, ok)
+	}
+	if rw := doMessage(t, mux, "s-dup", `{"text":"hi"}`); rw.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", rw.Code, rw.Body.String())
+	}
+	if len(sendInputs(aCalls)) != 2 || len(sendInputs(bCalls)) != 0 {
+		t.Errorf("expected delivery to agent-a only")
+	}
+}
+
+func TestSendAgentMessage_DuplicateTargetIs409(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	dup := wireSession{ID: "s-dup", Name: "dup", AgentProfile: "cadence", State: "running"}
+	// Both agents answer slowly enough that both are in flight before the
+	// fan-out can stop early, so both reports are collected.
+	a := &mutableAgent{sessions: []wireSession{dup}, delay: 100 * time.Millisecond}
+	b := &mutableAgent{sessions: []wireSession{dup}, delay: 100 * time.Millisecond}
+	_, aCalls := connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, a.handler())
+	_, bCalls := connectFakeAgent(t, h, wsURL, "agent-b", cadenceProfiles, b.handler())
+	dir := newSessionDirectory(h)
+
+	// Exercise the full fan-out path directly with both agents answering.
+	results, _ := dir.locate(context.Background(), messageFanOutDeadline, "s-dup", "s-absent")
+	if countSession(results, "s-dup") != 2 {
+		t.Fatalf("expected both agents to report s-dup, got %+v", results)
+	}
+
+	rw := doMessage(t, directoryMux(h, dir), "s-dup", `{"from":"s-absent","text":"hi"}`)
+	if rw.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for a duplicate target, got %d: %s", rw.Code, rw.Body.String())
+	}
+	if len(sendInputs(aCalls))+len(sendInputs(bCalls)) != 0 {
+		t.Error("nothing may be delivered for an ambiguous target")
+	}
+}
+
+func TestSessionDirectory_RecordDropOwnerKeepsOther(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler(nil, nil))
+	connectFakeAgent(t, h, wsURL, "agent-b", cadenceProfiles, sessionsHandler(nil, nil))
+	aConn, _ := h.Get("agent-a")
+	bConn, _ := h.Get("agent-b")
+	dir := newSessionDirectory(h)
+	dup := wireSession{ID: "s-dup"}
+
+	dir.record([]agentSessionsResult{
+		{agentName: "agent-a", agent: aConn, sessions: []wireSession{dup}},
+		{agentName: "agent-b", agent: bConn, sessions: []wireSession{dup}},
+	})
+	if _, ok := dir.lookup([]string{"s-dup"}); ok {
+		t.Fatal("ambiguous ID resolved")
+	}
+	// agent-b stops reporting it: agent-a's entry must survive.
+	dir.record([]agentSessionsResult{{agentName: "agent-b", agent: bConn}})
+	if agents, ok := dir.lookup([]string{"s-dup"}); !ok || agents[0] != "agent-a" {
+		t.Fatalf("expected agent-a to remain the owner, got %v %v", agents, ok)
+	}
+}
+
+func TestSessionDirectory_NewAgentInvalidatesCache_StableOfflineDoesNot(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	a := &mutableAgent{sessions: cadenceSessions}
+	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, a.handler())
+	offConn, _ := connectFakeAgent(t, h, wsURL, "agent-off", otherProfiles, sessionsHandler(otherSessions, nil))
+	offConn.Close(websocket.StatusNormalClosure, "offline")
+	waitOffline(t, h, "agent-off")
+	dir := newSessionDirectory(h)
+	dir.ttl = time.Hour
+	mux := directoryMux(h, dir)
+
+	doDiscovery(t, mux, "")
+	doDiscovery(t, mux, "")
+	if n := a.lists.Load(); n != 1 {
+		t.Fatalf("an agent that stays offline must not invalidate the cache; got %d calls", n)
+	}
+
+	b := &mutableAgent{sessions: otherSessions}
+	connectFakeAgent(t, h, wsURL, "agent-b", otherProfiles, b.handler())
+	_, resp := doDiscovery(t, mux, "")
+	if a.lists.Load() != 2 || b.lists.Load() != 1 {
+		t.Errorf("a newly connected agent must invalidate the cache (a=%d b=%d)", a.lists.Load(), b.lists.Load())
+	}
+	if len(resp.Sessions) != len(cadenceSessions)+len(otherSessions) {
+		t.Errorf("expected agent-b's sessions, got %+v", resp.Sessions)
+	}
+}
+
+func TestFanOutListSessions_AgentSubsetAndExclude(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	for _, n := range []string{"a", "b", "c"} {
+		connectFakeAgent(t, h, wsURL, n, cadenceProfiles, sessionsHandler(nil, nil))
+	}
+	offConn, _ := connectFakeAgent(t, h, wsURL, "off", cadenceProfiles, sessionsHandler(nil, nil))
+	offConn.Close(websocket.StatusNormalClosure, "offline")
+	waitOffline(t, h, "off")
+
+	names := func(fo fanOutResult) map[string]bool {
+		m := map[string]bool{}
+		for _, r := range fo.results {
+			m[r.agentName] = true
+		}
+		return m
+	}
+	tests := []struct {
+		name    string
+		opts    fanOutOptions
+		want    []string
+		offline bool
+	}{
+		{"nil means all", fanOutOptions{}, []string{"a", "b", "c"}, true},
+		{"subset", fanOutOptions{agents: []string{"a"}}, []string{"a"}, false},
+		{"subset two", fanOutOptions{agents: []string{"a", "c"}}, []string{"a", "c"}, false},
+		{"empty subset means none", fanOutOptions{agents: []string{}}, nil, false},
+		{"unknown name", fanOutOptions{agents: []string{"nope"}}, nil, false},
+		{"offline in subset", fanOutOptions{agents: []string{"off", "b"}}, []string{"b"}, true},
+		{"exclude", fanOutOptions{exclude: []string{"a", "off"}}, []string{"b", "c"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.opts.deadline = 5 * time.Second
+			fo := fanOutListSessions(context.Background(), h, tt.opts)
+			got := names(fo)
+			if len(got) != len(tt.want) {
+				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+			for _, n := range tt.want {
+				if !got[n] {
+					t.Errorf("missing %s in %v", n, got)
+				}
+			}
+			sawOffline := false
+			for _, e := range fo.errs {
+				if e.AgentName == "off" && e.Error == "agent offline" {
+					sawOffline = true
+				}
+			}
+			if sawOffline != tt.offline {
+				t.Errorf("offline error reported = %v, want %v (%+v)", sawOffline, tt.offline, fo.errs)
+			}
+		})
+	}
+	if len(h.List()) != 4 {
+		t.Errorf("filtering corrupted the hub listing: %d agents", len(h.List()))
+	}
+}
+
+func TestListAllSessions_PassesThroughNonStandardSessions(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	// A shape wireSession cannot decode (state is a number): /api/v1/sessions
+	// passes it through untouched, as before the shared fan-out.
+	connectFakeAgent(t, h, wsURL, "agent-odd", cadenceProfiles, func(method string, _ json.RawMessage) (any, *hub.RPCError) {
+		return map[string]any{"sessions": []map[string]any{{"id": "x", "state": 3}}}, nil
+	})
+	rw := httptest.NewRecorder()
+	handleListAllSessions(h, listAllSessionsDeadline)(rw, httptest.NewRequest("GET", "/api/v1/sessions", nil))
+	if rw.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rw.Code)
+	}
+	var out struct {
+		Agents []struct {
+			AgentName string          `json:"agent_name"`
+			Sessions  json.RawMessage `json:"sessions"`
+		} `json:"agents"`
+	}
+	json.Unmarshal(rw.Body.Bytes(), &out)
+	if len(out.Agents) != 1 || string(out.Agents[0].Sessions) != `[{"id":"x","state":3}]` {
+		t.Errorf("expected raw passthrough, got %s", rw.Body.String())
+	}
+}
+
+func TestSessionDirectory_TimedOutDiscoveryNotCached(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	slow := &mutableAgent{sessions: cadenceSessions, delay: 300 * time.Millisecond}
+	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, slow.handler())
+	dir := newSessionDirectory(h)
+	dir.ttl = time.Hour
+	dir.deadline = 50 * time.Millisecond
+
+	_, errs := dir.discover(context.Background())
+	if len(errs) != 1 || errs[0].AgentName != "agent-a" {
+		t.Fatalf("expected agent-a to be reported as timed out, got %+v", errs)
+	}
+	dir.mu.Lock()
+	cached := dir.cached
+	dir.mu.Unlock()
+	if cached != nil {
+		t.Fatal("a timed-out fan-out must not be cached")
+	}
+	// A second call fans out again (the fake agent serves requests one at a
+	// time, so the second call is only seen once the first one's sleep ends).
+	dir.discover(context.Background())
+	waitFor(t, "a second listSessions call", func() bool { return slow.lists.Load() == 2 })
 }
