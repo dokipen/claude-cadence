@@ -1531,3 +1531,29 @@ def test_orphan_launch_fails_closed_on_strict_list_error(tmp_path):
     hub.strict_error = RuntimeError("404")
     wt._launch_queue([], {5: {"number": 5, "blockers": []}})
     assert hub.created == []
+
+
+def test_peek_without_input_line_does_not_clear_unsent(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.tick()
+    iss.set(1, "REFINED")
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    hub.sess[sid].update(waiting_for_input=True,
+                         prompt_context=w.strip_ansi(RAW_GHOST))
+    mk.peek.screens[sid] = "\u23f5\u23f5 auto mode on"  # footer only
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert hub.sent == []
+
+
+def test_adopted_pruned_when_ticket_leaves_in_progress(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    wt.s["adopted"] = [5, 6]
+    iss.set(5, "IN_PROGRESS")
+    iss.set(6, "CLOSED")
+    wt.tick()
+    assert wt.s["adopted"] == [5]

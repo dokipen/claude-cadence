@@ -502,6 +502,7 @@ class Watcher:
                 if n in self.s["queue"]:
                     self.s["queue"].remove(n)
         self.s["orphans"] = keep
+        self.s["adopted"] = [n for n in self.s["adopted"] if n in ip]
         eligible = [n for n in sorted(ip)
                     if str(n) not in self.s["tracked"]
                     and n not in self.s["queue"]
@@ -772,7 +773,9 @@ class Watcher:
             # (ghost text) looks typed. Confirm on a raw peek, ghost removed;
             # if the peek is unavailable, keep treating it as unsent.
             raw = self._peek(tr)
-            if raw is not None and raw.strip() and is_idle_box(raw):
+            if raw is not None and is_idle_box(raw) \
+                    and _INPUT_LINE.search(
+                        raw.replace("\r", "\n")[-600:]):
                 unsent = idle_input_text(raw)
         if kind == IDLE:
             if tr.get("idle_since") is None:
