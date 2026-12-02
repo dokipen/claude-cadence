@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dokipen/claude-cadence/services/agent-hub/internal/audit"
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/config"
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/hub"
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/metrics"
@@ -70,8 +71,20 @@ func main() {
 	h.SetMaxAgentConnections(cfg.MaxAgentConnections)
 	h.Start()
 
+	// Open the config-write audit log when remote config writes are enabled.
+	var restOpts []rest.Option
+	if len(cfg.ConfigWrite.Principals) > 0 {
+		store, err := audit.Open(cfg.Audit.Path)
+		if err != nil {
+			slog.Error("failed to open audit log", "path", cfg.Audit.Path, "error", err)
+			os.Exit(1)
+		}
+		defer store.Close()
+		restOpts = append(restOpts, rest.WithAuditStore(store))
+	}
+
 	// Create and start REST server.
-	srv := rest.New(h, cfg, rest.WithVersion(Version))
+	srv := rest.New(h, cfg, append(restOpts, rest.WithVersion(Version))...)
 
 	// Background goroutine to snapshot gauge metrics periodically.
 	metricsCtx, metricsCancel := context.WithCancel(context.Background())

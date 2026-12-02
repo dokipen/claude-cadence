@@ -42,6 +42,10 @@ type ConnectedAgent struct {
 	meta                   AgentMeta
 	configPath             string
 	configReport           map[string]any // already redacted; nil if none reported
+	// writtenConfig is the redacted view of the config agentd last wrote to
+	// disk via writeConfig/revertConfig since this registration. It differs
+	// from configReport (the running config) until agentd restarts.
+	writtenConfig map[string]any
 
 	terminalMu       sync.Mutex
 	terminalChannels map[uuid.UUID]*terminalRelay
@@ -89,6 +93,28 @@ func (a *ConnectedAgent) Config() ConfigReport {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return ConfigReport{Meta: a.meta, Path: a.configPath, Config: a.configReport}
+}
+
+// ConfigBaseline returns the redacted view of the config currently on disk as
+// far as the hub knows: the last written config if a write or revert happened
+// since registration, otherwise the reported running config. Used as the "old"
+// side of config-change audit diffs.
+func (a *ConnectedAgent) ConfigBaseline() map[string]any {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.writtenConfig != nil {
+		return a.writtenConfig
+	}
+	return a.configReport
+}
+
+// SetWrittenConfig records the redacted view of a config agentd just wrote.
+// The value is redacted again here so raw secrets can never be retained.
+func (a *ConnectedAgent) SetWrittenConfig(cfg map[string]any) {
+	red, _ := redact.Tree(cfg).(map[string]any)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.writtenConfig = red
 }
 
 // Meta returns the agent's reported metadata.

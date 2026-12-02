@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/dokipen/claude-cadence/services/agent-hub/internal/audit"
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/config"
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/hub"
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/proxy"
@@ -21,16 +22,23 @@ type Server struct {
 	addr       atomic.Value // stores string; set in New() and updated in Start() after bind, read by Addr()
 }
 
-// Option configures optional Server settings.
+// Option configures optional Server settings and dependencies.
 type Option func(*options)
 
 type options struct {
-	version string
+	version    string
+	auditStore *audit.Store
 }
 
 // WithVersion sets the build version reported by GET /api/v1/version.
 func WithVersion(v string) Option {
 	return func(o *options) { o.version = v }
+}
+
+// WithAuditStore sets the audit store for agentd config writes. Without one,
+// the config write endpoints refuse every request.
+func WithAuditStore(s *audit.Store) Option {
+	return func(o *options) { o.auditStore = s }
 }
 
 // New creates a new REST server.
@@ -76,6 +84,21 @@ func New(h *hub.Hub, cfg *config.Config, opts ...Option) *Server {
 	versionHandler = rateLimiter(cfg.RateLimit)(versionHandler)
 	versionHandler = metricsMiddleware(versionHandler)
 	mux.Handle("GET /api/v1/version", versionHandler)
+
+	// agentd config write endpoints — registered on the outer mux (more
+	// specific than /api/v1/) because they use their own principal-token
+	// authorization instead of the shared read token.
+	cw := newConfigWriter(h, cfg, o.auditStore)
+	writeMux := http.NewServeMux()
+	writeMux.HandleFunc("PUT /api/v1/agents/{name}/config", cw.handleWrite)
+	writeMux.HandleFunc("POST /api/v1/agents/{name}/config/revert", cw.handleRevert)
+	var writeHandler http.Handler = cw.auth(writeMux)
+	writeHandler = maxBodyMiddleware(writeHandler)
+	writeHandler = bodyReadDeadlineMiddleware(BodyReadTimeout)(writeHandler)
+	writeHandler = rateLimiter(cfg.RateLimit)(writeHandler)
+	writeHandler = metricsMiddleware(writeHandler)
+	mux.Handle("PUT /api/v1/agents/{name}/config", writeHandler)
+	mux.Handle("POST /api/v1/agents/{name}/config/revert", writeHandler)
 
 	// Terminal WebSocket — rate limited and auth-protected, but no body-read
 	// deadline: setting a connection-level read deadline would kill live sessions.

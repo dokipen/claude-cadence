@@ -1,0 +1,395 @@
+package rest
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dokipen/claude-cadence/services/agent-hub/internal/audit"
+	"github.com/dokipen/claude-cadence/services/agent-hub/internal/config"
+	"github.com/dokipen/claude-cadence/services/agent-hub/internal/hub"
+	"github.com/dokipen/claude-cadence/services/agent-hub/internal/redact"
+	"github.com/google/uuid"
+)
+
+// Config writes are a separate authorization tier from the shared read token:
+// only named principals from config_write.principals may change an agentd's
+// config, and each change is recorded in the audit log under that name.
+//
+// Status codes for PUT /api/v1/agents/{name}/config and
+// POST /api/v1/agents/{name}/config/revert:
+//
+//	401 missing or unknown token
+//	403 valid read token that is not on the write allow-list, or writes not enabled
+//	404 unknown agent, or (revert) no backup to restore
+//	409 live sessions without force, or writes disabled on the agentd
+//	400 invalid config or an unresolvable [REDACTED] placeholder
+//	503 agent offline, live-session probe failed without force, or audit unavailable
+//	502/504 agent communication error / timeout
+
+// principal is a resolved write identity.
+type principal struct {
+	name  string
+	token []byte
+}
+
+type principalCtxKey struct{}
+
+// resolvePrincipals reads each principal's token from its env var. Principals
+// with an unset token, a token equal to the read API token, or a token shared
+// with an earlier principal are skipped with a warning (fail closed).
+func resolvePrincipals(cfg *config.Config) []principal {
+	readToken := ""
+	if cfg.Auth.Mode == "token" {
+		readToken = cfg.Auth.ResolveToken()
+	}
+	var out []principal
+	seen := make(map[string]bool)
+	for _, p := range cfg.ConfigWrite.Principals {
+		tok := strings.TrimSpace(os.Getenv(p.TokenEnvVar))
+		switch {
+		case tok == "":
+			slog.Warn("config_write principal disabled: token env var is empty", "principal", p.Name, "env_var", p.TokenEnvVar)
+			continue
+		case readToken != "" && tok == readToken:
+			slog.Warn("config_write principal disabled: token equals the read API token", "principal", p.Name)
+			continue
+		case seen[tok]:
+			slog.Warn("config_write principal disabled: token shared with another principal", "principal", p.Name)
+			continue
+		}
+		seen[tok] = true
+		out = append(out, principal{name: p.Name, token: []byte(tok)})
+	}
+	return out
+}
+
+// configWriter serves the config write/revert endpoints.
+type configWriter struct {
+	h          *hub.Hub
+	store      *audit.Store
+	principals []principal
+	readToken  string // empty when auth mode is "none"
+
+	locksMu sync.Mutex
+	locks   map[string]*sync.Mutex // per-agent serialization of writes
+}
+
+func newConfigWriter(h *hub.Hub, cfg *config.Config, store *audit.Store) *configWriter {
+	cw := &configWriter{h: h, store: store, principals: resolvePrincipals(cfg), locks: make(map[string]*sync.Mutex)}
+	if cfg.Auth.Mode == "token" {
+		cw.readToken = cfg.Auth.ResolveToken()
+	}
+	if len(cw.principals) > 0 && store == nil {
+		slog.Error("config_write principals configured but no audit store; remote config writes disabled")
+	}
+	return cw
+}
+
+func (cw *configWriter) enabled() bool { return len(cw.principals) > 0 && cw.store != nil }
+
+// auth authenticates a write principal. Every principal token is compared in
+// constant time; no token is ever logged.
+func (cw *configWriter) auth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const prefix = "Bearer "
+		hdr := r.Header.Get("Authorization")
+		if !strings.HasPrefix(hdr, prefix) {
+			writeJSONError(w, http.StatusUnauthorized, "missing or invalid authorization header")
+			return
+		}
+		provided := []byte(hdr[len(prefix):])
+		var match string
+		for _, p := range cw.principals {
+			if subtle.ConstantTimeCompare(provided, p.token) == 1 && match == "" {
+				match = p.name
+			}
+		}
+		isRead := cw.readToken != "" && subtle.ConstantTimeCompare(provided, []byte(cw.readToken)) == 1
+		switch {
+		case match != "" && cw.enabled():
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalCtxKey{}, match)))
+		case match != "" || isRead || cw.readToken == "":
+			if !cw.enabled() {
+				writeJSONError(w, http.StatusForbidden, "remote agentd config writes are not enabled on this hub")
+				return
+			}
+			slog.Warn("config write denied: caller not on write allow-list", "path", r.URL.Path)
+			writeJSONError(w, http.StatusForbidden, "not authorized to modify agent config")
+		default:
+			writeJSONError(w, http.StatusUnauthorized, "invalid token")
+		}
+	})
+}
+
+func principalFrom(r *http.Request) string {
+	s, _ := r.Context().Value(principalCtxKey{}).(string)
+	return s
+}
+
+func (cw *configWriter) lockAgent(name string) func() {
+	cw.locksMu.Lock()
+	mu, ok := cw.locks[name]
+	if !ok {
+		mu = &sync.Mutex{}
+		cw.locks[name] = mu
+	}
+	cw.locksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+type writeConfigBody struct {
+	Config json.RawMessage `json:"config"`
+	Force  bool            `json:"force"`
+}
+
+type revertConfigBody struct {
+	Force bool `json:"force"`
+}
+
+// handleWrite serves PUT /api/v1/agents/{name}/config. The body is
+// {"config": {...}, "force": bool}; the config is the redacted view as
+// returned by GET .../config, edited. "[REDACTED]" values are resolved by
+// agentd against its stored config, so the hub never holds raw secrets.
+func (cw *configWriter) handleWrite(w http.ResponseWriter, r *http.Request) {
+	var body writeConfigBody
+	if err := decodeStrict(r, &body, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var submitted map[string]any
+	if len(body.Config) == 0 || json.Unmarshal(body.Config, &submitted) != nil || submitted == nil {
+		writeJSONError(w, http.StatusBadRequest, "config must be a JSON object")
+		return
+	}
+	params := map[string]json.RawMessage{"config": body.Config}
+	cw.change(w, r, audit.ActionWrite, "writeConfig", params, submitted, body.Force || queryForce(r))
+}
+
+// handleRevert serves POST /api/v1/agents/{name}/config/revert. The optional
+// body is {"force": bool}.
+func (cw *configWriter) handleRevert(w http.ResponseWriter, r *http.Request) {
+	var body revertConfigBody
+	if err := decodeStrict(r, &body, true); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cw.change(w, r, audit.ActionRevert, "revertConfig", map[string]any{}, nil, body.Force || queryForce(r))
+}
+
+func queryForce(r *http.Request) bool {
+	v := strings.ToLower(r.URL.Query().Get("force"))
+	return v == "true" || v == "1"
+}
+
+// decodeStrict decodes a JSON request body, rejecting unknown fields and
+// trailing data. An empty body is allowed only when allowEmpty is set.
+func decodeStrict(r *http.Request, v any, allowEmpty bool) error {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		if allowEmpty && errors.Is(err, io.EOF) {
+			return nil
+		}
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			return fmt.Errorf("request body too large")
+		}
+		return fmt.Errorf("invalid request body")
+	}
+	if dec.More() {
+		return fmt.Errorf("invalid request body: trailing data")
+	}
+	return nil
+}
+
+type liveSession struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	State string `json:"state"`
+}
+
+// liveSessions lists the agent's sessions and returns those that a restart
+// would kill: state creating or running (same rule as install/deploy's
+// guard_live_sessions).
+func (cw *configWriter) liveSessions(ctx context.Context, agent *hub.ConnectedAgent) ([]liveSession, error) {
+	callCtx, cancel := context.WithTimeout(ctx, listAllSessionsTimeout)
+	defer cancel()
+	raw, err := cw.h.Call(callCtx, agent, "listSessions", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	var res struct {
+		Sessions []liveSession `json:"sessions"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, fmt.Errorf("invalid listSessions response")
+	}
+	live := []liveSession{}
+	for _, s := range res.Sessions {
+		if s.State == "creating" || s.State == "running" {
+			live = append(live, liveSession{ID: redact.String(s.ID), Name: redact.String(s.Name), State: s.State})
+		}
+	}
+	return live, nil
+}
+
+// allowsConfigWrite reports whether the agent's running config enables remote
+// writes. Checking up front avoids a 30s RPC timeout against agentd builds
+// that predate writeConfig (they ignore unknown methods).
+func allowsConfigWrite(cfg map[string]any) bool {
+	hubSec, _ := cfg["hub"].(map[string]any)
+	v, _ := hubSec["allow_config_write"].(bool)
+	return v
+}
+
+type configWriteRPCResult struct {
+	OK              bool           `json:"ok"`
+	BackupCreated   bool           `json:"backup_created"`
+	RestartRequired bool           `json:"restart_required"`
+	Config          map[string]any `json:"config"`
+}
+
+// change runs the shared write/revert flow: resolve agent, precheck, live
+// session guard, audit "attempted", call agentd, audit the outcome.
+func (cw *configWriter) change(w http.ResponseWriter, r *http.Request, action, method string, params any, submitted map[string]any, force bool) {
+	name := r.PathValue("name")
+	who := principalFrom(r)
+
+	agent, ok := cw.h.Get(name)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "agent not found")
+		return
+	}
+	if agent.Status() != hub.StatusOnline {
+		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("agent %q is offline: config changes need a connected agentd", name))
+		return
+	}
+	rep := agent.Config()
+	if rep.Config == nil {
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf("agent %q did not report its config; upgrade agentd to enable remote config writes", name))
+		return
+	}
+	if !allowsConfigWrite(rep.Config) {
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf("remote config writes are disabled on agent %q (set hub.allow_config_write: true in its config and restart agentd)", name))
+		return
+	}
+
+	unlock := cw.lockAgent(name)
+	defer unlock()
+
+	live, err := cw.liveSessions(r.Context(), agent)
+	switch {
+	case err != nil && !force:
+		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("could not verify live sessions on agent %q; retry, or set force to proceed", name))
+		return
+	case len(live) > 0 && !force:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error":         fmt.Sprintf("%d live session(s) on agent %q would be terminated when agentd restarts to apply this change; finish them first or set force", len(live), name),
+			"live_sessions": len(live),
+			"sessions":      live,
+		})
+		return
+	}
+
+	rec := audit.Record{
+		ID:           uuid.NewString(),
+		Time:         time.Now().UTC(),
+		Principal:    who,
+		Agent:        name,
+		Action:       action,
+		Outcome:      audit.OutcomeAttempted,
+		Forced:       force,
+		LiveSessions: len(live),
+	}
+	if err := cw.store.Append(rec); err != nil {
+		slog.Error("config change refused: audit log unavailable", "agent", name, "action", action, "error", err)
+		writeJSONError(w, http.StatusServiceUnavailable, "audit log unavailable; config change refused")
+		return
+	}
+	oldCfg := agent.ConfigBaseline()
+
+	callCtx, cancel := context.WithTimeout(r.Context(), rpcCallTimeout)
+	defer cancel()
+	raw, callErr := cw.h.Call(callCtx, agent, method, params)
+
+	var res configWriteRPCResult
+	if callErr == nil && (json.Unmarshal(raw, &res) != nil || !res.OK) {
+		callErr = errors.New("invalid response from agentd")
+	}
+	if callErr != nil {
+		rec.Time, rec.Outcome, rec.Error = time.Now().UTC(), audit.OutcomeFailed, callErr.Error()
+		if err := cw.store.Append(rec); err != nil {
+			slog.Error("failed to write audit record", "agent", name, "action", action, "error", err)
+		}
+		slog.Warn("config change failed", "agent", name, "action", action, "principal", who)
+		writeConfigRPCError(w, callErr, action)
+		return
+	}
+
+	newCfg, _ := redact.Tree(res.Config).(map[string]any)
+	agent.SetWrittenConfig(newCfg)
+	diff := audit.Diff(oldCfg, newCfg)
+	if submitted != nil {
+		diff = audit.MergeSecretChanges(diff, audit.SecretPaths(submitted), oldCfg, newCfg)
+	}
+	rec.Time, rec.Outcome, rec.BackupCreated, rec.Diff = time.Now().UTC(), audit.OutcomeSucceeded, res.BackupCreated, diff
+	resp := map[string]any{
+		"ok":               true,
+		"backup_created":   res.BackupCreated,
+		"restart_required": res.RestartRequired,
+		"config":           newCfg,
+		"redacted_diff":    diff,
+		"audit_id":         rec.ID,
+	}
+	if err := cw.store.Append(rec); err != nil {
+		slog.Error("config changed but audit record failed", "agent", name, "action", action, "audit_id", rec.ID, "error", err)
+		resp["audit_warning"] = "change applied, but its outcome could not be written to the audit log (an attempted record exists)"
+	}
+	slog.Info("config changed", "agent", name, "action", action, "principal", who, "forced", force, "changes", len(diff), "audit_id", rec.ID)
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(resp); err != nil {
+		slog.Error("failed to encode config write response", "error", err)
+	}
+}
+
+// writeConfigRPCError maps writeConfig/revertConfig errors to HTTP. agentd
+// messages for these methods are safe to return (they never carry values).
+func writeConfigRPCError(w http.ResponseWriter, err error, action string) {
+	var ce *hub.CallError
+	if errors.As(err, &ce) {
+		msg := redact.String(ce.RPCError.Message)
+		switch ce.RPCError.Code {
+		case hub.RPCErrInvalidArgument:
+			writeJSONError(w, http.StatusBadRequest, msg)
+		case hub.RPCErrNotFound:
+			if action == audit.ActionRevert {
+				writeJSONError(w, http.StatusNotFound, "no config backup to revert to: "+msg)
+				return
+			}
+			writeJSONError(w, http.StatusNotFound, msg)
+		case hub.RPCErrFailedPrecondition:
+			writeJSONError(w, http.StatusConflict, msg)
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "agentd failed to apply the config change")
+		}
+		return
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeJSONError(w, http.StatusGatewayTimeout, "agent timeout; the change may or may not have been applied")
+		return
+	}
+	writeJSONError(w, http.StatusBadGateway, "agent communication error")
+}

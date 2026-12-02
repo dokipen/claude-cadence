@@ -113,8 +113,8 @@ func TestIntegration_AgentConfigEndpoint(t *testing.T) {
 	if code, _ := doReq(t, "GET", baseURL+"/api/v1/agents/cfg-agent/config", ""); code != 401 {
 		t.Errorf("no token: %d", code)
 	}
-	// Non-GET rejected.
-	for _, m := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+	// Non-GET rejected (PUT is the config write endpoint; see config_write_test.go).
+	for _, m := range []string{"POST", "PATCH", "DELETE"} {
 		if code, _ := doReq(t, m, baseURL+"/api/v1/agents/cfg-agent/config", apiToken); code != 405 {
 			t.Errorf("%s: got %d, want 405", m, code)
 		}
