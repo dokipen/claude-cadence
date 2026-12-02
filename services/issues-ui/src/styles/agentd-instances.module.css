@@ -22,6 +22,7 @@
 .installLink {
   color: var(--primary-light);
   font-size: 0.875rem;
+  text-decoration: underline;
 }
 
 .table {

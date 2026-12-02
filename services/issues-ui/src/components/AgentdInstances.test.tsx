@@ -102,6 +102,7 @@ describe("AgentdInstances", () => {
 
   it("links to the install instructions page when instances exist", () => {
     render(<AgentdInstances sessions={sessions} />);
+    expect(screen.getByTestId("agentd-row-a1")).toBeTruthy();
     const link = screen.getByRole("link", { name: "Install agentd" });
     expect(link.getAttribute("href")).toBe("/install.html");
   });
