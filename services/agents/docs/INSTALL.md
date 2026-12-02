@@ -27,6 +27,12 @@ make build
 
 If Go is unavailable, the `install/install.sh` script can drive the build automatically when run from the source tree.
 
+`./agentd` and `./agentd-linux` (and `services/agent-hub/agent-hub{,-linux}`) are
+gitignored build artefacts. `install/deploy.sh` in both services always rebuilds them
+from the current checkout before installing, so a stale binary left in the service
+directory is never shipped, and prints the installed version (`--version`) when done.
+Go is therefore required on the machine running the deploy.
+
 ---
 
 ## 3. Installation

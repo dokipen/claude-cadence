@@ -56,12 +56,14 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# --- Verify binary exists ---
+# --- Build from the current checkout ---
+# Always rebuild so a stale binary left in the service dir is never shipped
+# (#721). make is incremental, so this is cheap when nothing changed.
 
 BINARY="$SERVICE_DIR/agent-hub-linux"
-if [[ ! -f "$BINARY" ]]; then
-    error "Linux binary not found at $BINARY. Run 'make build-linux' first."
-fi
+command -v go >/dev/null 2>&1 || error "go is required to build agent-hub from this checkout."
+info "Building agent-hub (linux) from $(git -C "$SERVICE_DIR" describe --tags --always --dirty 2>/dev/null || echo dev)..."
+make -C "$SERVICE_DIR" --no-print-directory build-linux || error "Build failed ('make build-linux' in $SERVICE_DIR)."
 
 info "Deploying agent-hub to $HOST..."
 
@@ -136,5 +138,7 @@ if ssh "$HOST" "systemctl is-active $UNIT_NAME >/dev/null 2>&1"; then
 else
     warn "agent-hub may not have started. Check: ssh $HOST journalctl -u $UNIT_NAME -n 20"
 fi
+
+info "Installed agent-hub version on $HOST: $(ssh "$HOST" "$REMOTE_BINARY --version" 2>/dev/null || echo unknown)"
 
 info "Deploy complete!"

@@ -103,6 +103,23 @@ validate_yaml_string "$HUB_URL" "hub-url"
 
 info "Deploying agentd '$NAME' ($MODE)..."
 
+# --- Build from the current checkout ---
+# Always rebuild so a stale binary left in the service dir is never shipped
+# (#721). make is incremental, so this is cheap when nothing changed.
+
+build_binary() {
+    local target="$1"
+    command -v go >/dev/null 2>&1 || error "go is required to build agentd from this checkout."
+    info "Building agentd ($target) from $(git -C "$SERVICE_DIR" describe --tags --always --dirty 2>/dev/null || echo dev)..."
+    make -C "$SERVICE_DIR" --no-print-directory "$target" || error "Build failed ('make $target' in $SERVICE_DIR)."
+}
+
+if [[ "$MODE" == "remote" ]]; then
+    build_binary build-linux
+else
+    build_binary build
+fi
+
 # --- Read HUB_AGENT_TOKEN from hub's env file ---
 
 info "Reading HUB_AGENT_TOKEN from $HUB_HOST..."
@@ -118,9 +135,6 @@ fi
 
 deploy_remote() {
     local binary="$SERVICE_DIR/agentd-linux"
-    if [[ ! -f "$binary" ]]; then
-        error "Linux binary not found at $binary. Run 'GOOS=linux GOARCH=amd64 go build -o agentd-linux ./cmd/agentd' first."
-    fi
 
     local remote_binary="/usr/local/bin/agentd"
     local remote_config_dir="/etc/agentd"
@@ -196,6 +210,7 @@ EOF
     else
         warn "agentd may not have started. Check: ssh $HOST journalctl -u agentd -n 20"
     fi
+    info "Installed agentd version on $HOST: $(ssh "$HOST" "$remote_binary --version" 2>/dev/null || echo unknown)"
 }
 
 # ===========================================================================
@@ -204,15 +219,6 @@ EOF
 
 deploy_local() {
     local binary="$SERVICE_DIR/agentd"
-    if [[ ! -f "$binary" ]]; then
-        # Try building
-        if command -v go >/dev/null 2>&1 && [[ -f "$SERVICE_DIR/go.mod" ]]; then
-            info "Building agentd from source..."
-            (cd "$SERVICE_DIR" && go build -ldflags "-X github.com/dokipen/claude-cadence/services/agents/internal/hub.Version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)" -o agentd ./cmd/agentd)
-        else
-            error "No agentd binary found. Run 'make build' first."
-        fi
-    fi
 
     local bin_dir="$HOME/bin"
     local config_dir="$HOME/.config/agentd"
@@ -354,6 +360,7 @@ PLIST
     else
         warn "agentd may not have started. Check: cat $root_dir/agentd.log"
     fi
+    info "Installed agentd version: $("$bin_dir/agentd" --version 2>/dev/null || echo unknown)"
 }
 
 # --- Dispatch ---
