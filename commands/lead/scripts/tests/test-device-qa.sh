@@ -386,6 +386,7 @@ run_attach_env() {
   ERR="$(cat "$ROOT/err")"
 }
 branch_tip() { git --git-dir="$ORIGIN" rev-parse -q --verify refs/heads/qa-screenshots 2>/dev/null; }
+tmp_refs() { git -C "$REPO" for-each-ref --format='%(refname)' refs/qa-tmp/; }
 comments() { grep -c '^gh pr comment' "$STUB_DIR/calls" 2>/dev/null || true; }
 
 # 10. --dry-run pushes nothing and comments nothing.
@@ -421,6 +422,7 @@ run_attach --pr 12 --device android-device --file "$PNG2"
 expect_rc "second attach" 0
 TIP2="$(branch_tip)"
 check "second attach: parent is first" [ "$(git --git-dir="$ORIGIN" log -1 --format=%P "$TIP2")" = "$TIP1" ]
+check "second attach: no refs/qa-tmp left" [ -z "$(tmp_refs)" ]
 check "second attach: two files" [ "$(git --git-dir="$ORIGIN" ls-tree -r --name-only "$TIP2" | wc -l | tr -d ' ')" -eq 2 ]
 check "second attach: device line without name" grep -qx '\*\*Device:\*\* android-device' "$STUB_DIR/body"
 check "second attach: no note paragraph" [ "$(wc -l < "$STUB_DIR/body" | tr -d ' ')" -eq 6 ]
@@ -457,6 +459,7 @@ TIP4="$(branch_tip)"
 check "rejected twice: two retry warnings" [ "$(grep -c 'rejected, retrying' "$ROOT/err")" -eq 2 ]
 check "rejected twice: parent is previous tip" [ "$(git --git-dir="$ORIGIN" log -1 --format=%P "$TIP4")" = "$TIP3" ]
 check "rejected twice: one comment" [ "$(comments)" -eq 1 ]
+check "rejected twice: no refs/qa-tmp left" [ -z "$(tmp_refs)" ]
 
 # 16. Push always rejected: exit 1, no comment, tip unchanged.
 echo always > "$STUB_DIR/rejects"
@@ -465,11 +468,13 @@ expect_rc "always rejected" 1
 check "always rejected: message" grep -q 'still failing after 3 attempts' "$ROOT/err"
 check "always rejected: no comment" [ "$(comments)" -eq 0 ]
 check "always rejected: tip unchanged" [ "$(branch_tip)" = "$TIP4" ]
+check "always rejected: no refs/qa-tmp left" [ -z "$(tmp_refs)" ]
 rm -f "$STUB_DIR/rejects"
 
 # 17. gh failures.
 run_attach_env STUB_GH_FAIL=comment --pr 13 --device ios-simulator --file "$PNG"
 expect_rc "comment fails" 1
+check "comment fails: no refs/qa-tmp left" [ -z "$(tmp_refs)" ]
 check "comment fails: stderr has the image URL" grep -q 'blob/[0-9a-f]\{40\}/pr-13/.*?raw=true' "$ROOT/err"
 TIP_BEFORE="$(branch_tip)"
 run_attach_env STUB_GH_FAIL=repo-view --pr 13 --device ios-simulator --file "$PNG"
@@ -497,6 +502,12 @@ expect_rc "device name backticks" 0
 check "device name backticks: stripped, code span" grep -qxF '**Device:** android-device — `Pixel 8`' <<<"$OUT"
 run_attach --pr 12 --device ios-simulator --file "$PNG" --device-name 'iPhone <b>' --dry-run
 expect_rc "device name with <" 2
+run_attach --pr 12 --device ios-simulator --file "$PNG" --note "see <img src=x>" --dry-run
+expect_rc "note with <" 2
+run_attach --pr 12 --device ios-simulator --file "$PNG" --note "look ![x](https://example.com/a.png)" --dry-run
+expect_rc "note with ![" 2
+run_attach --pr 12 --device ios-simulator --file "$PNG" --device-name 'Pixel ![x]' --dry-run
+expect_rc "device name with ![" 2
 run_attach --pr 12 --device ios-simulator --file "$PNG" --note "ping @someone" --dry-run
 expect_rc "note mention" 0
 check "note mention: zero-width space after @" grep -qxF "ping @$(printf '\342\200\213')someone" <<<"$OUT"

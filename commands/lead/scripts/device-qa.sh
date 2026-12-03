@@ -44,19 +44,21 @@
 #           default qa-screenshots) on origin as
 #           pr-N/<UTC yyyymmddTHHMMSSZ>-<CAP>-<blob sha[:8]>.png, using git
 #           plumbing with a temporary index (the worktree, the index and HEAD
-#           are never touched; pushes retry up to 3 times when the branch
-#           moved), then posts a PR comment embedding it with a commit-pinned
+#           are never touched; the branch is fetched into a private
+#           refs/qa-tmp/<pid> ref, deleted on exit; pushes retry up to 3
+#           times when the branch moved), then posts a PR comment embedding it with a commit-pinned
 #           URL (https://github.com/OWNER/REPO/blob/COMMIT/PATH?raw=true).
 #           Prints the image URL as the last line. --dry-run builds the
 #           commit but neither pushes nor comments; it prints what it would
 #           push and the comment body.
 #           N: PR number. CAP: one of the capabilities above. PNG: a regular
 #           file with the PNG signature, at most QA_SCREENSHOT_MAX_BYTES
-#           (default 10485760), and not a symlink. --device-name: one line,
-#           no control characters or "<", at most 200 characters; backticks
+#           (default 10485760), and not a symlink; it is copied once and
+#           only the copy is checked and stored. --device-name: one line,
+#           no control characters, "<" or "![", at most 200 bytes; backticks
 #           are stripped and it is shown as an inline code span. --note: may
-#           span lines (CRs are stripped), no other control characters, at
-#           most 4000 characters; a zero-width space is put after every "@"
+#           span lines (CRs are stripped), no other control characters, no
+#           "<" or "![", at most 4000 bytes; a zero-width space is put after every "@"
 #           so it mentions no one. QA_SCREENSHOT_BRANCH must match
 #           ^qa-[A-Za-z0-9._-]+$. OWNER/REPO comes from
 #           `gh repo view --json nameWithOwner`. If git has no identity,
@@ -289,6 +291,18 @@ cmd_plan() {
 
 # --- attach ------------------------------------------------------------------
 
+DQ_TMP=""
+DQ_TMPREF=""
+# attach_cleanup: removes attach's temp dir and private fetch ref (EXIT trap).
+attach_cleanup() {
+  if [ -n "$DQ_TMPREF" ]; then
+    git update-ref -d "$DQ_TMPREF" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$DQ_TMP" ]; then
+    rm -rf "$DQ_TMP"
+  fi
+}
+
 cmd_attach() {
   local pr="" cap="" file="" device_name="" note="" dry_run=0
   while [ $# -gt 0 ]; do
@@ -317,21 +331,30 @@ cmd_attach() {
   [ -e "$file" ] || usage_error "--file: no such file: $file"
   [ -f "$file" ] || usage_error "--file: not a regular file: $file"
   [ -r "$file" ] || usage_error "--file: not readable: $file"
+
+  # Work on a private copy, so the file checked is the file stored.
+  DQ_TMP="$(mktemp -d)"
+  trap attach_cleanup EXIT
+  trap 'exit 1' INT TERM
+  local tmp="$DQ_TMP" shot="$DQ_TMP/shot.png"
+  cp -P -- "$file" "$shot" || die "--file: could not copy $file"
+  [ -f "$shot" ] && [ ! -L "$shot" ] || usage_error "--file: not a regular file: $file"
   local sig size
-  sig="$(head -c 8 < "$file" | od -An -tx1 | tr -d ' \n')"
+  sig="$(head -c 8 < "$shot" | od -An -tx1 | tr -d ' \n')"
   [ "$sig" = "89504e470d0a1a0a" ] || usage_error "--file: not a PNG: $file"
-  size="$(wc -c < "$file" | tr -d ' ')"
+  size="$(wc -c < "$shot" | tr -d ' ')"
   [ "$size" -le "$max" ] || usage_error "--file: $size bytes, over the $max byte limit"
 
   case "$device_name" in *[[:cntrl:]]*) usage_error "--device-name: must be one line with no control characters" ;; esac
-  case "$device_name" in *"<"*) usage_error "--device-name: '<' is not allowed" ;; esac
-  [ "${#device_name}" -le 200 ] || usage_error "--device-name: longer than 200 characters"
+  case "$device_name" in *"<"*|*"!["*) usage_error "--device-name: '<' and '![' are not allowed" ;; esac
+  [ "${#device_name}" -le 200 ] || usage_error "--device-name: longer than 200 bytes"
   device_name="${device_name//\`/}"
   note="${note//$'\r'/}"
   local note_check="${note//$'\n'/}"
   note_check="${note_check//$'\t'/}"
   case "$note_check" in *[[:cntrl:]]*) usage_error "--note: control characters are not allowed" ;; esac
-  [ "${#note}" -le 4000 ] || usage_error "--note: longer than 4000 characters"
+  case "$note" in *"<"*|*"!["*) usage_error "--note: '<' and '![' are not allowed" ;; esac
+  [ "${#note}" -le 4000 ] || usage_error "--note: longer than 4000 bytes"
   # A zero-width space (U+200B) after every @ keeps the note from mentioning anyone.
   note="${note//@/@$'\xe2\x80\x8b'}"
 
@@ -353,13 +376,8 @@ cmd_attach() {
     export GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-cadence-qa@localhost}"
   fi
 
-  local tmp
-  tmp="$(mktemp -d)"
-  # shellcheck disable=SC2064
-  trap "rm -rf '$tmp'" EXIT
-
   local blob stamp path
-  blob="$(git hash-object -w --stdin < "$file")" || die "git hash-object failed"
+  blob="$(git hash-object -w --stdin < "$shot")" || die "git hash-object failed"
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
   path="pr-$pr/$stamp-$cap-$(printf '%s' "$blob" | cut -c1-8).png"
   local msg="qa: PR #$pr screenshot ($cap)"
@@ -386,12 +404,14 @@ cmd_attach() {
       die "git ls-remote origin failed"
     fi
     if [ "$rc" -eq 0 ]; then
-      if ! git fetch -q --no-tags origin "refs/heads/$branch" 2> "$tmp/err"; then
+      # Fetch into a private ref (removed on exit), not the shared FETCH_HEAD.
+      DQ_TMPREF="refs/qa-tmp/$$"
+      if ! git fetch -q --no-tags origin "+refs/heads/$branch:$DQ_TMPREF" 2> "$tmp/err"; then
         retry_or_die "git fetch origin $branch failed"
         continue
       fi
-      if ! parent="$(git rev-parse -q --verify 'FETCH_HEAD^{commit}' 2> "$tmp/err")"; then
-        retry_or_die "fetched $branch but FETCH_HEAD is not a commit"
+      if ! parent="$(git rev-parse -q --verify "$DQ_TMPREF^{commit}" 2> "$tmp/err")"; then
+        retry_or_die "fetched $branch but $DQ_TMPREF is not a commit"
         continue
       fi
     fi

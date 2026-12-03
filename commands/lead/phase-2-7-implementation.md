@@ -111,6 +111,7 @@ VISUAL_PATTERN='^services/issues-ui/'            # from ### Visual/UI changes
 
 For device changes, run the plan instead of a grep:
 ```bash
+git fetch origin   # plan reads the base ref, so refresh it first
 bash "$CADENCE_ROOT/commands/lead/scripts/device-qa.sh" plan
 ```
 It prints one `CAPABILITY PATTERN` line for each `### Device changes` pattern the PR diff (`REF...HEAD`) matches. `REF` defaults to origin's default branch; `--base REF` changes it. Empty output means no device QA. `patterns` prints every configured line. `plan` reads `### Device changes` from the config files as committed on the base ref, not from the PR's tree, so a PR cannot add or drop its own device trigger; a new pattern takes effect once it merges.
