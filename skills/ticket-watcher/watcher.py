@@ -10,6 +10,7 @@ Python 3 stdlib only (optional `websockets` for `peek`).
 import argparse
 import collections
 import hashlib
+import ipaddress
 import itertools
 import json
 import os
@@ -776,9 +777,61 @@ class IssuesError(RuntimeError):
 
 
 AUTH_MSG = 'AUTH EXPIRED: run "gh auth token | issues auth login --pat -"'
-NET_MSG = ("NETWORK DOWN: restart the watcher from the live session "
-           "(kill the saved PID, relaunch with the same --state-dir)")
+NET_RESTART = "kill the saved PID, relaunch with the same --state-dir"
 NET_RESTORED_MSG = "network restored"
+# The issues CLI's cause suffix (services/issues-cli/src/errors.ts):
+# `fetch failed (EHOSTUNREACH 192.168.86.28:443)`.
+_NET_CAUSE_RE = re.compile(r"\((E[A-Z]+(?: [^()\s]+)?)\)")
+_NET_CODE_RE = re.compile(r"\bE[A-Z_]{3,}\b")
+_URLERROR_RE = re.compile(r"<urlopen error (.+)>", re.S)
+
+
+def _net_cause(text):
+    """The cause named in a network error's text, or None."""
+    causes = _NET_CAUSE_RE.findall(text)
+    if causes:
+        return causes[-1]
+    m = _URLERROR_RE.search(text)
+    if m:
+        return m.group(1).strip()
+    codes = _NET_CODE_RE.findall(text)
+    return codes[-1] if codes else None
+
+
+def _is_private_addr(addr):
+    """True if `addr` (IPv4/IPv6, optional :port) is a private address."""
+    addr = addr.strip("[]")
+    # Port first: "fd00::1:443" also parses as a bare IPv6 address.
+    cands = [addr]
+    if ":" in addr:
+        cands.insert(0, addr.rsplit(":", 1)[0].strip("[]"))
+    for c in cands:
+        try:
+            return ipaddress.ip_address(c).is_private
+        except ValueError:
+            continue
+    return False
+
+
+def net_down_message(text):
+    """The NETWORK DOWN log line for the latest network error text (#808).
+    EHOSTUNREACH to a private address is agentd's macOS Local Network
+    permission (#805), which a restart does not fix; other causes are
+    usually the launching session's dead network proxy (#715)."""
+    cause = _net_cause(text or "")
+    if not cause:
+        return "NETWORK DOWN: restart the watcher from the live session (%s)" \
+            % NET_RESTART
+    code, _, addr = cause.partition(" ")
+    if code == "EHOSTUNREACH" and addr and _is_private_addr(addr):
+        return ("NETWORK DOWN (%s): likely agentd lost macOS Local Network "
+                "permission (see the deploy-agentd skill, #805); restarting "
+                "the watcher will not help" % cause)
+    return ("NETWORK DOWN (%s): a restart helps only if the session that "
+            "launched the watcher exited or restarted (its network proxy "
+            "died): %s" % (cause, NET_RESTART))
+
+
 # The issues CLI's auth-error line (services/issues-cli/src/errors.ts), at
 # the start of a stderr line, possibly wrapped in chalk colour codes.
 _AUTH_ERR_RE = re.compile(
@@ -1059,6 +1112,7 @@ class Watcher:
         self._net_hit = False
         self._net_unknown = False
         self._net_fails = 0
+        self._net_text = ""  # latest network error text this outage
         self.net_logged = False
         self._once = set()
         self._peeks = 0
@@ -1212,6 +1266,7 @@ class Watcher:
         """Record a network error seen anywhere in this tick."""
         if is_network_error(e):
             self._net_hit = True
+            self._net_text = str(e)
             return True
         return False
 
@@ -1220,11 +1275,12 @@ class Watcher:
             self._net_fails += 1
             if self._net_fails >= NET_DOWN_AFTER and not self.net_logged:
                 self.net_logged = True
-                self.log(NET_MSG)
+                self.log(net_down_message(self._net_text))
             return
         if self._net_unknown:
             return
         self._net_fails = 0
+        self._net_text = ""
         self._once.discard(("tickerr", "net"))
         if self.net_logged:
             self.net_logged = False

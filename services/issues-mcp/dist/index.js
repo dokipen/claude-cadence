@@ -34961,6 +34961,49 @@ function getRetryAfterMs(error2) {
   }
   return null;
 }
+var NetworkError = class extends Error {
+  constructor(message, options) {
+    super(message, options);
+    this.name = "NetworkError";
+  }
+};
+function formatCoded(e) {
+  const code = String(e.code);
+  if (typeof e.address === "string" && e.address) {
+    return e.port !== void 0 && e.port !== null ? `${code} ${e.address}:${String(e.port)}` : `${code} ${e.address}`;
+  }
+  if (typeof e.hostname === "string" && e.hostname) {
+    return `${code} ${e.hostname}`;
+  }
+  return code;
+}
+function hasCode(value) {
+  return typeof value === "object" && value !== null && typeof value.code === "string" && value.code !== "";
+}
+function describeNetworkError(err5) {
+  if (typeof err5 !== "object" || err5 === null) return null;
+  const cause = err5.cause;
+  if (typeof cause !== "object" || cause === null) return null;
+  if (hasCode(cause)) return formatCoded(cause);
+  const errors = cause.errors;
+  if (Array.isArray(errors)) {
+    const coded = errors.find(hasCode);
+    if (coded) return formatCoded(coded);
+  }
+  return null;
+}
+function toNetworkError(error2, url) {
+  if (error2 instanceof NetworkError) return error2;
+  if (typeof error2 !== "object" || error2 === null) return null;
+  if (error2.response !== void 0) return null;
+  const message = error2 instanceof Error ? error2.message : String(error2.message ?? "");
+  const detail = describeNetworkError(error2);
+  if (!detail && message !== "fetch failed") return null;
+  return new NetworkError(
+    `Cannot reach issues server at ${url}: ${message}${detail ? ` (${detail})` : ""}`,
+    { cause: error2 }
+  );
+}
 async function exchangeGhPat(url) {
   const ghPat = getGhPat();
   if (!ghPat) return null;
@@ -34975,6 +35018,8 @@ async function exchangeGhPat(url) {
     setResolvedRefreshToken(result.authenticateWithGitHubPAT.refreshToken);
     return newToken;
   } catch (error2) {
+    const networkError = toNetworkError(error2, url);
+    if (networkError) throw networkError;
     if (process.env.DEBUG) {
       process.stderr.write(`Auth refresh failed: ${error2 instanceof Error ? error2.message : String(error2)}
 `);
@@ -34996,6 +35041,8 @@ async function tryAuth(url) {
       setResolvedRefreshToken(result.refreshToken.refreshToken);
       return newToken;
     } catch (error2) {
+      const networkError = toNetworkError(error2, url);
+      if (networkError) throw networkError;
       if (process.env.DEBUG) {
         process.stderr.write(`Auth refresh failed: ${error2 instanceof Error ? error2.message : String(error2)}
 `);

@@ -88,8 +88,79 @@ export function getRetryAfterMs(error: unknown): number | null {
 }
 
 /**
+ * Raised when the issues server cannot be reached at all (DNS failure,
+ * connection refused, host unreachable, ...), as opposed to the server
+ * rejecting the credentials.
+ */
+export class NetworkError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "NetworkError";
+  }
+}
+
+type CodedError = { code?: unknown; address?: unknown; port?: unknown; hostname?: unknown };
+
+function formatCoded(e: CodedError): string {
+  const code = String(e.code);
+  if (typeof e.address === "string" && e.address) {
+    return e.port !== undefined && e.port !== null
+      ? `${code} ${e.address}:${String(e.port)}`
+      : `${code} ${e.address}`;
+  }
+  if (typeof e.hostname === "string" && e.hostname) {
+    return `${code} ${e.hostname}`;
+  }
+  return code;
+}
+
+function hasCode(value: unknown): value is CodedError {
+  return typeof value === "object" && value !== null &&
+    typeof (value as CodedError).code === "string" && (value as { code: string }).code !== "";
+}
+
+/**
+ * Describes the low-level network failure behind a fetch error, e.g.
+ * "EHOSTUNREACH 192.168.86.28:443", "ENOTFOUND issues.example" or "ECONNREFUSED".
+ * Reads `err.cause`, falling back to the first coded entry of `cause.errors`
+ * (undici wraps multi-address connect failures in an AggregateError).
+ * Returns null when no error code can be found.
+ */
+export function describeNetworkError(err: unknown): string | null {
+  if (typeof err !== "object" || err === null) return null;
+  const cause = (err as { cause?: unknown }).cause;
+  if (typeof cause !== "object" || cause === null) return null;
+  if (hasCode(cause)) return formatCoded(cause);
+  const errors = (cause as { errors?: unknown }).errors;
+  if (Array.isArray(errors)) {
+    const coded = errors.find(hasCode);
+    if (coded) return formatCoded(coded);
+  }
+  return null;
+}
+
+/**
+ * If `error` is a transport-level failure (no GraphQL response, and either a
+ * coded cause or undici's bare "fetch failed"), returns a NetworkError
+ * describing it; otherwise returns null.
+ */
+function toNetworkError(error: unknown, url: string): NetworkError | null {
+  if (error instanceof NetworkError) return error;
+  if (typeof error !== "object" || error === null) return null;
+  if ((error as { response?: unknown }).response !== undefined) return null;
+  const message = error instanceof Error ? error.message : String((error as { message?: unknown }).message ?? "");
+  const detail = describeNetworkError(error);
+  if (!detail && message !== "fetch failed") return null;
+  return new NetworkError(
+    `Cannot reach issues server at ${url}: ${message}${detail ? ` (${detail})` : ""}`,
+    { cause: error },
+  );
+}
+
+/**
  * Exchanges a GitHub PAT for API tokens and stores them in memory.
  * Returns the new auth token on success, null if no PAT is available or the exchange fails.
+ * Throws NetworkError if the server cannot be reached.
  */
 async function exchangeGhPat(url: string): Promise<string | null> {
   const ghPat = getGhPat();
@@ -106,6 +177,8 @@ async function exchangeGhPat(url: string): Promise<string | null> {
     setResolvedRefreshToken(result.authenticateWithGitHubPAT.refreshToken);
     return newToken;
   } catch (error) {
+    const networkError = toNetworkError(error, url);
+    if (networkError) throw networkError;
     if (process.env.DEBUG) {
       process.stderr.write(`Auth refresh failed: ${error instanceof Error ? error.message : String(error)}\n`);
     }
@@ -128,6 +201,10 @@ async function tryAuth(url: string): Promise<string | null> {
       setResolvedRefreshToken(result.refreshToken.refreshToken);
       return newToken;
     } catch (error) {
+      // An unreachable server will not be reachable for the PAT exchange either;
+      // surface the network failure instead of a misleading auth error.
+      const networkError = toNetworkError(error, url);
+      if (networkError) throw networkError;
       if (process.env.DEBUG) {
         process.stderr.write(`Auth refresh failed: ${error instanceof Error ? error.message : String(error)}\n`);
       }

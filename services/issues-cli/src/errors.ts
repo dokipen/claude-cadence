@@ -1,5 +1,6 @@
 import chalk from "chalk";
 import { isAuthError, is429Error } from "./client.js";
+import { describeNetworkError } from "./network.js";
 
 export function handleError(error: unknown): never {
   if (is429Error(error)) {
@@ -16,7 +17,9 @@ export function handleError(error: unknown): never {
         console.error(chalk.red(`Error: ${err.message}`));
       }
     } else {
-      console.error(chalk.red(`Error: ${error.message}`));
+      const detail = describeNetworkError(error);
+      const suffix = detail ? ` (${detail})` : "";
+      console.error(chalk.red(`Error: ${error.message}${suffix}`));
     }
   } else {
     console.error(chalk.red("An unexpected error occurred"));
