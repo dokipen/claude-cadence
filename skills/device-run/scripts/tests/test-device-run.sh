@@ -22,8 +22,10 @@ LOCK_SH="$SCRIPT_DIR/../../../remote-test/scripts/device-lock.sh"
 ROOT="$(mktemp -d)"
 KPIDS="$ROOT/kpids"
 PGIDS="$ROOT/pgids"
+XPIDS="$ROOT/xpids"
 : > "$KPIDS"
 : > "$PGIDS"
+: > "$XPIDS"
 
 export REMOTE_TEST_LOCK_DIR="$ROOT/locks"
 export REMOTE_TEST_LOCK_POLL=0.1
@@ -33,17 +35,26 @@ export DEVICE_RUN_POLL=0.1
 export DEVICE_RUN_STOP_TIMEOUT=5
 unset AGENTD_SESSION_ID REMOTE_TEST_LOCK_TTL REMOTE_TEST_LOCK_LEASE REMOTE_TEST_LOCK_GRACE REMOTE_TEST_DEVICE_CHECK DEVICE_RUN_LEASE DEV_DEVICE DEV_DEVICE_ID
 
-# Track keepalive pids (from lock owner files) and run process groups
-# (from the run file) so none outlives the test.
+export STUB_STATE="$ROOT/stubstate"
+FAKE_BIN="$ROOT/fakebin"
+mkdir -p "$STUB_STATE" "$FAKE_BIN"
+
+# Track keepalive pids (from lock owner files), run process groups (from
+# the run file) and stray children (from the stub) so none outlives the
+# test.
 track() {
   local f
   for f in "$REMOTE_TEST_LOCK_DIR"/*/owner; do
     [ -f "$f" ] && sed -n 's/^kpid=//p' "$f" >> "$KPIDS"
   done
   [ -f "$DEVICE_RUN_STATE_DIR/run" ] && sed -n 's/^pid=//p' "$DEVICE_RUN_STATE_DIR/run" >> "$PGIDS"
+  for f in "$STUB_STATE/child.pid" "$STUB_STATE/task.pid"; do
+    [ -f "$f" ] && cat "$f" >> "$XPIDS"
+  done
   return 0
 }
 is_keepalive() { ps -p "$1" -o command= 2>/dev/null | grep -q '_keepalive'; }
+alive() { local s; s=$(ps -p "$1" -o stat= 2>/dev/null | tr -d ' '); [ -n "$s" ] && [ "${s#Z}" = "$s" ]; }
 group_alive() {
   ps -A -o pgid= -o stat= 2>/dev/null |
     awk -v g="$1" '$1 == g && $2 !~ /^Z/ { found = 1 } END { exit !found }'
@@ -52,8 +63,13 @@ cleanup_procs() {
   local p
   track
   while read -r p; do
-    [ -n "$p" ] && group_alive "$p" && kill -KILL -- "-$p" 2>/dev/null
+    case "$p" in ''|0|1|*[!0-9]*) continue ;; esac
+    group_alive "$p" && kill -KILL -- "-$p" 2>/dev/null
   done < <(sort -u "$PGIDS")
+  while read -r p; do
+    case "$p" in ''|0|1|*[!0-9]*) continue ;; esac
+    alive "$p" && kill -KILL "$p" 2>/dev/null
+  done < <(sort -u "$XPIDS")
   while read -r p; do
     [ -n "$p" ] && is_keepalive "$p" && kill "$p" 2>/dev/null
   done < <(sort -u "$KPIDS")
@@ -62,14 +78,17 @@ cleanup_procs() {
 trap 'cleanup_procs; rm -rf "$ROOT"' EXIT
 
 # --- stubs ------------------------------------------------------------------
-export STUB_STATE="$ROOT/stubstate"
-FAKE_BIN="$ROOT/fakebin"
-mkdir -p "$STUB_STATE" "$FAKE_BIN"
 
 # mise: "tasks ls --json" prints the fixture named in $STUB_STATE/tasks
-# (local, global, none); "run dev:device" records its env, then dies (when
-# $STUB_STATE/run is "die") or prints a ready line and runs until killed;
-# "exec --" runs the rest.
+# (local, global, none); "exec --" runs the rest; "run dev:device" records
+# its env and pid, then acts by $STUB_STATE/run:
+#   (default)   prints noise (an escape sequence, a 600-char line), a ready
+#               line, and runs until killed
+#   die         exits 1 at once
+#   trapterm    on TERM writes $STUB_STATE/termed and exits
+#   ignoreterm  ignores TERM
+#   orphan      leaves a sleeping child behind and exits at once
+#   orphanlate  prints the ready line, leaves a child behind, exits after 0.5s
 cat > "$FAKE_BIN/mise" <<'STUB'
 #!/usr/bin/env bash
 case "$1 ${2:-}" in
@@ -79,47 +98,69 @@ case "$1 ${2:-}" in
       global) echo '[{"name":"dev:device","global":true}]' ;;
       none)   echo '[{"name":"verify","global":false}]' ;;
     esac ;;
-  "run dev:device")
-    printf 'DEV_DEVICE=%s\nDEV_DEVICE_ID=%s\nset=%s\n' "${DEV_DEVICE:-}" "${DEV_DEVICE_ID:-}" "${DEV_DEVICE_ID+yes}" > "$STUB_STATE/run.env"
-    echo "building for $DEV_DEVICE"
-    if [ "$(cat "$STUB_STATE/run" 2>/dev/null)" = die ]; then
-      echo "build failed: boom"
-      exit 1
-    fi
-    sleep 0.3
-    echo "READY: hot reload on"
-    while :; do sleep 0.2; done ;;
   "exec --")
     shift 2
     exec "$@" ;;
+  "run dev:device")
+    echo "$$" > "$STUB_STATE/task.pid"
+    printf 'DEV_DEVICE=%s\nDEV_DEVICE_ID=%s\nset=%s\n' "${DEV_DEVICE:-}" "${DEV_DEVICE_ID:-}" "${DEV_DEVICE_ID+yes}" > "$STUB_STATE/run.env"
+    echo "building for $DEV_DEVICE"
+    case "$(cat "$STUB_STATE/run" 2>/dev/null)" in
+      die) echo "build failed: boom"; exit 1 ;;
+      trapterm)
+        trap 'touch "$STUB_STATE/termed"; exit 0' TERM
+        echo "READY: hot reload on"
+        while :; do sleep 0.1 & wait $!; done ;;
+      ignoreterm)
+        trap '' TERM
+        echo "READY: hot reload on"
+        while :; do sleep 0.1; done ;;
+      orphan)
+        sleep 30 &
+        echo "$!" > "$STUB_STATE/child.pid"
+        exit 0 ;;
+      orphanlate)
+        echo "READY: hot reload on"
+        sleep 30 &
+        echo "$!" > "$STUB_STATE/child.pid"
+        sleep 0.5
+        exit 0 ;;
+    esac
+    printf 'color \033[31mred\033[0m bell\007 end\n'
+    head -c 600 /dev/zero | tr '\0' L
+    echo
+    echo "READY: hot reload on"
+    while :; do sleep 0.2; done ;;
   *) exit 64 ;;
 esac
 STUB
 
-# xcrun: simctl help / io <udid> screenshot <out>; devicectl help / list
-# devices --json-output F (paired iPhone unless $STUB_STATE/xcrun says
-# otherwise, as in test-device-lock.sh).
+# xcrun: simctl help / io <udid> screenshot <out> (junk instead of a PNG
+# when $STUB_STATE/shot is "junk"); devicectl help / list devices
+# --json-output F (a paired iPhone, as in test-device-lock.sh).
 cat > "$FAKE_BIN/xcrun" <<'STUB'
 #!/usr/bin/env bash
 mode=$(cat "$STUB_STATE/xcrun" 2>/dev/null || echo paired)
 case "$1 ${2:-}" in
   "simctl help") [ "$mode" = nosimctl ] && exit 1; exit 0 ;;
-  "devicectl help") [ "$mode" = nodevicectl ] && exit 1; exit 0 ;;
+  "devicectl help") exit 0 ;;
   "simctl io")
     printf '%s\n' "$*" > "$STUB_STATE/simctl.args"
-    printf '\211PNG\r\n\032\nfake-sim' > "$5"
+    for out; do :; done
+    if [ "$(cat "$STUB_STATE/shot" 2>/dev/null)" = junk ]; then
+      echo "not a png" > "$out"
+    else
+      printf '\211PNG\r\n\032\nfake-sim' > "$out"
+    fi
     exit 0 ;;
 esac
 out="" prev=""
 for a; do [ "$prev" = --json-output ] && out="$a"; prev="$a"; done
 [ "$1 $2 $3" = "devicectl list devices" ] && [ -n "$out" ] || exit 64
-case "$mode" in
-  paired) echo '{"result":{"devices":[{"hardwareProperties":{"platform":"iOS"},"connectionProperties":{"pairingState":"paired","tunnelState":"connected"}}]}}' > "$out" ;;
-  *) echo '{"result":{"devices":[]}}' > "$out" ;;
-esac
+echo '{"result":{"devices":[{"hardwareProperties":{"platform":"iOS"},"connectionProperties":{"pairingState":"paired","tunnelState":"connected"}}]}}' > "$out"
 STUB
 
-# adb: version; devices (state in $STUB_STATE/adb: device, none, ...);
+# adb: version; devices (state in $STUB_STATE/adb: device, none);
 # [-s SERIAL] exec-out screencap -p.
 cat > "$FAKE_BIN/adb" <<'STUB'
 #!/usr/bin/env bash
@@ -185,9 +226,17 @@ check() {
 }
 
 lock_owner() { sed -n 's/^id=//p' "$REMOTE_TEST_LOCK_DIR/$1/owner" 2>/dev/null; }
+lock_lease() {
+  local e x
+  e=$(sed -n 's/^epoch=//p' "$REMOTE_TEST_LOCK_DIR/$1/owner" 2>/dev/null)
+  x=$(sed -n 's/^expires=//p' "$REMOTE_TEST_LOCK_DIR/$1/owner" 2>/dev/null)
+  [ -n "$e" ] && [ -n "$x" ] && echo $((x - e))
+}
 run_field() { sed -n "s/^$1=//p" "$DEVICE_RUN_STATE_DIR/run" 2>/dev/null; }
 env_field() { sed -n "s/^$1=//p" "$STUB_STATE/run.env" 2>/dev/null; }
-is_png() { [ "$(head -c 8 "$1" | od -An -tx1 | tr -d ' \n')" = 89504e470d0a1a0a ]; }
+is_png() { [ "$(head -c 8 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = 89504e470d0a1a0a ]; }
+has_ctrl() { printf '%s' "$1" | LC_ALL=C grep -q "$(printf '[\001-\010\033\177]')"; }
+max_len() { printf '%s\n' "$1" | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }'; }
 
 # gone_within SECS PGID: true once the process group is empty.
 gone_within() {
@@ -199,19 +248,55 @@ gone_within() {
   done
   ! group_alive "$2"
 }
+# pid_gone_within SECS PID
+pid_gone_within() {
+  local i=0 n=$(( $1 * 10 ))
+  while [ "$i" -lt "$n" ]; do
+    alive "$2" || return 0
+    sleep 0.1
+    i=$((i + 1))
+  done
+  ! alive "$2"
+}
+# wait_for SECS FILE: true once FILE exists.
+wait_for() {
+  local i=0 n=$(( $1 * 10 ))
+  while [ "$i" -lt "$n" ]; do
+    [ -e "$2" ] && return 0
+    sleep 0.1
+    i=$((i + 1))
+  done
+  [ -e "$2" ]
+}
+# perm_of PATH: its mode string, e.g. drwx------ (from ls; names are ours).
+# shellcheck disable=SC2012
+perm_of() { ls -ld "$1" 2>/dev/null | cut -c1-10; }
+no_ctrl() { ! has_ctrl "$1"; }
+shot_tmps() { find "$1" -maxdepth 1 -name '.device-run-shot.*' 2>/dev/null; }
 
 # --- usage ------------------------------------------------------------------
 reset
+run --help
+expect_rc "--help" 0
+expect_contains "--help prints usage on stdout" "$OUT" "Usage:"
+run start -h
+expect_rc "start -h" 0
 run check --device watch-os
 expect_rc "invalid device" 2
 run start --target 'bad id;rm'
 expect_rc "invalid target" 2
+run start --target -s
+expect_rc "target starting with -" 2
 run start --settle 1x
 expect_rc "non-numeric --settle" 2
 run wait
 expect_rc "wait without --pattern" 2
 run bogus
 expect_rc "unknown command" 2
+t0=$(date +%s)
+run wait --pattern 'a[' --timeout 30
+expect_rc "invalid regex" 2
+check "invalid regex fails fast" "took $(( $(date +%s) - t0 ))s" [ $(( $(date +%s) - t0 )) -le 2 ]
 
 # --- no mise ----------------------------------------------------------------
 if [ -x /usr/bin/mise ] || [ -x /bin/mise ]; then
@@ -263,25 +348,45 @@ stub xcrun paired
 run check --device android-device
 expect_rc "android check with adb" 0
 
+# --- state dir ------------------------------------------------------------------
+reset
+mkdir -p "$ROOT/realstate"
+ln -s "$ROOT/realstate" "$ROOT/statelink"
+OUT=$(DEVICE_RUN_STATE_DIR="$ROOT/statelink" bash "$SCRIPT" status 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err")
+expect_rc "symlinked state dir refused" 1
+expect_contains "symlinked state dir: message" "$ERR" "symlink"
+mkdir -p "$DEVICE_RUN_STATE_DIR"
+chmod 755 "$DEVICE_RUN_STATE_DIR"
+run status
+check "existing state dir made 700" "mode $(perm_of "$DEVICE_RUN_STATE_DIR")" [ "$(perm_of "$DEVICE_RUN_STATE_DIR")" = drwx------ ]
+
 # --- simulator happy path -----------------------------------------------------
 reset
 run screenshot
 expect_rc "screenshot without a run" 1
-run start --settle 1
+export DEV_DEVICE_ID=stale-from-caller
+run start --settle 0
+unset DEV_DEVICE_ID
 expect_rc "simulator start" 0
 expect_contains "start prints started line" "$OUT" "started device=ios-simulator pid="
 pid=$(run_field pid)
 check "run is live" "pid $pid not running" group_alive "$pid"
+check "run file records an identity" "no ident" [ -n "$(run_field ident)" ]
 check "simulator takes no lock" "lock dir has entries" [ -z "$(ls "$REMOTE_TEST_LOCK_DIR" 2>/dev/null)" ]
 check "DEV_DEVICE passed" "DEV_DEVICE=$(env_field DEV_DEVICE)" [ "$(env_field DEV_DEVICE)" = ios-simulator ]
-check "DEV_DEVICE_ID unset without --target" "DEV_DEVICE_ID set=$(env_field set)" [ -z "$(env_field set)" ]
+check "caller's DEV_DEVICE_ID unset without --target" "DEV_DEVICE_ID set=$(env_field set) value=$(env_field DEV_DEVICE_ID)" [ -z "$(env_field set)" ]
+log=$(run_field log)
+check "log file is private" "mode $(perm_of "$log")" [ "$(perm_of "$log")" = -rw------- ]
 
 run start --settle 0
 expect_rc "double start refused" 1
-expect_contains "double start: message" "$ERR" "already live"
+expect_contains "double start: message" "$ERR" "already in progress or live run"
 
 run wait --pattern 'READY: hot (reload|restart)' --timeout 10
 expect_rc "wait for ready line" 0
+run wait --pattern 'color' --timeout 5
+expect_rc "wait matches the noisy line" 0
+check "matched line has no control characters" "matched line: $OUT" no_ctrl "$OUT"
 run wait --pattern 'never-printed' --timeout 1
 expect_rc "wait timeout" 124
 
@@ -289,19 +394,70 @@ run status
 expect_rc "status" 0
 expect_contains "status running" "$OUT" "running device=ios-simulator pid=$pid"
 expect_contains "status lock n/a" "$OUT" "lock=n/a"
-run logs --lines 5
+run logs --lines 3
 expect_contains "logs show output" "$OUT" "READY"
+check "logs --lines 3 prints at most 3 lines" "$(printf '%s\n' "$OUT" | wc -l | tr -d ' ') lines" [ "$(printf '%s\n' "$OUT" | wc -l | tr -d ' ')" -le 3 ]
+run logs
+check "logs strip control characters" "logs: $OUT" no_ctrl "$OUT"
+check "logs cut long lines to 500" "longest line $(max_len "$OUT")" [ "$(max_len "$OUT")" -le 500 ]
+expect_contains "logs keep the text around escapes" "$OUT" "color [31mred[0m bell end"
 
 run screenshot
 expect_rc "simulator screenshot" 0
 shot=$(printf '%s\n' "$OUT" | tail -n 1)
 check "screenshot path is absolute" "path '$shot'" [ "${shot#/}" != "$shot" ]
 check "screenshot file is a PNG" "no PNG at '$shot'" is_png "$shot"
-expect_contains "screenshot in state dir" "$shot" "$DEVICE_RUN_STATE_DIR/screenshots/"
+check "screenshot file is private" "mode $(perm_of "$shot")" [ "$(perm_of "$shot")" = -rw------- ]
+expect_contains "screenshot in state dir" "$shot" "/screenshots/"
 expect_contains "simctl uses booted by default" "$(cat "$STUB_STATE/simctl.args")" "simctl io booted screenshot"
-run screenshot --out "$ROOT/out/shot.png"
-expect_rc "screenshot --out" 0
-check "screenshot --out path printed" "printed '$OUT'" [ "$(printf '%s\n' "$OUT" | tail -n 1)" = "$ROOT/out/shot.png" ]
+check "no temp dirs left beside screenshots" "left: $(shot_tmps "${shot%/*}")" [ -z "$(shot_tmps "${shot%/*}")" ]
+run screenshot --out "$DEVICE_RUN_STATE_DIR/out/shot.png"
+expect_rc "screenshot --out in state dir" 0
+check "screenshot --out path printed" "printed '$OUT'" is_png "$(printf '%s\n' "$OUT" | tail -n 1)"
+
+# --out confinement and refusal
+mkdir -p "$ROOT/outside"
+run screenshot --out "$ROOT/outside/x.png"
+expect_rc "--out outside worktree and state dir" 2
+check "--out outside: nothing written" "file written" [ ! -e "$ROOT/outside/x.png" ]
+run screenshot --out "$ROOT/outside2/new/x.png"
+expect_rc "--out outside (new dirs)" 2
+check "--out outside: no dirs created" "dir created" [ ! -e "$ROOT/outside2" ]
+run screenshot --out "$DEVICE_RUN_STATE_DIR/a/../x.png"
+expect_rc "--out with .." 2
+run screenshot --out "$DEVICE_RUN_STATE_DIR/x.jpg"
+expect_rc "--out not .png" 2
+ln -s "$ROOT/outside/target.png" "$DEVICE_RUN_STATE_DIR/link.png"
+run screenshot --out "$DEVICE_RUN_STATE_DIR/link.png"
+expect_rc "--out existing symlink" 1
+check "--out symlink: target not created" "target written" [ ! -e "$ROOT/outside/target.png" ]
+echo "my notes" > "$DEVICE_RUN_STATE_DIR/notes.png"
+run screenshot --out "$DEVICE_RUN_STATE_DIR/notes.png"
+expect_rc "--out existing non-PNG file" 1
+check "--out non-PNG: file unchanged" "file changed" [ "$(cat "$DEVICE_RUN_STATE_DIR/notes.png")" = "my notes" ]
+ln -s "$ROOT/outside" "$DEVICE_RUN_STATE_DIR/esc"
+run screenshot --out "$DEVICE_RUN_STATE_DIR/esc/y.png"
+expect_rc "--out through a symlinked dir that leaves the state dir" 2
+check "--out symlinked dir: nothing written" "file written" [ ! -e "$ROOT/outside/y.png" ]
+git init -q "$ROOT/wt" 2>/dev/null
+OUT=$(cd "$ROOT/wt" && bash "$SCRIPT" screenshot --out shots/a.png 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err")
+expect_rc "--out relative, inside the worktree" 0
+check "--out in worktree written" "no PNG at $ROOT/wt/shots/a.png" is_png "$ROOT/wt/shots/a.png"
+ln -s "$ROOT/outside" "$ROOT/wt/esc"
+OUT=$(cd "$ROOT/wt" && bash "$SCRIPT" screenshot --out esc/z.png 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err")
+expect_rc "--out through a symlink leaving the worktree" 2
+check "--out worktree symlink: nothing written" "file written" [ ! -e "$ROOT/outside/z.png" ]
+
+# a capture that is not a PNG leaves the target alone
+stub shot junk
+run screenshot --out "$DEVICE_RUN_STATE_DIR/junk.png"
+expect_rc "non-PNG capture" 1
+check "non-PNG capture: target absent" "target written" [ ! -e "$DEVICE_RUN_STATE_DIR/junk.png" ]
+printf '\211PNG\r\n\032\noriginal' > "$DEVICE_RUN_STATE_DIR/keep.png"
+run screenshot --out "$DEVICE_RUN_STATE_DIR/keep.png"
+expect_rc "non-PNG capture over an existing PNG" 1
+check "non-PNG capture: existing PNG unchanged" "changed" [ "$(tail -c 8 "$DEVICE_RUN_STATE_DIR/keep.png")" = original ]
+rm -f "$STUB_STATE/shot"
 
 run stop
 expect_rc "simulator stop" 0
@@ -326,6 +482,30 @@ run screenshot
 expect_contains "simctl uses the target" "$(cat "$STUB_STATE/simctl.args")" "simctl io ABCD-1234 screenshot"
 run stop
 
+# --- stop sends TERM first --------------------------------------------------------
+reset
+stub run trapterm
+run start --settle 0
+pid=$(run_field pid)
+wait_for 3 "$STUB_STATE/task.pid"
+t0=$(date +%s)
+run stop
+elapsed=$(( $(date +%s) - t0 ))
+expect_rc "stop of a TERM-handling task" 0
+check "task got TERM (marker written)" "no marker" wait_for 2 "$STUB_STATE/termed"
+check "stop returned before the KILL timeout" "took ${elapsed}s" [ "$elapsed" -lt "$DEVICE_RUN_STOP_TIMEOUT" ]
+check "TERM-handling task gone" "group $pid running" gone_within 2 "$pid"
+
+# --- stop escalates to KILL --------------------------------------------------------
+reset
+stub run ignoreterm
+run start --settle 0
+pid=$(run_field pid)
+OUT=$(DEVICE_RUN_STOP_TIMEOUT=1 bash "$SCRIPT" stop 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err")
+expect_rc "stop of a TERM-ignoring task" 0
+expect_contains "stop says it sent KILL" "$ERR" "sending KILL"
+check "TERM-ignoring task killed" "group $pid running" gone_within 2 "$pid"
+
 # --- run dies after start ------------------------------------------------------
 reset
 run start --settle 0
@@ -338,19 +518,116 @@ run start --settle 0
 expect_rc "start after a dead run clears stale state" 0
 run stop
 
-# --- android happy path: lock taken and released --------------------------------
+# --- orphaned children are killed -------------------------------------------------
 reset
-run start --device android-device --target emulator-5554 --settle 1 --lease 120
+stub run orphan
+run start --settle 1
+expect_rc "task exits at once, leaving a child" 1
+child=$(cat "$STUB_STATE/child.pid" 2>/dev/null)
+check "start kills the orphaned child" "child ${child:-?} still running" pid_gone_within 3 "${child:-0}"
+
+reset
+stub run orphanlate
+run start --settle 0
+expect_rc "start of a task that orphans a child later" 0
+pid=$(run_field pid)
+wait_for 3 "$STUB_STATE/child.pid"
+child=$(cat "$STUB_STATE/child.pid" 2>/dev/null)
+task=$(cat "$STUB_STATE/task.pid" 2>/dev/null)
+pid_gone_within 3 "${task:-0}" >/dev/null
+check "child outlives its mise parent" "child ${child:-?} not running" alive "${child:-0}"
+run stop
+expect_rc "stop with only an orphaned child left" 0
+check "stop kills the orphaned child" "child ${child:-?} still running" pid_gone_within 3 "${child:-0}"
+
+reset
+stub run orphanlate
+run start --settle 0
+wait_for 3 "$STUB_STATE/child.pid"
+child=$(cat "$STUB_STATE/child.pid" 2>/dev/null)
+pid_gone_within 3 "$(cat "$STUB_STATE/task.pid" 2>/dev/null || echo 0)" >/dev/null
+rm -f "$STUB_STATE/run" "$STUB_STATE/child.pid"
+run start --settle 0
+expect_rc "start over a dead run with an orphan" 0
+check "start's dead-run cleanup kills the orphan" "child ${child:-?} still running" pid_gone_within 3 "${child:-0}"
+run stop
+
+# --- reused pid and invalid pids are never signalled -----------------------------
+reset
+perl -e 'setpgrp(0, 0); exec @ARGV or die' -- sleep 30 &
+other=$!
+echo "$other" >> "$XPIDS"
+i=0
+while [ "$i" -lt 20 ] && [ "$(ps -p "$other" -o pgid= 2>/dev/null | tr -d ' ')" != "$other" ]; do sleep 0.1; i=$((i + 1)); done
+mkdir -p "$DEVICE_RUN_STATE_DIR"
+chmod 700 "$DEVICE_RUN_STATE_DIR"
+printf 'pid=%s\nident=Mon Jan  1 00:00:00 2001\ndevice=ios-simulator\nlog=%s\n' "$other" "$ROOT/none.log" > "$DEVICE_RUN_STATE_DIR/run"
+run status
+check "status: reused pid is not our run" "status printed '$OUT'" [ "$OUT" = stopped ]
+run stop
+expect_rc "stop with a reused pid" 0
+check "reused pid not signalled by stop" "pid $other was killed" alive "$other"
+printf 'pid=%s\nident=Mon Jan  1 00:00:00 2001\ndevice=ios-simulator\nlog=%s\n' "$other" "$ROOT/none.log" > "$DEVICE_RUN_STATE_DIR/run"
+run start --settle 0
+expect_rc "start over a reused pid" 0
+check "reused pid not signalled by start" "pid $other was killed" alive "$other"
+run stop
+printf 'pid=%s\ndevice=ios-simulator\nlog=%s\n' "$other" "$ROOT/none.log" > "$DEVICE_RUN_STATE_DIR/run"
+run stop
+check "pid without a recorded identity not signalled" "pid $other was killed" alive "$other"
+kill "$other" 2>/dev/null
+wait "$other" 2>/dev/null
+for bad in 1 0; do
+  printf 'pid=%s\nident=x\ndevice=ios-simulator\nlog=%s\n' "$bad" "$ROOT/none.log" > "$DEVICE_RUN_STATE_DIR/run"
+  run stop
+  expect_rc "stop with pid=$bad" 0
+  expect_contains "pid=$bad rejected as unreadable" "$ERR" "unreadable run file"
+  check "pid=$bad: run file removed" "run file left" [ ! -e "$DEVICE_RUN_STATE_DIR/run" ]
+done
+printf 'pid=1\nident=x\ndevice=ios-simulator\nlog=%s\n' "$ROOT/none.log" > "$DEVICE_RUN_STATE_DIR/run"
+run status
+check "status with pid=1 is stopped" "status printed '$OUT'" [ "$OUT" = stopped ]
+
+# --- concurrent start ---------------------------------------------------------------
+# The first start waits for a busy phone lock, before any run file exists,
+# so only the start guard can refuse the second.
+reset
+bash "$LOCK_SH" acquire --device android-device --owner someone-else >/dev/null 2>&1
+track
+bash "$SCRIPT" start --device android-device --wait 10 --settle 0 >"$ROOT/bg.out" 2>"$ROOT/bg.err" &
+bg=$!
+wait_for 5 "$DEVICE_RUN_STATE_DIR/start.guard/pid"
+run start --settle 0
+expect_rc "concurrent start refused" 1
+expect_contains "concurrent start: message" "$ERR" "start already in progress or live run"
+check "concurrent start: no run recorded by the refused start" "run file: $(cat "$DEVICE_RUN_STATE_DIR/run" 2>/dev/null)" [ ! -e "$DEVICE_RUN_STATE_DIR/run" ]
+bash "$LOCK_SH" release --device android-device --owner someone-else >/dev/null 2>&1
+wait "$bg"
+bgrc=$?
+track
+check "first start succeeded once the lock freed" "first start exit $bgrc: $(cat "$ROOT/bg.err")" [ "$bgrc" = 0 ]
+check "start guard released" "guard left" [ ! -e "$DEVICE_RUN_STATE_DIR/start.guard" ]
+run start --device android-device --settle 0
+expect_rc "start while a run is live" 1
+expect_contains "live run: message" "$ERR" "start already in progress or live run"
+run stop
+
+# --- android happy path: lock taken, renewed and released --------------------------
+reset
+run start --device android-device --target emulator-5554 --settle 0 --lease 120
 expect_rc "android start" 0
 pid=$(run_field pid)
 owner=$(run_field owner)
 check "android takes the lock" "no android lock" [ -d "$REMOTE_TEST_LOCK_DIR/android-device" ]
 check "lock owner is the run's owner" "lock owner '$(lock_owner android-device)' run owner '$owner'" [ "$(lock_owner android-device)" = "${owner:-none}" ]
 check "generated owner persisted" "owner-id missing" [ "$(cat "$DEVICE_RUN_STATE_DIR/owner-id")" = "$owner" ]
+check "start lease is 120s" "lease $(lock_lease android-device)" [ "$(lock_lease android-device)" = 120 ]
 run status
 expect_contains "status shows the lock" "$OUT" "lock=held id=$owner"
+
 run renew
 expect_rc "android renew" 0
+check "renew keeps the start lease (120s)" "lease $(lock_lease android-device)" [ "$(lock_lease android-device)" = 120 ]
 run screenshot
 expect_rc "android screenshot" 0
 check "android screenshot is a PNG" "no PNG" is_png "$(printf '%s\n' "$OUT" | tail -n 1)"
@@ -377,6 +654,7 @@ expect_contains "not attached: device-lock message" "$ERR" "NOT ATTACHED"
 expect_contains "not attached: names remote-test" "$ERR" "remote-test"
 check "not attached: no lock left" "lock left" [ ! -e "$REMOTE_TEST_LOCK_DIR/android-device" ]
 check "not attached: no run" "run file left" [ ! -e "$DEVICE_RUN_STATE_DIR/run" ]
+check "not attached: guard released" "guard left" [ ! -e "$DEVICE_RUN_STATE_DIR/start.guard" ]
 
 # --- busy ---------------------------------------------------------------------------
 reset
@@ -399,6 +677,27 @@ expect_rc "task dies during settle" 1
 expect_contains "died: log tail shown" "$ERR" "build failed: boom"
 check "died: lock released" "lock left" [ ! -e "$REMOTE_TEST_LOCK_DIR/android-device" ]
 check "died: run state cleared" "run file left" [ ! -e "$DEVICE_RUN_STATE_DIR/run" ]
+
+# --- start fails after taking the lock: lock released, task killed -----------------
+reset
+PSFAIL_BIN="$ROOT/psfail"
+mkdir -p "$PSFAIL_BIN"
+cat > "$PSFAIL_BIN/ps" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in *lstart*) exit 1 ;; esac
+exec /bin/ps "$@"
+STUB
+chmod +x "$PSFAIL_BIN/ps"
+OUT=$(PATH="$PSFAIL_BIN:$PATH" bash "$SCRIPT" start --device android-device --settle 0 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err"); track
+expect_rc "start fails before recording the run" 1
+check "failed start releases the lock" "lock left" [ ! -e "$REMOTE_TEST_LOCK_DIR/android-device" ]
+check "failed start leaves no run file" "run file left" [ ! -e "$DEVICE_RUN_STATE_DIR/run" ]
+check "failed start releases the guard" "guard left" [ ! -e "$DEVICE_RUN_STATE_DIR/start.guard" ]
+if wait_for 2 "$STUB_STATE/task.pid"; then
+  check "failed start kills the launched task" "task still running" pid_gone_within 3 "$(cat "$STUB_STATE/task.pid")"
+else
+  ok "failed start: task never ran"
+fi
 
 # --- phone screenshot needs our lock ----------------------------------------------
 reset
@@ -424,8 +723,8 @@ NOTOOL_BIN="$ROOT/notool"
 mkdir -p "$NOTOOL_BIN"
 for t in mise xcrun adb uname; do ln -sf "$FAKE_BIN/$t" "$NOTOOL_BIN/$t"; done
 OUT=$(PATH="$NOTOOL_BIN:/usr/bin:/bin" bash "$SCRIPT" screenshot 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err")
-if command -v idevicescreenshot >/dev/null 2>&1 && [ "$(command -v idevicescreenshot)" = /usr/bin/idevicescreenshot ]; then
-  echo "SKIP: no-screenshot-tool test (idevicescreenshot in /usr/bin)"
+if [ -x /usr/bin/idevicescreenshot ] || [ -x /bin/idevicescreenshot ] || [ -x /usr/bin/pymobiledevice3 ]; then
+  echo "SKIP: no-screenshot-tool test (a screenshot tool is in /usr/bin or /bin)"
 else
   expect_rc "ios-device without a screenshot tool" 69
   expect_contains "no tool: names both tools" "$ERR" "pymobiledevice3 nor idevicescreenshot"
@@ -438,12 +737,17 @@ reset
 sleep 0.5
 leaked=""
 while read -r p; do
-  [ -n "$p" ] && group_alive "$p" && leaked="$leaked group:$p"
+  case "$p" in ''|0|1|*[!0-9]*) continue ;; esac
+  group_alive "$p" && leaked="$leaked group:$p"
 done < <(sort -u "$PGIDS")
+while read -r p; do
+  case "$p" in ''|0|1|*[!0-9]*) continue ;; esac
+  alive "$p" && leaked="$leaked pid:$p"
+done < <(sort -u "$XPIDS")
 while read -r p; do
   [ -n "$p" ] && is_keepalive "$p" && leaked="$leaked keepalive:$p"
 done < <(sort -u "$KPIDS")
-check "no run or keepalive processes leaked" "still running:$leaked" [ -z "$leaked" ]
+check "no run, child or keepalive processes leaked" "still running:$leaked" [ -z "$leaked" ]
 
 # --- no stack-specific commands in the skill's scripts ---------------------------
 hits=$(grep -nEi 'flutter|xcodebuild|npx|expo([^r]|$)|gradle|react-native' "$SCRIPT" || true)
