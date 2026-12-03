@@ -7750,3 +7750,79 @@ def test_agy_file_dialog_without_path_line_matched_in_full():
         "/repo/agy-probe-831.md  +1 -1", "not a path line here")
     d = w.agy_prompt_dialog(s)
     assert d.top_found and "goodbye" in d.text  # diff included: fails closed
+
+
+@pytest.mark.parametrize("old,new", [
+    ("> 1. Yes, run command", "> 1. No, cancel this"),          # not Yes
+    ("Run this command?", "Run this command"),                  # no `?`
+    ("Run this command?", "Question 1/1: Run this command?"),   # question tool
+    ("↑/↓ Navigate · tab Amend", "↑/↓ Navigate · enter Select"),
+    ("↑/↓ Navigate · tab Amend", "↑/↓ Navigate · esc Skip"),
+])
+def test_agy_permission_gate_each_check(tmp_path, old, new):
+    s = _agy_clean("command_dialog")
+    i = s.rindex(old)
+    bad = s[:i] + new + s[i + len(old):]
+    assert w.agy_menu(bad) is not None
+    assert w.is_agy_permission(bad) is False
+    mk, wt, iss, hub, clk, logs, sid = _agy_lead(tmp_path)
+    mk.peek.screens[sid] = bad
+    _two_peeks(wt, clk)
+    assert hub.sent == []
+    assert any(m.startswith("#1 needs human:") for m in logs)
+
+
+def test_agy_mode_hint_with_typed_text_is_unsent():
+    box = ("────\n> Auto mode: edits & safe commands auto-approved "
+           "(shift+tab to cycle) and rm x\n────\n? for shortcuts")
+    assert w.idle_input_text(box).endswith("and rm x")
+
+
+def test_agy_menu_needs_footer_last_and_nav_above_it():
+    s = _agy_clean("command_dialog").rstrip()
+    lines = s.split("\n")
+    assert w._AGY_FOOTER.match(lines[-1])
+    assert w.agy_menu("\n".join(lines[:-1])) is None          # no footer
+    no_nav = "\n".join(lines[:-2] + [lines[-1]])
+    assert w.agy_menu(no_nav) is None                          # no nav hint
+
+
+def test_agy_unicode_ellipsis_truncation():
+    s = _agy_clean("command_dialog").replace(
+        "rm -f agy-probe-831.txt && echo removed",
+        "echo a b c d…")
+    assert w.agy_prompt_dialog(s).truncated
+
+
+def test_agy_indented_header_is_not_a_top():
+    s = _agy_clean("command_dialog")
+    s = s[s.rindex("● Ran"):]  # the last frame only: no earlier header
+    assert w.agy_prompt_dialog(s).top_found
+    i = s.rindex("\nCommand\n")
+    d = w.agy_prompt_dialog(s[:i] + "\n  Command\n" + s[i + 9:])
+    assert not d.top_found
+
+
+def test_agy_question_menu_on_claude_session_not_human(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    mk.peek.screens[sid] = _agy("question_menu")
+    for _ in range(2):
+        _two_peeks(wt, clk)
+    assert hub.sent == []
+    assert not any("needs human" in m or "hub reports working" in m
+                   for m in logs)
+
+
+def test_agy_tracked_entry_without_profile_uses_watcher_profile(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _agy_lead(tmp_path)
+    wt.s["tracked"]["1"].pop("profile")  # pre-#822 state entry
+    mk.peek.screens[sid] = _agy("command_dialog")
+    _two_peeks(wt, clk)
+    assert hub.sent == [(sid, "\r")]
+
+
+def test_peek_screen_mixed_text_and_binary_frames(monkeypatch):
+    rule = "─".encode("utf-8")
+    _stub_ws(monkeypatch, ["0x", b"0" + rule[:2], "1skip", b"0" + rule[2:],
+                           "0y"], [])
+    assert w.peek_screen("http://h/api/v1", "mac", "s1") == "x─y"
