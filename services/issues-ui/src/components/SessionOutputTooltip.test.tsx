@@ -58,6 +58,7 @@ import {
   clearTerminalSize,
   terminalSizeKey,
   resetTerminalSizes,
+  getTerminalSize,
 } from "../utils/terminalSizes";
 
 // ---------------------------------------------------------------------------
@@ -781,8 +782,9 @@ describe("SessionOutputTooltip", () => {
         expect(xtermEl.style.transform).toBe("scale(0.5)");
       });
 
-      it("re-renders and re-scales at the PTY size when the size frame arrives after the preview has rendered (no open window, #843)", async () => {
+      it("re-scales when the size frame arrives after the first render (no open window, #843)", async () => {
         // No registry entry: nothing for this session is open in this tab.
+        expect(getTerminalSize(key)).toBeUndefined();
         await hoverAndOpen();
         const content = document.querySelector('[data-testid="session-output-content"]')!;
         const xtermEl = content.querySelector<HTMLElement>(".xterm")!;
@@ -799,6 +801,8 @@ describe("SessionOutputTooltip", () => {
         expect(xtermInstances[0].resize).toHaveBeenLastCalledWith(200, 50);
         expect(xtermInstances[0].cols).toBe(200);
         expect(xtermInstances[0].rows).toBe(50);
+        // The late frame queues exactly one re-scale.
+        expect(frames).toHaveLength(1);
         // The screen re-renders at 200x50 and the scale follows it, not the
         // stale 80x24 measurement.
         sizeEl(screen, { offsetWidth: 1500, offsetHeight: 800 });
