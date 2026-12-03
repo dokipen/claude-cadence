@@ -204,6 +204,84 @@ export function toNetworkError(error: unknown, url: string): NetworkError | null
 }
 
 /**
+ * A token refresh failed for a reason other than the server rejecting the
+ * refresh token: HTTP 5xx, rate limiting, or a GraphQL error with a non-auth
+ * code (#812). Not an expired login, so it must not be reported as one.
+ * (An unreachable server is a NetworkError instead.)
+ */
+export class RefreshFailedError extends Error {
+  constructor(message: string, cause: unknown) {
+    super(message, { cause });
+    this.name = "RefreshFailedError";
+  }
+}
+
+// Keep refreshRejectionReason and describeRefreshFailure in sync with
+// services/issues-cli/src/client.ts (#812): the MCP server ships a
+// self-contained bundle, so it has its own copy.
+
+interface GraphQLErrorShape {
+  response?: {
+    status?: unknown;
+    errors?: Array<{ message?: unknown; extensions?: { code?: unknown } } | null>;
+  };
+}
+
+function responseOf(error: unknown): GraphQLErrorShape["response"] {
+  return typeof error === "object" && error !== null ? (error as GraphQLErrorShape).response : undefined;
+}
+
+/**
+ * The server's reason when it rejected the refresh itself (UNAUTHENTICATED or
+ * FORBIDDEN, which the allowlist uses, or HTTP 401/403), else null.
+ */
+export function refreshRejectionReason(error: unknown): string | null {
+  const response = responseOf(error);
+  if (!response) return null;
+  const errors = (response.errors ?? []).filter((e) => e !== null && typeof e === "object");
+  const rejected = errors.find(
+    (e) => e?.extensions?.code === "UNAUTHENTICATED" || e?.extensions?.code === "FORBIDDEN",
+  );
+  if (rejected) {
+    return typeof rejected.message === "string" && rejected.message ? rejected.message : String(rejected.extensions?.code);
+  }
+  if (response.status === 401 || response.status === 403) {
+    const first = errors[0]?.message;
+    return typeof first === "string" && first ? first : `HTTP ${response.status}`;
+  }
+  return null;
+}
+
+/** What went wrong with a refresh that was not rejected, for "refresh failed: <cause>". */
+export function describeRefreshFailure(error: unknown): string {
+  if (is429Error(error)) return "rate limited (HTTP 429)";
+  const response = responseOf(error);
+  const errors = (response?.errors ?? []).filter((e) => e !== null && typeof e === "object");
+  const status = typeof response?.status === "number" ? response.status : undefined;
+  if (errors.length > 0) {
+    const messages = errors
+      .map((e) => {
+        const message = typeof e?.message === "string" && e.message ? e.message : "unknown error";
+        const code = e?.extensions?.code;
+        return typeof code === "string" && code ? `${message} (${code})` : message;
+      })
+      .join("; ");
+    return status !== undefined && status >= 400 ? `HTTP ${status}: ${messages}` : messages;
+  }
+  if (status !== undefined) return `HTTP ${status}`;
+  if (error instanceof Error) {
+    const detail = describeNetworkError(error);
+    const code = detail?.split(" ")[0];
+    return detail && code && !error.message.includes(code) ? `${error.message} (${detail})` : error.message;
+  }
+  return String(error);
+}
+
+const AUTH_FAILED_MESSAGE =
+  "Authentication failed: token expired and automatic re-authentication failed. " +
+  "Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token.";
+
+/**
  * Exchanges a GitHub PAT for API tokens and stores them in memory.
  * Returns the new auth token on success, null if no PAT is available or the exchange fails.
  * Throws NetworkError if the server cannot be reached.
@@ -232,7 +310,17 @@ async function exchangeGhPat(url: string): Promise<string | null> {
   }
 }
 
-async function tryAuth(url: string): Promise<string | null> {
+/**
+ * Gets a new access token: refresh token first, then the gh PAT exchange.
+ * `token` is null when neither worked; `rejection` then carries the server's
+ * reason for refusing the refresh token, if it did. A refresh that failed for
+ * a non-auth reason, with no PAT exchange to fall back on, throws
+ * RefreshFailedError (#812).
+ */
+async function tryAuth(url: string): Promise<{ token: string | null; rejection?: string }> {
+  let rejection: string | undefined;
+  let refreshFailure: RefreshFailedError | undefined;
+
   // Try refresh token first
   const refreshToken = getRefreshToken();
   if (refreshToken) {
@@ -245,7 +333,7 @@ async function tryAuth(url: string): Promise<string | null> {
       const newToken = result.refreshToken.token;
       setResolvedAuthToken(newToken);
       setResolvedRefreshToken(result.refreshToken.refreshToken);
-      return newToken;
+      return { token: newToken };
     } catch (error) {
       // An unreachable server will not be reachable for the PAT exchange either;
       // surface the network failure instead of a misleading auth error.
@@ -254,12 +342,23 @@ async function tryAuth(url: string): Promise<string | null> {
       if (process.env.DEBUG) {
         process.stderr.write(`Auth refresh failed: ${error instanceof Error ? error.message : String(error)}\n`);
       }
+      const reason = refreshRejectionReason(error);
+      if (reason !== null) {
+        rejection = reason;
+      } else {
+        refreshFailure = new RefreshFailedError(`refresh failed: ${describeRefreshFailure(error)}`, error);
+      }
       // Fall through to gh auth token
     }
   }
 
   // Fall back to gh auth token via PAT exchange
-  return exchangeGhPat(url);
+  const token = await exchangeGhPat(url);
+  if (token === null && refreshFailure) {
+    // Not an expired login: report what actually went wrong with the refresh.
+    throw refreshFailure;
+  }
+  return { token, rejection };
 }
 
 /**
@@ -315,18 +414,13 @@ export function getClient(): GraphQLClient {
         }
 
         if (authRetried) {
-          throw new Error(
-            "Authentication failed: token expired and automatic re-authentication failed. " +
-            "Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token."
-          );
+          throw new Error(AUTH_FAILED_MESSAGE);
         }
         authRetried = true;
-        const newToken = await tryAuth(url);
+        // Throws NetworkError or RefreshFailedError when the server could not refresh.
+        const { token: newToken, rejection } = await tryAuth(url);
         if (!newToken) {
-          throw new Error(
-            "Authentication failed: token expired and automatic re-authentication failed. " +
-            "Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token."
-          );
+          throw new Error(rejection ? `${AUTH_FAILED_MESSAGE} Refresh token rejected: ${rejection}` : AUTH_FAILED_MESSAGE);
         }
 
         // Switch to refreshed-token client and retry (stays in the loop for 429 protection)

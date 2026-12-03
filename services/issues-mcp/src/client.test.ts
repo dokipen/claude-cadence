@@ -30,7 +30,7 @@ vi.mock("./config.js", () => ({
   setResolvedRefreshToken: (token: string) => mockSetResolvedRefreshToken(token),
 }));
 
-const { bootstrapAuth, getClient, NetworkError, describeNetworkError, redactUrl, toNetworkError } =
+const { bootstrapAuth, getClient, NetworkError, RefreshFailedError, describeNetworkError, redactUrl, toNetworkError } =
   await import("./client.js");
 
 function makeAuthError() {
@@ -230,6 +230,99 @@ describe("getClient — refresh token network errors", () => {
     expect(err.message).not.toContain("Authentication failed");
     // must not fall through to the PAT exchange
     expect(mockRequest).toHaveBeenCalledTimes(2);
+  });
+});
+
+// #812: a refresh that fails for a non-auth reason (5xx, rate limit, a non-auth
+// GraphQL error) is not an expired login, and a rejected refresh should say why.
+describe("getClient — refresh failure causes (#812)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockRequest.mockReset();
+    mockGetApiUrl.mockReturnValue("http://localhost:4000/graphql");
+    mockGetAuthToken.mockReturnValue("expired-token");
+    mockGetRefreshToken.mockReturnValue("refresh-token");
+    mockGetGhPat.mockReturnValue(undefined);
+  });
+
+  const nonAuthCases: Array<[string, unknown, string]> = [
+    ["HTTP 5xx", { response: { status: 502 } }, "refresh failed: HTTP 502"],
+    ["HTTP 429", { response: { status: 429 } }, "refresh failed: rate limited (HTTP 429)"],
+    [
+      "GraphQL error with a non-auth code",
+      { response: { status: 200, errors: [{ message: "Token refresh failed", extensions: { code: "INTERNAL_SERVER_ERROR" } }] } },
+      "refresh failed: Token refresh failed (INTERNAL_SERVER_ERROR)",
+    ],
+    [
+      "5xx whose body carries GraphQL errors",
+      { response: { status: 503, errors: [{ message: "Service unavailable", extensions: { code: "UNAVAILABLE" } }] } },
+      "refresh failed: HTTP 503: Service unavailable (UNAVAILABLE)",
+    ],
+  ];
+
+  it.each(nonAuthCases)("rejects with RefreshFailedError on %s when there is no PAT to fall back on", async (_n, refreshError, message) => {
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError()) // original request
+      .mockRejectedValueOnce(refreshError); // refresh mutation
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(RefreshFailedError);
+    expect(err.name).toBe("RefreshFailedError");
+    expect(err.message).toBe(message);
+    expect(err.cause).toBe(refreshError);
+    expect(err.message).not.toContain("Authentication failed");
+    expect(mockRequest).toHaveBeenCalledTimes(2); // a rate-limited refresh is not retried
+  });
+
+  it("reports the refresh failure when the PAT exchange fails too", async () => {
+    mockGetGhPat.mockReturnValue("ghp_test");
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError()) // original request
+      .mockRejectedValueOnce({ response: { status: 502 } }) // refresh mutation
+      .mockRejectedValueOnce({ response: { status: 502 } }); // PAT exchange
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(RefreshFailedError);
+    expect(err.message).toBe("refresh failed: HTTP 502");
+    expect(mockRequest).toHaveBeenCalledTimes(3);
+  });
+
+  it("still recovers through the PAT exchange after a non-auth refresh failure", async () => {
+    mockGetGhPat.mockReturnValue("ghp_test");
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError()) // original request
+      .mockRejectedValueOnce({ response: { status: 502 } }) // refresh mutation
+      .mockResolvedValueOnce({ authenticateWithGitHubPAT: { token: "pat-token", refreshToken: "pat-refresh" } })
+      .mockResolvedValueOnce({ data: "ok" }); // retry
+
+    await expect(getClient().request("query { test }")).resolves.toEqual({ data: "ok" });
+    expect(mockSetResolvedAuthToken).toHaveBeenCalledWith("pat-token");
+  });
+
+  it.each([
+    [
+      "UNAUTHENTICATED",
+      { response: { errors: [{ message: "Invalid or revoked refresh token", extensions: { code: "UNAUTHENTICATED" } }] } },
+      "Invalid or revoked refresh token",
+    ],
+    [
+      "FORBIDDEN (allowlist)",
+      { response: { errors: [{ message: "User is not authorized to access this application", extensions: { code: "FORBIDDEN" } }] } },
+      "User is not authorized to access this application",
+    ],
+    ["bare HTTP 401", { response: { status: 401 } }, "HTTP 401"],
+  ])("reports a rejected refresh (%s) as an auth failure with the server's reason", async (_n, refreshError, reason) => {
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError()) // original request
+      .mockRejectedValueOnce(refreshError); // refresh mutation
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err).not.toBeInstanceOf(RefreshFailedError);
+    expect(err.message).toContain("Run `gh auth login` to re-authenticate");
+    expect(err.message).toContain(`Refresh token rejected: ${reason}`);
   });
 });
 

@@ -43,6 +43,19 @@ def test_empty_not_permission():
 
 # ------------------------------------------------------------- fakes
 
+@pytest.fixture(autouse=True)
+def _block_real_issues_cli(tmp_path_factory, monkeypatch):
+    """No test may reach the real `issues` CLI (prod credentials). Tests
+    that install their own fake prepend their dir, so theirs wins."""
+    d = tmp_path_factory.mktemp("noissues")
+    f = d / "issues"
+    f.write_text("#!/bin/sh\n"
+                 "echo 'real issues CLI blocked in tests' >&2\n"
+                 "exit 97\n")
+    f.chmod(0o755)
+    monkeypatch.setenv("PATH", "%s:%s" % (d, os.environ["PATH"]))
+
+
 class FakeIssues:
     def __init__(self):
         self.tickets = {}
@@ -1479,6 +1492,32 @@ def _cp(stdout, rc=0, stderr=""):
     return subprocess.CompletedProcess([], rc, stdout, stderr)
 
 
+def _stub_issues(monkeypatch, run):
+    """issues_json spawns the CLI with Popen: route it through
+    run(cmd, **kw) -> CompletedProcess."""
+    class P:
+        def __init__(self, cmd, **kw):
+            self._cp = run(cmd, **kw)
+            self.returncode = None
+
+        def communicate(self, input=None, timeout=None):
+            self.returncode = self._cp.returncode
+            return self._cp.stdout, self._cp.stderr
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+    monkeypatch.setattr(w.subprocess, "Popen", P)
+
+
 def test_issues_pagination_and_spinner_prefix(monkeypatch):
     pages = []
 
@@ -1493,24 +1532,24 @@ def test_issues_pagination_and_spinner_prefix(monkeypatch):
             d = {"edges": [node(1)], "pageInfo": {"hasNextPage": True,
                                                  "endCursor": "c1"}}
         return _cp("⠋ Loading...\n" + json.dumps(d))
-    monkeypatch.setattr(w.subprocess, "run", fake_run)
+    _stub_issues(monkeypatch, fake_run)
     out = w.Issues("proj").list_state("BACKLOG")
     assert [t["number"] for t in out] == [1, 2]
     assert pages[1][pages[1].index("--after") + 1] == "c1"
 
 
 def test_issues_auth_and_errors(monkeypatch):
-    monkeypatch.setattr(w.subprocess, "run",
-                        lambda *a, **k: _cp("", 1, "Authentication required"))
+    _stub_issues(monkeypatch,
+                 lambda *a, **k: _cp("", 1, "Authentication required"))
     with pytest.raises(w.AuthExpired):
         w.issues_json(["project", "list", "--json"], opener="[")
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp("", 2, "bad"))
+    _stub_issues(monkeypatch, lambda *a, **k: _cp("", 2, "bad"))
     with pytest.raises(w.IssuesError):
         w.issues_json(["x"])
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp("⠋ spin\n"))
+    _stub_issues(monkeypatch, lambda *a, **k: _cp("⠋ spin\n"))
     with pytest.raises(w.IssuesError):
         w.issues_json(["x"])
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp("[oops"))
+    _stub_issues(monkeypatch, lambda *a, **k: _cp("[oops"))
     with pytest.raises(w.IssuesError):
         w.issues_json(["x"], opener="[")
 
@@ -1521,11 +1560,11 @@ def test_issues_auth_phrase_in_successful_stdout_is_not_auth_error(
     phrase = "Authentication" + " required"
     t = {"number": 766, "state": "REFINED", "blockedBy": [],
          "description": "CLI printed:\nError: %s\n%s" % (phrase, phrase)}
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+    _stub_issues(monkeypatch, lambda *a, **k: _cp(
         "⠋ Loading...\n" + json.dumps(t)))
     assert w.Issues("p").get(766)["state"] == "REFINED"
     # Exit 0 never means expired auth, even with the line on stderr.
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+    _stub_issues(monkeypatch, lambda *a, **k: _cp(
         json.dumps(t), 0, "Error: %s\n" % phrase))
     assert w.Issues("p").get(766)["state"] == "REFINED"
 
@@ -1535,15 +1574,15 @@ def test_issues_auth_error_needs_failure_and_stderr_line(monkeypatch):
     # Real CLI failure: exit 1, error line on stderr (maybe coloured).
     for err in ("Error: %s\nYour session has expired.\n" % phrase,
                 "\x1b[31mError: %s\x1b[39m\n" % phrase):
-        monkeypatch.setattr(w.subprocess, "run",
-                            lambda *a, **k: _cp("", 1, err))
+        _stub_issues(monkeypatch,
+                     lambda *a, **k: _cp("", 1, err))
         with pytest.raises(w.AuthExpired):
             w.Issues("p").get(1)
     # Phrase only on stdout, or mid-line on stderr: a plain failure.
     for out, err in (("Error: %s" % phrase, "boom"),
                      ("", "Error: ticket says '%s'" % phrase)):
-        monkeypatch.setattr(w.subprocess, "run",
-                            lambda *a, **k: _cp(out, 1, err))
+        _stub_issues(monkeypatch,
+                     lambda *a, **k: _cp(out, 1, err))
         with pytest.raises(w.IssuesError):
             w.Issues("p").get(1)
 
@@ -1551,12 +1590,12 @@ def test_issues_auth_error_needs_failure_and_stderr_line(monkeypatch):
 def test_failed_call_stdout_cannot_look_like_network_error(monkeypatch):
     # #769: stdout (ticket text) is kept out of the error that
     # is_network_error scans; stderr still classifies.
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+    _stub_issues(monkeypatch, lambda *a, **k: _cp(
         "ticket says: fetch failed, ECONNREFUSED", 1, "Error: boom"))
     with pytest.raises(w.IssuesError) as ei:
         w.Issues("p").get(1)
     assert not w.is_network_error(ei.value)
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+    _stub_issues(monkeypatch, lambda *a, **k: _cp(
         "", 1, "Error: fetch failed"))
     with pytest.raises(w.IssuesError) as ei:
         w.Issues("p").get(1)
@@ -1564,7 +1603,7 @@ def test_failed_call_stdout_cannot_look_like_network_error(monkeypatch):
 
 
 def test_project_list_parses_from_first_bracket(monkeypatch):
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+    _stub_issues(monkeypatch, lambda *a, **k: _cp(
         '⠙ {loading}\n[{"id": "c1", "name": "p"}]'))
     assert w.issues_json(["project", "list", "--json"], opener="[") == \
         [{"id": "c1", "name": "p"}]
@@ -5280,3 +5319,246 @@ def test_adopted_dead_session_not_taken_for_early_stop(tmp_path):
     wt.tick()
     assert hub.created == []
     assert not any("stopped early" in m for m in logs)
+
+
+# ------------------------------------- #812: slow CLI kill, auth recovery
+
+STILL_FMT = ('AUTH EXPIRED (still, %d ticks): run "gh auth token | '
+             'issues auth login --pat -"')
+
+
+def _fake_issues(tmp_path, monkeypatch, stderr_text="", ignore_term=False):
+    """Put a slow fake `issues` on PATH; it writes stderr, then hangs."""
+    script = tmp_path / "issues"
+    script.write_text(
+        "#!%s\n"
+        "import signal, sys, time\n"
+        "%s\n"
+        "sys.stderr.write(%r)\n"
+        "sys.stderr.flush()\n"
+        "while True:\n"
+        "    time.sleep(0.05)\n" % (
+            sys.executable,
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)"
+            if ignore_term else "", stderr_text))
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", "%s:%s" % (tmp_path, os.environ["PATH"]))
+    monkeypatch.setattr(w, "ISSUES_TIMEOUT", 1.0)
+    monkeypatch.setattr(w, "ISSUES_TERM_GRACE", 1.0)
+
+
+def test_issues_timeout_constants():
+    assert w.ISSUES_TIMEOUT == 60
+    assert w.ISSUES_TERM_GRACE == 15
+    assert w.AUTH_REPEAT_TICKS == 20
+
+
+def test_issues_json_sigterm_enough_logs_without_sigkill(
+        tmp_path, monkeypatch):
+    _fake_issues(tmp_path, monkeypatch, "token refresh started\n")
+    lines = []
+    with pytest.raises(w.IssuesError) as ei:
+        w.issues_json(["ticket", "list", "--json"], log=lines.append)
+    assert "timed out after %s seconds" % w.ISSUES_TIMEOUT in str(ei.value)
+    assert w.is_network_error(ei.value)
+    assert len(lines) == 1
+    line = lines[0]
+    assert line.startswith("issues ticket list killed")
+    assert "SIGTERM" in line
+    assert "SIGKILL" not in line
+    assert "refreshing the auth token" in line
+    assert line.endswith("; stderr: token refresh started")
+    assert "\n" not in line
+
+
+def test_issues_json_sigkill_when_sigterm_ignored(tmp_path, monkeypatch):
+    _fake_issues(tmp_path, monkeypatch, ignore_term=True)
+    lines = []
+    t0 = time.time()
+    with pytest.raises(w.IssuesError) as ei:
+        w.issues_json(["ticket", "get", "5"], log=lines.append)
+    assert time.time() - t0 < 10
+    assert "timed out after" in str(ei.value)
+    assert len(lines) == 1
+    line = lines[0]
+    assert line.startswith("issues ticket get killed")
+    assert "SIGTERM" in line and "SIGKILL" in line
+    assert "refreshing the auth token" in line
+    assert "; stderr:" not in line  # nothing on stderr
+    assert "\n" not in line
+
+
+def test_issues_json_kill_line_sanitises_stderr(tmp_path, monkeypatch):
+    noisy = "first\r\n\x1b[31mred\x1b[0m\tx\x07\n" + "z" * 500 + "TAILEND\n"
+    _fake_issues(tmp_path, monkeypatch, noisy)
+    lines = []
+    with pytest.raises(w.IssuesError):
+        w.issues_json(["ticket", "list"], log=lines.append)
+    line = lines[0]
+    assert "\n" not in line and "\r" not in line
+    assert not any(ord(c) < 32 or ord(c) == 127 for c in line)
+    tail = line.split("; stderr: ", 1)[1]
+    assert 0 < len(tail) <= 200
+    assert tail.endswith("TAILEND")
+    assert "first" not in tail
+
+
+def test_issues_json_timeout_without_log_still_raises(tmp_path, monkeypatch):
+    _fake_issues(tmp_path, monkeypatch)
+    with pytest.raises(w.IssuesError) as ei:
+        w.issues_json(["ticket", "list"])
+    assert "timed out after" in str(ei.value)
+
+
+def test_issues_json_uses_popen_terminate_then_kill(monkeypatch):
+    calls = []
+
+    class P:
+        returncode = None
+
+        def __init__(self, *a, **k):
+            self.n = 0
+
+        def communicate(self, input=None, timeout=None):
+            self.n += 1
+            calls.append(("communicate", timeout))
+            if self.n <= 2:
+                raise subprocess.TimeoutExpired("issues", timeout, output="",
+                                                stderr="boom")
+            return ("", "boom")
+
+        def terminate(self):
+            calls.append("terminate")
+
+        def kill(self):
+            calls.append("kill")
+
+        def wait(self, timeout=None):
+            calls.append(("wait", timeout))
+            return -9
+
+    monkeypatch.setattr(w.subprocess, "Popen", P)
+    lines = []
+    with pytest.raises(w.IssuesError) as ei:
+        w.issues_json(["ticket", "list"], log=lines.append)
+    assert "timed out after %s seconds" % w.ISSUES_TIMEOUT in str(ei.value)
+    assert "terminate" in calls
+    assert ("communicate", w.ISSUES_TIMEOUT) in calls
+    assert calls.index("terminate") < calls.index("kill")
+    assert "SIGKILL" in lines[0]
+
+
+def test_issues_wrapper_stores_and_passes_log(tmp_path, monkeypatch):
+    _fake_issues(tmp_path, monkeypatch, "oops\n")
+    assert w.Issues("p").log is None
+    lines = []
+    iss = w.Issues("p", log=lines.append)
+    assert iss.log == lines.append
+    with pytest.raises(w.IssuesError):
+        iss.list_state("REFINED")
+    assert len(lines) == 1 and lines[0].startswith("issues ")
+    assert " killed" in lines[0]
+
+
+def test_watcher_wires_its_log_into_issues(tmp_path, monkeypatch):
+    _fake_issues(tmp_path, monkeypatch, "oops\n")
+    logs = []
+    iss = w.Issues("p")
+    w.Watcher("refine", FakeHub(), iss, "mac", "p-claude", "PID",
+              str(tmp_path), clock=Clock(), log=logs.append,
+              peek=FakePeek(), merged_pr=lambda n: None,
+              worked=lambda n: None, local_work=lambda n, ours: None,
+              self_login="me")
+    assert iss.log is not None
+    with pytest.raises(w.IssuesError):
+        iss.get(7)
+    assert sum(" killed" in m and "SIGTERM" in m for m in logs) == 1
+
+
+def test_watcher_keeps_issues_log_when_already_set(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    mine = []
+    iss.log = mine.append
+    mk()
+    assert iss.log == mine.append
+
+
+def test_auth_restored_logged_once_after_clean_tick(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    iss.auth = True
+    for _ in range(3):
+        wt.tick()
+    iss.auth = False
+    wt.tick()
+    restored = [m for m in logs if m.startswith("auth restored")]
+    assert len(restored) == 1
+    assert restored[0].startswith("auth restored after 3 tick")
+    wt.tick()
+    assert len([m for m in logs if m.startswith("auth restored")]) == 1
+
+
+def test_clean_tick_without_auth_expiry_logs_no_restore(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.tick()
+    wt.tick()
+    assert not any(m.startswith("auth restored") for m in logs)
+
+
+def test_auth_not_restored_by_failed_tick(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    iss.auth = True
+    wt.tick()
+    wt.tick()
+    iss.auth = False
+    orig = iss.list_state
+
+    def boom(state):
+        raise w.IssuesError("issues ticket list failed: boom")
+    iss.list_state = boom
+    wt.tick()  # network/other error: neither restores nor counts
+    assert not any(m.startswith("auth restored") for m in logs)
+    iss.list_state = orig
+    wt.tick()
+    restored = [m for m in logs if m.startswith("auth restored")]
+    assert len(restored) == 1
+    assert restored[0].startswith("auth restored after 2 tick")
+
+
+def test_auth_hit_on_one_ticket_blocks_restore(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    iss.set(1, "IN_PROGRESS")
+    wt = mk()
+    iss.auth_get = True
+    wt.tick()
+    wt.tick()  # still expired
+    assert not any(m.startswith("auth restored") for m in logs)
+
+
+def test_auth_repeat_with_count_and_restore(tmp_path, monkeypatch):
+    monkeypatch.setattr(w, "AUTH_REPEAT_TICKS", 3)
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    iss.auth = True
+    seen = []
+    for _ in range(7):
+        before = len(logs)
+        wt.tick()
+        seen.append([m for m in logs[before:] if "AUTH EXPIRED" in m])
+    assert seen[0] == [w.AUTH_MSG]
+    assert seen[1] == [] and seen[3] == [] and seen[4] == []
+    assert seen[2] == [STILL_FMT % 3]
+    assert seen[5] == [STILL_FMT % 6]
+    assert seen[6] == []
+    assert all(m.startswith("AUTH EXPIRED")
+               for m in logs if "AUTH EXPIRED" in m)
+    iss.auth = False
+    wt.tick()
+    assert any(m.startswith("auth restored after 7 tick") for m in logs)
+    # counter reset: a new outage starts with AUTH_MSG again
+    iss.auth = True
+    before = len(logs)
+    wt.tick()
+    assert [m for m in logs[before:] if "AUTH EXPIRED" in m] == [w.AUTH_MSG]

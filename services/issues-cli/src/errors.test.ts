@@ -11,10 +11,16 @@ vi.mock("chalk", () => ({
 // Mock client.js isAuthError and is429Error
 const mockIsAuthError = vi.fn();
 const mockIs429Error = vi.fn();
-vi.mock("./client.js", () => ({
-  isAuthError: (...args: unknown[]) => mockIsAuthError(...args),
-  is429Error: (...args: unknown[]) => mockIs429Error(...args),
-}));
+vi.mock("./client.js", async () => {
+  // RefreshFailedError comes from the real module (undefined until #812 adds it),
+  // so only the new tests below fail while it is missing.
+  const actual = await vi.importActual<Record<string, unknown>>("./client.js");
+  return {
+    isAuthError: (...args: unknown[]) => mockIsAuthError(...args),
+    is429Error: (...args: unknown[]) => mockIs429Error(...args),
+    RefreshFailedError: actual.RefreshFailedError,
+  };
+});
 
 const mockExit = vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
 const mockConsoleError = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -112,6 +118,63 @@ describe("handleError", () => {
     const output = mockConsoleError.mock.calls.map(([msg]) => msg).join("\n");
     expect(output).not.toContain("Rate limit");
     expect(mockExit).toHaveBeenCalledWith(1);
+  });
+
+  // #812: a failed refresh (network blip, 5xx) is not an expired session, and a
+  // refresh the server rejected should say why.
+  describe("refresh failures (#812)", () => {
+    function output(): string {
+      return mockConsoleError.mock.calls.map(([msg]) => msg).join("\n");
+    }
+
+    it("prints 'Error: refresh failed: <cause>' and no re-login hint for RefreshFailedError", async () => {
+      const { RefreshFailedError } = (await import("./client.js")) as any;
+      // Like the real isAuthError: a RefreshFailedError carries no UNAUTHENTICATED response.
+      mockIsAuthError.mockReturnValue(false);
+      const err = new RefreshFailedError(
+        "refresh failed: fetch failed (ECONNRESET 10.0.0.1:443)",
+        Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } }),
+      );
+
+      handleError(err);
+
+      expect(output()).toContain("Error: refresh failed: fetch failed (ECONNRESET 10.0.0.1:443)");
+      expect(output()).not.toContain("Authentication required");
+      expect(output()).not.toContain("session has expired");
+      expect(mockExit).toHaveBeenCalledWith(1);
+    });
+
+    it("does not repeat the network cause suffix on a RefreshFailedError", async () => {
+      const { RefreshFailedError } = (await import("./client.js")) as any;
+      mockIsAuthError.mockReturnValue(false);
+      handleError(new RefreshFailedError("refresh failed: HTTP 502", new Error("HTTP 502")));
+
+      expect(mockConsoleError).toHaveBeenCalledWith("Error: refresh failed: HTTP 502");
+    });
+
+    it("still leads with 'Authentication required' and adds the rejection reason", () => {
+      mockIsAuthError.mockReturnValue(true);
+      const error = Object.assign(new Error("Authentication required"), {
+        response: { errors: [{ message: "Authentication required", extensions: { code: "UNAUTHENTICATED" } }] },
+        refreshRejection: "Invalid or revoked refresh token",
+      });
+
+      handleError(error);
+
+      const first = String(mockConsoleError.mock.calls[0][0]);
+      expect(first).toMatch(/^(Error: )?Authentication required/);
+      expect(output()).toContain("Invalid or revoked refresh token");
+      expect(output()).toContain("issues auth login");
+      expect(mockExit).toHaveBeenCalledWith(1);
+    });
+
+    it("prints no rejection line for an auth error without refreshRejection", () => {
+      mockIsAuthError.mockReturnValue(true);
+      handleError(Object.assign(new Error("x"), { response: { errors: [{ message: "x" }] } }));
+
+      expect(output()).toContain("Authentication required");
+      expect(output()).not.toContain("Invalid or revoked");
+    });
   });
 
   describe("network errors", () => {

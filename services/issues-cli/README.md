@@ -110,11 +110,15 @@ Refresh tokens are single-use: each refresh revokes the old one and issues a new
 
 - A refresh runs under an exclusive lock, `~/.issues-cli/auth.lock`. A process that waited for the lock and finds that another process has already rotated the tokens uses the new access token instead of refreshing again. The holder refreshes the lock's timestamp while it works, so a lock untouched for 30 seconds is treated as left by a crashed process and taken over. After 15 seconds of waiting, the CLI refreshes without the lock.
 - If a refresh is still rejected (for example, it raced an older CLI that does not take the lock), the CLI re-reads `auth.json` and retries with the tokens that process stored.
-- `auth.json` is written to a temp file and renamed into place, so other processes never read a half-written file.
+- `auth.json` is written to a temp file and renamed into place, so other processes never read a half-written file. The new pair is saved as soon as the refresh response arrives, before anything else.
+- While a refresh runs, SIGTERM, SIGINT and SIGHUP are deferred: the CLI saves the rotated pair, prints `issues: received SIGTERM during token refresh; ...` on stderr, then exits with 128+signo (143 for SIGTERM). A second signal, or 10 seconds passing, exits at once. Outside a refresh, signals behave as usual. This keeps a killed CLI from stranding `auth.json` with a refresh token the server has already revoked.
+- When the stored access token expires within 60 seconds (or already has), the CLI refreshes before sending the request, so the request does not hit the expiry boundary. If that refresh fails, the request goes out with the current token anyway. Not done with `ISSUES_AUTH_TOKEN` set.
 - A single command recovers from an auth error at most twice and then stops.
 - With `ISSUES_AUTH_TOKEN` set, the CLI never adopts a token from `auth.json` that another process wrote. The env token stays pinned.
 
-So "Your session has expired" now means the refresh token itself is no longer valid: you logged out, it is more than 30 days old, or your login was removed from the server's allowlist. It does not mean the 15-minute access token ran out. Log in again with `gh auth token | issues auth login --pat -`.
+So "Your session has expired" now means the server rejected the refresh token itself, and the line below it says why: you logged out, it is more than 30 days old, or your login was removed from the server's allowlist. It does not mean the 15-minute access token ran out. Log in again with `gh auth token | issues auth login --pat -`.
+
+A refresh that fails for any other reason (network error, timeout, HTTP 5xx, rate limiting) prints `Error: refresh failed: <cause>`, for example `refresh failed: fetch failed (ECONNRESET 10.0.0.1:443)` or `refresh failed: HTTP 502`. That is not an expired login: the stored session is kept, so try again once the network or server is back.
 
 ### Environment Variable Overrides
 

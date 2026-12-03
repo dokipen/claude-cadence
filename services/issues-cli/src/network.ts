@@ -62,3 +62,14 @@ export function describeNetworkError(err: unknown): string | null {
   const hostname = str(loc?.hostname);
   return hostname ? `${code} ${hostname}` : code;
 }
+
+/**
+ * The error's message plus its network cause, e.g.
+ * "fetch failed (ECONNRESET 10.0.0.1:443)". The cause is left out when the
+ * message already names its code (e.g. "connect ECONNREFUSED 1.2.3.4:443").
+ */
+export function messageWithNetworkDetail(error: Error): string {
+  const detail = describeNetworkError(error);
+  const code = detail?.split(" ")[0];
+  return detail && code && !error.message.includes(code) ? `${error.message} (${detail})` : error.message;
+}

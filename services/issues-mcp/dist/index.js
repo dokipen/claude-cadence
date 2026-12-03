@@ -35018,6 +35018,53 @@ function toNetworkError(error2, url) {
     { cause: error2 }
   );
 }
+var RefreshFailedError = class extends Error {
+  constructor(message, cause) {
+    super(message, { cause });
+    this.name = "RefreshFailedError";
+  }
+};
+function responseOf(error2) {
+  return typeof error2 === "object" && error2 !== null ? error2.response : void 0;
+}
+function refreshRejectionReason(error2) {
+  const response = responseOf(error2);
+  if (!response) return null;
+  const errors = (response.errors ?? []).filter((e) => e !== null && typeof e === "object");
+  const rejected = errors.find(
+    (e) => e?.extensions?.code === "UNAUTHENTICATED" || e?.extensions?.code === "FORBIDDEN"
+  );
+  if (rejected) {
+    return typeof rejected.message === "string" && rejected.message ? rejected.message : String(rejected.extensions?.code);
+  }
+  if (response.status === 401 || response.status === 403) {
+    const first = errors[0]?.message;
+    return typeof first === "string" && first ? first : `HTTP ${response.status}`;
+  }
+  return null;
+}
+function describeRefreshFailure(error2) {
+  if (is429Error(error2)) return "rate limited (HTTP 429)";
+  const response = responseOf(error2);
+  const errors = (response?.errors ?? []).filter((e) => e !== null && typeof e === "object");
+  const status = typeof response?.status === "number" ? response.status : void 0;
+  if (errors.length > 0) {
+    const messages = errors.map((e) => {
+      const message = typeof e?.message === "string" && e.message ? e.message : "unknown error";
+      const code = e?.extensions?.code;
+      return typeof code === "string" && code ? `${message} (${code})` : message;
+    }).join("; ");
+    return status !== void 0 && status >= 400 ? `HTTP ${status}: ${messages}` : messages;
+  }
+  if (status !== void 0) return `HTTP ${status}`;
+  if (error2 instanceof Error) {
+    const detail = describeNetworkError(error2);
+    const code = detail?.split(" ")[0];
+    return detail && code && !error2.message.includes(code) ? `${error2.message} (${detail})` : error2.message;
+  }
+  return String(error2);
+}
+var AUTH_FAILED_MESSAGE = "Authentication failed: token expired and automatic re-authentication failed. Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token.";
 async function exchangeGhPat(url) {
   const ghPat = getGhPat();
   if (!ghPat) return null;
@@ -35042,6 +35089,8 @@ async function exchangeGhPat(url) {
   }
 }
 async function tryAuth(url) {
+  let rejection;
+  let refreshFailure;
   const refreshToken = getRefreshToken();
   if (refreshToken) {
     try {
@@ -35053,7 +35102,7 @@ async function tryAuth(url) {
       const newToken = result.refreshToken.token;
       setResolvedAuthToken(newToken);
       setResolvedRefreshToken(result.refreshToken.refreshToken);
-      return newToken;
+      return { token: newToken };
     } catch (error2) {
       const networkError = toNetworkError(error2, url);
       if (networkError) throw networkError;
@@ -35061,9 +35110,19 @@ async function tryAuth(url) {
         process.stderr.write(`Auth refresh failed: ${error2 instanceof Error ? error2.message : String(error2)}
 `);
       }
+      const reason = refreshRejectionReason(error2);
+      if (reason !== null) {
+        rejection = reason;
+      } else {
+        refreshFailure = new RefreshFailedError(`refresh failed: ${describeRefreshFailure(error2)}`, error2);
+      }
     }
   }
-  return exchangeGhPat(url);
+  const token = await exchangeGhPat(url);
+  if (token === null && refreshFailure) {
+    throw refreshFailure;
+  }
+  return { token, rejection };
 }
 async function bootstrapAuth() {
   if (getAuthToken()) return true;
@@ -35101,16 +35160,12 @@ function getClient() {
           throw toNetworkError(error2, url) ?? error2;
         }
         if (authRetried) {
-          throw new Error(
-            "Authentication failed: token expired and automatic re-authentication failed. Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token."
-          );
+          throw new Error(AUTH_FAILED_MESSAGE);
         }
         authRetried = true;
-        const newToken = await tryAuth(url);
+        const { token: newToken, rejection } = await tryAuth(url);
         if (!newToken) {
-          throw new Error(
-            "Authentication failed: token expired and automatic re-authentication failed. Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token."
-          );
+          throw new Error(rejection ? `${AUTH_FAILED_MESSAGE} Refresh token rejected: ${rejection}` : AUTH_FAILED_MESSAGE);
         }
         const retryClient = createRawClient(url, newToken);
         currentRequest = retryClient.request.bind(retryClient);

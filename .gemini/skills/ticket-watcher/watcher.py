@@ -777,6 +777,19 @@ class IssuesError(RuntimeError):
 
 
 AUTH_MSG = 'AUTH EXPIRED: run "gh auth token | issues auth login --pat -"'
+AUTH_REPEAT_TICKS = 20  # while auth stays expired, repeat it every N ticks
+AUTH_RESTORED_MSG = "auth restored"
+ISSUES_TIMEOUT = 60  # seconds an `issues` call may run before it is stopped
+ISSUES_TERM_GRACE = 15  # seconds from its SIGTERM to SIGKILL (#812)
+ISSUES_STDERR_MAX = 200  # chars of a killed call's stderr that are logged
+
+
+def auth_still_message(ticks):
+    """AUTH_MSG, repeated while auth stays expired, with the tick count."""
+    head, _, fix = AUTH_MSG.partition(": ")
+    return "%s (still, %d ticks): %s" % (head, ticks, fix)
+
+
 NET_RESTART = "kill the saved PID, relaunch with the same --state-dir"
 NET_RESTORED_MSG = "network restored"
 # The issues CLI's cause suffix (services/issues-cli/src/errors.ts):
@@ -803,6 +816,16 @@ def _clean_cause(cause):
     if len(cause) > NET_CAUSE_MAX:
         cause = cause[:NET_CAUSE_MAX - 3] + "..."
     return cause or None
+
+
+def _log_tail(text, limit):
+    """The end of `text` as one log-safe line: no ANSI or control
+    characters, whitespace (line breaks too) collapsed, at most `limit`
+    chars. CLI output must not forge log lines."""
+    text = " ".join(_CTRL_RE.sub("", strip_ansi(text)).split())
+    if len(text) > limit:
+        text = "..." + text[-(limit - 3):]
+    return text
 
 
 def _net_cause(text):
@@ -897,25 +920,89 @@ def is_network_error(e):
     return any(m in text for m in _NET_MARKERS)
 
 
-def issues_json(args, opener=None):
+def _issues_kill_line(args, sigkill, stderr):
+    """The log line for an `issues` call stopped after ISSUES_TIMEOUT."""
+    if isinstance(stderr, bytes):  # TimeoutExpired keeps raw bytes
+        stderr = stderr.decode("utf-8", "replace")
+    how = "SIGTERM after %gs" % ISSUES_TIMEOUT
+    if sigkill:
+        how += ", then SIGKILL %gs later" % ISSUES_TERM_GRACE
+    # No literal AUTH EXPIRED here: monitors read that as "log in again".
+    line = ("issues %s killed with %s: it may have been refreshing the auth "
+            "token, so an auth expiry right after may come from this kill"
+            % (" ".join(args[:2]), how))
+    tail = _log_tail(stderr or "", ISSUES_STDERR_MAX)
+    return line + "; stderr: " + tail if tail else line
+
+
+def _reap_killed(p, stderr):
+    """Reap a SIGKILLed `issues` call; return its stderr. A child of the
+    CLI that still holds the pipes must not hang the watcher: after
+    ISSUES_TERM_GRACE seconds the pipes are closed unread."""
+    try:
+        return p.communicate(timeout=ISSUES_TERM_GRACE)[1]
+    except subprocess.TimeoutExpired as e:
+        p.stdout.close()
+        p.stderr.close()
+        p.wait()
+        return e.stderr if e.stderr is not None else stderr
+
+
+def _issues_run(args, log=None):
+    """Run `issues args`; return (returncode, stdout, stderr).
+
+    A call still running after ISSUES_TIMEOUT seconds gets SIGTERM, and
+    SIGKILL only if it is still running ISSUES_TERM_GRACE seconds later.
+    It may be refreshing the auth token: on SIGTERM the CLI saves the new
+    tokens before it exits, while SIGKILL can lose them after the old
+    refresh token is already revoked (#812). The kill is logged through
+    `log` (one line) and raised as IssuesError (a network error). The
+    process is always reaped."""
+    try:
+        p = subprocess.Popen(["issues", *args], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+    except OSError as e:
+        raise IssuesError("issues %s: %s" % (args[0], e))
+    try:
+        out, err = p.communicate(timeout=ISSUES_TIMEOUT)
+        return p.returncode, out, err
+    except subprocess.TimeoutExpired as e:
+        err = e.stderr
+    except BaseException:
+        p.kill()
+        p.wait()
+        raise
+    p.terminate()
+    sigkill = False
+    try:
+        # communicate, not wait: the pipes keep draining, so a CLI that
+        # writes while it saves its tokens cannot block on a full pipe.
+        err = p.communicate(timeout=ISSUES_TERM_GRACE)[1]
+    except subprocess.TimeoutExpired as e:
+        sigkill = True
+        p.kill()
+        err = _reap_killed(p, e.stderr if e.stderr is not None else err)
+    if log:
+        log(_issues_kill_line(args, sigkill, err))
+    raise IssuesError("issues %s: timed out after %s seconds"
+                      % (" ".join(args[:2]), ISSUES_TIMEOUT))
+
+
+def issues_json(args, opener=None, log=None):
     """Run the `issues` CLI and parse its JSON (preceded by a spinner line).
     `opener` forces the first JSON char ('{' or '['); default: whichever
-    comes first."""
-    try:
-        p = subprocess.run(["issues", *args], capture_output=True, text=True,
-                           timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise IssuesError("issues %s: %s" % (args[0], e))
+    comes first. `log(line)` reports a slow call that was killed."""
+    returncode, stdout, stderr = _issues_run(args, log)
     # Only a failed call's stderr can mean expired auth: a successful
     # `ticket get` prints ticket text, which may quote the error (#769).
-    if p.returncode != 0 and _AUTH_ERR_RE.search(p.stderr or ""):
+    if returncode != 0 and _AUTH_ERR_RE.search(stderr or ""):
         raise AuthExpired()
-    if p.returncode != 0:
+    if returncode != 0:
         # stderr only: is_network_error scans this text, and stdout can
         # hold ticket text (#769).
         raise IssuesError("issues %s failed: %s"
-                          % (" ".join(args[:2]), (p.stderr or "")[-300:]))
-    stdout = p.stdout or ""
+                          % (" ".join(args[:2]), (stderr or "")[-300:]))
+    stdout = stdout or ""
     if opener:
         i = stdout.find(opener)
     else:
@@ -932,13 +1019,15 @@ def issues_json(args, opener=None):
 
 
 class Issues:
-    """Thin wrapper over the `issues` CLI."""
+    """Thin wrapper over the `issues` CLI. `log` gets a line when a slow
+    call is killed; the Watcher sets it to its own log (#812)."""
 
-    def __init__(self, project):
+    def __init__(self, project, log=None):
         self.project = project
+        self.log = log
 
     def _run(self, *args):
-        return issues_json(args)
+        return issues_json(args, log=self.log)
 
     def list_state(self, state):
         """Return [{number, state, blockers:[...]}] for a state."""
@@ -1144,8 +1233,12 @@ class Watcher:
         self.state_dir = state_dir
         self.state_path = os.path.join(state_dir, "state.json")
         self._log = log or self._file_log
+        # A killed slow `issues` call is logged to our log (#812).
+        if getattr(issues, "log", False) is None:
+            issues.log = self.log
         self.auth_logged = False
         self._auth_hit = False
+        self._auth_ticks = 0  # ticks that hit AUTH EXPIRED this outage
         self._net_hit = False
         self._net_unknown = False
         self._net_fails = 0
@@ -1260,8 +1353,10 @@ class Watcher:
                 self.log_once(("tickerr", repr(e)), "tick error: %r" % (e,))
         else:
             if not self._auth_hit:
-                self.auth_logged = False
+                self._auth_ok()
         finally:
+            if self._auth_hit:
+                self._count_auth_tick()
             self._update_net()
             self._check_self()
             try:
@@ -1328,6 +1423,22 @@ class Watcher:
         if not self.auth_logged:
             self.auth_logged = True
             self.log(AUTH_MSG)
+
+    def _count_auth_tick(self):
+        """Count a tick that hit AUTH EXPIRED. While it lasts, the line is
+        repeated with the count every AUTH_REPEAT_TICKS ticks."""
+        self._auth_ticks += 1
+        n = self._auth_ticks
+        if n > 1 and n % AUTH_REPEAT_TICKS == 0:
+            self.log(auth_still_message(n))
+
+    def _auth_ok(self):
+        """A clean tick with no AUTH EXPIRED: end the outage, if any."""
+        self.auth_logged = False
+        n, self._auth_ticks = self._auth_ticks, 0
+        if n:
+            self.log("%s after %d tick%s"
+                     % (AUTH_RESTORED_MSG, n, "" if n == 1 else "s"))
 
     def _tick(self):
         if not self._live_adopted:
