@@ -8,9 +8,13 @@ const CLAUDE_TOKEN = /(^|[^a-z0-9])claude\d*([^a-z0-9]|$)/i;
 function hasClaudeToken(text: string, repoBase: string): boolean {
   // Drop a leading repo name first (`<repo>-<agent>` keys), so
   // `claude-cadence-agy` doesn't count but `claude-cadence-claude` does.
+  // Only a whole leading word is dropped: repo `cl` leaves key `claude` alone,
+  // and text equal to the repo name is kept as is. Known gap: for a repo named
+  // `claude`, a display name like `Claude Opus` loses its token.
   const lower = text.toLowerCase();
-  const stripped = repoBase && lower.startsWith(repoBase) ? lower.slice(repoBase.length) : lower;
-  return CLAUDE_TOKEN.test(stripped);
+  const next = lower.charAt(repoBase.length);
+  const strip = !!repoBase && lower.startsWith(repoBase) && next !== "" && !/[a-z0-9]/.test(next);
+  return CLAUDE_TOKEN.test(strip ? lower.slice(repoBase.length) : lower);
 }
 
 /**

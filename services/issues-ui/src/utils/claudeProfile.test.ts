@@ -96,6 +96,15 @@ describe("isClaudeProfile with a repo whose name contains claude", () => {
     const C = "https://github.com/o/claude";
     expect(isClaudeProfile("claude-claude", profile(C), C)).toBe(true);
     expect(isClaudeProfile("claude-agy", profile(C), C)).toBe(false);
+    expect(isClaudeProfile("claude", profile(C), C)).toBe(true);
+    expect(isClaudeProfile("opus", profile(C, "agent", "Claude"), C)).toBe(true);
+  });
+
+  it.each(["c", "cl", "claud"])("repo %s does not strip part of key claude", (base) => {
+    const url = `https://github.com/o/${base}`;
+    expect(isClaudeProfile("claude", profile(url), url)).toBe(true);
+    expect(isClaudeProfile(`${base}-claude`, profile(url), url)).toBe(true);
+    expect(isClaudeProfile(`${base}-agy`, profile(url), url)).toBe(false);
   });
 
   it("picks nothing when claude-cadence has only agy/gemini profiles", () => {
