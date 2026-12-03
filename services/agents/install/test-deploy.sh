@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Tests for deploy.sh's --detach path, self-kill guard and sandbox overrides.
+# Tests for deploy.sh's --detach path, self-kill guard, sandbox overrides and
+# macOS code signing.
 # deploy.sh runs from a copy of the service tree under a temp dir; launchctl,
-# systemd-run, systemctl, ssh, sudo, scp, pgrep, pkill and make are stubbed on PATH
+# systemd-run, systemctl, ssh, sudo, scp, pgrep, pkill, make, mv, cp, rm,
+# codesign and security are stubbed on PATH
 # (a canary checks this first), so nothing touches a real agentd.
 # Run: bash install/test-deploy.sh
 set -euo pipefail
@@ -160,11 +162,46 @@ case "$target" in
     build-linux) printf 'fake' > "$dir/agentd-linux" ;;
 esac
 EOF
+# codesign (#805): a signature is modelled as a "<file>.req" sidecar holding the
+# designated requirement, so tests can see what the deploy signed with.
+cat > "$STUBS/codesign" <<'EOF'
+#!/usr/bin/env bash
+echo "codesign $*" >> "$CALLS"
+f="${*: -1}"
+case " $* " in
+    *" -d "*)
+        [[ -e "$f.req" ]] && echo "designated => $(cat "$f.req")"
+        exit 0 ;;
+    *" --verify "*)
+        [[ -z "${STUB_VERIFY_FAIL:-}" ]] || exit 3
+        # only the staged copy beside the installed binary
+        if [[ -n "${STUB_VERIFY_STAGED_FAIL:-}" && "$f" == */.agentd.new.* ]]; then exit 3; fi
+        exit 0 ;;
+esac
+id=""
+while [[ $# -gt 0 ]]; do
+    if [[ "$1" == --sign ]]; then id="$2"; break; fi
+    shift
+done
+if [[ "$id" != "-" ]]; then
+    [[ -z "${STUB_CODESIGN_HANG:-}" ]] || exec sleep 5
+    [[ -z "${STUB_CODESIGN_FAIL:-}" ]] || exit 1
+    printf 'identifier "com.cadence.agentd" and certificate leaf = H"%s"' "$id" > "$f.req"
+else
+    [[ -z "${STUB_ADHOC_FAIL:-}" ]] || exit 1
+    printf 'cdhash H"adhoc"' > "$f.req"
+fi
+EOF
+cat > "$STUBS/security" <<'EOF'
+#!/usr/bin/env bash
+echo "security $*" >> "$CALLS"
+printf '%s' "${STUB_IDENTITIES:-}"
+EOF
 chmod +x "$STUBS"/*
 
 # Canary: every external command that could reach the real system resolves to a stub.
 hash -r   # bash 3.2 would otherwise keep serving commands it already hashed
-for c in launchctl systemd-run systemctl ssh sudo scp pgrep pkill make mv cp rm; do
+for c in launchctl systemd-run systemctl ssh sudo scp pgrep pkill make mv cp rm codesign security; do
     resolved="$(PATH="$STUBS:$PATH" command -v "$c")"
     if [[ "$resolved" != "$STUBS/$c" ]]; then
         echo "ABORT - stub for $c not first on PATH ($resolved)"; exit 1
@@ -187,24 +224,30 @@ reset() {
     chmod -R u+w "$SB/usrlocal" "$SB/bin" "$SB/dotconfig" 2>/dev/null || true
     rm -rf "$SB/linkdir" "$SB/plists" "$SB/usrlocal" "$SB/dotconfig" "$SB/varlib" "$SB/Logs" "${SB:?}/bin" "$SB/root"
     rm -f "$CALLS" "$CALLS.plist" "$SB/sessions"/*.json "$SB/config/env" "$SB/config/start.sh"; rm -rf "$SB/logs"
+    rm -f "$SVC/agentd.req"
     rm -rf "$REMOTE"; mkdir -p "$UNITDIR"
     printf '%s\n' "[Service]" "ExecStart=/usr/local/bin/agentd --config /etc/agentd/config.yaml" > "$UNIT"
 }
 live_caller() { printf '{"id":"%s","name":"lead-722","state":2,"agent_pid":%s}' "$CALLER" "$$" > "$SB/sessions/caller.json"; }
 
 # run <env assignments...> -- <deploy args...>; sets rc and out
-run() {
+# run_cmd <env assignments...> -- <deploy args...>: sets the array cmd
+run_cmd() {
     local -a envs=()
     while [[ "$1" != "--" ]]; do envs+=("$1"); shift; done
     shift
-    rc=0
-    local -a cmd=(env -u AGENTD_SESSION_ID -u AGENTD_DEPLOY_CALLER_SESSION -u HUB_AGENT_TOKEN
+    cmd=(env -u AGENTD_SESSION_ID -u AGENTD_DEPLOY_CALLER_SESSION -u HUB_AGENT_TOKEN
         -u AGENTD_DEPLOY_HUB_TOKEN -u AGENTD_DEPLOY_HUB_TOKEN_FILE
         PATH="$STUBS:$PATH" CALLS="$CALLS" REMOTE_ROOT="$REMOTE"
         AGENTD_LABEL=com.cadence.agentd-test AGENTD_DEPLOY_LABEL=com.cadence.agentd-deploy-test
         AGENTD_BIN_DIR="$SB/bin" AGENTD_CONFIG_DIR="$SB/config" AGENTD_ROOT_DIR="$SB/root"
         AGENTD_PLIST_DIR="$SB/plists" AGENTD_DEPLOY_LOG_DIR="$SB/logs"
         ${envs[@]+"${envs[@]}"} bash "$DEPLOY" --name test "$@")
+}
+run() {
+    local -a cmd=()
+    run_cmd "$@"
+    rc=0
     if [[ -n "${RUN_TTY:-}" ]]; then
         # stdin is a pty: BSD/macOS `script -q file cmd...`, util-linux `script -qec cmd file`
         if [[ "$(uname)" == Darwin ]]; then
@@ -1092,5 +1135,374 @@ check "adopt + symlink token file: target intact" "tok-secret" "$(cat "$TMP/tgt"
 check "adopt + symlink token file: link left alone" "yes" "$([[ -L "$TMP/toklink" ]] && echo yes || echo no)"
 rm -f "$TMP/toklink" "$TMP/tgt"
 reset
+
+# 21. macOS code signing (#805): a stable Apple identity, picked from the
+#     keychain, signs the build before the running agentd is stopped.
+DEVID="1111111111111111111111111111111111111111"
+APPDEV="2222222222222222222222222222222222222222"
+IDS="  1) $APPDEV \"Apple Development: Dev (TEAM1)\"
+  2) $DEVID \"Developer ID Application: Dev (TEAM2)\"
+  3) 3333333333333333333333333333333333333333 \"Apple Distribution: Dev (TEAM2)\"
+     3 valid identities found"
+before() { # first-needle second-needle haystack: is the first call line before the second?
+    local a b
+    a="$(printf '%s\n' "$3" | grep -nF -- "$1" | head -1 | cut -d: -f1)"
+    b="$(printf '%s\n' "$3" | grep -nF -- "$2" | head -1 | cut -d: -f1)"
+    if [[ -n "$a" && -n "$b" && "$a" -lt "$b" ]]; then echo yes; else echo "no ($a vs $b)"; fi
+}
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_IDENTITIES="$IDS" -- --force
+check "signed deploy exit" 0 "$rc"
+c="$(calls)"
+has "prefers Apple Development" "codesign --force --sign $APPDEV --identifier com.cadence.agentd --timestamp=none $SVC/agentd" "$c"
+has "prints the identity's name and hash" "with identity Apple Development: Dev (TEAM1) ($APPDEV)" "$out"
+has "verifies the signature" "codesign --verify --strict $SVC/agentd" "$c"
+check "signs before stopping agentd" yes "$(before "codesign --force" "launchctl bootout" "$c")"
+check "installed binary carries the stable requirement" "identifier \"com.cadence.agentd\" and certificate leaf = H\"$APPDEV\"" "$(cat "$SVC/agentd.req")"
+has "prints the requirement" "agentd designated requirement: identifier \"com.cadence.agentd\"" "$out"
+lacks "no identity-change warning on first install" "code identity changed" "$out"
+
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_IDENTITIES="  2) $DEVID \"Developer ID Application: Dev (TEAM2)\"" -- --force
+has "falls back to Developer ID" "codesign --force --sign $DEVID" "$(calls)"
+has "prints the Developer ID name" "with identity Developer ID Application: Dev (TEAM2) ($DEVID)" "$out"
+
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 AGENTD_CODESIGN_IDENTITY="My Cert" STUB_IDENTITIES="$IDS" -- --force
+has "explicit identity wins" "codesign --force --sign My Cert --identifier com.cadence.agentd" "$(calls)"
+lacks "explicit identity skips the keychain lookup" "security find-identity" "$(calls)"
+
+# Same identity as the installed binary: no re-approval warning; a different one warns.
+IDREQ="identifier \"com.cadence.agentd\" and certificate leaf = H\"$APPDEV\""
+signed_as() { # file requirement: an installed binary whose stub signature is <requirement>
+    mkdir -p "$(dirname "$1")"
+    [[ -e "$1" ]] || printf 'old' > "$1"
+    printf '%s' "$2" > "$1.req"
+}
+reset
+signed_as "$SB/bin/agentd" "$IDREQ"
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_IDENTITIES="$IDS" -- --force
+has "same identity: reads the installed requirement" "codesign -d -r - $SB/bin/agentd" "$(calls)"
+lacks "same identity: no warning" "code identity changed" "$out"
+reset
+signed_as "$SB/bin/agentd" 'cdhash H"oldbuild"'
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_IDENTITIES="$IDS" -- --force
+has "changed identity: Local Network warning" "Privacy & Security > Local Network" "$out"
+
+# No identity: ad-hoc, still deploys, warns about the lost grant.
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 -- --force
+check "ad-hoc deploy exit" 0 "$rc"
+has "ad-hoc signs with fixed identifier" "codesign --force --sign - --identifier com.cadence.agentd" "$(calls)"
+has "ad-hoc warns about Local Network" "loses its Local Network permission" "$out"
+has "ad-hoc deploy completes" "Deploy complete!" "$out"
+
+# Identity signing fails or hangs on a first install, with the identity picked
+# from the keychain: ad-hoc fallback, still before agentd stops.
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_IDENTITIES="$IDS" STUB_CODESIGN_FAIL=1 -- --force
+check "codesign failure still deploys" 0 "$rc"
+has "codesign failure reported" "codesign failed (exit 1)" "$out"
+has "falls back to ad-hoc" "codesign --force --sign - --identifier" "$(calls)"
+check "fallback before stopping agentd" yes "$(before "codesign --force --sign - " "launchctl bootout" "$(calls)")"
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 AGENTD_CODESIGN_TIMEOUT=1 STUB_IDENTITIES="$IDS" STUB_CODESIGN_HANG=1 -- --force
+check "hung codesign still deploys" 0 "$rc"
+has "hang explained (keychain dialog)" "keychain access dialog" "$out"
+has "hang falls back to ad-hoc" "codesign --force --sign - --identifier" "$(calls)"
+
+# AGENTD_CODESIGN_TIMEOUT with a leading zero is decimal, not octal ("08" is
+# not a valid octal number and used to abort the deploy).
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 AGENTD_CODESIGN_TIMEOUT=08 STUB_IDENTITIES="$IDS" -- --force
+check "timeout 08: deploy exit" 0 "$rc"
+has "timeout 08: signs with the identity" "codesign --force --sign $APPDEV --identifier com.cadence.agentd" "$(calls)"
+lacks "timeout 08: no ad-hoc fallback" "codesign --force --sign - " "$(calls)"
+has "timeout 08: deploy completes" "Deploy complete!" "$out"
+# Honoured as 8 s: a codesign that takes 5 s is not timed out.
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 AGENTD_CODESIGN_TIMEOUT=08 STUB_IDENTITIES="$IDS" STUB_CODESIGN_HANG=1 -- --force
+check "timeout 08, 5 s codesign: deploy exit" 0 "$rc"
+lacks "timeout 08, 5 s codesign: not timed out" "did not finish within" "$out"
+lacks "timeout 08, 5 s codesign: no ad-hoc fallback" "codesign --force --sign - " "$(calls)"
+
+# An explicit identity's printed label has control characters dropped; codesign
+# still gets the identity byte for byte.
+reset
+ESCID=$'My\eCert'
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 AGENTD_CODESIGN_IDENTITY="$ESCID" -- --force
+check "ESC identity: deploy exit" 0 "$rc"
+has "ESC identity: passed to codesign as is" "codesign --force --sign $ESCID --identifier com.cadence.agentd" "$(calls)"
+has "ESC identity: label printed without ESC" "with identity MyCert..." "$out"
+# (only the signing line: the stub's requirement echoes the identity raw)
+lacks "ESC identity: raw identity not in the signing line" "$ESCID" "$(printf '%s\n' "$out" | grep -F 'Signing agentd')"
+
+# Nothing signable or verifiable: refuse before stopping agentd.
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_ADHOC_FAIL=1 -- --force
+check "ad-hoc failure refused" 1 "$rc"
+lacks "ad-hoc failure: agentd never stopped" "launchctl bootout" "$(calls)"
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_IDENTITIES="$IDS" STUB_VERIFY_FAIL=1 -- --force
+check "verify failure refused" 1 "$rc"
+lacks "verify failure: agentd never stopped" "launchctl bootout" "$(calls)"
+
+# Linux and remote deploys never sign.
+reset
+run AGENTD_DEPLOY_OS=Linux AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_IDENTITIES="$IDS" -- --force
+lacks "linux: no codesign" "codesign" "$(calls)"
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_IDENTITIES="$IDS" -- --force --host remote1
+lacks "remote: no codesign" "codesign" "$(calls)"
+
+# 21a. An adopted install.sh install (#810) is signed too, before its job is
+#      booted out, and the identity check reads the adopted binary (not a
+#      decoy left at AGENTD_BIN_DIR).
+reset; adopt_setup
+signed_as "$UL/agentd" "$IDREQ"
+signed_as "$SB/bin/agentd" 'cdhash H"decoy"'
+run AGENTD_DEPLOY_OS=Darwin STUB_IDENTITIES="$IDS" -- --force
+c="$(calls)"
+check "adopt signed: exit" 0 "$rc"
+has "adopt signed: signs the build with Apple Development" "codesign --force --sign $APPDEV --identifier com.cadence.agentd --timestamp=none $SVC/agentd" "$c"
+check "adopt signed: signs before bootout" yes "$(before "codesign --force" "launchctl bootout" "$c")"
+has "adopt signed: reads the adopted binary's requirement" "codesign -d -r - $UL/agentd" "$c"
+lacks "adopt signed: never reads AGENTD_BIN_DIR's binary" "codesign -d -r - $SB/bin/agentd" "$c"
+lacks "adopt same identity: no warning" "code identity changed" "$out"
+check "adopt signed: binary replaced" "fake" "$(cat "$UL/agentd")"
+reset; adopt_setup
+signed_as "$UL/agentd" 'cdhash H"oldbuild"'
+signed_as "$SB/bin/agentd" "$IDREQ"
+run AGENTD_DEPLOY_OS=Darwin STUB_IDENTITIES="$IDS" -- --force
+check "adopt changed identity: exit" 0 "$rc"
+has "adopt changed identity: Local Network warning" "Privacy & Security > Local Network" "$out"
+
+# --detach: preflight in the caller signs a scratch copy, never the build.
+# A private TMPDIR keeps the scratch copies (and the stub's .req sidecars) here.
+PRE="$TMP/preflight"; mkdir -p "$PRE"
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 TMPDIR="$PRE" STUB_IDENTITIES="$IDS" -- --detach
+check "detach with preflight exit" 0 "$rc"
+has "preflight signs a scratch copy" "codesign --force --sign $APPDEV --identifier com.cadence.agentd --timestamp=none" "$(calls)"
+has "preflight uses a scratch file" "agentd-codesign-preflight." "$(calls)"
+lacks "preflight never signs the build" "$SVC/agentd" "$(calls)"
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 TMPDIR="$PRE" STUB_IDENTITIES="$IDS" STUB_CODESIGN_FAIL=1 -- --detach
+check "failed preflight still detaches" 0 "$rc"
+has "failed preflight warns" "will fall back to ad-hoc signing" "$out"
+check "no preflight scratch file left" "" "$(find "$PRE" -mindepth 1)"
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 TMPDIR="$PRE" STUB_IDENTITIES="$IDS" AGENTD_CODESIGN_TIMEOUT=1 STUB_CODESIGN_HANG=1 -- --detach
+check "hung preflight still detaches" 0 "$rc"
+has "hung preflight: keychain hint" "keychain access dialog" "$out"
+check "hung preflight: no scratch file left" "" "$(find "$PRE" -mindepth 1)"
+
+# 21b. No silent downgrade to ad-hoc: when the identity was named explicitly,
+#      or the installed binary is identity-signed, a failed signing refuses
+#      before agentd stops, unless AGENTD_CODESIGN_ALLOW_ADHOC=1.
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 AGENTD_CODESIGN_IDENTITY="My Cert" STUB_CODESIGN_FAIL=1 -- --force
+c="$(calls)"
+check "explicit identity fails: refused" 1 "$rc"
+has "explicit identity fails: says why" "AGENTD_CODESIGN_IDENTITY names an identity explicitly" "$out"
+has "explicit identity fails: names the override" "AGENTD_CODESIGN_ALLOW_ADHOC=1" "$out"
+lacks "explicit identity fails: no ad-hoc signing" "codesign --force --sign - " "$c"
+lacks "explicit identity fails: agentd never stopped" "launchctl bootout" "$c"
+check "explicit identity fails: nothing installed" "no" "$(exists "$SB/bin/agentd")"
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 AGENTD_CODESIGN_IDENTITY="My Cert" AGENTD_CODESIGN_TIMEOUT=1 STUB_CODESIGN_HANG=1 -- --force
+check "explicit identity hangs: refused" 1 "$rc"
+has "explicit identity hangs: keychain hint" "keychain access dialog" "$out"
+lacks "explicit identity hangs: no unconditional Always Allow advice" "choose 'Always Allow'" "$out"
+lacks "explicit identity hangs: agentd never stopped" "launchctl bootout" "$(calls)"
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 AGENTD_CODESIGN_IDENTITY="My Cert" AGENTD_CODESIGN_ALLOW_ADHOC=1 STUB_CODESIGN_FAIL=1 -- --force
+check "explicit identity fails, ALLOW_ADHOC=1: deploys" 0 "$rc"
+has "explicit identity fails, ALLOW_ADHOC=1: ad-hoc" "codesign --force --sign - --identifier" "$(calls)"
+has "explicit identity fails, ALLOW_ADHOC=1: loud warning" "FALLING BACK TO AN AD-HOC SIGNATURE" "$out"
+
+reset
+signed_as "$SB/bin/agentd" "$IDREQ"
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_IDENTITIES="$IDS" STUB_CODESIGN_FAIL=1 -- --force
+c="$(calls)"
+check "identity-signed install, signing fails: refused" 1 "$rc"
+has "identity-signed install, signing fails: says why" "the installed $SB/bin/agentd is signed with an identity" "$out"
+lacks "identity-signed install, signing fails: no ad-hoc signing" "codesign --force --sign - " "$c"
+lacks "identity-signed install, signing fails: agentd never stopped" "launchctl bootout" "$c"
+check "identity-signed install, signing fails: binary untouched" "old" "$(cat "$SB/bin/agentd")"
+reset
+signed_as "$SB/bin/agentd" "$IDREQ"
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 AGENTD_CODESIGN_ALLOW_ADHOC=1 STUB_IDENTITIES="$IDS" STUB_CODESIGN_FAIL=1 -- --force
+check "identity-signed install, ALLOW_ADHOC=1: deploys" 0 "$rc"
+has "identity-signed install, ALLOW_ADHOC=1: ad-hoc" "codesign --force --sign - --identifier" "$(calls)"
+has "identity-signed install, ALLOW_ADHOC=1: identity-change warning" "Privacy & Security > Local Network" "$out"
+reset
+signed_as "$SB/bin/agentd" 'cdhash H"oldbuild"'
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_IDENTITIES="$IDS" STUB_CODESIGN_FAIL=1 -- --force
+check "ad-hoc install, signing fails: still deploys" 0 "$rc"
+has "ad-hoc install, signing fails: falls back" "codesign --force --sign - --identifier" "$(calls)"
+
+reset
+signed_as "$SB/bin/agentd" "$IDREQ"
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 -- --force
+c="$(calls)"
+check "no identity, identity-signed install: refused" 1 "$rc"
+has "no identity, identity-signed install: says why" "No Apple code-signing identity found in the keychain" "$out"
+lacks "no identity, identity-signed install: nothing signed" "codesign --force" "$c"
+lacks "no identity, identity-signed install: agentd never stopped" "launchctl bootout" "$c"
+reset
+signed_as "$SB/bin/agentd" "$IDREQ"
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 AGENTD_CODESIGN_ALLOW_ADHOC=1 -- --force
+check "no identity, identity-signed install, ALLOW_ADHOC=1: deploys" 0 "$rc"
+has "no identity, identity-signed install, ALLOW_ADHOC=1: ad-hoc" "codesign --force --sign - --identifier" "$(calls)"
+reset
+signed_as "$SB/bin/agentd" 'cdhash H"oldbuild"'
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 -- --force
+check "no identity, ad-hoc install: still deploys" 0 "$rc"
+
+# 21c. AGENTD_CODESIGN_IDENTITY=-: an explicit ad-hoc request gets its own
+#      notice, not "no identity found", in the deploy and in the preflight.
+reset
+signed_as "$SB/bin/agentd" "$IDREQ"
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 AGENTD_CODESIGN_IDENTITY=- STUB_IDENTITIES="$IDS" -- --force
+check "identity '-': deploys" 0 "$rc"
+has "identity '-': requested notice" "Ad-hoc signing requested" "$out"
+has "identity '-': grant resets on every deploy" "resets its Local Network permission on every deploy" "$out"
+lacks "identity '-': no 'no identity found' warning" "No Apple code-signing identity found" "$out"
+lacks "identity '-': no keychain lookup" "security find-identity" "$(calls)"
+has "identity '-': signs ad-hoc" "codesign --force --sign - --identifier com.cadence.agentd" "$(calls)"
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 TMPDIR="$PRE" AGENTD_CODESIGN_IDENTITY=- -- --detach
+check "preflight identity '-': detaches" 0 "$rc"
+has "preflight identity '-': requested notice" "Ad-hoc signing requested" "$out"
+lacks "preflight identity '-': no 'no identity found' warning" "No Apple code-signing identity found" "$out"
+lacks "preflight identity '-': no scratch signing" "agentd-codesign-preflight" "$(calls)"
+
+# 21d. The staged copy is verified before agentd stops; a failure removes it.
+reset
+signed_as "$SB/bin/agentd" "$IDREQ"
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_IDENTITIES="$IDS" -- --force
+c="$(calls)"
+check "staged verify: exit" 0 "$rc"
+has "staged verify: verifies the staged copy" "codesign --verify --strict $SB/bin/.agentd.new." "$c"
+check "staged verify: before stopping agentd" yes "$(before "codesign --verify --strict $SB/bin/.agentd.new." "launchctl bootout" "$c")"
+reset
+signed_as "$SB/bin/agentd" "$IDREQ"
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_IDENTITIES="$IDS" STUB_VERIFY_STAGED_FAIL=1 -- --force
+c="$(calls)"
+check "staged verify fails: refused" 1 "$rc"
+has "staged verify fails: message" "failed for the staged copy" "$out"
+lacks "staged verify fails: agentd never stopped" "launchctl bootout" "$c"
+check "staged verify fails: binary untouched" "old" "$(cat "$SB/bin/agentd")"
+check "staged verify fails: staged copy removed" "" "$(find "$SB/bin" -name '.agentd.new.*')"
+if [[ "$(id -u)" -ne 0 ]]; then
+    reset; adopt_setup; chmod 555 "$UL"
+    run AGENTD_DEPLOY_OS=Darwin STUB_IDENTITIES="$IDS" STUB_SUDO_RW_DIR="$UL" -- --force
+    check "staged verify via sudo: exit" 0 "$rc"
+    has "staged verify via sudo: runs through sudo" "sudo -n codesign --verify --strict $UL/.agentd.new." "$(calls)"
+    reset; adopt_setup; chmod 555 "$UL"
+    run AGENTD_DEPLOY_OS=Darwin STUB_IDENTITIES="$IDS" STUB_SUDO_RW_DIR="$UL" STUB_VERIFY_STAGED_FAIL=1 -- --force
+    check "staged verify via sudo fails: refused" 1 "$rc"
+    lacks "staged verify via sudo fails: agentd never stopped" "launchctl bootout" "$(calls)"
+    check "staged verify via sudo fails: staged copy removed" "" "$(find "$UL" -name '.agentd.new.*')"
+    check "staged verify via sudo fails: binary untouched" "old" "$(cat "$UL/agentd")"
+else
+    echo "skip - staged verify via sudo (21d): running as root"
+fi
+
+# 21e. --detach hands the signing settings to the child, so it signs with the
+#      identity (and under the policy) the caller's preflight checked.
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 TMPDIR="$PRE" AGENTD_CODESIGN_IDENTITY="My Cert" AGENTD_CODESIGN_TIMEOUT=7 AGENTD_CODESIGN_ALLOW_ADHOC=1 -- --detach
+plist="$(cat "$CALLS.plist" 2>/dev/null || true)"
+check "detach forwards signing env: exit" 0 "$rc"
+has "detach preflight uses the explicit identity" "codesign --force --sign My Cert --identifier" "$(calls)"
+has "detach forwards AGENTD_CODESIGN_IDENTITY" $'<key>AGENTD_CODESIGN_IDENTITY</key>\n    <string>My Cert</string>' "$plist"
+has "detach forwards AGENTD_CODESIGN_TIMEOUT" $'<key>AGENTD_CODESIGN_TIMEOUT</key>\n    <string>7</string>' "$plist"
+has "detach forwards AGENTD_CODESIGN_ALLOW_ADHOC" $'<key>AGENTD_CODESIGN_ALLOW_ADHOC</key>\n    <string>1</string>' "$plist"
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 TMPDIR="$PRE" STUB_IDENTITIES="$IDS" -- --detach
+lacks "detach: unset signing env not forwarded" "AGENTD_CODESIGN_" "$(cat "$CALLS.plist" 2>/dev/null || true)"
+
+# 21f. The preflight refuses, before detaching, whatever the child would refuse.
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 TMPDIR="$PRE" -- --detach
+check "preflight, no identity: detaches" 0 "$rc"
+has "preflight, no identity: warns" "No Apple code-signing identity found: the deploy will sign agentd ad-hoc" "$out"
+lacks "preflight, no identity: no scratch signing" "agentd-codesign-preflight" "$(calls)"
+has "preflight, no identity: job started" "launchctl bootstrap" "$(calls)"
+reset
+signed_as "$SB/bin/agentd" "$IDREQ"
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 TMPDIR="$PRE" -- --detach
+check "preflight, no identity, identity-signed install: refused" 1 "$rc"
+has "preflight, no identity, identity-signed install: says why" "the detached deploy would sign ad-hoc" "$out"
+lacks "preflight, no identity, identity-signed install: nothing launched" "launchctl bootstrap" "$(calls)"
+check "preflight, no identity, identity-signed install: no token file left" "" "$(find "$SB/logs" -name 'hub-token-*' 2>/dev/null)"
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 TMPDIR="$PRE" AGENTD_CODESIGN_IDENTITY="My Cert" STUB_CODESIGN_FAIL=1 -- --detach
+check "preflight, explicit identity fails: refused" 1 "$rc"
+has "preflight, explicit identity fails: says why" "the detached deploy would refuse too" "$out"
+lacks "preflight, explicit identity fails: nothing launched" "launchctl bootstrap" "$(calls)"
+check "preflight, explicit identity fails: no scratch file left" "" "$(find "$PRE" -mindepth 1)"
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 TMPDIR="$PRE" AGENTD_CODESIGN_IDENTITY="My Cert" AGENTD_CODESIGN_ALLOW_ADHOC=1 STUB_CODESIGN_FAIL=1 -- --detach
+check "preflight, explicit identity fails, ALLOW_ADHOC=1: detaches" 0 "$rc"
+has "preflight, explicit identity fails, ALLOW_ADHOC=1: warns" "will fall back to ad-hoc signing" "$out"
+reset
+signed_as "$SB/bin/agentd" "$IDREQ"
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 TMPDIR="$PRE" STUB_IDENTITIES="$IDS" STUB_CODESIGN_FAIL=1 -- --detach
+check "preflight, identity-signed install, signing fails: refused" 1 "$rc"
+lacks "preflight, identity-signed install, signing fails: nothing launched" "launchctl bootstrap" "$(calls)"
+
+# 21g. --detach on an adopted install.sh install: the preflight runs, and
+#      judges the adopted binary (not a decoy at AGENTD_BIN_DIR).
+reset; adopt_setup
+signed_as "$UL/agentd" "$IDREQ"
+signed_as "$SB/bin/agentd" 'cdhash H"decoy"'
+run AGENTD_DEPLOY_OS=Darwin TMPDIR="$PRE" STUB_IDENTITIES="$IDS" -- --detach
+c="$(calls)"
+check "adopt detach preflight: exit" 0 "$rc"
+has "adopt detach preflight: signs a scratch copy" "codesign --force --sign $APPDEV --identifier com.cadence.agentd --timestamp=none $PRE/agentd-codesign-preflight." "$c"
+has "adopt detach preflight: job started" "launchctl bootstrap" "$c"
+unchanged "adopt detach preflight: plist unchanged" "$APLIST" "$TMP/plist.orig"
+check "adopt detach preflight: binary untouched" "old" "$(cat "$UL/agentd")"
+reset; adopt_setup
+signed_as "$UL/agentd" "$IDREQ"
+signed_as "$SB/bin/agentd" 'cdhash H"decoy"'
+run AGENTD_DEPLOY_OS=Darwin TMPDIR="$PRE" -- --detach
+c="$(calls)"
+check "adopt detach, no identity: refused" 1 "$rc"
+has "adopt detach, no identity: names the adopted binary" "the installed $UL/agentd is signed with an identity" "$out"
+has "adopt detach, no identity: reads the adopted binary" "codesign -d -r - $UL/agentd" "$c"
+lacks "adopt detach, no identity: never reads AGENTD_BIN_DIR's binary" "codesign -d -r - $SB/bin/agentd" "$c"
+lacks "adopt detach, no identity: nothing launched" "launchctl bootstrap" "$c"
+reset; adopt_setup
+signed_as "$UL/agentd" 'cdhash H"oldbuild"'
+signed_as "$SB/bin/agentd" "$IDREQ"
+run AGENTD_DEPLOY_OS=Darwin TMPDIR="$PRE" -- --detach
+check "adopt detach, no identity, ad-hoc install: detaches" 0 "$rc"
+
+# 21h. A preflight interrupted while codesign hangs stops codesign and still
+#      removes its scratch dir (INT/TERM trap in run_with_timeout, EXIT trap
+#      in the preflight).
+reset
+cmd=()
+run_cmd AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 TMPDIR="$PRE" STUB_IDENTITIES="$IDS" \
+    AGENTD_CODESIGN_TIMEOUT=30 STUB_CODESIGN_HANG=1 -- --detach
+"${cmd[@]}" > "$TMP/int.out" 2>&1 < /dev/null &
+ipid=$!
+for _ in $(seq 1 100); do
+    if grep -q "codesign --force --sign $APPDEV" "$CALLS" 2>/dev/null; then break; fi
+    sleep 0.1
+done
+sleep 0.5   # past the trap setup right after codesign starts
+check "interrupted preflight: scratch dir existed" yes "$([[ -n "$(find "$PRE" -mindepth 1)" ]] && echo yes || echo no)"
+t0="$(date +%s)"
+kill -TERM "$ipid"
+irc=0; wait "$ipid" || irc=$?
+check "interrupted preflight: exit 143" 143 "$irc"
+check "interrupted preflight: exits promptly" yes "$([[ $(( $(date +%s) - t0 )) -le 3 ]] && echo yes || echo no)"
+check "interrupted preflight: scratch dir removed" "" "$(find "$PRE" -mindepth 1)"
+lacks "interrupted preflight: never detached" "launchctl bootstrap" "$(calls)"
 
 if [[ $fails -eq 0 ]]; then echo "all passed"; else echo "$fails failed"; exit 1; fi

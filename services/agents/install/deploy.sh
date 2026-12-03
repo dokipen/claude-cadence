@@ -70,7 +70,17 @@ set -euo pipefail
 #   AGENTD_DEPLOY_LABEL     --detach launchd label / systemd unit prefix
 #                           (default com.cadence.agentd-deploy)
 #   AGENTD_DEPLOY_LOG_DIR   --detach log dir (default ~/.local/state/agentd-deploy)
-#   AGENTD_DEPLOY_OS        override `uname -s` for --detach (Darwin|Linux)
+#   AGENTD_DEPLOY_OS        override `uname -s` for --detach and for macOS code
+#                           signing (Darwin|Linux)
+#
+# macOS signing (local deploys; see "macOS code signing" below):
+#   AGENTD_CODESIGN_IDENTITY  codesign identity name or SHA-1; "-" = ad-hoc.
+#                             Default: first valid Apple Development, else
+#                             Developer ID Application identity in the keychain.
+#   AGENTD_CODESIGN_TIMEOUT   seconds to wait for codesign (default 60)
+#   AGENTD_CODESIGN_ALLOW_ADHOC  set to 1 to let a failed identity signing fall
+#                             back to ad-hoc when it would otherwise refuse (an
+#                             explicit identity, or an identity-signed install)
 #   AGENTD_DEPLOY_HUB_TOKEN if set, used instead of reading HUB_AGENT_TOKEN over
 #                           ssh (a dedicated name: sessions inherit HUB_AGENT_TOKEN
 #                           from agentd's env, which must not leak in). --detach
@@ -425,6 +435,247 @@ if [[ "$ADOPT" == "true" ]]; then
 fi
 
 # ===========================================================================
+# macOS code signing (#805)
+# ===========================================================================
+
+# Local Network privacy tracks a launchd agent by its code signature (Apple
+# TN3179), and every process an agent session starts (node, the issues CLI,
+# MCP servers) is attributed to agentd. Go's default ad-hoc signature is a bare
+# cdhash that changes with every build, so each deploy would be a new program
+# and silently lose the Local Network grant (EHOSTUNREACH to LAN hosts).
+# Signing with a stable Apple-issued identity and a fixed identifier keeps the
+# designated requirement the same across builds.
+#
+#   AGENTD_CODESIGN_IDENTITY  identity name or SHA-1 for codesign; "-" asks for
+#                             ad-hoc. Default: the first valid "Apple
+#                             Development:" identity, else "Developer ID
+#                             Application:". Apple Development is preferred: a
+#                             Developer ID key signs distributable code, and a
+#                             keychain "Always Allow" would let any process of
+#                             this user sign with it. Name one explicitly to
+#                             use Developer ID anyway.
+#   AGENTD_CODESIGN_TIMEOUT   seconds to wait for codesign (default 60). The
+#                             first use of a key can raise a keychain dialog,
+#                             and nobody may be there to answer it.
+#   AGENTD_CODESIGN_ALLOW_ADHOC  1 = when signing with an identity fails, fall
+#                             back to ad-hoc even if the identity was named
+#                             explicitly or the installed binary is
+#                             identity-signed. Without it those cases refuse,
+#                             before agentd is stopped: a silent downgrade
+#                             would cost the Local Network grant.
+CODESIGN_ID="com.cadence.agentd"
+CODESIGN_OS="${AGENTD_DEPLOY_OS:-$(uname -s)}"
+SIGN_IDENTITY=""        # set by pick_codesign_identity
+SIGN_IDENTITY_LABEL=""  # the identity as printed: "<name> (<SHA-1>)" when known
+
+# pick_codesign_identity: set SIGN_IDENTITY (empty when none is found) and
+# SIGN_IDENTITY_LABEL. Runs in the current shell (no $(...)) to set both.
+pick_codesign_identity() {
+    SIGN_IDENTITY=""
+    SIGN_IDENTITY_LABEL=""
+    if [[ -n "${AGENTD_CODESIGN_IDENTITY:-}" ]]; then
+        SIGN_IDENTITY="$AGENTD_CODESIGN_IDENTITY"
+        # Printed, so control characters are dropped; codesign gets it as is.
+        SIGN_IDENTITY_LABEL="$(printf '%s' "$AGENTD_CODESIGN_IDENTITY" | tr -d '[:cntrl:]')"
+        return 0
+    fi
+    local list kind line name
+    list="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    for kind in "Apple Development:" "Developer ID Application:"; do
+        line="$(awk -v k="\"$kind" 'index($0, k) && $2 ~ /^[0-9A-F]+$/ && length($2) == 40 { print; exit }' <<< "$list")"
+        if [[ -n "$line" ]]; then
+            SIGN_IDENTITY="$(awk '{ print $2 }' <<< "$line")"
+            # The quoted name; control characters dropped (it is printed).
+            name="$(sed -n 's/^[^"]*"\(.*\)".*$/\1/p' <<< "$line" | tr -d '[:cntrl:]')"
+            SIGN_IDENTITY_LABEL="$SIGN_IDENTITY"
+            [[ -z "$name" ]] || SIGN_IDENTITY_LABEL="$name ($SIGN_IDENTITY)"
+            return 0
+        fi
+    done
+}
+
+# designated_requirement FILE: the code signature's designated requirement,
+# or nothing if FILE is missing or unsigned.
+designated_requirement() {
+    [[ -e "$1" ]] || return 0
+    codesign -d -r - "$1" 2>/dev/null | sed -n 's/^designated => //p' || true
+}
+
+# adhoc_refusal INSTALLED: print why an ad-hoc signature must not replace
+# INSTALLED (the binary this deploy replaces), or nothing when it may: an
+# explicitly named identity, or an installed binary that is identity-signed
+# (its requirement is not a bare cdhash). AGENTD_CODESIGN_ALLOW_ADHOC=1 allows it.
+adhoc_refusal() {
+    [[ "${AGENTD_CODESIGN_ALLOW_ADHOC:-}" != "1" ]] || return 0
+    if [[ -n "${AGENTD_CODESIGN_IDENTITY:-}" && "$AGENTD_CODESIGN_IDENTITY" != "-" ]]; then
+        printf 'AGENTD_CODESIGN_IDENTITY names an identity explicitly'
+        return 0
+    fi
+    local req
+    req="$(designated_requirement "$1")"
+    if [[ -n "$req" && "$req" != cdhash* ]]; then
+        printf 'the installed %s is signed with an identity (%s)' "$1" "$req"
+    fi
+}
+
+adhoc_refusal_error() { # what-failed reason
+    error "$1, and $2. Refusing to replace it with an ad-hoc signature, which would cost agentd its Local Network permission; nothing was changed (agentd was not stopped). Fix signing (see the hint above), or set AGENTD_CODESIGN_ALLOW_ADHOC=1 to deploy ad-hoc anyway."
+}
+
+adhoc_requested_notice() {
+    warn "Ad-hoc signing requested (AGENTD_CODESIGN_IDENTITY=-): agentd's code identity changes with every build, so macOS resets its Local Network permission on every deploy (sessions then get 'no route to host' / EHOSTUNREACH to LAN hosts until it is enabled again)."
+}
+
+# stop_pid PID: SIGTERM, up to ~2 s to exit, then SIGKILL; reaps PID. Signals
+# are sent only while PID is still alive, so an exited child gets neither.
+stop_pid() {
+    local pid="$1"
+    if kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null; then
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.2
+        done
+        if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+    fi
+    wait "$pid" 2>/dev/null || true
+}
+
+# restore_trap SIGNAL SAVED: put back a trap saved with $(trap -p SIGNAL).
+restore_trap() {
+    if [[ -n "$2" ]]; then eval "$2"; else trap - "$1"; fi
+}
+
+# run_with_timeout SECONDS CMD...: macOS has no timeout(1). Returns 124 on
+# timeout. CMD runs in the background (polled every 0.2 s) and is stopped
+# (TERM, then KILL) on timeout, or when the deploy gets INT or TERM meanwhile.
+# Only the INT and TERM traps are replaced, and restored afterwards; EXIT is
+# left alone.
+run_with_timeout() {
+    local secs="$1"; shift
+    local prev_int prev_term pid rc=0 ticks=0
+    prev_int="$(trap -p INT)"
+    prev_term="$(trap -p TERM)"
+    "$@" &
+    pid=$!
+    # shellcheck disable=SC2064  # expand now: pid is local
+    trap "stop_pid $pid; exit 130" INT
+    # shellcheck disable=SC2064
+    trap "stop_pid $pid; exit 143" TERM
+    while kill -0 "$pid" 2>/dev/null; do
+        if (( ticks >= secs * 5 )); then
+            stop_pid "$pid"
+            rc=124
+            break
+        fi
+        sleep 0.2
+        ticks=$((ticks + 1))
+    done
+    # Restore before the final wait: once PID is reaped, a late INT/TERM must
+    # not call stop_pid on it.
+    restore_trap INT "$prev_int"
+    restore_trap TERM "$prev_term"
+    if [[ $rc -eq 0 ]]; then wait "$pid" || rc=$?; fi
+    return "$rc"
+}
+
+# codesign_with IDENTITY FILE: sign with the fixed identifier, under the timeout.
+codesign_with() {
+    local secs="${AGENTD_CODESIGN_TIMEOUT:-60}"
+    [[ "$secs" =~ ^[0-9]+$ ]] || error "AGENTD_CODESIGN_TIMEOUT must be a whole number of seconds (got '$secs')."
+    secs=$((10#$secs))  # decimal: a leading zero ("08") is not octal
+    run_with_timeout "$secs" \
+        codesign --force --sign "$1" --identifier "$CODESIGN_ID" --timestamp=none "$2"
+}
+
+codesign_failure_hint() { # rc
+    if [[ "$1" -eq 124 ]]; then
+        warn "codesign did not finish within ${AGENTD_CODESIGN_TIMEOUT:-60}s. A keychain access dialog may be waiting at the Mac. 'Allow' lets this one signing through (you are asked again on each deploy); 'Always Allow' lets any process running as this user, agent sessions included, sign with that key without asking, so give it only to a dedicated, non-distribution identity (see the deploy-agentd skill)."
+    else
+        warn "codesign failed (exit $1)."
+    fi
+}
+
+# sign_binary BINARY INSTALLED: sign the freshly built BINARY; INSTALLED is the
+# current install, compared to warn when the code identity changes and to
+# refuse an ad-hoc downgrade of an identity-signed install.
+sign_binary() {
+    local binary="$1" installed="$2" identity label rc=0 old new why
+    pick_codesign_identity
+    identity="$SIGN_IDENTITY"
+    label="$SIGN_IDENTITY_LABEL"
+    if [[ "$identity" == "-" ]]; then
+        adhoc_requested_notice
+        label="- (ad-hoc)"
+    elif [[ -z "$identity" ]]; then
+        why="$(adhoc_refusal "$installed")"
+        [[ -z "$why" ]] || adhoc_refusal_error "No Apple code-signing identity found in the keychain" "$why"
+        warn "No Apple code-signing identity found (set AGENTD_CODESIGN_IDENTITY). Signing agentd ad-hoc: macOS treats every deploy as a new program, so agentd loses its Local Network permission each time (sessions then get 'no route to host' / EHOSTUNREACH to LAN hosts)."
+        identity="-"
+        label="- (ad-hoc)"
+    fi
+    info "Signing agentd ($CODESIGN_ID) with identity $label..."
+    codesign_with "$identity" "$binary" || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        codesign_failure_hint "$rc"
+        [[ "$identity" != "-" ]] || error "Ad-hoc signing failed; not installing agentd."
+        why="$(adhoc_refusal "$installed")"
+        [[ -z "$why" ]] || adhoc_refusal_error "Signing with $label failed" "$why"
+        warn "FALLING BACK TO AN AD-HOC SIGNATURE: agentd will lose its Local Network permission on this deploy, and on every deploy until signing with an identity works again."
+        rc=0
+        codesign_with - "$binary" || rc=$?
+        [[ $rc -eq 0 ]] || error "Ad-hoc signing failed (exit $rc); not installing agentd."
+    fi
+    codesign --verify --strict "$binary" || error "codesign --verify failed for $binary; not installing agentd."
+    new="$(designated_requirement "$binary")"
+    info "agentd designated requirement: ${new:-unknown}"
+    old="$(designated_requirement "$installed")"
+    if [[ -n "$old" && "$old" != "$new" ]]; then
+        warn "agentd's code identity changed, so macOS treats it as a new program. After the deploy, enable agentd in System Settings > Privacy & Security > Local Network (it may be listed as 'agentd' or 'a.out')."
+    fi
+}
+
+# preflight_codesign INSTALLED: before --detach, sign a scratch copy so a
+# keychain prompt or a missing identity shows up in the caller, not in the
+# detached log. Whatever the child would refuse (see adhoc_refusal), the
+# caller refuses here, before detaching.
+PREFLIGHT_DIR=""
+preflight_cleanup() {
+    if [[ -n "$PREFLIGHT_DIR" ]]; then rm -rf "$PREFLIGHT_DIR"; PREFLIGHT_DIR=""; fi
+}
+preflight_codesign() {
+    local installed="$1" identity label rc=0 why prev_exit
+    pick_codesign_identity
+    identity="$SIGN_IDENTITY"
+    label="$SIGN_IDENTITY_LABEL"
+    if [[ "$identity" == "-" ]]; then
+        adhoc_requested_notice
+        return 0
+    fi
+    if [[ -z "$identity" ]]; then
+        why="$(adhoc_refusal "$installed")"
+        [[ -z "$why" ]] || adhoc_refusal_error "No Apple code-signing identity found in the keychain, so the detached deploy would sign ad-hoc" "$why"
+        warn "No Apple code-signing identity found: the deploy will sign agentd ad-hoc and agentd will lose its Local Network permission (set AGENTD_CODESIGN_IDENTITY)."
+        return 0
+    fi
+    # A private dir, removed on every path (also on error or INT/TERM, which
+    # exit through the EXIT trap): nothing signed is left behind in TMPDIR.
+    prev_exit="$(trap -p EXIT)"
+    trap preflight_cleanup EXIT
+    PREFLIGHT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agentd-codesign-preflight.XXXXXX")"
+    cp /usr/bin/true "$PREFLIGHT_DIR/agentd"
+    info "Checking that codesign can use identity $label..."
+    codesign_with "$identity" "$PREFLIGHT_DIR/agentd" || rc=$?
+    preflight_cleanup
+    restore_trap EXIT "$prev_exit"
+    if [[ $rc -ne 0 ]]; then
+        codesign_failure_hint "$rc"
+        why="$(adhoc_refusal "$installed")"
+        [[ -z "$why" ]] || adhoc_refusal_error "Signing a test copy with $label failed, so the detached deploy would refuse too" "$why"
+        warn "The detached deploy will fall back to ad-hoc signing unless this is fixed first."
+    fi
+}
+
+# ===========================================================================
 # Detached deploy (--detach)
 # ===========================================================================
 
@@ -530,8 +781,11 @@ detach_deploy() {
     # forwarded; the caller's ID travels as AGENTD_DEPLOY_CALLER_SESSION.
     DETACH_ENV=("HOME=$HOME" "PATH=$PATH")
     if [[ -n "$CALLER_SESSION" ]]; then DETACH_ENV+=("AGENTD_DEPLOY_CALLER_SESSION=$CALLER_SESSION"); fi
+    # The signing settings travel too, so the child signs with the identity
+    # (and under the policy) the caller's preflight checked.
     for v in AGENTD_LABEL AGENTD_BIN_DIR AGENTD_CONFIG_DIR AGENTD_ROOT_DIR AGENTD_PLIST_DIR SSH_AUTH_SOCK \
-        GOPATH GOROOT GOFLAGS GOCACHE GOMODCACHE GOTOOLCHAIN; do
+        GOPATH GOROOT GOFLAGS GOCACHE GOMODCACHE GOTOOLCHAIN \
+        AGENTD_CODESIGN_IDENTITY AGENTD_CODESIGN_TIMEOUT AGENTD_CODESIGN_ALLOW_ADHOC; do
         if [[ -n "${!v:-}" ]]; then DETACH_ENV+=("$v=${!v}"); fi
     done
     # Secrets never go in argv or the job environment: hand over a 0600 file
@@ -585,6 +839,9 @@ if [[ "$DETACH" == "true" ]]; then
             ;;
         remote) check_live_remote "$REMOTE_CONFIG" ;;
     esac
+    if [[ "$MODE" == "local" && "$CODESIGN_OS" == "Darwin" ]]; then
+        preflight_codesign "$detach_bin"
+    fi
     detach_deploy
     exit 0
 fi
@@ -648,6 +905,17 @@ if [[ "$MODE" == "remote" ]]; then
     build_binary build-linux
 else
     build_binary build
+    # Sign before deploy_local stops the running agentd, so a stuck keychain
+    # prompt or a signing error never leaves agentd stopped.
+    # Compare against the binary this deploy replaces: an adopted install.sh
+    # install lives at its plist's path, not under $BIN_DIR.
+    if [[ "$CODESIGN_OS" == "Darwin" ]]; then
+        if [[ "$ADOPT" == "true" ]]; then
+            sign_binary "$SERVICE_DIR/agentd" "$ADOPT_BIN"
+        else
+            sign_binary "$SERVICE_DIR/agentd" "$BIN_DIR/agentd"
+        fi
+    fi
 fi
 
 # ===========================================================================
@@ -885,6 +1153,13 @@ deploy_local() {
     if ! { ${SUDO_CMD[@]+"${SUDO_CMD[@]}"} cp "$binary" "$STAGED_BIN" &&
         ${SUDO_CMD[@]+"${SUDO_CMD[@]}"} chmod 755 "$STAGED_BIN"; }; then
         error "Failed to stage the new binary in $bin_dir; nothing was changed."
+    fi
+    # The copy (not just the build) must carry a valid signature: a damaged
+    # copy would be SIGKILLed at exec, after agentd was stopped. On failure the
+    # EXIT trap removes the staged file.
+    if [[ "$CODESIGN_OS" == "Darwin" ]] &&
+        ! ${SUDO_CMD[@]+"${SUDO_CMD[@]}"} codesign --verify --strict "$STAGED_BIN"; then
+        error "codesign --verify failed for the staged copy $STAGED_BIN; nothing was changed (agentd was not stopped)."
     fi
 
     if [[ "$ADOPT" == "true" ]]; then

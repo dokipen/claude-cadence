@@ -287,6 +287,8 @@ running your session, unless `--detach` is given:
 bash services/agents/install/deploy.sh --name mac --detach --force
 ```
 
+See the `deploy-agentd` skill for the full procedure, including macOS code signing (without it agentd loses its Local Network permission on every deploy).
+
 `--detach` runs the deploy exactly once, as a one-shot launchd job on macOS or
 `systemd-run --user --collect` on Linux, and prints `DEPLOY_LOG=<path>`. Your
 session will end if the deploy restarts the agentd hosting it. Check the log from

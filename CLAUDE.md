@@ -18,6 +18,7 @@ An issue-driven, multi-agent development workflow plugin for Claude Code.
 - `issues-api` — MCP tools for the issues microservice backend
 - `agent-service` — Interacting with the agentd service via agent-hub WebSocket API
 - `project-ops` — Shared worktree management scripts
+- `deploy-agentd` — Deploy agentd safely, with the macOS signing that keeps its Local Network permission
 - `remote-test` — Delegate one test to an agent on another agentd host (iOS Simulator, Android device on a Mac) and wait for the result
 
 ### Agents (6 core specialists)
