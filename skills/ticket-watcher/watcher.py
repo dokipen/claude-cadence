@@ -15,6 +15,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -2929,6 +2930,50 @@ def issues_self_login(run=subprocess.run):
     return m.group(1) if m else None
 
 
+ISSUES_CLI_FIX = ("build services/issues-cli from current source (npm ci && "
+                  "npm run build) and put it on PATH: `npm link` there, or a "
+                  "shim running `node <repo>/services/issues-cli/dist/index.js"
+                  " \"$@\"` first on PATH")
+
+
+def issues_cli_api_url(env=None, home=None):
+    """The issues API URL the `issues` CLI will use, mirroring its getApiUrl
+    (services/issues-cli/src/config.ts): a non-empty ISSUES_API_URL, then a
+    truthy apiUrl in ~/.issues-cli/config.json. None when it would fall back
+    to its http://localhost:4000 default (#815)."""
+    env = os.environ if env is None else env
+    if env.get("ISSUES_API_URL"):
+        return env["ISSUES_API_URL"]
+    home = home or os.path.expanduser("~")
+    try:
+        with open(os.path.join(home, ".issues-cli", "config.json")) as f:
+            url = json.load(f).get("apiUrl")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return url or None
+
+
+def preflight(hub_url, env=None, which=shutil.which, home=None):
+    """Host prerequisites, checked once at startup so a missing one is one
+    clear line instead of an IssuesError on every tick (#815). Returns that
+    line, or None when all are present."""
+    missing = []
+    if not which("issues"):
+        missing.append("`issues` CLI not found on PATH (%s)" % ISSUES_CLI_FIX)
+    if not issues_cli_api_url(env, home):
+        missing.append("no issues API URL, so the CLI would use "
+                       "http://localhost:4000 (export ISSUES_API_URL=<graphql "
+                       "URL, e.g. https://cadence.example.com/graphql> or set "
+                       "apiUrl in ~/.issues-cli/config.json; for a local "
+                       "server, export ISSUES_API_URL=http://localhost:4000)")
+    if not hub_url:
+        missing.append("no agent-hub URL (export CADENCE_API_URL=<hub base "
+                       "URL, e.g. https://cadence.example.com> or pass --hub)")
+    if not missing:
+        return None
+    return "watcher prerequisites missing: " + "; ".join(missing)
+
+
 def cmd_peek(args):
     api = os.environ.get("CADENCE_API_URL", "").rstrip("/")
     hub_url = args.hub or (api + "/api/v1" if api else "")
@@ -3007,8 +3052,9 @@ def main(argv=None):
                      "in CLAUDE.md; this watcher only supports issues-api")
     api = os.environ.get("CADENCE_API_URL", "").rstrip("/")
     hub_url = args.hub or (api + "/api/v1" if api else "")
-    if not hub_url:
-        sys.exit("set CADENCE_API_URL or pass --hub")
+    problem = preflight(hub_url)
+    if problem:
+        sys.exit(problem)
     try:
         hub = Hub(hub_url)
     except ValueError as e:
