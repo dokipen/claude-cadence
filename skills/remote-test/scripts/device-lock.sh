@@ -20,6 +20,9 @@
 #   --lease SECS   the lock expires this long after acquire/renew, 1-86400
 #                  (default: $REMOTE_TEST_LOCK_LEASE, else
 #                  $REMOTE_TEST_LOCK_TTL, else 600). --ttl SECS is an alias.
+#                  The lease is validated only by acquire and renew (exit 2
+#                  if invalid); status and release ignore an invalid env
+#                  lease and use 600 for owner files without expires=.
 #   --force        release even if another owner holds the lock
 #
 # acquire takes the lock; re-acquiring a live lock by the same owner renews
@@ -40,8 +43,10 @@
 # Lock location: $REMOTE_TEST_LOCK_DIR/<device> when set. Otherwise
 # <agentd root>/locks/<device>, where the agentd root is derived from the
 # repo clone this runs in (<root>/repos/<owner>/<repo>). The lock parent
-# must be owned by the current user and should be user-private (not
-# writable by others): the command fails if another user owns it.
+# must be owned by the current user and not writable by group or others;
+# every command fails (exit 1) otherwise. acquire creates it with mode 700.
+# The script must run from a file (not bash -s or stdin): acquire and renew
+# start the keepalive from it.
 #
 # The lock is an atomic mkdir of the lock dir, holding an "owner" file with
 # id=, epoch= (time of acquire/renew), expires= (epoch + lease), host= and
@@ -80,19 +85,20 @@
 # on its next beat.
 #
 # Environment:
-#   REMOTE_TEST_LOCK_DIR     directory that holds the device locks
+#   REMOTE_TEST_LOCK_DIR     directory that holds the device locks (owned
+#                            by the current user, not group/other-writable)
 #   REMOTE_TEST_LOCK_LEASE   default lease in seconds (600)
 #   REMOTE_TEST_LOCK_TTL     older name for REMOTE_TEST_LOCK_LEASE
 #   REMOTE_TEST_LOCK_GRACE   max heartbeat age in seconds (90)
-#   REMOTE_TEST_LOCK_BEAT    seconds between keepalive beats (30)
-#   REMOTE_TEST_LOCK_POLL    seconds between retries with --wait (5)
+#   REMOTE_TEST_LOCK_BEAT    seconds between keepalive beats (30; > 0)
+#   REMOTE_TEST_LOCK_POLL    seconds between retries with --wait (5; > 0)
 #   REMOTE_TEST_DEVICE_CHECK set to 0 to skip the attach check
 #
 # Exit codes:
 #   0   acquired / renewed / released / status printed
 #   1   other error (e.g. release or renew by a non-owner, renew of a free
 #       lock, lock dir not derivable or unsafe, unexpected files in a lock
-#       dir, lock changed hands)
+#       dir, lock changed hands, creating or writing the lock kept failing)
 #   2   usage error
 #   69  NOT ATTACHED: the device is not attached to this host
 #   75  BUSY: the lock is held by another owner
@@ -123,6 +129,12 @@ valid_num() {
 }
 
 is_number() { printf '%s' "$1" | grep -Eq '^(0|[1-9][0-9]*)(\.[0-9]+)?$'; }
+
+# A number (as is_number) above 0, so a sleep on it cannot busy-spin.
+is_positive() {
+  is_number "$1" || return 1
+  printf '%s' "$1" | grep -Eq '[1-9]'
+}
 
 # Prints $1 without control characters (for ids and hosts read from a lock).
 clean() { printf '%s' "$1" | tr -d '[:cntrl:]'; }
@@ -384,11 +396,19 @@ take_lock() {
   write_owner "$LOCK" "$now" "$exp" "" || return 1
   start_keepalive "$now"
   still_ours 0 && [ "$O_EPOCH" = "$now" ] || return 1
+  # If this last write fails, the owner file stays ours but without kpid=
+  # (no heartbeat rule; it still expires). The keepalive just started sees
+  # its kpid never arrive and exits as an orphan (see cmd_keepalive); the
+  # caller retries or fails.
   write_owner "$LOCK" "$now" "$exp" "$KPID"
 }
 
 cmd_keepalive() {
-  local now
+  local now orphan_after
+  # An owner file still without our kpid this long after our start means
+  # take_lock's final write failed: we are an orphan. ${BEAT%%.*} is the
+  # whole seconds of BEAT; +2 leaves slack for a slow write.
+  orphan_after=$(( KEPOCH + ${BEAT%%.*} + 2 ))
   while :; do
     sleep "$BEAT"
     [ -d "$LOCK" ] || exit 0
@@ -398,6 +418,7 @@ cmd_keepalive() {
       # Our take_lock has written the owner file but not yet our kpid:
       # wait for it. Anything else (another kpid or epoch) is not ours.
       [ -z "$O_KPID" ] && [ "$O_EPOCH" = "$KEPOCH" ] || exit 0
+      [ "$(date +%s)" -le "$orphan_after" ] || exit 0
     fi
     now=$(date +%s)
     [ "$now" -gt "$O_EXPIRES" ] && exit 0
@@ -407,21 +428,51 @@ cmd_keepalive() {
 
 # --- commands -------------------------------------------------------------------
 
+# After a failed take_lock, or a mkdir that failed with no lock there:
+# give up once past the deadline (after a retry) or after 10 failures (a
+# full disk or read-only lock dir), else wait $POLL before the next try.
+# If the lock was taken by someone else meanwhile, the next pass reports
+# BUSY as usual.
+take_failed() {
+  TAKE_FAILS=$((TAKE_FAILS + 1))
+  if [ "$TAKE_FAILS" -ge 10 ] ||
+     { [ "$TAKE_FAILS" -ge 2 ] && [ "$(date +%s)" -ge "$deadline" ]; }; then
+    die "cannot take lock $LOCK: creating or writing it failed $TAKE_FAILS times (disk full or lock dir not writable?)"
+  fi
+  sleep "$POLL"
+}
+
+# Fails unless this script is a file the keepalive can be started from.
+need_self() {
+  [ -f "$SELF" ] ||
+    die "cannot find this script as a file ($SELF); run device-lock.sh from a file, not via bash -s or stdin"
+}
+
 cmd_acquire() {
   local now deadline judged
+  need_self
   check_attached
-  mkdir -p "$LOCK_PARENT" || die "cannot create $LOCK_PARENT"
+  ( umask 077; mkdir -p "$LOCK_PARENT" ) || die "cannot create $LOCK_PARENT"
   check_parent
   deadline=$(( $(date +%s) + WAIT ))
+  TAKE_FAILS=0
   while :; do
     if mkdir "$LOCK" 2>/dev/null; then
       take_lock 1 && return 0
+      # Nothing usable written: remove our still owner-less dir, so it does
+      # not block others for the 60s owner-less grace.
+      if [ ! -e "$LOCK/owner" ]; then
+        rm -f "$LOCK/beat" 2>/dev/null
+        rmdir "$LOCK" 2>/dev/null || true
+      fi
+      take_failed
       continue
     fi
     # Our own live lock: renew it. Our own stale lock is reclaimed below
     # and taken fresh, like anyone else's.
     if read_owner "$LOCK" && [ "$O_ID" = "$OWNER" ] && ! is_stale "$LOCK"; then
       take_lock 0 && return 0
+      take_failed
       continue
     fi
     judged=$(lock_state "$LOCK")
@@ -431,7 +482,12 @@ cmd_acquire() {
       fi
       continue
     fi
-    [ -d "$LOCK" ] || continue
+    if [ ! -d "$LOCK" ]; then
+      # mkdir failed but there is no lock: it was just released, or the
+      # lock dir is not writable. Retry, but not in a tight loop.
+      take_failed
+      continue
+    fi
     now=$(date +%s)
     if [ "$now" -ge "$deadline" ]; then
       read_owner "$LOCK" || true
@@ -443,6 +499,7 @@ cmd_acquire() {
 }
 
 cmd_renew() {
+  need_self
   [ -d "$LOCK" ] || die "lock $LOCK is free; nothing to renew (acquire it first)"
   read_owner "$LOCK" || die "lock $LOCK has no readable owner; cannot renew"
   [ "$O_ID" = "$OWNER" ] || die "lock $LOCK is held by $(clean "$O_ID"), not $OWNER; cannot renew"
@@ -544,11 +601,17 @@ case "$DEVICE" in
 esac
 valid_num "$WAIT" 9 || usage_err "--wait must be a whole number of seconds (at most 9 digits, no leading 0)"
 if ! valid_num "$LEASE" 9 || [ "$LEASE" -lt 1 ] || [ "$LEASE" -gt 86400 ]; then
-  usage_err "lease must be a whole number of seconds from 1 to 86400, no leading 0 (--lease, REMOTE_TEST_LOCK_LEASE or REMOTE_TEST_LOCK_TTL)"
+  case "$CMD" in
+    acquire|renew)
+      usage_err "lease must be a whole number of seconds from 1 to 86400, no leading 0 (--lease, REMOTE_TEST_LOCK_LEASE or REMOTE_TEST_LOCK_TTL)" ;;
+  esac
+  # status, release and the keepalive only use the lease for owner files
+  # without expires=; fall back to the default.
+  LEASE=600
 fi
 valid_num "$GRACE" 9 || usage_err "REMOTE_TEST_LOCK_GRACE must be a whole number of seconds"
-is_number "$BEAT" || usage_err "REMOTE_TEST_LOCK_BEAT must be a number of seconds"
-is_number "$POLL" || usage_err "REMOTE_TEST_LOCK_POLL must be a number of seconds"
+is_positive "$BEAT" || usage_err "REMOTE_TEST_LOCK_BEAT must be a number of seconds above 0"
+is_positive "$POLL" || usage_err "REMOTE_TEST_LOCK_POLL must be a number of seconds above 0"
 case "$OWNER" in
   ''|*$'\n'*|*=*) usage_err "invalid owner '$OWNER' (must be non-empty, no newline or '=')" ;;
 esac
@@ -577,11 +640,17 @@ esac
 LOCK_PARENT="$_lp"
 LOCK="$LOCK_PARENT/$DEVICE"
 
-# The lock parent must belong to the current user (it should be private to
-# them); a dir owned by someone else could have planted entries.
+# The lock parent must belong to the current user and not be writable by
+# group or others; anyone else who can write there could plant entries.
+# find -perm is portable (stat flags differ between macOS and Linux); -H
+# judges the target of a symlinked lock parent, as -O does.
 check_parent() {
-  if [ -e "$LOCK_PARENT" ] && [ ! -O "$LOCK_PARENT" ]; then
+  [ -e "$LOCK_PARENT" ] || return 0
+  if [ ! -O "$LOCK_PARENT" ]; then
     die "lock dir '$LOCK_PARENT' is not owned by the current user; use a user-private dir"
+  fi
+  if [ -n "$(find -H "$LOCK_PARENT" -maxdepth 0 \( -perm -0020 -o -perm -0002 \) 2>/dev/null)" ]; then
+    die "lock dir '$LOCK_PARENT' is writable by group or others; make it private (chmod go-w)"
   fi
   return 0
 }

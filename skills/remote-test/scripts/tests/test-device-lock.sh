@@ -5,6 +5,9 @@
 #   bash skills/remote-test/scripts/tests/test-device-lock.sh
 
 set -uo pipefail
+# Lock dirs the tests create by hand must not be group-writable (the
+# script refuses such a lock parent).
+umask 022
 
 PASS=0
 FAIL=0
@@ -702,7 +705,8 @@ done
 
 # --- usage: lease/grace/beat values ------------------------------------------
 run acquire --lease abc;                          expect_rc "non-numeric --lease" 2
-REMOTE_TEST_LOCK_LEASE=x run status;              expect_rc "bad REMOTE_TEST_LOCK_LEASE" 2
+REMOTE_TEST_LOCK_LEASE=x run acquire;             expect_rc "bad REMOTE_TEST_LOCK_LEASE: acquire" 2
+REMOTE_TEST_LOCK_LEASE=x run renew;               expect_rc "bad REMOTE_TEST_LOCK_LEASE: renew" 2
 REMOTE_TEST_LOCK_GRACE=x run status;              expect_rc "bad REMOTE_TEST_LOCK_GRACE" 2
 REMOTE_TEST_LOCK_BEAT=x run status;               expect_rc "bad REMOTE_TEST_LOCK_BEAT" 2
 run release --lease 5;                            expect_rc "--lease not valid for release" 2
@@ -854,6 +858,100 @@ case "$(ps -p "$kp" -o command= 2>/dev/null)" in
   *" /"*device-lock.sh*) ok "keepalive runs the script by absolute path" ;;
   *) fail "keepalive command: $(ps -p "$kp" -o command= 2>/dev/null)" ;;
 esac
+
+# --- an invalid env lease only stops acquire and renew ------------------------
+reset
+run acquire --owner alice; expect_rc "bad env lease: acquire with a good one" 0
+REMOTE_TEST_LOCK_LEASE=86401 run status
+expect_rc "bad env lease: status still works" 0
+expect_contains "bad env lease: status shows holder" "$OUT" "held id=alice"
+REMOTE_TEST_LOCK_LEASE=86401 run acquire --owner alice
+expect_rc "bad env lease: acquire refused" 2
+REMOTE_TEST_LOCK_LEASE=x run release --owner alice
+expect_rc "bad env lease: release still works" 0
+check "bad env lease: released" "lock kept" [ ! -d "$LOCK" ]
+# a legacy owner file under an invalid env lease uses the 600s default
+mkdir -p "$LOCK"
+printf 'id=ghost\nepoch=%s\nhost=old\n' "$(( $(date +%s) - 500 ))" > "$LOCK/owner"
+REMOTE_TEST_LOCK_LEASE=abc run status
+expect_contains "bad env lease: legacy lock uses 600s" "$OUT" "stale=no"
+
+# --- beat and poll must be above 0 ---------------------------------------------
+for v in 0 0.0 00; do
+  REMOTE_TEST_LOCK_BEAT=$v run status; expect_rc "REMOTE_TEST_LOCK_BEAT=$v" 2
+  REMOTE_TEST_LOCK_POLL=$v run status; expect_rc "REMOTE_TEST_LOCK_POLL=$v" 2
+done
+REMOTE_TEST_LOCK_POLL=0.05 run status;            expect_rc "REMOTE_TEST_LOCK_POLL=0.05 accepted" 0
+
+# --- the lock parent must not be group- or world-writable ----------------------
+reset
+mkdir -p "$REMOTE_TEST_LOCK_DIR"
+for mode in g+w o+w; do
+  chmod 755 "$REMOTE_TEST_LOCK_DIR"
+  chmod "$mode" "$REMOTE_TEST_LOCK_DIR"
+  run status
+  expect_rc "lock parent $mode: status refused" 1
+  expect_contains "lock parent $mode: message" "$ERR" "writable by group or others"
+  run acquire --owner alice
+  expect_rc "lock parent $mode: acquire refused" 1
+  check "lock parent $mode: no lock taken" "lock created" [ ! -e "$LOCK" ]
+done
+chmod 755 "$REMOTE_TEST_LOCK_DIR"
+rm -rf "$REMOTE_TEST_LOCK_DIR"
+run acquire --owner alice; expect_rc "acquire creates the lock parent" 0
+case "$(ls -ld "$REMOTE_TEST_LOCK_DIR")" in
+  drwx------*) ok "lock parent created with mode 700" ;;
+  *) fail "lock parent mode: $(ls -ld "$REMOTE_TEST_LOCK_DIR")" ;;
+esac
+
+# --- run from stdin: no keepalive can start, so acquire/renew fail -------------
+reset
+OUT=$(cd "$ROOT" && bash -s acquire --owner alice < "$SCRIPT" 2>"$ROOT/err")
+RC=$?; ERR=$(cat "$ROOT/err"); track
+expect_rc "acquire via bash -s refused" 1
+expect_contains "acquire via bash -s: message" "$ERR" "not via bash -s"
+check "acquire via bash -s: no lock" "lock created" [ ! -e "$LOCK" ]
+run acquire --owner alice
+OUT=$(cd "$ROOT" && bash -s renew --owner alice < "$SCRIPT" 2>"$ROOT/err")
+RC=$?; ERR=$(cat "$ROOT/err"); track
+expect_rc "renew via bash -s refused" 1
+OUT=$(cd "$ROOT" && bash -s status < "$SCRIPT" 2>"$ROOT/err")
+RC=$?; ERR=$(cat "$ROOT/err")
+expect_rc "status via bash -s still works" 0
+
+# --- a failing write does not spin ---------------------------------------------
+if [ "$(id -u)" != 0 ]; then
+  reset
+  mkdir -p "$REMOTE_TEST_LOCK_DIR"
+  chmod 500 "$REMOTE_TEST_LOCK_DIR"
+  start=$(date +%s)
+  run acquire --owner alice
+  elapsed=$(( $(date +%s) - start ))
+  expect_rc "read-only lock parent: acquire fails" 1
+  expect_contains "read-only lock parent: message" "$ERR" "creating or writing it failed"
+  check "read-only lock parent: fails fast (${elapsed}s)" "took ${elapsed}s" [ "$elapsed" -lt 3 ]
+  start=$(date +%s)
+  run acquire --owner alice --wait 1
+  elapsed=$(( $(date +%s) - start ))
+  expect_rc "read-only lock parent with --wait 1: fails" 1
+  check "read-only lock parent with --wait: honours the deadline (${elapsed}s)" "took ${elapsed}s" [ "$elapsed" -lt 4 ]
+  chmod 700 "$REMOTE_TEST_LOCK_DIR"
+else
+  ok "read-only lock parent: skipped as root"
+fi
+
+# --- an orphan keepalive (its kpid never written) exits ------------------------
+reset
+mkdir -p "$LOCK"
+ep=$(date +%s)
+printf 'id=alice\nepoch=%s\nexpires=%s\nhost=h\n' "$ep" "$((ep + 600))" > "$LOCK/owner"
+bash "$SCRIPT" _keepalive --owner alice --epoch "$ep" </dev/null >/dev/null 2>&1 &
+orphan=$!
+echo "$orphan" >> "$KPIDS"
+sleep 0.5
+check "orphan keepalive waits for its kpid at first" "orphan exited at once" is_keepalive "$orphan"
+check "orphan keepalive exits once its kpid never arrives" "orphan $orphan still running" gone_within 6 "$orphan"
+wait "$orphan" 2>/dev/null
 
 # --- no keepalive outlives the test ------------------------------------------
 kill_keepalives
