@@ -241,8 +241,10 @@ build_prompt() { # uses globals
         local fb
         # shellcheck disable=SC2016
         # The clone's git common dir is <root>/repos/<owner>/<repo>/.git.
-        fb='d=$(git rev-parse --path-format=absolute --git-common-dir); d=${d%/.git}; d=${d%/*/*/*}/locks/android-device; mkdir -p "${d%/*}"; mkdir "$d" && printf '\''id=%s\nepoch=%s\nhost=%s\n'\'' "$AGENTD_SESSION_ID" "$(date +%s)" "$(hostname -s)" > "$d/owner"'
-        android="$step. Run \`adb devices\`. If no line ends in \"device\" (unauthorized/offline do not count), report BLOCKED. Take the lock with \`bash \$L acquire --wait 600\` (exit 75: report BUSY). \$L is <skill base dir>/scripts/device-lock.sh if the skill is loaded, else skills/remote-test/scripts/device-lock.sh in the test worktree if this repo is claude-cadence. Otherwise, if \$AGENTD_SESSION_ID is empty report BLOCKED, else run \`$fb\` in the clone. If mkdir fails, report BUSY unless the epoch in \$d/owner is over 7200s old; then \`rm -rf \"\$d\"\` (that exact path only) and retry once. Release when done, pass or fail: \`bash \$L release\`, or \`rm -rf \"\$d\"\`."$'\n'
+        # Prints BLOCKED instead of locking anything for another layout or a
+        # failed rev-parse.
+        fb='d=$(git rev-parse --path-format=absolute --git-common-dir); d=${d%/.git}; r=${d%/repos/*/*}; case $d in /?*/repos/*/*) ;; *) r= ;; esac; if [ -z "$r" ] || [ "$r" = "$d" ]; then echo BLOCKED; else d=$r/locks/android-device; mkdir -p "${d%/*}"; mkdir "$d" && printf '\''id=%s\nepoch=%s\nhost=%s\n'\'' "$AGENTD_SESSION_ID" "$(date +%s)" "$(hostname -s)" > "$d/owner"; fi'
+        android="$step. Run \`adb devices\`. If no line ends in \"device\" (unauthorized/offline do not count), report BLOCKED. Take the lock with \`bash \$L acquire --wait 600\` (exit 75: report BUSY). \$L is <skill base dir>/scripts/device-lock.sh if the skill is loaded, else skills/remote-test/scripts/device-lock.sh in the test worktree if this repo is claude-cadence. Otherwise, if \$AGENTD_SESSION_ID is empty report BLOCKED, else run \`$fb\` in the clone. If it prints BLOCKED, report BLOCKED (unexpected clone layout; set REMOTE_TEST_LOCK_DIR or use device-lock.sh). If mkdir fails, report BUSY unless the epoch in \$d/owner is over 7200s old; then \`rm -rf \"\$d\"\` (that exact path only) and retry once. Release when done, pass or fail: \`bash \$L release\`, or \`rm -rf \"\$d\"\`."$'\n'
         step=$((step + 1))
     fi
     cat <<EOF

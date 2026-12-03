@@ -212,7 +212,28 @@ check "prompt: device lock" has "bash \$L acquire --wait 600"
 check "prompt: skill lock path" has "<skill base dir>/scripts/device-lock.sh if the skill is loaded"
 check "prompt: in-repo lock path" has "skills/remote-test/scripts/device-lock.sh in the test worktree if this repo is claude-cadence"
 check "prompt: fallback owner format" has "printf 'id=%s\\nepoch=%s\\nhost=%s\\n' \"\$AGENTD_SESSION_ID\" \"\$(date +%s)\" \"\$(hostname -s)\" > \"\$d/owner\""
-check "prompt: fallback derives root from git common dir" has "d=\$(git rev-parse --path-format=absolute --git-common-dir); d=\${d%/.git}; d=\${d%/*/*/*}/locks/android-device;"
+check "prompt: fallback derives root from git common dir" has "d=\$(git rev-parse --path-format=absolute --git-common-dir); d=\${d%/.git}; r=\${d%/repos/*/*};"
+check "prompt: fallback layout guard" has "case \$d in /?*/repos/*/*) ;; *) r= ;; esac; if [ -z \"\$r\" ] || [ \"\$r\" = \"\$d\" ]; then echo BLOCKED; else d=\$r/locks/android-device;"
+check "prompt: fallback BLOCKED on bad layout" has "If it prints BLOCKED, report BLOCKED (unexpected clone layout; set REMOTE_TEST_LOCK_DIR or use device-lock.sh)"
+
+# Run the fallback snippet itself against fake git common dirs.
+# shellcheck disable=SC2016 # literal backticks and $ on purpose
+FB="$(printf '%s' "$P" | sed -n 's/.*else run `\(.*\)` in the clone\..*/\1/p')"
+FBBIN="$ROOT/fbbin"
+mkdir -p "$FBBIN"
+# shellcheck disable=SC2016 # the stub expands $FAKE_COMMON itself
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$FAKE_COMMON"\n' > "$FBBIN/git"
+chmod +x "$FBBIN/git"
+run_fb() { (cd "$ROOT" && PATH="$FBBIN:$PATH" FAKE_COMMON="$1" AGENTD_SESSION_ID=sess-9 bash -c "$FB" 2>&1); }
+check "fallback snippet extracted" test -n "$FB"
+FBOUT="$(run_fb "$ROOT/fbroot/repos/o/r/.git")"
+check "fallback: good layout takes the lock" test -f "$ROOT/fbroot/locks/android-device/owner"
+check "fallback: owner format" test "$(sed -n 1p "$ROOT/fbroot/locks/android-device/owner" 2>/dev/null)" = "id=sess-9"
+check "fallback: good layout prints no BLOCKED" test "$FBOUT" != BLOCKED
+for bad in "" "$ROOT/elsewhere/r/.git" "/repos/o/r/.git" "relative/repos/o/r/.git"; do
+  check "fallback: layout '$bad' prints BLOCKED" test "$(run_fb "$bad")" = BLOCKED
+done
+check "fallback: nothing locked at /locks or relative" bash -c "[ ! -e '$ROOT/locks' ] && [ ! -e '$ROOT/relative' ]"
 check "prompt: fallback BLOCKED without session id" has "if \$AGENTD_SESSION_ID is empty report BLOCKED"
 check "prompt: fallback removes only exact stale path" has "over 7200s old; then \`rm -rf \"\$d\"\` (that exact path only)"
 check "prompt: unregistered leftover worktree rm -rf" has "(if that fails, \`rm -rf .worktrees/test-42-sim-check-0123456\`)"
