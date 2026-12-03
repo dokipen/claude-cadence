@@ -36,10 +36,10 @@ Consuming projects provide their own `CLAUDE.md` with:
 
 ```markdown
 ## Verification
-<your verify command here, e.g.: flutter analyze && flutter test>
+mise run verify
 
 ## Build
-<your build command here, if needed>
+mise run build:<platform>
 
 ## Ticket Provider
 provider: github          # or "issues-api"
@@ -50,6 +50,19 @@ project_id: <project-name-or-id> # required for issues-api (accepts name or CUID
 ios_host: <agentd host name>      # optional: host for iOS Simulator tests
 android_host: <agentd host name>  # optional: Mac with the Android device attached
 ```
+
+**Verification and Build: one mise task each (recommended).** Put a single [mise](https://mise.jdx.dev) task in each section, `mise run verify` and `mise run build:<platform>`, rather than a long command line. `## Build` is optional; include it only if the project has a build step. The task uses the tools pinned in the repo's `mise.toml` and `mise.lock`, so an agent session and CI run the same thing instead of drifting apart. On a fresh checkout, run `mise run setup` (or `mise install`) first if mise is not set to install missing tools automatically. A free-form command (e.g. `flutter analyze && flutter test`) is still supported; nothing parses these sections differently. For mobile projects, use the task names from the mobile-pipeline task contract (`dokipen/mobile-pipeline`, `docs/task-contract.md`):
+
+```markdown
+## Verification
+mise run verify
+
+## Build
+mise run build:ios
+mise run build:android
+```
+
+`verify` is static analysis plus unit tests with no simulator or device; a repo defines only the `build:<platform>` tasks (`ios`, `android`, `macos`, `web`) for platforms it ships. The `## Verification` command is read by `create-pr` pre-flight, which runs only the first command it finds: a multi-line `## Verification` silently runs just its first line, which is another reason to keep it to one task.
 
 The `Ticket Provider` section is optional. When omitted, the default provider is `github` (GitHub Issues via `gh` CLI), maintaining full backward compatibility.
 
