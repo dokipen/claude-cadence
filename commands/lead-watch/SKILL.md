@@ -12,6 +12,19 @@ Start a detached background watcher for this repo's issues-api cadence project. 
 
 > **IMPORTANT:** See the **Filesystem Scope** section in `CLAUDE.md`.
 
+## Host prerequisites
+
+The watcher and every session it launches need the issues tooling on the agentd host. Check these before the first start on a new host:
+
+- **`issues` CLI on PATH, built from current source.** `services/issues-cli/dist` is gitignored and goes stale when `src` changes, so rebuild it after pulls that touch `services/issues-cli` (`npm ci && npm run build` there). Then put it on PATH: `npm link` in `services/issues-cli`, or a shim script `issues` containing `exec node <repo>/services/issues-cli/dist/index.js "$@"` in a directory that comes first on the watcher's PATH.
+- **An issues API URL for the CLI**: `ISSUES_API_URL` (the GraphQL endpoint, e.g. `https://cadence.example.com/graphql`) or `apiUrl` in `~/.issues-cli/config.json`. Without one the CLI talks to `http://localhost:4000`.
+- **`CADENCE_API_URL`** (hub base URL, e.g. `https://cadence.example.com`) in the watcher's environment, or pass `--hub`.
+- **The same in the agentd session env.** A shell profile only reaches interactive login shells, not agentd sessions. The issues MCP server reads `ISSUES_API_URL` (see #813 for its URL resolution); set it for every session in the checkout's gitignored `.claude/settings.local.json` under `env` (`ISSUES_API_URL` and `CADENCE_API_URL`).
+
+The watcher checks the CLI, the issues API URL and the hub URL at startup. If any is missing it exits with one line, `watcher prerequisites missing: …`, naming each missing piece and its fix. It does not poll and fail on every tick.
+
+**Fallback when the CLI is not installed** on the host (no `npm link`, no shim on PATH): sessions can still use the issues MCP tools (`mcp__issues__*`) for ticket operations, and Bash in a session can get the CLI through a `SessionStart` hook in `.claude/settings.local.json` that appends `issues() { node <repo>/services/issues-cli/dist/index.js "$@"; }` to `$CLAUDE_ENV_FILE`. The watcher itself has no such fallback: it runs `issues` as a subprocess, so it needs the shim or link on its own PATH.
+
 ## Start
 
 1. `cd` to the **main checkout's** root first, never a feature worktree (the watcher reads `CLAUDE.md` and the git origin from its cwd, and a worktree removed after its branch merges strands a running watcher in a deleted directory): `cd "$(git worktree list --porcelain | sed -n '1s/^worktree //p')"` (the first entry is always the main worktree; `--show-toplevel` would return the feature worktree). Resolve `$CADENCE_ROOT` (same steps as `/refine`) from there. If it lies under a `.worktrees/` directory (e.g. it was already set in the environment), stop and resolve it again from the main checkout root:
@@ -134,7 +147,7 @@ Silence from the Monitor means the watcher is alive and ticking but has nothing 
 tail -n 30 "$STATE/watcher.log"
 ```
 
-Startup errors (non-issues-api provider, unknown profile, ambiguous host) appear here. `AUTH EXPIRED: run "gh auth token | issues auth login --pat -"` means the user must log in again (the CLI's refresh token is no longer valid; see the `AUTH EXPIRED` entry above); the watcher keeps polling.
+Startup errors (missing host prerequisites as `watcher prerequisites missing: …`, see **Host prerequisites**; non-issues-api provider, unknown profile, ambiguous host) appear here. `AUTH EXPIRED: run "gh auth token | issues auth login --pat -"` means the user must log in again (the CLI's refresh token is no longer valid; see the `AUTH EXPIRED` entry above); the watcher keeps polling.
 
 ## Stop
 

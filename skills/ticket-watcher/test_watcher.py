@@ -6130,3 +6130,60 @@ def test_monitor_filter_words_documented(rel):
                      if not _AWK_RE.search(ln))
     missing = [a for a in flt.split("|") if a not in body]
     assert not missing, "%s: undocumented filter words: %r" % (rel, missing)
+# ------------------------------------------------ host preflight (#815)
+
+def test_issues_cli_api_url_env_wins(tmp_path):
+    (tmp_path / ".issues-cli").mkdir()
+    (tmp_path / ".issues-cli" / "config.json").write_text(
+        '{"apiUrl": "https://file/graphql"}')
+    assert w.issues_cli_api_url({"ISSUES_API_URL": " https://env/graphql "},
+                                str(tmp_path)) == "https://env/graphql"
+    assert w.issues_cli_api_url({}, str(tmp_path)) == "https://file/graphql"
+
+
+@pytest.mark.parametrize("content", [None, "", "not json", "[]", "{}",
+                                     '{"apiUrl": ""}', '{"apiUrl": 4}'])
+def test_issues_cli_api_url_missing(tmp_path, content):
+    if content is not None:
+        (tmp_path / ".issues-cli").mkdir()
+        (tmp_path / ".issues-cli" / "config.json").write_text(content)
+    assert w.issues_cli_api_url({"ISSUES_API_URL": "  "},
+                                str(tmp_path)) is None
+
+
+def test_preflight_ok(tmp_path):
+    assert w.preflight("http://h/api/v1", {"ISSUES_API_URL": "http://i"},
+                       which=lambda n: "/bin/issues",
+                       home=str(tmp_path)) is None
+
+
+def test_preflight_names_every_missing_piece_in_one_line(tmp_path):
+    msg = w.preflight("", {}, which=lambda n: None, home=str(tmp_path))
+    assert "\n" not in msg
+    assert msg.startswith("watcher prerequisites missing: ")
+    assert "`issues` CLI not found on PATH" in msg and "npm run build" in msg
+    assert "ISSUES_API_URL" in msg and "localhost:4000" in msg
+    assert "CADENCE_API_URL" in msg and "--hub" in msg
+
+
+def test_preflight_only_cli_missing(tmp_path):
+    msg = w.preflight("http://h/api/v1", {"ISSUES_API_URL": "http://i"},
+                      which=lambda n: None, home=str(tmp_path))
+    assert "`issues` CLI" in msg
+    assert "ISSUES_API_URL" not in msg and "CADENCE_API_URL" not in msg
+
+
+def test_main_exits_on_preflight_before_hub(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))  # no `issues` anywhere
+    monkeypatch.delenv("ISSUES_API_URL")
+    monkeypatch.delenv("CADENCE_API_URL", raising=False)
+
+    def no_hub(url):
+        raise AssertionError("hub contacted before preflight")
+    monkeypatch.setattr(w, "Hub", no_hub)
+    with pytest.raises(SystemExit) as e:
+        w.main(["--mode", "refine", "--state-dir", str(tmp_path / "s"),
+                "--project", "proj"])
+    msg = str(e.value.code)
+    assert "`issues` CLI not found" in msg and "ISSUES_API_URL" in msg \
+        and "CADENCE_API_URL" in msg
