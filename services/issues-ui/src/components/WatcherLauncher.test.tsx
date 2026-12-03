@@ -300,3 +300,40 @@ describe("WatcherLauncher", () => {
     expect(buttons(getByTestId).lead.disabled).toBe(true);
   });
 });
+
+describe("WatcherLauncher profile choice (#832)", () => {
+  it("launches with <repo>-claude when the host also has agy and gemini profiles", async () => {
+    const session = create(SessionSchema, { id: "s9", name: `${PID}-lead-watcher`, state: "creating" }) as Session;
+    mockCreateSession.mockResolvedValueOnce(session);
+    const agent = makeAgent("heavy", "online", {
+      "repo-agy": profile(REPO, "agent"),
+      "repo-claude": profile(REPO, "agent"),
+      "repo-gemini": profile(REPO, "agent"),
+      "repo-shell": profile(REPO, "shell"),
+    });
+    const { getByTestId } = renderLauncher({ agents: [agent] });
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "heavy" } });
+    await act(async () => {
+      fireEvent.click(getByTestId("launch-lead-watch"));
+    });
+    expect(mockCreateSession).toHaveBeenCalledWith("heavy", "repo-claude", `${PID}-lead-watcher`, [
+      "/cadence:lead-watch --include all",
+    ]);
+    expect(getByTestId("watcher-profile").textContent).toBe("Profile: repo-claude");
+  });
+
+  it("disables the buttons with a hint when the host has only agy/gemini profiles", () => {
+    const agent = makeAgent("heavy", "online", {
+      "repo-agy": profile(REPO, "agent"),
+      "repo-gemini": profile(REPO, "agent"),
+      "repo-shell": profile(REPO, "shell"),
+    });
+    const { getByTestId, queryByTestId } = renderLauncher({ agents: [agent] });
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "heavy" } });
+    expect(getByTestId("watcher-profile-hint").textContent).toBe("No Claude profile for this project on heavy");
+    expect(queryByTestId("watcher-profile")).toBeNull();
+    const b = buttons(getByTestId);
+    expect(b.lead.disabled).toBe(true);
+    expect(b.refine.disabled).toBe(true);
+  });
+});
