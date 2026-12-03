@@ -130,12 +130,14 @@ Drive the QA URL from `start-qa-env.sh` yourself before handing it to the user.
 - **Linux agentd hosts** (e.g. bootsy) have no desktop Chrome and no Claude in Chrome. Use the `browser` MCP tools: `mcp__browser__browser_navigate`, `browser_click`, `browser_type`, `browser_take_screenshot`, `browser_console_messages`, `browser_network_requests`. The session's headless Chromium starts automatically.
 - **macOS hosts** keep using Claude in Chrome (`mcp__claude-in-chrome__*`).
 - **Check the URL is reachable from the host** first, e.g. `curl -fsS -o /dev/null http://HOST_IP:PORT/` with the printed URL. If it fails, fix the stack before you browse.
-- **Hand a step to a human** when it needs one (OAuth consent, a CAPTCHA, a real login):
+- **Hand a step to a human** when it needs one (OAuth consent for a test app, a CAPTCHA, a test-account login):
   ```bash
   bash "$CADENCE_ROOT/skills/headless-browser/scripts/browser.sh" takeover --reason "Click Authorize on the GitHub OAuth page"
   ```
-  Paste the printed `NEEDS HUMAN: ...` message, with its `ssh -N -L` and `chrome://inspect` recipe, to the user. Say exactly what you are waiting for, then end the turn. When the user says "continue", take a fresh snapshot of the page before acting.
+  Paste the printed `NEEDS HUMAN: ...` message, with its `ssh -N -L 127.0.0.1:...` and `chrome://inspect` recipe, to the user. Say exactly what you are waiting for, then end the turn. When the user says "continue", take a fresh snapshot of the page before acting.
+- **Dedicated test accounts only.** Anything the human types during a takeover is visible to the agent through page snapshots, network logs and browser storage. Never ask for a personal or production login.
 - **Never expose CDP.** Do not bind it to `0.0.0.0` or route it through the hub. Use only the throwaway profile; never enter real credentials.
+- **Cleanup:** the browser process dies when the session ends. Its profile dir is removed by the next `browser.sh sweep` (every `start` runs one), or earlier by the watchdog or `browser.sh stop`.
 
 Popups, file pickers and native dialogs need noVNC (#819). Host setup and `--mcp-config` wiring: [headless-browser skill](../../skills/headless-browser/SKILL.md).
 

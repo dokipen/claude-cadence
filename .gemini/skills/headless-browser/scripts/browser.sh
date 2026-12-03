@@ -13,6 +13,8 @@
 # Env: HB_STATE_ROOT, HB_SESSION (default $AGENTD_SESSION_ID), HB_CHROMIUM,
 #      PLAYWRIGHT_BROWSERS_PATH, HB_OWNER_PID, HB_SSH_HOST, HB_LOCAL_PORT,
 #      HB_NO_SANDBOX, HB_START_TIMEOUT, HB_WATCHDOG_INTERVAL.
+# Test-only: HB_FORCE_SS_CHECK=1 runs the ss loopback check on any OS when ss
+#      is on PATH (the tests stub ss on macOS).
 # See ../SKILL.md.
 set -euo pipefail
 
@@ -22,22 +24,32 @@ SELF="${BASH_SOURCE[0]}"
 
 STATE_ROOT="${HB_STATE_ROOT:-/var/lib/agentd/browsers}"
 STATE_ROOT="${STATE_ROOT%/}"
+MARKER=".hb-root"
 SESSION_RE='^[A-Za-z0-9._-]+$'
+SSH_HOST_RE='^[A-Za-z0-9][A-Za-z0-9._@-]*$'
+# Log lines that mean the Chromium sandbox itself could not start.
+SANDBOX_FAIL_RE='no usable sandbox|setuid sandbox|suid sandbox|sandbox.*namespace|namespace.*sandbox|failed to move to new namespace'
+LOCK=""
 
 die() { echo "browser.sh: $*" >&2; exit 1; }
-log() { echo "browser.sh: $*" >&2; }
 
 is_uint() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 > 0 )); }
+is_linux() { [[ "$OSTYPE" == linux* ]]; }
 
 valid_name() {
     [[ "$1" =~ $SESSION_RE && "$1" != *..* && "$1" != "." ]]
 }
 
-# alive PID: running and not a zombie.
+# alive PID: the process exists and is not a zombie. A process of another
+# uid (kill -0 gives EPERM) counts as alive.
 alive() {
-    local p="$1" st
+    local p="$1" st err
     is_uint "$p" || return 1
-    kill -0 "$p" 2>/dev/null || return 1
+    if is_linux; then
+        [[ -d "/proc/$p" ]] || return 1
+    elif ! err="$(kill -0 "$p" 2>&1)"; then
+        [[ "$err" == *"ermitted"* ]] || return 1
+    fi
     st="$(ps -o stat= -p "$p" 2>/dev/null)" || return 1
     [[ "$st" != *Z* ]]
 }
@@ -45,17 +57,20 @@ alive() {
 # cmdline PID: the process's command line, space-separated.
 cmdline() {
     local p="$1"
-    if [[ "$OSTYPE" == linux* && -r "/proc/$p/cmdline" ]]; then
+    if is_linux && [[ -r "/proc/$p/cmdline" ]]; then
         tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true
     else
         ps -o command= -p "$p" 2>/dev/null || true
     fi
 }
 
-# is_ours PID NEEDLE: PID is alive and its command line contains NEEDLE.
+# is_ours PID ARG: PID is alive and ARG is one whole word of its command line
+# (followed by a space or the end), so .../profile never matches .../profile2.
 is_ours() {
     alive "$1" || return 1
-    [[ "$(cmdline "$1")" == *"$2"* ]]
+    local c
+    c=" $(cmdline "$1") "
+    [[ "$c" == *" $2 "* ]]
 }
 
 read_file() { # path -> first line, or empty
@@ -75,15 +90,39 @@ term_then_kill() {
     kill -KILL "$p" 2>/dev/null || true
 }
 
-session_dir() { printf '%s/%s' "$STATE_ROOT" "$1"; }
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
 
-# safe_rm DIR: remove DIR only when it is exactly STATE_ROOT/<valid name>.
+# ensure_root: create STATE_ROOT and its marker when STATE_ROOT is missing or
+# empty. A non-empty STATE_ROOT without the marker is not ours: refuse.
+ensure_root() {
+    [[ -n "$STATE_ROOT" && "$STATE_ROOT" != "/" ]] || die "refusing state root '$STATE_ROOT'"
+    [[ ! -L "$STATE_ROOT" ]] || die "state root $STATE_ROOT is a symlink; refusing"
+    [[ -f "$STATE_ROOT/$MARKER" ]] && return 0
+    if [[ -d "$STATE_ROOT" ]]; then
+        local entries=("$STATE_ROOT"/* "$STATE_ROOT"/.[!.]*)
+        local e
+        for e in "${entries[@]}"; do
+            [[ -e "$e" || -L "$e" ]] && die "$STATE_ROOT is not empty and has no $MARKER marker; refusing to use it"
+        done
+    fi
+    (umask 077 && mkdir -p "$STATE_ROOT" && : > "$STATE_ROOT/$MARKER")
+}
+
+# require_root: STATE_ROOT carries the marker. Nothing is deleted without it.
+require_root() {
+    [[ -n "$STATE_ROOT" && "$STATE_ROOT" != "/" && ! -L "$STATE_ROOT" && -f "$STATE_ROOT/$MARKER" ]] \
+        || die "$STATE_ROOT has no $MARKER marker; refusing to delete anything under it"
+}
+
+# safe_rm DIR: remove DIR only when it is exactly STATE_ROOT/<valid name>,
+# STATE_ROOT has the marker, and DIR is a real directory.
 safe_rm() {
     local d="$1" name
-    [[ -n "$STATE_ROOT" && "$STATE_ROOT" != "/" ]] || die "refusing to remove under state root '$STATE_ROOT'"
+    require_root
     [[ -n "$d" && "$d" != "$STATE_ROOT" && "$d" == "$STATE_ROOT/"* ]] || die "refusing to remove '$d'"
     name="${d#"$STATE_ROOT/"}"
     valid_name "$name" || die "refusing to remove '$d'"
+    [[ ! -L "$d" ]] || die "refusing to remove symlink '$d'"
     rm -rf -- "$d"
 }
 
@@ -93,7 +132,7 @@ kill_session() {
     local d="$1" skip_wd="${2:-}" wd pid
     if [[ -z "$skip_wd" ]]; then
         wd="$(read_file "$d/watchdog.pid")"
-        if [[ -n "$wd" ]] && is_ours "$wd" "__watchdog $d "; then
+        if [[ -n "$wd" ]] && alive "$wd" && [[ " $(cmdline "$wd") " == *" __watchdog $d "* ]]; then
             kill -TERM "$wd" 2>/dev/null || true
         fi
     fi
@@ -108,13 +147,13 @@ resolve_session() {
     SESSION="${HB_SESSION:-${AGENTD_SESSION_ID:-}}"
     [[ -n "$SESSION" ]] || die "no session: set HB_SESSION or AGENTD_SESSION_ID"
     valid_name "$SESSION" || die "invalid session name '$SESSION' (allowed: A-Z a-z 0-9 . _ -, no '..')"
-    DIR="$(session_dir "$SESSION")"
+    DIR="$STATE_ROOT/$SESSION"
 }
 
 resolve_owner() {
     local o="${HB_OWNER_PID:-}"
     if [[ -z "$o" ]]; then
-        if [[ "$OSTYPE" == linux* ]]; then
+        if is_linux; then
             o="$(ps -o sid= -p "$$" 2>/dev/null || true)"
             o="${o//[[:space:]]/}"
         fi
@@ -171,17 +210,43 @@ print_summary() { # dir json?
 }
 
 # assert_loopback_only PID PORT: every listener of PID or on PORT binds
-# 127.0.0.1. Skipped quietly when ss is absent (e.g. macOS).
+# 127.0.0.1. On Linux a missing ss is an error; elsewhere the check is skipped
+# unless HB_FORCE_SS_CHECK=1 (test-only) and ss is on PATH.
 assert_loopback_only() {
     local pid="$1" port="$2" bad
-    command -v ss >/dev/null 2>&1 || return 0
+    if ! command -v ss >/dev/null 2>&1; then
+        if is_linux; then echo "ss not found; cannot verify the CDP listener (install iproute2)"; return 1; fi
+        return 0
+    fi
+    is_linux || [[ "${HB_FORCE_SS_CHECK:-}" == 1 ]] || return 0
     bad="$(ss -ltnp 2>/dev/null | awk -v pid="pid=$pid," -v port=":$port" '
         NR > 1 && (index($0, pid) || substr($4, length($4) - length(port) + 1) == port) \
             && $4 !~ /^127\.0\.0\.1:/ { print $4 }')"
     if [[ -n "$bad" ]]; then
-        echo "$bad"
+        echo "listening on $bad"
         return 1
     fi
+}
+
+release_lock() { if [[ -n "$LOCK" ]]; then rmdir "$LOCK" 2>/dev/null || true; fi; LOCK=""; }
+
+# lock_session TIMEOUT: serialise start per session with a mkdir lock. A lock
+# older than TIMEOUT+10s is stale and removed.
+lock_session() {
+    local l="$STATE_ROOT/.$SESSION.lock" stale=$(( $1 + 10 )) age m
+    while ! mkdir "$l" 2>/dev/null; do
+        if m="$(mtime "$l" 2>/dev/null)"; then
+            age=$(( $(date +%s) - m ))
+            if (( age > stale )); then
+                echo "browser.sh: removing stale lock $l (${age}s old)" >&2
+                rmdir "$l" 2>/dev/null || true
+                continue
+            fi
+        fi
+        sleep 0.1
+    done
+    LOCK="$l"
+    trap release_lock EXIT
 }
 
 cmd_start() {
@@ -193,22 +258,28 @@ cmd_start() {
         esac
     done
     resolve_session
-    if live "$DIR"; then
-        print_summary "$DIR" "$json"
-        return 0
-    fi
     find_chromium
-    resolve_owner
 
     local timeout="${HB_START_TIMEOUT:-20}" interval="${HB_WATCHDOG_INTERVAL:-5}"
     is_uint "$timeout" || die "HB_START_TIMEOUT must be a positive integer"
     is_uint "$interval" || die "HB_WATCHDOG_INTERVAL must be a positive integer"
 
+    ensure_root
+    # agentd's Destroy SIGKILLs Chromium and the watchdog together, so nothing
+    # removes that session's dir. Sweep leftovers here (best effort).
+    ( cmd_sweep ) >&2 || true
+
+    lock_session "$timeout"
+    if live "$DIR"; then
+        print_summary "$DIR" "$json"
+        return 0
+    fi
+    resolve_owner
+
     # Clean stale state from an earlier run.
-    if [[ -e "$DIR" ]]; then kill_session "$DIR"; fi
-    mkdir -p "$STATE_ROOT"
+    if [[ -e "$DIR" || -L "$DIR" ]]; then kill_session "$DIR"; fi
     umask 077
-    mkdir -p "$DIR/profile"
+    mkdir -p "$DIR/profile" "$DIR/home/.config" "$DIR/home/.cache"
     # Owner first, so a concurrent sweep sees a live owner while Chromium starts.
     printf '%s\n' "$OWNER" > "$DIR/owner"
 
@@ -219,14 +290,18 @@ cmd_start() {
         "--user-data-dir=$DIR/profile"
         --no-first-run --no-default-browser-check --disable-gpu
         --disable-dev-shm-usage --disable-background-networking --disable-sync
-        --password-store=basic --use-mock-keychain
+        --disable-crash-reporter --password-store=basic --use-mock-keychain
     )
-    if [[ "${HB_NO_SANDBOX:-}" == 1 ]]; then args+=(--no-sandbox); fi
+    if [[ "${HB_NO_SANDBOX:-}" == 1 ]]; then
+        echo "browser.sh: WARNING: HB_NO_SANDBOX=1, Chromium runs without its sandbox. Browse trusted QA URLs only." >&2
+        args+=(--no-sandbox)
+    fi
     args+=(about:blank)
 
     # No setsid: Chromium stays in the caller's process group so agentd's
-    # Destroy reaps it.
-    nohup "$CHROMIUM" "${args[@]}" > "$DIR/chromium.log" 2>&1 < /dev/null &
+    # Destroy reaps it. ProtectHome hides the real $HOME, so give it its own.
+    HOME="$DIR/home" XDG_CONFIG_HOME="$DIR/home/.config" XDG_CACHE_HOME="$DIR/home/.cache" \
+        nohup "$CHROMIUM" "${args[@]}" > "$DIR/chromium.log" 2>&1 < /dev/null &
     local pid=$! port="" i
     printf '%s\n' "$pid" > "$DIR/pid"
 
@@ -244,8 +319,8 @@ cmd_start() {
         alive "$pid" || why="exited during startup"
         local tail_out hint=""
         tail_out="$(tail -n 20 "$DIR/chromium.log" 2>/dev/null || true)"
-        if grep -qi sandbox "$DIR/chromium.log" 2>/dev/null; then
-            hint=$'\nThe log mentions the sandbox. If the host forbids it (e.g. systemd NoNewPrivileges), retry with HB_NO_SANDBOX=1.'
+        if grep -Eiq "$SANDBOX_FAIL_RE" "$DIR/chromium.log" 2>/dev/null; then
+            hint=$'\nThe Chromium sandbox could not start. See "Troubleshooting" in the headless-browser SKILL.md (AppArmor user namespaces); HB_NO_SANDBOX=1 is a last resort.'
         fi
         kill_session "$DIR"
         die "Chromium ($CHROMIUM) $why. Log tail:
@@ -266,11 +341,10 @@ $tail_out$hint"
     print_summary "$DIR" "$json"
 }
 
-# __watchdog DIR OWNER PID INTERVAL (internal). The trailing space in the
-# "__watchdog DIR " needle used by kill_session relies on OWNER following DIR.
+# __watchdog DIR OWNER PID INTERVAL (internal).
 cmd_watchdog() {
     local d="$1" owner="$2" pid="$3" interval="$4" sl=""
-    trap '[[ -n "$sl" ]] && kill "$sl" 2>/dev/null; exit 0' TERM INT
+    trap '[[ -n "$sl" ]] && kill "$sl" 2>/dev/null; exit 0' TERM
     while true; do
         sleep "$interval" & sl=$!
         wait "$sl" || true
@@ -285,7 +359,7 @@ cmd_watchdog() {
 
 cmd_stop() {
     resolve_session
-    [[ -e "$DIR" ]] || return 0
+    [[ -e "$DIR" || -L "$DIR" ]] || return 0
     kill_session "$DIR"
     echo "stopped $SESSION"
 }
@@ -307,6 +381,21 @@ cmd_status() {
     return 1
 }
 
+# safe_url URL: scheme://host/path only. Drops userinfo, query and fragment
+# (OAuth codes, tokens) and control characters.
+safe_url() {
+    local u="${1//[[:cntrl:]]/}" scheme rest auth path=""
+    u="${u%%#*}"; u="${u%%\?*}"
+    if [[ "$u" == *://* ]]; then
+        scheme="${u%%://*}"; rest="${u#*://}"
+        auth="${rest%%/*}"
+        [[ "$rest" == */* ]] && path="/${rest#*/}"
+        auth="${auth##*@}"
+        u="$scheme://$auth$path"
+    fi
+    printf '%s' "$u"
+}
+
 cmd_takeover() {
     local reason="a step in the browser needs a human"
     while (($#)); do
@@ -316,12 +405,21 @@ cmd_takeover() {
             *) die "takeover: unknown option '$1'" ;;
         esac
     done
+    reason="${reason//[[:cntrl:]]/}"
+    [[ -n "$reason" ]] || reason="a step in the browser needs a human"
+    local host lport
+    host="${HB_SSH_HOST:-$(hostname -s)}"
+    [[ "$host" =~ $SSH_HOST_RE ]] || die "invalid HB_SSH_HOST '$host'"
+    lport="${HB_LOCAL_PORT:-9333}"
+    if [[ ! "$lport" =~ ^[0-9]+$ ]] || (( 10#$lport < 1024 || 10#$lport > 65535 )); then
+        die "HB_LOCAL_PORT must be an integer from 1024 to 65535"
+    fi
+    lport=$((10#$lport))
+
     resolve_session
     live "$DIR" || die "no live browser for session $SESSION; run browser.sh start first"
-    local port host lport url="" list
+    local port url="" list
     port="$(read_file "$DIR/port")"
-    host="${HB_SSH_HOST:-$(hostname -s)}"
-    lport="${HB_LOCAL_PORT:-9333}"
     if command -v curl >/dev/null 2>&1 \
         && list="$(curl -fsS --max-time 2 "http://127.0.0.1:$port/json/list" 2>/dev/null)"; then
         if command -v jq >/dev/null 2>&1; then
@@ -329,9 +427,10 @@ cmd_takeover() {
         else
             url="$(printf '%s' "$list" | tr ',' '\n' | sed -n 's/^[[:space:]]*"url":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
         fi
+        url="$(safe_url "$url")"
     fi
     echo "NEEDS HUMAN: $reason"
-    echo "1. On your Mac: ssh -N -L $lport:127.0.0.1:$port $host"
+    echo "1. On your Mac: ssh -N -L 127.0.0.1:$lport:127.0.0.1:$port -- $host"
     echo "2. Open chrome://inspect/#devices in Chrome, click Configure..., add localhost:$lport"
     if [[ -n "$url" ]]; then
         echo "3. Under Remote Target, click \"inspect\" on the page ($url)"
@@ -339,12 +438,15 @@ cmd_takeover() {
         echo "3. Under Remote Target, click \"inspect\" on the page"
     fi
     echo "4. Do the step in the DevTools screencast, then tell the agent \"continue\""
+    echo "5. When done, close the tunnel (Ctrl-C in the ssh terminal)"
 }
 
 cmd_sweep() {
-    [[ -d "$STATE_ROOT" ]] || return 0
+    [[ -e "$STATE_ROOT" || -L "$STATE_ROOT" ]] || return 0
+    require_root
     local d name owner
     for d in "$STATE_ROOT"/*; do
+        [[ -L "$d" ]] && continue
         [[ -d "$d" ]] || continue
         name="${d##*/}"
         valid_name "$name" || continue

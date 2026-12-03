@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Tests for install-host.sh. uname, id, npx, npm, install and chmod are stubbed
-# on PATH (a canary checks this first), so nothing is installed for real.
+# Tests for install-host.sh. uname, id, stat, npx, npm, install and chmod are
+# stubbed on PATH (a canary checks this first), so nothing is installed for real.
 # Run: bash skills/headless-browser/scripts/tests/test-install-host.sh
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-INSTALL="$(cd "$HERE/.." && pwd)/install-host.sh"
+SCRIPTS="$(cd "$HERE/.." && pwd)"
+SKILL_DIR="$(cd "$SCRIPTS/.." && pwd)"
+INSTALL="$SCRIPTS/install-host.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -37,6 +39,13 @@ case "${1:-}" in
     *) echo "uid=1001($1)" ;;
 esac
 EOF
+# stat -c '%u %a' PATH: prints STUB_STAT for STUB_STAT_PATH; every other path
+# "does not exist".
+cat > "$STUBS/stat" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${STUB_STAT_PATH:-}" && "${*: -1}" == "$STUB_STAT_PATH" ]]; then echo "$STUB_STAT"; exit 0; fi
+exit 1
+EOF
 for c in npx npm install chmod; do
     cat > "$STUBS/$c" <<EOF
 #!/usr/bin/env bash
@@ -47,7 +56,7 @@ chmod +x "$STUBS"/*
 
 # Canary: every command that could touch the real system resolves to a stub.
 hash -r
-for c in uname id npx npm install chmod; do
+for c in uname id stat npx npm install chmod; do
     resolved="$(PATH="$STUBS:$PATH" command -v "$c")"
     if [[ "$resolved" != "$STUBS/$c" ]]; then
         echo "ABORT - stub for $c not first on PATH ($resolved)"; exit 1
@@ -61,7 +70,7 @@ run() { # [env options/assignments...] [-- script args...]
     [[ "${1:-}" == -- ]] && shift
     : > "$CALLS"
     rc=0
-    out="$(env "${envargs[@]+"${envargs[@]}"}" PATH="$STUBS:$PATH" bash "$INSTALL" "$@" 2>&1)" || rc=$?
+    out="$(env -u SUDO_USER "${envargs[@]+"${envargs[@]}"}" PATH="$STUBS:$PATH" bash "$INSTALL" "$@" 2>&1)" || rc=$?
 }
 calls() { cat "$CALLS"; }
 
@@ -77,33 +86,65 @@ check "non-root exits 1" 1 "$rc"
 has "non-root message" "run with sudo" "$out"
 lacks "non-root runs no npx" "npx" "$(calls)"
 
-# 3. Linux as root, defaults (SUDO_USER unset -> agentd).
-run -u SUDO_USER
+# 3. Linux as root, defaults. SUDO_USER is not the default user.
+run SUDO_USER=admin
 check "root install exits 0" 0 "$rc"
 c="$(calls)"
 has "npx installs chromium with deps" "PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright npx -y playwright@1.65.1 install --with-deps chromium" "$c"
-has "npm installs pinned mcp" "npm install --prefix /opt/agentd-browser --no-audit --no-fund @playwright/mcp@0.0.86" "$c"
-has "chmod a+rX both dirs" "chmod -R a+rX /opt/ms-playwright /opt/agentd-browser" "$c"
-has "state root with owner" "install -d -m 0750 -o agentd -g agentdgrp /var/lib/agentd/browsers" "$c"
-has "prints profile wiring" '"args":["{{.PluginDir}}/skills/headless-browser/scripts/mcp-server.sh"]' "$out"
+has "tools dir created root-owned" "install -d -m 0755 -o root -g root /opt/agentd-browser" "$c"
+has "package files copied" "install -m 0644 -o root -g root $SKILL_DIR/package.json $SKILL_DIR/package-lock.json /opt/agentd-browser/" "$c"
+has "npm ci from lockfile" "npm ci --ignore-scripts --no-audit --no-fund --prefix /opt/agentd-browser" "$c"
+lacks "no unpinned npm install" "npm install" "$c"
+has "chmod browsers path" "chmod -R a+rX /opt/ms-playwright" "$c"
+has "chmod tools dir" "chmod -R a+rX /opt/agentd-browser" "$c"
+has "state root 0700 owned by agentd" "install -d -m 0700 -o agentd -g agentdgrp /var/lib/agentd/browsers" "$c"
+has "state root marker" "install -m 0600 -o agentd -g agentdgrp /dev/null /var/lib/agentd/browsers/.hb-root" "$c"
+lacks "SUDO_USER ignored" "-o admin" "$c"
+has "prints profile wiring" '"args":["{{.PluginDir}}/skills/headless-browser/scripts/mcp-server.sh"],"env":{"AGENTD_SESSION_ID":"{{.SessionID}}"}' "$out"
 
-# 4. Options and SUDO_USER.
-run SUDO_USER=admin
-has "SUDO_USER is the default user" "install -d -m 0750 -o admin -g agentdgrp" "$(calls)"
-run SUDO_USER=admin -- --user svc --browsers-path /x/pw --tools-dir /x/tools --state-root /x/state
+# 4. Options.
+run -- --user svc --browsers-path /usr/local/pw --tools-dir /opt/x/tools --state-root /x/state
 check "options exit 0" 0 "$rc"
 c="$(calls)"
-has "--browsers-path" "PLAYWRIGHT_BROWSERS_PATH=/x/pw npx -y playwright@1.65.1" "$c"
-has "--tools-dir" "npm install --prefix /x/tools" "$c"
-has "--user and --state-root" "install -d -m 0750 -o svc -g agentdgrp /x/state" "$c"
+has "--browsers-path" "PLAYWRIGHT_BROWSERS_PATH=/usr/local/pw npx -y playwright@1.65.1" "$c"
+has "--tools-dir" "npm ci --ignore-scripts --no-audit --no-fund --prefix /opt/x/tools" "$c"
+has "--user and --state-root" "install -d -m 0700 -o svc -g agentdgrp /x/state" "$c"
 
 # 5. Unknown option.
 run -- --bogus
 check "unknown option exits 2" 2 "$rc"
 
-# 6. Version pins match between install-host.sh and mcp-server.sh.
-pin() { sed -n 's/^PLAYWRIGHT_MCP_VERSION=//p' "$1"; }
-check "mcp version pinned in both scripts" "$(pin "$INSTALL")" "$(pin "$HERE/../mcp-server.sh")"
+# 6. Install dirs must be plain paths under /opt/ or /usr/local/.
+for bad in / /opt /tmp/pw /opt/../etc /opt/./x relative/pw; do
+    run -- --tools-dir "$bad"
+    check "tools dir '$bad' rejected" 1 "$rc"
+    lacks "tools dir '$bad': no npx" "npx" "$(calls)"
+done
+run -- --browsers-path /home/x/pw
+check "browsers path outside /opt rejected" 1 "$rc"
+has "rejection message" "must be a path under /opt/ or /usr/local/" "$out"
+
+# 7. Existing install dirs must be root-owned and not group/other-writable.
+run STUB_STAT_PATH=/opt/agentd-browser STUB_STAT="1001 755"
+check "non-root-owned tools dir refused" 1 "$rc"
+has "ownership message" "not owned by root" "$out"
+lacks "refused before npx" "npx" "$(calls)"
+run STUB_STAT_PATH=/opt/ms-playwright STUB_STAT="0 775"
+check "group-writable browsers path refused" 1 "$rc"
+has "writable message" "group- or other-writable" "$out"
+run STUB_STAT_PATH=/opt/ms-playwright STUB_STAT="0 757"
+check "other-writable browsers path refused" 1 "$rc"
+run STUB_STAT_PATH=/opt/agentd-browser STUB_STAT="0 755"
+check "root-owned 0755 tools dir accepted" 0 "$rc"
+
+# 8. Version pins agree: install-host.sh, package.json, package-lock.json.
+pin="$(sed -n 's/^PLAYWRIGHT_MCP_VERSION=//p' "$INSTALL")"
+check "install-host pin" 0.0.86 "$pin"
+check "package.json pin is exact" "$pin" "$(jq -r '.dependencies["@playwright/mcp"]' "$SKILL_DIR/package.json")"
+check "package.json private" true "$(jq -r '.private' "$SKILL_DIR/package.json")"
+check "lockfile pin" "$pin" "$(jq -r '.packages["node_modules/@playwright/mcp"].version' "$SKILL_DIR/package-lock.json")"
+check "lockfile bin name" "cli.js" "$(jq -r '.packages["node_modules/@playwright/mcp"].bin["playwright-mcp"]' "$SKILL_DIR/package-lock.json")"
+has "mcp-server uses that bin" "node_modules/.bin/playwright-mcp" "$(cat "$SCRIPTS/mcp-server.sh")"
 
 echo
 if ((fails)); then echo "$fails test(s) failed"; exit 1; fi
