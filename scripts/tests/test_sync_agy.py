@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent.parent / "sync-agy.py"
 _spec = importlib.util.spec_from_file_location("sync_agy", SCRIPT)
@@ -195,6 +196,20 @@ class GenerateTests(unittest.TestCase):
         self.assertIn("python3 scripts/sync-agy.py", text)
         self.assertNotIn("docs.anthropic.com", text)
         self.assertNotRegex(text, r"(?m)^\s*tools:\s*Read")
+
+    def test_permission_blocks_hash_mismatch_raises(self):
+        # Simulate an upstream edit of the canonical file by pinning a different
+        # hash; patch.dict restores MD_FILE_OVERRIDES afterwards.
+        src = sync.PERMISSION_BLOCKS_SOURCE
+        _, text = sync.MD_FILE_OVERRIDES[src]
+        with mock.patch.dict(sync.MD_FILE_OVERRIDES, {src: ("0" * 64, text)}):
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(sync.SyncError) as ctx:
+                    quiet(sync.generate, Path(tmp) / "cadence")
+        msg = str(ctx.exception)
+        self.assertIn(src, msg)
+        self.assertIn("port the change", msg)
+        self.assertIn("update its pinned hash", msg)
 
     def test_check_reports_drift(self):
         with tempfile.TemporaryDirectory() as tmp:

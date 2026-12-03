@@ -36,6 +36,11 @@ Layout caveats:
   root is ``<clone>/.agents/plugins/cadence`` (a clone loaded with
   ``agy --add-dir <clone>``, or agy run inside the clone). A standalone install
   gets its staged servers from the installer (#826), not from this path.
+- In the agy CADENCE_ROOT lookup order an installed
+  ``~/.gemini/config/plugins/cadence`` wins over the in-repo
+  ``.agents/plugins/cadence``. When developing Cadence itself under agy with an
+  installed copy present, set ``PLUGIN_ROOT`` or ``CADENCE_ROOT`` to the
+  in-repo bundle.
 - The shared ``~/.claude/cadence.json`` config and the
   ``.claude/skills/skill-creator`` path are deliberately left untranslated:
   they are the same files under both harnesses.
@@ -551,6 +556,9 @@ holding a real one wins) for:
 - The plugin's MCP servers start from `services/` in the Cadence clone that holds
   `.agents/plugins/cadence/` (e.g. loaded with `agy --add-dir <clone>`); a standalone
   install uses the servers its installer staged.
+- Script lookup prefers an installed `~/.gemini/config/plugins/cadence` over the in-repo
+  `.agents/plugins/cadence`. When developing Cadence itself with an installed copy present,
+  set `PLUGIN_ROOT` or `CADENCE_ROOT` to the in-repo bundle.
 
 ## Subagents
 

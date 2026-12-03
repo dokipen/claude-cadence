@@ -41,6 +41,9 @@ holding a real one wins) for:
 - The plugin's MCP servers start from `services/` in the Cadence clone that holds
   `.agents/plugins/cadence/` (e.g. loaded with `agy --add-dir <clone>`); a standalone
   install uses the servers its installer staged.
+- Script lookup prefers an installed `~/.gemini/config/plugins/cadence` over the in-repo
+  `.agents/plugins/cadence`. When developing Cadence itself with an installed copy present,
+  set `PLUGIN_ROOT` or `CADENCE_ROOT` to the in-repo bundle.
 
 ## Subagents
 

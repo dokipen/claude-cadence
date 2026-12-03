@@ -44,6 +44,10 @@
 #      tickets" rule cannot be enforced through frontmatter there and is
 #      prompt-enforced in the agent bodies instead.
 #
+# A multi-line or folded description: is deliberately unsupported: the
+# generator emits single-line, double-quoted descriptions, and indented lines
+# are allowed only as tools: items.
+#
 # Parsing: plain bash and awk, no YAML library. A leading UTF-8 BOM and CRLF
 # line endings are stripped; --- delimiters may have trailing whitespace.
 #
