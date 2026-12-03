@@ -295,7 +295,7 @@ describe("Terminal", () => {
     loadOsc52Clipboard.mockClear();
     render(<Terminal agentName="agent-1" sessionId="sess-1" />);
     expect(loadOsc52Clipboard).toHaveBeenCalledTimes(1);
-    expect(loadOsc52Clipboard).toHaveBeenLastCalledWith(xtermInstances[0]);
+    expect(loadOsc52Clipboard).toHaveBeenLastCalledWith(xtermInstances[0], screen.getByTestId("terminal-container"));
 
     act(() => {
       MockWebSocket.instances[0].simulateOpen();
@@ -305,7 +305,7 @@ describe("Terminal", () => {
       vi.advanceTimersByTime(2000);
     });
     expect(xtermInstances).toHaveLength(2);
-    expect(loadOsc52Clipboard).toHaveBeenLastCalledWith(xtermInstances[1]);
+    expect(loadOsc52Clipboard).toHaveBeenLastCalledWith(xtermInstances[1], screen.getByTestId("terminal-container"));
   });
 
   // 10. Mismatched subprotocol triggers error overlay without retrying

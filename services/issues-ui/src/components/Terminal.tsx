@@ -186,7 +186,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     const fit = new FitAddon();
     term.loadAddon(fit);
     // Copies made inside the session (OSC 52) land on the viewer's clipboard.
-    loadOsc52Clipboard(term);
+    loadOsc52Clipboard(term, container);
     term.open(container);
     fit.fit();
 
