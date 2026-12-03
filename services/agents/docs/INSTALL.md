@@ -646,8 +646,19 @@ root_dir, hub URL and `HUB_AGENT_TOKEN` unchanged. It does not use ssh, and
 token, edit the plist (see "Manual token injection" in section 10). When the
 binary's dir is root-owned (`/usr/local/bin`), it uses cached sudo credentials or
 prompts for sudo on a terminal. Without a terminal (for example with `--detach`),
-it stops before changing anything and prints the commands to run by hand. It
-refuses a plist that has neither shape and leaves it untouched.
+it stops before changing anything and prints the commands to run by hand.
+macOS keeps sudo credentials per terminal, so cached credentials in the calling
+terminal may not reach the `--detach` child. The child then stops with the
+`needs root` message before anything is stopped. Unless sudo is `NOPASSWD`,
+run the deploy from a terminal instead of with `--detach`. It refuses a binary
+path that runs through a symlink not owned by root, a binary that is not a
+regular file, and a plist that has neither shape, and leaves them untouched.
+
+In both local shapes, `deploy.sh` settles sudo, stages the new binary next to
+the old one, and edits the config before it stops agentd. After the stop, only
+the rename into place (and, for a `deploy.sh` install, its env, start script and
+plist writes) remains. If one of those fails, the deploy bootstraps the plist
+again so agentd is not left stopped.
 
 **launchd:** the plist needs no change. Holders call `setsid`, and launchd does
 not signal processes outside agentd's process group when it stops the job.
@@ -790,8 +801,11 @@ For testing, deploy.sh honors sandbox overrides. Set all five of `AGENTD_LABEL`,
 `AGENTD_BIN_DIR`, `AGENTD_CONFIG_DIR`, `AGENTD_ROOT_DIR` and `AGENTD_PLIST_DIR`,
 or none of them; a partial set is refused. With the overrides set, the
 stale-process kill only matches the sandbox binary. A sandbox plist in the
-`install.sh` shape is adopted only when its binary and config paths are under the
-sandbox dir (the parent of `AGENTD_PLIST_DIR`). `AGENTD_DEPLOY_LABEL` and
+`install.sh` shape is adopted only when its binary and config dirs resolve (with
+symlinks followed) to paths under the sandbox dir (the parent of
+`AGENTD_PLIST_DIR`), and that dir must not resolve to `/`. `AGENTD_DEPLOY_PLUTIL`
+(testing only) replaces `plutil`; naming a missing command tests the python3
+fallback. `AGENTD_DEPLOY_LABEL` and
 `AGENTD_DEPLOY_LOG_DIR` move the detach job, and `AGENTD_DEPLOY_HUB_TOKEN` skips
 the ssh token read; `--detach` hands that token to the child in a 0600 file,
 never through argv or the environment. See the header of `install/deploy.sh`.
