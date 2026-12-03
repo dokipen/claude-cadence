@@ -43,6 +43,20 @@ profiles:
     plugin_dir: "/opt/cadence/plugin"
     description: "Claude Opus agent"
 
+  # Antigravity (agy). agy has no --plugin-dir flag: --add-dir makes it load
+  # <plugin_dir>/.agents/plugins/cadence/ in place, so this profile can share
+  # the Claude profiles' plugin_dir and gets each fast-forward on its next
+  # session, with no `agy plugin install` and no stale copy under
+  # ~/.gemini/config/plugins/cadence. Sessions start in the repo clone, so no
+  # --cwd is needed. Set ISSUES_API_URL in agentd's environment: under agy the
+  # plugin's issues-mcp runs in the plugin dir and cannot read the repo's
+  # CLAUDE.md. See the agent-service skill.
+  agy-agent:
+    repo: "https://github.com/org/project.git"
+    command: "agy{{if .PluginDir}} --add-dir {{.PluginDir}}{{end}} {{.ExtraArgs}}"
+    plugin_dir: "/opt/cadence/plugin"
+    description: "Antigravity (agy) agent"
+
 # Optional: bubblewrap sandbox wrapper for Linux bare-metal deployments.
 # Restricts agent filesystem access to the worktree and explicitly listed paths.
 # Requires: apt install bubblewrap (Debian/Ubuntu) or pacman -S bubblewrap (Arch).

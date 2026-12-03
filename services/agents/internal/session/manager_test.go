@@ -425,6 +425,21 @@ func TestRenderCommandPluginDir(t *testing.T) {
 			pluginDir: "/my/plugin",
 			want:      "cmd --id 'test-id' --name test-name --cwd '/safe/path' --plugin-dir '/my/plugin' '--flag' 'value'",
 		},
+		{
+			name:      "agy profile loads plugin_dir in place with --add-dir",
+			template:  "agy{{if .PluginDir}} --add-dir {{.PluginDir}}{{end}} {{.ExtraArgs}}",
+			sess:      &Session{ID: "test-id", Name: "test-name"},
+			extraArgs: []string{"-p", "/lead 830"},
+			pluginDir: "/var/lib/agentd/plugins/claude cadence",
+			want:      "agy --add-dir '/var/lib/agentd/plugins/claude cadence' '-p' '/lead 830'",
+		},
+		{
+			name:      "agy profile without plugin_dir omits --add-dir",
+			template:  "agy{{if .PluginDir}} --add-dir {{.PluginDir}}{{end}} {{.ExtraArgs}}",
+			sess:      &Session{ID: "test-id", Name: "test-name"},
+			pluginDir: "",
+			want:      "agy ",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

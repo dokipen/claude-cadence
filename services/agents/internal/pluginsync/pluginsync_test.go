@@ -422,6 +422,24 @@ func TestDirs(t *testing.T) {
 	}
 }
 
+// A Claude Code profile (--plugin-dir) and an Antigravity profile (--add-dir)
+// load the same dedicated clone: it is synced once, and both harnesses pick
+// up each fast-forward on their next session.
+func TestDirsSharedByClaudeAndAgyProfiles(t *testing.T) {
+	plugin := filepath.Join(t.TempDir(), "plugins", "claude-cadence")
+	profiles := map[string]config.Profile{
+		"claude": {Command: "claude{{if .PluginDir}} --plugin-dir {{.PluginDir}}{{end}}", PluginDir: plugin},
+		"agy":    {Command: "agy{{if .PluginDir}} --add-dir {{.PluginDir}}{{end}}", PluginDir: plugin},
+	}
+	safe, bad := Dirs(profiles, filepath.Join(t.TempDir(), "repos"))
+	if !reflect.DeepEqual(safe, []string{plugin}) {
+		t.Fatalf("safe = %v, want [%s]", safe, plugin)
+	}
+	if len(bad) != 0 {
+		t.Fatalf("inRepos = %v, want none", bad)
+	}
+}
+
 func TestIsWithin(t *testing.T) {
 	root := t.TempDir()
 	repos := filepath.Join(root, "repos")
