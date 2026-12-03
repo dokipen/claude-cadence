@@ -150,6 +150,11 @@ const (
 // GetTerminalEndpointParams is sent by the hub to request the ttyd address for a session.
 type GetTerminalEndpointParams struct {
 	SessionID string `json:"session_id"`
+	// Join tells agentd another browser already has this session's terminal
+	// open on the relay path, so it reuses its running relay rather than
+	// starting a fresh one (which would replay or repaint for every viewer).
+	// Older agentd ignore it.
+	Join bool `json:"join,omitempty"`
 }
 
 // GetTerminalEndpointResult contains the ttyd endpoint for a session.

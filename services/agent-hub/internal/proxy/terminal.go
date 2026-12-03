@@ -76,7 +76,14 @@ func handleTerminalProxy(h *hub.Hub, allowedOrigins []string, keepalive keepaliv
 		callCtx, cancel := context.WithTimeout(r.Context(), rpcCallTimeout)
 		defer cancel()
 
+		// Tell agentd whether another browser already has this session open
+		// here. If so it reuses its relay, which the hub fans out to every
+		// browser; if not it starts a fresh one, which replays the shell
+		// history or repaints the TUI for this browser (#806).
 		params := hub.GetTerminalEndpointParams{SessionID: sessionID}
+		if sessionUUID, err := uuid.Parse(sessionID); err == nil {
+			params.Join = agent.HasTerminalRelay(sessionUUID)
+		}
 		resultRaw, err := h.Call(callCtx, agent, "getTerminalEndpoint", params)
 		if err != nil {
 			writeRPCError(w, err)

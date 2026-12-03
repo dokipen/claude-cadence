@@ -1450,7 +1450,7 @@ func TestCloseTerminalChannel(t *testing.T) {
 		Name:             "test-agent",
 		status:           StatusOnline,
 		pending:          make(map[string]chan *Response),
-		terminalChannels: make(map[uuid.UUID]*terminalRelay),
+		terminalChannels: make(map[uuid.UUID]relaySet),
 	}
 
 	sessA := uuid.MustParse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
