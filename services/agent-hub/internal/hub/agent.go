@@ -25,6 +25,19 @@ const (
 // dropping frames or blocking the read loop.
 const terminalChannelBufSize = 256
 
+// ptySizeFrame is the first byte of a server->client ttyd frame carrying the
+// PTY's current size as JSON {"columns":C,"rows":R}. It mirrors agentd's PTY
+// size frame (services/agents/internal/pty). agentd sends it when its relay's
+// terminal connection opens and whenever a resize changes the PTY size (#834).
+const ptySizeFrame = '3'
+
+// maxSizeFrameBytes bounds a cacheable size frame. A real one is ~30 bytes;
+// anything larger is still delivered but never cached.
+const maxSizeFrameBytes = 64
+
+// maxCachedSizeFrames caps how many sessions' size frames are cached per agent.
+const maxCachedSizeFrames = 1024
+
 // ConnectedAgent represents a registered agentd instance.
 // All mutable fields (Status, LastSeen, conn, pending) are protected by mu.
 // terminalChannels and terminalMu are independent to avoid lock ordering issues.
@@ -54,6 +67,13 @@ type ConnectedAgent struct {
 
 	terminalMu       sync.Mutex
 	terminalChannels map[uuid.UUID]relaySet // every browser relay open on each session
+	// sizeFrames caches each session's latest PTY size frame (#834). All
+	// browsers on a session share one agentd relay, so a browser joining a
+	// running relay never sees agentd's connect-time size frame, and on a
+	// fresh relay that frame can arrive before the browser's relay is
+	// registered. RegisterTerminalRelay replays the cached frame first.
+	// Protected by terminalMu; lazily allocated.
+	sizeFrames map[uuid.UUID][]byte
 }
 
 // terminalRelay is one registered relay channel. The close-once guard makes
@@ -225,6 +245,7 @@ func NewConnectedAgent(name string, conn *websocket.Conn, params *RegisterParams
 		conn:             conn,
 		pending:          make(map[string]chan *Response),
 		terminalChannels: make(map[uuid.UUID]relaySet),
+		sizeFrames:       make(map[uuid.UUID][]byte),
 	}
 	a.setReport(params)
 	return a
@@ -297,10 +318,22 @@ func (a *ConnectedAgent) TouchIfOnline() {
 // given session, alongside any other browser already open on it. Returns the
 // receive channel and a cleanup function that removes this registration only
 // and closes its channel. Calling the cleanup function more than once is safe.
+//
+// If a PTY size frame is cached for the session, it is queued on the new
+// channel before the relay joins the set (under terminalMu), so it is the
+// first frame this browser receives.
 func (a *ConnectedAgent) RegisterTerminalRelay(sessionID uuid.UUID) (<-chan []byte, func()) {
 	relay := &terminalRelay{ch: make(chan []byte, terminalChannelBufSize)}
 
 	a.terminalMu.Lock()
+	if frame, ok := a.sizeFrames[sessionID]; ok {
+		// The channel is new and empty, so this cannot block; select keeps
+		// it non-blocking regardless. Receivers only read the shared slice.
+		select {
+		case relay.ch <- frame:
+		default:
+		}
+	}
 	set := a.terminalChannels[sessionID]
 	if set == nil {
 		set = relaySet{}
@@ -338,8 +371,18 @@ func (a *ConnectedAgent) RegisterTerminalRelay(sessionID uuid.UUID) (<-chan []by
 // can never race a close. The sends are non-blocking (select/default), so
 // holding the lock across them cannot stall other terminalMu users. Drops
 // are logged once per frame, after the lock is released.
+//
+// A PTY size frame is cached for the session (see sizeFrames) even when no
+// relay is registered, so a browser that registers later still gets it.
 func (a *ConnectedAgent) DeliverTerminalFrame(sessionID uuid.UUID, payload []byte) bool {
 	a.terminalMu.Lock()
+	var buf []byte
+	if len(payload) > 0 && payload[0] == ptySizeFrame && len(payload) <= maxSizeFrameBytes {
+		buf = make([]byte, len(payload))
+		copy(buf, payload)
+		a.cacheSizeFrameLocked(sessionID, buf)
+	}
+
 	set := a.terminalChannels[sessionID]
 	if len(set) == 0 {
 		a.terminalMu.Unlock()
@@ -347,9 +390,11 @@ func (a *ConnectedAgent) DeliverTerminalFrame(sessionID uuid.UUID, payload []byt
 	}
 
 	// Copy payload so the caller's buffer can be reused. Receivers only read
-	// it, so every relay can share the one copy.
-	buf := make([]byte, len(payload))
-	copy(buf, payload)
+	// it, so every relay (and the size-frame cache) can share the one copy.
+	if buf == nil {
+		buf = make([]byte, len(payload))
+		copy(buf, payload)
+	}
 
 	delivered, dropped := false, 0
 	for relay := range set {
@@ -376,6 +421,22 @@ func (a *ConnectedAgent) DeliverTerminalFrame(sessionID uuid.UUID, payload []byt
 	return delivered
 }
 
+// cacheSizeFrameLocked stores frame as sessionID's latest PTY size frame.
+// When the cache is full and sessionID is new, an arbitrary other entry is
+// evicted. The caller must hold terminalMu and must not mutate frame.
+func (a *ConnectedAgent) cacheSizeFrameLocked(sessionID uuid.UUID, frame []byte) {
+	if a.sizeFrames == nil {
+		a.sizeFrames = make(map[uuid.UUID][]byte)
+	}
+	if _, ok := a.sizeFrames[sessionID]; !ok && len(a.sizeFrames) >= maxCachedSizeFrames {
+		for id := range a.sizeFrames {
+			delete(a.sizeFrames, id)
+			break
+		}
+	}
+	a.sizeFrames[sessionID] = frame
+}
+
 // HasTerminalRelay reports whether a browser has sessionID's terminal open on
 // the relay path.
 func (a *ConnectedAgent) HasTerminalRelay(sessionID uuid.UUID) bool {
@@ -394,6 +455,10 @@ func (a *ConnectedAgent) TerminalRelayCount(sessionID uuid.UUID) int {
 // and removes the session from the map. Safe to call when no relay is
 // registered for the session. The closes happen under terminalMu (see
 // terminalRelay invariant).
+//
+// The session's cached PTY size frame is deliberately kept: the end of an old
+// agentd relay can race the size frame of the new relay that replaces it, and
+// clearing here could discard the fresh one.
 func (a *ConnectedAgent) CloseTerminalChannel(sessionID uuid.UUID) {
 	a.terminalMu.Lock()
 	defer a.terminalMu.Unlock()
@@ -406,10 +471,12 @@ func (a *ConnectedAgent) CloseTerminalChannel(sessionID uuid.UUID) {
 // CloseTerminalChannels closes all terminal relay channels and clears the map.
 // This unblocks any relay goroutines waiting on the channels, causing them to
 // see ok=false and clean up. Closes happen under terminalMu (see terminalRelay
-// invariant).
+// invariant). It also drops every cached PTY size frame (agent disconnect).
 func (a *ConnectedAgent) CloseTerminalChannels() {
 	a.terminalMu.Lock()
 	defer a.terminalMu.Unlock()
+
+	a.sizeFrames = nil
 
 	for id, set := range a.terminalChannels {
 		for relay := range set {

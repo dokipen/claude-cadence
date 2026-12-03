@@ -1,7 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { Terminal as XTerm } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import type { ActiveSessionInfo } from "../types";
 import styles from "../styles/session-output-tooltip.module.css";
@@ -17,30 +16,64 @@ interface SessionOutputTooltipProps {
   children: React.ReactNode;
 }
 
-const CMD_RESIZE = "1";
+// Server -> client frame types on the terminal WebSocket.
+const MSG_OUTPUT = "0";
+// '3' + JSON {"columns":C,"rows":R}: the PTY's current size, sent on connect
+// and whenever any client resizes the PTY (#834). Older servers never send it.
+const MSG_PTY_SIZE = "3";
+const MAX_DIMENSION = 1000;
 
 /**
- * Shrink the xterm to fit its container with a CSS transform, so a preview
- * rendered at an open window's (larger) cols/rows is clipped visually rather
- * than re-wrapped. Never scales up.
+ * Parse the JSON payload of a '3' size frame. Returns null for anything
+ * malformed; clamps absurdly large values to MAX_DIMENSION.
+ */
+function parsePtySize(payload: string): TerminalSize | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const { columns, rows } = parsed as { columns?: unknown; rows?: unknown };
+  const valid = (n: unknown): n is number =>
+    typeof n === "number" && Number.isInteger(n) && n >= 1;
+  if (!valid(columns) || !valid(rows)) return null;
+  return { cols: Math.min(columns, MAX_DIMENSION), rows: Math.min(rows, MAX_DIMENSION) };
+}
+
+function setStyle(el: HTMLElement, prop: "width" | "height" | "transform" | "transformOrigin", value: string): void {
+  // Only write on change, so re-running scaleToFit from a ResizeObserver
+  // callback never mutates the DOM it just measured (no observer loop).
+  if (el.style[prop] !== value) el.style[prop] = value;
+}
+
+/**
+ * Shrink the xterm to fit its container with a CSS transform, so the whole
+ * cols x rows screen is visible without re-wrapping, clipping or offset.
+ * Never scales up. Must run after xterm has rendered at its current size:
+ * .xterm-screen gets its pixel size from the renderer, not from CSS.
  */
 function scaleToFit(container: HTMLElement): void {
   const xtermEl = container.querySelector<HTMLElement>(".xterm");
   const screen = container.querySelector<HTMLElement>(".xterm-screen");
   if (!xtermEl || !screen) return;
+  // offsetWidth/Height are layout sizes, unaffected by our own transform.
   const sw = screen.offsetWidth;
   const sh = screen.offsetHeight;
   const cw = container.clientWidth;
   const ch = container.clientHeight;
+  // Not rendered yet (renderer hasn't measured the font): the screen
+  // observer reschedules once it has a size.
   if (!(sw > 0 && sh > 0 && cw > 0 && ch > 0)) return;
   const scale = Math.min(cw / sw, ch / sh, 1);
   // Size .xterm (and with it the absolutely positioned viewport and its
   // background) to the rendered screen, so the scaled box covers exactly the
   // text instead of keeping the container's unscaled size.
-  xtermEl.style.width = `${sw}px`;
-  xtermEl.style.height = `${sh}px`;
-  xtermEl.style.transformOrigin = "top left";
-  xtermEl.style.transform = scale < 1 ? `scale(${scale})` : "";
+  setStyle(xtermEl, "width", `${sw}px`);
+  setStyle(xtermEl, "height", `${sh}px`);
+  setStyle(xtermEl, "transformOrigin", "top left");
+  setStyle(xtermEl, "transform", scale < 1 ? `scale(${scale})` : "");
 }
 
 function buildWsUrl(agentName: string, sessionId: string): string {
@@ -129,19 +162,23 @@ export function SessionOutputTooltip({ session, children }: SessionOutputTooltip
       fontFamily: "monospace",
     });
 
-    const fit = new FitAddon();
-    term.loadAddon(fit);
     term.open(container);
 
-    // When the session already has an open terminal window, that window owns
-    // the PTY size. Render the preview at its cols/rows, scale it down to fit
-    // the tooltip, and never send CMD_RESIZE (#821). Once adopted, stay
-    // passive for the rest of the hover, even if the window closes.
+    // The preview is read-only: it never sends CMD_RESIZE and never fits,
+    // because the PTY is shared and resizing it would reflow every other
+    // viewer (#834). It renders at the PTY's size and scales down to fit.
+    //
+    // Size sources, in priority order:
+    //   1. A '3' size frame from the server: authoritative. Once one has
+    //      arrived, registry updates are ignored for the rest of the hover.
+    //   2. This tab's open-window registry (#821): a fast path before the
+    //      first size frame (and the only source on older servers).
+    //   3. Neither: xterm's default cols/rows.
     const sizeKey = terminalSizeKey(session.agentName, session.sessionId);
-    let adoptedWindowSize = false;
+    let haveServerSize = false;
     let rafId: number | null = null;
     const scheduleScale = () => {
-      if (!adoptedWindowSize || typeof requestAnimationFrame !== "function") return;
+      if (typeof requestAnimationFrame !== "function") return;
       if (rafId !== null) cancelAnimationFrame(rafId);
       // Measure after xterm has re-rendered at the new size.
       rafId = requestAnimationFrame(() => {
@@ -150,39 +187,37 @@ export function SessionOutputTooltip({ session, children }: SessionOutputTooltip
       });
     };
     // Re-scale when the tooltip box changes (viewport resize) or when the
-    // xterm screen gets its final size after a render.
+    // xterm screen gets its final size after a render. scaleToFit only sets
+    // .xterm's size/transform, which changes neither observed box, so this
+    // cannot loop.
     const observer = typeof ResizeObserver === "function" ? new ResizeObserver(scheduleScale) : null;
-    let observingScreen = false;
-    const applyWindowSize = (size: TerminalSize) => {
-      adoptedWindowSize = true;
+    if (observer) {
+      observer.observe(container);
+      const screen = container.querySelector(".xterm-screen");
+      if (screen) observer.observe(screen);
+    }
+    const applySize = (size: TerminalSize) => {
       if (term.cols !== size.cols || term.rows !== size.rows) {
         term.resize(size.cols, size.rows);
-      }
-      if (observer) {
-        observer.observe(container);
-        const screen = container.querySelector(".xterm-screen");
-        if (screen && !observingScreen) {
-          observer.observe(screen);
-          observingScreen = true;
-        }
       }
       scheduleScale();
     };
     const initialSize = getTerminalSize(sizeKey);
-    if (initialSize) applyWindowSize(initialSize);
+    if (initialSize) applySize(initialSize);
+    else scheduleScale();
     const unsubscribe = subscribeTerminalSize(sizeKey, (size) => {
-      if (size) applyWindowSize(size);
+      if (size && !haveServerSize) applySize(size);
     });
+    const handleSizeFrame = (payload: string) => {
+      const size = parsePtySize(payload);
+      if (!size) return;
+      haveServerSize = true;
+      applySize(size);
+    };
 
     const url = buildWsUrl(session.agentName, session.sessionId);
     const ws = new WebSocket(url, ["tty"]);
     ws.binaryType = "arraybuffer";
-
-    ws.onopen = () => {
-      if (adoptedWindowSize) return;
-      fit.fit();
-      ws.send(CMD_RESIZE + JSON.stringify({ columns: term.cols, rows: term.rows }));
-    };
 
     ws.onmessage = (ev) => {
       if (ev.data instanceof ArrayBuffer) {
@@ -190,11 +225,15 @@ export function SessionOutputTooltip({ session, children }: SessionOutputTooltip
         if (view.length < 1) return;
         if (view[0] === 0x30) {
           term.write(view.slice(1));
+        } else if (view[0] === 0x33) {
+          handleSizeFrame(new TextDecoder().decode(view.slice(1)));
         }
       } else if (typeof ev.data === "string") {
         if (ev.data.length < 1) return;
-        if (ev.data[0] === "0") {
+        if (ev.data[0] === MSG_OUTPUT) {
           term.write(ev.data.slice(1));
+        } else if (ev.data[0] === MSG_PTY_SIZE) {
+          handleSizeFrame(ev.data.slice(1));
         }
       }
     };

@@ -237,7 +237,7 @@ describe("SessionOutputTooltip", () => {
     expect(MockWebSocket.instances).toHaveLength(0);
   });
 
-  it("sends CMD_RESIZE on WebSocket open", async () => {
+  it("sends nothing on WebSocket open (read-only preview, #834)", async () => {
     const session = makeSession();
     const { container } = render(
       <SessionOutputTooltip session={session}>
@@ -250,12 +250,8 @@ describe("SessionOutputTooltip", () => {
     await act(async () => {
       MockWebSocket.instances[0].simulateOpen();
     });
-    expect(MockWebSocket.instances[0].send).toHaveBeenCalledTimes(1);
-    const sent = MockWebSocket.instances[0].send.mock.calls[0][0] as string;
-    expect(sent.startsWith("1")).toBe(true); // CMD_RESIZE = "1"
-    const payload = JSON.parse(sent.slice(1));
-    expect(payload).toHaveProperty("columns");
-    expect(payload).toHaveProperty("rows");
+    expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
+    expect(fitAddonInstances).toHaveLength(0);
   });
 
   it("writes binary output frames to xterm", async () => {
@@ -486,7 +482,7 @@ describe("SessionOutputTooltip", () => {
       setTerminalSize(key, owner, { cols: 132, rows: 40 });
       await hoverAndOpen();
       expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
-      expect(fitAddonInstances[0].fit).not.toHaveBeenCalled();
+      expect(fitAddonInstances).toHaveLength(0);
     });
 
     it("renders the preview at the open window's cols/rows", async () => {
@@ -516,15 +512,14 @@ describe("SessionOutputTooltip", () => {
       expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
     });
 
-    it("adopts a window opened mid-hover without sending another resize", async () => {
+    it("adopts a window opened mid-hover without ever sending a resize", async () => {
       await hoverAndOpen();
-      // No window yet: today's behavior, one resize.
-      expect(MockWebSocket.instances[0].send).toHaveBeenCalledTimes(1);
+      expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
       await act(async () => {
         setTerminalSize(key, owner, { cols: 132, rows: 40 });
       });
       expect(xtermInstances[0].resize).toHaveBeenCalledWith(132, 40);
-      expect(MockWebSocket.instances[0].send).toHaveBeenCalledTimes(1);
+      expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
     });
 
     describe("scaling", () => {
@@ -568,13 +563,244 @@ describe("SessionOutputTooltip", () => {
       });
     });
 
-    it("keeps fit-and-resize for a session whose window is for another session", async () => {
+    it("ignores another session's window and still neither fits nor resizes", async () => {
       setTerminalSize(terminalSizeKey("my-agent", "other-session"), owner, { cols: 132, rows: 40 });
       await hoverAndOpen();
-      expect(fitAddonInstances[0].fit).toHaveBeenCalled();
-      expect(MockWebSocket.instances[0].send).toHaveBeenCalledTimes(1);
-      const sent = MockWebSocket.instances[0].send.mock.calls[0][0] as string;
-      expect(sent.startsWith("1")).toBe(true);
+      expect(xtermInstances[0].resize).not.toHaveBeenCalled();
+      expect(xtermInstances[0].cols).toBe(80);
+      expect(xtermInstances[0].rows).toBe(24);
+      expect(fitAddonInstances).toHaveLength(0);
+      expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("never sends a resize frame (#834)", () => {
+    const owner = Symbol("window");
+    const key = terminalSizeKey("my-agent", "session-abc");
+
+    const hoverAndOpen = async () => {
+      const { container } = render(
+        <SessionOutputTooltip session={makeSession()}>
+          <span>icon</span>
+        </SessionOutputTooltip>,
+      );
+      await act(async () => {
+        fireEvent.mouseEnter(container.firstChild as Element);
+      });
+      await act(async () => {
+        MockWebSocket.instances[0].simulateOpen();
+      });
+    };
+
+    const resizeFrames = () =>
+      MockWebSocket.instances[0].send.mock.calls
+        .map((c) => c[0])
+        .filter((m) => typeof m === "string" && m.startsWith("1"));
+
+    it("sends no CMD_RESIZE when no registry entry exists (never opened / other tab)", async () => {
+      await hoverAndOpen();
+      expect(resizeFrames()).toEqual([]);
+    });
+
+    it("sends no CMD_RESIZE when the registry entry was cleared before hover (closed/reconnecting)", async () => {
+      setTerminalSize(key, owner, { cols: 132, rows: 40 });
+      clearTerminalSize(key, owner);
+      await hoverAndOpen();
+      expect(resizeFrames()).toEqual([]);
+    });
+  });
+
+  describe("PTY size frames ('3', #834)", () => {
+    const owner = Symbol("window");
+    const key = terminalSizeKey("my-agent", "session-abc");
+    // Copy into this realm's Uint8Array so the buffer passes `instanceof
+    // ArrayBuffer` under jsdom (TextEncoder returns a Node-realm buffer).
+    const enc = (s: string) => new Uint8Array(Array.from(new TextEncoder().encode(s))).buffer;
+
+    let wrapper: Element;
+    const hoverAndOpen = async () => {
+      const { container } = render(
+        <SessionOutputTooltip session={makeSession()}>
+          <span>icon</span>
+        </SessionOutputTooltip>,
+      );
+      wrapper = container.firstChild as Element;
+      await act(async () => {
+        fireEvent.mouseEnter(wrapper);
+      });
+      await act(async () => {
+        MockWebSocket.instances[0].simulateOpen();
+      });
+    };
+    const message = async (data: string | ArrayBuffer) => {
+      await act(async () => {
+        MockWebSocket.instances[0].simulateMessage(data);
+      });
+    };
+
+    it("resizes the preview to a string size frame", async () => {
+      await hoverAndOpen();
+      await message('3{"columns":120,"rows":35}');
+      expect(xtermInstances[0].resize).toHaveBeenLastCalledWith(120, 35);
+      expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
+    });
+
+    it("resizes the preview to a binary size frame", async () => {
+      await hoverAndOpen();
+      await message(enc('3{"columns":150,"rows":45}'));
+      expect(xtermInstances[0].resize).toHaveBeenLastCalledWith(150, 45);
+      expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
+    });
+
+    it("follows later size frames (another client resized the PTY)", async () => {
+      await hoverAndOpen();
+      await message('3{"columns":120,"rows":35}');
+      await message(enc('3{"columns":90,"rows":20}'));
+      expect(xtermInstances[0].cols).toBe(90);
+      expect(xtermInstances[0].rows).toBe(20);
+    });
+
+    it("does not call resize when the size frame matches the current size", async () => {
+      await hoverAndOpen();
+      await message('3{"columns":80,"rows":24}');
+      expect(xtermInstances[0].resize).not.toHaveBeenCalled();
+    });
+
+    it("does not write size frames to the terminal as output", async () => {
+      await hoverAndOpen();
+      await message('3{"columns":120,"rows":35}');
+      await message(enc('3{"columns":100,"rows":30}'));
+      expect(xtermInstances[0].write).not.toHaveBeenCalled();
+    });
+
+    it("overrides the registry size, and ignores later registry updates", async () => {
+      setTerminalSize(key, owner, { cols: 132, rows: 40 });
+      await hoverAndOpen();
+      expect(xtermInstances[0].resize).toHaveBeenLastCalledWith(132, 40);
+      await message('3{"columns":100,"rows":30}');
+      expect(xtermInstances[0].resize).toHaveBeenLastCalledWith(100, 30);
+      await act(async () => {
+        setTerminalSize(key, owner, { cols: 200, rows: 60 });
+      });
+      expect(xtermInstances[0].cols).toBe(100);
+      expect(xtermInstances[0].rows).toBe(30);
+      expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["invalid JSON", "3{not json"],
+      ["non-object", "3[1,2]"],
+      ["null", "3null"],
+      ["missing rows", '3{"columns":100}'],
+      ["zero", '3{"columns":0,"rows":30}'],
+      ["negative", '3{"columns":100,"rows":-1}'],
+      ["fractional", '3{"columns":100.5,"rows":30}'],
+      ["string values", '3{"columns":"100","rows":"30"}'],
+      ["empty payload", "3"],
+    ])("ignores a malformed size frame (%s)", async (_name, frame) => {
+      await hoverAndOpen();
+      await message(frame);
+      await message(enc(frame));
+      expect(xtermInstances[0].resize).not.toHaveBeenCalled();
+      expect(xtermInstances[0].write).not.toHaveBeenCalled();
+      expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
+    });
+
+    it("a malformed size frame does not stop registry updates from applying", async () => {
+      await hoverAndOpen();
+      await message("3garbage");
+      await act(async () => {
+        setTerminalSize(key, owner, { cols: 132, rows: 40 });
+      });
+      expect(xtermInstances[0].resize).toHaveBeenLastCalledWith(132, 40);
+    });
+
+    it("clamps absurdly large sizes", async () => {
+      await hoverAndOpen();
+      await message('3{"columns":99999,"rows":5000}');
+      expect(xtermInstances[0].resize).toHaveBeenLastCalledWith(1000, 1000);
+    });
+
+    it("still writes output frames after a size frame", async () => {
+      await hoverAndOpen();
+      await message('3{"columns":120,"rows":35}');
+      await message("0hello");
+      expect(xtermInstances[0].write).toHaveBeenCalledWith("hello");
+    });
+
+    describe("scaling after render", () => {
+      let frames: FrameRequestCallback[];
+      const flushFrames = async () => {
+        await act(async () => {
+          const pending = frames;
+          frames = [];
+          pending.forEach((cb) => cb(0));
+        });
+      };
+      const sizeEl = (el: Element, props: Record<string, number>) => {
+        for (const [k, v] of Object.entries(props)) {
+          Object.defineProperty(el, k, { configurable: true, value: v });
+        }
+      };
+
+      beforeEach(() => {
+        frames = [];
+        vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+          frames.push(cb);
+          return frames.length;
+        });
+        vi.stubGlobal("cancelAnimationFrame", vi.fn());
+      });
+
+      it("scales to fit only after the frame renders, from screen vs container size", async () => {
+        await hoverAndOpen();
+        const content = document.querySelector('[data-testid="session-output-content"]')!;
+        const xtermEl = content.querySelector<HTMLElement>(".xterm")!;
+        sizeEl(content, { clientWidth: 600, clientHeight: 400 });
+        await message('3{"columns":200,"rows":50}');
+        // xterm renders at the new size asynchronously: nothing measured yet.
+        expect(xtermEl.style.transform).toBe("");
+        // The renderer gives the screen its final size, then the frame runs.
+        sizeEl(content.querySelector(".xterm-screen")!, { offsetWidth: 1500, offsetHeight: 800 });
+        await flushFrames();
+        // min(600/1500, 400/800, 1) = 0.4
+        expect(xtermEl.style.transform).toBe("scale(0.4)");
+        expect(xtermEl.style.transformOrigin).toBe("top left");
+        expect(xtermEl.style.width).toBe("1500px");
+        expect(xtermEl.style.height).toBe("800px");
+        expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
+      });
+
+      it("scales the default-size preview too (no size frame, no registry entry)", async () => {
+        await hoverAndOpen();
+        const content = document.querySelector('[data-testid="session-output-content"]')!;
+        const xtermEl = content.querySelector<HTMLElement>(".xterm")!;
+        sizeEl(content, { clientWidth: 300, clientHeight: 400 });
+        sizeEl(content.querySelector(".xterm-screen")!, { offsetWidth: 600, offsetHeight: 300 });
+        await flushFrames();
+        expect(xtermEl.style.transform).toBe("scale(0.5)");
+      });
+
+      it("skips scaling while the screen has no size yet", async () => {
+        await hoverAndOpen();
+        const content = document.querySelector('[data-testid="session-output-content"]')!;
+        const xtermEl = content.querySelector<HTMLElement>(".xterm")!;
+        sizeEl(content, { clientWidth: 600, clientHeight: 400 });
+        await message('3{"columns":200,"rows":50}');
+        await flushFrames();
+        expect(xtermEl.style.width).toBe("");
+        expect(xtermEl.style.transform).toBe("");
+      });
+
+      it("cancels a pending frame on mouseleave", async () => {
+        await hoverAndOpen();
+        await message('3{"columns":200,"rows":50}');
+        expect(frames.length).toBeGreaterThan(0);
+        await act(async () => {
+          fireEvent.mouseLeave(wrapper);
+        });
+        expect(cancelAnimationFrame).toHaveBeenCalled();
+      });
     });
   });
 });

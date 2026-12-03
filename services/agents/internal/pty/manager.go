@@ -76,8 +76,13 @@ type session struct {
 	ioctlMu   sync.RWMutex // held for read around ioctls on master; held for write while closing it
 	closed    bool         // set under ioctlMu when master is closed; guards ioctls against fd teardown
 	slavePath string       // /dev/pts/N path of the slave side of the PTY
-	sizeMu    sync.Mutex   // serialises PTY resizes (client resizes and repaint) across connections
+	sizeMu    sync.Mutex   // serialises PTY resizes (client resizes and repaint) and size-frame sends across connections
 	repaintMu sync.Mutex   // held for the whole of a forceRepaint (bump, gap, restore)
+	// repaintRestore is the size a running repaint will restore once its
+	// gap ends, or nil when no repaint bump is in effect. Guarded by sizeMu.
+	// While it is set the PTY reports the temporary bumped size, so size
+	// frames report this instead; a client resize clears it.
+	repaintRestore *pty.Winsize
 	// holder is set for a session whose master is owned by a PTY holder
 	// process. master is then a dup of the holder's fd, used for input and
 	// size ioctls only; output arrives over the holder connection.
@@ -145,6 +150,7 @@ func (s *session) repaintLocked(stop <-chan struct{}, gap time.Duration) {
 	bump := orig
 	bump.Rows++
 	_ = s.setsize(&bump)
+	s.repaintRestore = &orig
 	s.sizeMu.Unlock()
 
 	// Do not hold the lock across the gap so client resizes are not blocked.
@@ -155,11 +161,66 @@ func (s *session) repaintLocked(stop <-chan struct{}, gap time.Duration) {
 		t.Stop()
 	}
 
+	// The bump and restore are not announced with size frames: viewers keep
+	// the logical size (orig) throughout. A client resize during the gap
+	// clears repaintRestore and wins, so the restore is skipped.
 	s.sizeMu.Lock()
-	if cur, err := s.getsize(); err == nil && cur.Rows == bump.Rows && cur.Cols == bump.Cols {
-		_ = s.setsize(&orig)
+	if s.repaintRestore != nil {
+		if cur, err := s.getsize(); err == nil && cur.Rows == bump.Rows && cur.Cols == bump.Cols {
+			_ = s.setsize(&orig)
+		}
+		s.repaintRestore = nil
 	}
 	s.sizeMu.Unlock()
+}
+
+// logicalSizeLocked returns the size viewers should be told the PTY has:
+// the PTY's size, or, while a repaint bump is in effect, the size the
+// repaint will restore. The caller holds sizeMu.
+func (s *session) logicalSizeLocked() (*pty.Winsize, error) {
+	if s.repaintRestore != nil {
+		ws := *s.repaintRestore
+		return &ws, nil
+	}
+	return s.getsize()
+}
+
+// applyClientResize resizes the PTY to cols x rows (already clamped) on
+// behalf of a client resize frame. When the size viewers see changes, it
+// sends a size frame with the size actually applied (read back from the PTY)
+// to every connected viewer, the sender included. A resize to the current
+// size sends nothing.
+//
+// sizeMu is held across the resize and the broadcast so concurrent resizes
+// reach every viewer in the order they were applied, and so a connection
+// registering in ServeTerminalTimeout (which takes sizeMu too) either sees
+// the new size in its initial frame or is in the broadcast list. s.mu is
+// held only to copy the writer list, as in emit.
+func (s *session) applyClientResize(cols, rows uint16) {
+	s.sizeMu.Lock()
+	defer s.sizeMu.Unlock()
+	before, beforeErr := s.logicalSizeLocked()
+	if err := s.setsize(&pty.Winsize{Rows: rows, Cols: cols}); err != nil {
+		return
+	}
+	// A client resize supersedes any repaint bump in progress.
+	s.repaintRestore = nil
+	after, err := s.getsize()
+	if err != nil {
+		return
+	}
+	if beforeErr == nil && before.Rows == after.Rows && before.Cols == after.Cols {
+		return
+	}
+	frame := sizeFrame(after)
+	s.mu.Lock()
+	writers := append([]io.Writer(nil), s.writers...)
+	s.mu.Unlock()
+	for _, w := range writers {
+		if sw, ok := w.(sizeFrameWriter); ok {
+			_ = sw.writeSizeFrame(frame)
+		}
+	}
 }
 
 // reap calls cmd.Wait() exactly once. reaping is set under reapMu before the
@@ -574,11 +635,42 @@ type resizeMsg struct {
 	Rows    uint16 `json:"rows"`
 }
 
+// sizeFramePrefix is the type byte of a server->client size frame: '3'
+// followed by JSON {"columns":C,"rows":R} (the resizeMsg fields) giving the
+// PTY's current size. ttyd uses '0' for output, '1' for the window title and
+// '2' for preferences, so '3' is the next free type. A connection receives
+// one as its very first frame, and every connection receives one whenever a
+// client resize changes the PTY size. Repaint's temporary row bump is not
+// announced. Clients that only handle '0' frames ignore it, so a read-only
+// viewer can learn the shared PTY size without sending a resize of its own.
+// The frame passes opaquely through the agentd and hub relays.
+const sizeFramePrefix byte = '3'
+
+// sizeFrame encodes ws as a size frame (see sizeFramePrefix).
+func sizeFrame(ws *pty.Winsize) []byte {
+	payload, _ := json.Marshal(resizeMsg{Columns: ws.Cols, Rows: ws.Rows})
+	frame := make([]byte, 0, len(payload)+1)
+	frame = append(frame, sizeFramePrefix)
+	return append(frame, payload...)
+}
+
+// sizeFrameWriter is implemented by session writers that can send a raw
+// size frame to their connection. Writers that do not implement it are
+// skipped when sizes are broadcast.
+type sizeFrameWriter interface {
+	writeSizeFrame(frame []byte) error
+}
+
 // connWriter sends PTY output to one terminal connection. It is used by
 // pointer so a connection can find and remove its own entry in
 // session.writers.
 type connWriter struct {
-	writeFrame func([]byte) error
+	writeFrame func([]byte) error // sends '0' + data
+	writeRaw   func([]byte) error // sends data as-is (already framed)
+}
+
+func (w *connWriter) writeSizeFrame(frame []byte) error {
+	return w.writeRaw(frame)
 }
 
 func (w *connWriter) Write(p []byte) (int, error) {
@@ -589,12 +681,17 @@ func (w *connWriter) Write(p []byte) (int, error) {
 }
 
 // addWriter registers w to receive PTY output and returns the ring buffer
-// snapshot taken at that instant. Both happen under s.mu, which emit holds
+// snapshot taken at that instant. If initial is non-nil it is called just
+// before registering, under s.mu, so whatever it writes to the connection
+// precedes every live output chunk emit sends to w. Both happen under s.mu, which emit holds
 // while it writes the ring buffer and copies the writer list, so no output
 // is missed or duplicated between the snapshot and the first live write.
-func (s *session) addWriter(w io.Writer) []byte {
+func (s *session) addWriter(w io.Writer, initial func()) []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if initial != nil {
+		initial()
+	}
 	snapshot := s.rb.Snapshot()
 	s.writers = append(s.writers, w)
 	return snapshot
@@ -623,6 +720,9 @@ func (s *session) removeWriter(w io.Writer) {
 //
 // Frame format:
 //   - Server->Client text frame: byte '0' + raw terminal bytes
+//   - Server->Client text frame: byte '3' + JSON size {"columns":C,"rows":R}
+//     (sizeFramePrefix): sent first on connect and to every viewer whenever a
+//     client resize changes the PTY size
 //   - Client->Server text frame: byte '0' + input bytes (write to PTY)
 //   - Client->Server text frame: byte '1' + JSON resize {"columns":C,"rows":R}
 //
@@ -658,10 +758,7 @@ func (m *PTYManager) ServeTerminalTimeout(ctx context.Context, id string, conn *
 		return err
 	}
 
-	writeFrame := func(data []byte) error {
-		msg := make([]byte, len(data)+1)
-		msg[0] = '0'
-		copy(msg[1:], data)
+	writeRaw := func(msg []byte) error {
 		wctx := ctx
 		if writeTimeout > 0 {
 			var cancel context.CancelFunc
@@ -669,6 +766,12 @@ func (m *PTYManager) ServeTerminalTimeout(ctx context.Context, id string, conn *
 			defer cancel()
 		}
 		return conn.Write(wctx, websocket.MessageBinary, msg)
+	}
+	writeFrame := func(data []byte) error {
+		msg := make([]byte, len(data)+1)
+		msg[0] = '0'
+		copy(msg[1:], data)
+		return writeRaw(msg)
 	}
 
 	// Register this connection's writer alongside any others, taking the
@@ -680,8 +783,23 @@ func (m *PTYManager) ServeTerminalTimeout(ctx context.Context, id string, conn *
 	// hold sess.mu while writing to the conn. Concurrent writes to the same
 	// *websocket.Conn from the PTY goroutine and the snapshot replay below are
 	// safe because coder/websocket serialises writes internally.
-	wf := &connWriter{writeFrame: writeFrame}
-	snapshot := sess.addWriter(wf)
+	//
+	// The PTY size goes out as this connection's first frame. It is written
+	// in addWriter's initial hook, under sess.mu before the writer is
+	// registered, so no live output can precede it; sizeMu is held around
+	// the whole registration so a concurrent client resize either lands
+	// before (and is reflected here) or after (and is broadcast to this
+	// writer). If the size cannot be read the frame is skipped. Holding
+	// sess.mu for that one small write briefly delays emit's fan-out to the
+	// other viewers; writeTimeout bounds it as it bounds every other write.
+	wf := &connWriter{writeFrame: writeFrame, writeRaw: writeRaw}
+	sess.sizeMu.Lock()
+	snapshot := sess.addWriter(wf, func() {
+		if ws, sizeErr := sess.logicalSizeLocked(); sizeErr == nil {
+			_ = writeRaw(sizeFrame(ws)) // best-effort
+		}
+	})
+	sess.sizeMu.Unlock()
 	rctx, cancel := context.WithCancel(ctx)
 	defer func() {
 		cancel()
@@ -737,12 +855,7 @@ func (m *PTYManager) ServeTerminalTimeout(ctx context.Context, id string, conn *
 					if resize.Rows > maxResizeDimension {
 						resize.Rows = maxResizeDimension
 					}
-					sess.sizeMu.Lock()
-					_ = sess.setsize(&pty.Winsize{
-						Rows: resize.Rows,
-						Cols: resize.Columns,
-					})
-					sess.sizeMu.Unlock()
+					sess.applyClientResize(resize.Columns, resize.Rows)
 					firstResizeOnce.Do(func() { close(firstResize) })
 				}
 			}
