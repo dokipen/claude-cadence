@@ -27,8 +27,9 @@
 # The lock is cooperative: --owner, --ttl and --force are not authenticated,
 # so it only coordinates processes that trust each other (the same user).
 #
-# Safety: the lock parent must be absolute and not / or a system dir (/usr,
-# /bin, /etc, /var, /System, /Users, /home, /opt). A lock dir is removed only
+# Safety: the lock parent must be absolute, have no . or .. components, and
+# not be / or a system dir (/usr, /bin, /etc, /var, /System, /Users, /home,
+# /opt). An epoch must have 1-12 digits, else the owner file is unreadable. A lock dir is removed only
 # if it holds nothing but its owner file (and that file's temp file); else
 # it is put back and the command fails with exit 1. Release re-checks the
 # owner after moving the lock aside and puts it back (exit 1) if the lock
@@ -98,7 +99,8 @@ read_owner() {
       host) O_HOST="$v" ;;
     esac
   done < "$f" 2>/dev/null || return 1
-  [ -n "$O_ID" ] && is_uint "$O_EPOCH"
+  # 1-12 digits only, so the arithmetic on it cannot overflow.
+  [ -n "$O_ID" ] && is_uint "$O_EPOCH" && [ "${#O_EPOCH}" -le 12 ]
 }
 
 # Writes the owner file of lock dir $1 atomically. Fails if the lock dir is
@@ -291,6 +293,9 @@ LOCK_PARENT=$(lock_parent)
 case "$LOCK_PARENT" in
   /*) ;;
   *) die "lock dir '$LOCK_PARENT' must be an absolute path" ;;
+esac
+case "/$LOCK_PARENT/" in
+  */../*|*/./*) die "lock dir '$LOCK_PARENT' must not contain . or .. path components" ;;
 esac
 _lp="$LOCK_PARENT"
 while [ "${_lp%/}" != "$_lp" ]; do _lp="${_lp%/}"; done

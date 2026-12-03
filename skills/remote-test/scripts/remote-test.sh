@@ -40,8 +40,8 @@
 #
 # Exit codes:
 #   0    success (wait: the session finished)
-#   1    error (hub request failed, branch not on origin, unsafe HUB_API_TOKEN,
-#        bad state)
+#   1    error (hub request failed, branch not on origin, unsafe HUB_API_TOKEN
+#        or AGENTD_SESSION_ID, bad state)
 #   2    usage error (incl. a branch outside ^[A-Za-z0-9._/-]+$, or a HOST or
 #        SESSION_ID outside ^[A-Za-z0-9._-]+$ or equal to . or ..)
 #   3    no usable host (none matches, or the chosen host is unknown, offline
@@ -240,8 +240,9 @@ build_prompt() { # uses globals
         # two exclude each other. Literal shell text for the remote agent.
         local fb
         # shellcheck disable=SC2016
-        fb='d=<agentd root_dir>/locks/android-device; mkdir -p "${d%/*}"; mkdir "$d" && printf '\''id=%s\nepoch=%s\nhost=%s\n'\'' "$AGENTD_SESSION_ID" "$(date +%s)" "$(hostname -s)" > "$d/owner"'
-        android="$step. Run \`adb devices\`. If no line ends in \"device\" (unauthorized/offline do not count), report BLOCKED. Take the lock with \`bash \$L acquire --wait 600\` (exit 75: report BUSY). \$L is <skill base dir>/scripts/device-lock.sh if the skill is loaded, else skills/remote-test/scripts/device-lock.sh in the test worktree if this repo is claude-cadence. Otherwise run \`$fb\` (root_dir holds the repos/ dir of this clone); if mkdir fails, report BUSY unless the owner epoch is over 2h old, then remove \$d and retry once. Release when done, pass or fail: \`bash \$L release\`, or remove \$d."$'\n'
+        # The clone's git common dir is <root>/repos/<owner>/<repo>/.git.
+        fb='d=$(git rev-parse --path-format=absolute --git-common-dir); d=${d%/.git}; d=${d%/*/*/*}/locks/android-device; mkdir -p "${d%/*}"; mkdir "$d" && printf '\''id=%s\nepoch=%s\nhost=%s\n'\'' "$AGENTD_SESSION_ID" "$(date +%s)" "$(hostname -s)" > "$d/owner"'
+        android="$step. Run \`adb devices\`. If no line ends in \"device\" (unauthorized/offline do not count), report BLOCKED. Take the lock with \`bash \$L acquire --wait 600\` (exit 75: report BUSY). \$L is <skill base dir>/scripts/device-lock.sh if the skill is loaded, else skills/remote-test/scripts/device-lock.sh in the test worktree if this repo is claude-cadence. Otherwise, if \$AGENTD_SESSION_ID is empty report BLOCKED, else run \`$fb\` in the clone. If mkdir fails, report BUSY unless the epoch in \$d/owner is over 7200s old; then \`rm -rf \"\$d\"\` (that exact path only) and retry once. Release when done, pass or fail: \`bash \$L release\`, or \`rm -rf \"\$d\"\`."$'\n'
         step=$((step + 1))
     fi
     cat <<EOF
@@ -253,7 +254,7 @@ Caller session: $CALLER
 
 You are a remote test runner. Steps:
 1. If the cadence:remote-test skill is available, load it and follow its "Remote side" section.
-2. In the clone root: \`git worktree prune\`, \`git fetch origin '$BRANCH'\`; if $wt exists, \`git worktree remove --force $wt\`; then \`git worktree add --detach $wt '$SHA'\`. Test there. No commits, no pushes.
+2. In the clone root: \`git worktree prune\`, \`git fetch origin '$BRANCH'\`; if $wt exists, \`git worktree remove --force $wt\` (if that fails, \`rm -rf $wt\`); then \`git worktree add --detach $wt '$SHA'\`. Test there. No commits, no pushes.
 ${android}$step. Run the instructions below.
 
 Report: send ONE summary (<= 4000 bytes) to session $CALLER with the agent_session_send tool. Its first word is PASS, FAIL, BLOCKED or BUSY, then the command run and the key failure lines. Post the full result as a comment $report_dest. Then remove the worktree and stop; the caller deletes this session.
@@ -308,6 +309,8 @@ cmd_start() {
     if [[ -z "$CALLER" ]]; then
         [[ -n "$dry_run" ]] || die "AGENTD_SESSION_ID is not set; the remote session could not report back"
         CALLER="<caller-session-id>"
+    elif ! valid_part "$CALLER"; then
+        die "AGENTD_SESSION_ID is not a safe session id (must match ^[A-Za-z0-9._-]+\$, not . or ..)"
     fi
 
     # Branch and SHA: the branch must be on origin; the origin SHA is tested.

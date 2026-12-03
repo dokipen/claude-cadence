@@ -147,7 +147,8 @@ expect_rc "owner-less old lock reclaimed" 0
 # Grace boundary: an owner-less dir ~30s old is kept, ~150s old is reclaimed.
 # touch -t needs a local timestamp; GNU date uses -d @N, BSD date uses -r N.
 stamp_ago() {
-  local t=$(( $(date +%s) - $1 ))
+  local t
+  t=$(( $(date +%s) - $1 ))
   date -d "@$t" +%Y%m%d%H%M.%S 2>/dev/null || date -r "$t" +%Y%m%d%H%M.%S
 }
 reset
@@ -173,6 +174,23 @@ check "future-epoch lock reclaimed" "owner is $(owner_field id)" [ "$(owner_fiel
 printf 'id=ghost\nepoch=%s\nhost=old\n' "$(( $(date +%s) + 100 ))" > "$LOCK/owner"
 run acquire --owner carol
 expect_rc "epoch 100s ahead is not stale" 75
+
+# --- an over-long epoch is unreadable, not an arithmetic overflow --------
+reset
+mkdir -p "$LOCK"
+printf 'id=ghost\nepoch=%s\nhost=old\n' 99999999999999999999 > "$LOCK/owner"
+run status
+expect_rc "20-digit epoch: status works" 0
+expect_contains "20-digit epoch treated as unreadable" "$OUT" "held id=unknown"
+expect_contains "20-digit epoch: fresh dir not stale" "$OUT" "stale=no"
+run acquire --owner bob
+expect_rc "20-digit epoch in fresh dir: BUSY (grace)" 75
+touch -t "$(stamp_ago 150)" "$LOCK"
+run acquire --owner bob
+expect_rc "20-digit epoch in old dir: reclaimed" 0
+printf 'id=ghost\nepoch=%s\nhost=old\n' 100000000000 > "$LOCK/owner"
+run status
+expect_contains "12-digit epoch still readable" "$OUT" "held id=ghost"
 
 # --- rm -rf guards: unexpected contents are put back ---------------------
 reset
@@ -216,7 +234,7 @@ expect_rc "empty lock dir released" 0
 check "empty lock removed" "lock kept" [ ! -d "$LOCK" ]
 
 # --- unsafe lock parents are refused --------------------------------------
-for p in "relative/locks" "/" "//" "/usr" "/usr/" "/etc//" "/var" "/System" "/Users" "/home" "/opt" "/bin"; do
+for p in "/usr/../tmp/x" "$ROOT/./locks" "$ROOT/locks/.." "relative/locks" "/" "//" "/usr" "/usr/" "/etc//" "/var" "/System" "/Users" "/home" "/opt" "/bin"; do
   OUT=$(REMOTE_TEST_LOCK_DIR="$p" bash "$SCRIPT" release --force 2>"$ROOT/err")
   RC=$?; ERR=$(cat "$ROOT/err")
   expect_rc "lock parent '$p' refused" 1
