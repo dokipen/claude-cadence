@@ -48,7 +48,9 @@ case "$1" in
         printf '%s\n' "$STUB_PRINT" ;;
     bootstrap)
         [[ "$3" == *agentd-deploy-test.plist ]] && cp "$3" "$CALLS.plist"
-        [[ -z "${STUB_BOOTSTRAP_FAIL:-}" ]] || exit 5 ;;
+        [[ -z "${STUB_BOOTSTRAP_FAIL:-}" ]] || exit 5
+        # agentd's own plist refused (e.g. the job is still loaded)
+        if [[ "$3" == *com.cadence.agentd-test.plist && -n "${STUB_AGENTD_BOOTSTRAP_FAIL:-}" ]]; then exit 5; fi ;;
 esac
 exit 0
 EOF
@@ -111,6 +113,7 @@ EOF
 cat > "$STUBS/pgrep" <<'EOF'
 #!/usr/bin/env bash
 echo "pgrep $*" >> "$CALLS"
+[[ -z "${STUB_PGREP_NONE:-}" ]] || exit 1   # no stale agentd process
 exit 0
 EOF
 cat > "$STUBS/pkill" <<'EOF'
@@ -127,6 +130,12 @@ cat > "$STUBS/mv" <<'EOF'
 echo "mv $*" >> "$CALLS"
 if [[ -n "${STUB_MV_FAIL:-}" && "${*: -1}" == */agentd ]]; then exit 1; fi
 exec /bin/mv "$@"
+EOF
+cat > "$STUBS/rm" <<'EOF'
+#!/usr/bin/env bash
+# Only a staged binary can fail to be removed; everything else is the real rm.
+if [[ -n "${STUB_RM_FAIL:-}" && "${*: -1}" == */.agentd.new.* ]]; then echo "rm $*" >> "$CALLS"; exit 1; fi
+exec /bin/rm "$@"
 EOF
 cat > "$STUBS/cp" <<'EOF'
 #!/usr/bin/env bash
@@ -148,7 +157,8 @@ EOF
 chmod +x "$STUBS"/*
 
 # Canary: every external command that could reach the real system resolves to a stub.
-for c in launchctl systemd-run systemctl ssh sudo scp pgrep pkill make mv cp; do
+hash -r   # bash 3.2 would otherwise keep serving commands it already hashed
+for c in launchctl systemd-run systemctl ssh sudo scp pgrep pkill make mv cp rm; do
     resolved="$(PATH="$STUBS:$PATH" command -v "$c")"
     if [[ "$resolved" != "$STUBS/$c" ]]; then
         echo "ABORT - stub for $c not first on PATH ($resolved)"; exit 1
@@ -675,6 +685,9 @@ if [[ "$(id -u)" -ne 0 ]]; then
     has "adopt needs root: message" "needs root" "$out"
     has "adopt needs root: kickstart instruction" "kickstart" "$out"
     has "adopt needs root: sudo mv instruction" "sudo mv" "$out"
+    has "adopt needs root: temp name from sudo mktemp" "sudo mktemp $UL/.agentd.new.XXXXXX" "$out"
+    has "adopt needs root: copies to the mktemp file" 'sudo chmod 755 "$t"' "$out"
+    lacks "adopt needs root: no predictable <bin>.new name" "$UL/agentd.new" "$out"
     lacks "adopt needs root: no bootout" "bootout" "$c"
     lacks "adopt needs root: no pkill" "pkill" "$c"
     check "adopt needs root: binary untouched" "old" "$(cat "$UL/agentd")"
@@ -869,8 +882,29 @@ reset; adopt_setup; rm -f "$UL/agentd"; ln -s "$DC/config.yaml" "$UL/agentd"
 neg "binary is a symlink" "not a regular file" no
 check "binary symlink: still a link" "yes" "$([[ -L "$UL/agentd" ]] && echo yes || echo no)"
 check "binary symlink: target untouched" 0 "$(cmp -s "$DC/config.yaml" "$TMP/config.orig"; echo $?)"
+reset; adopt_setup; mv "$DC/config.yaml" "$DC/real.yaml"; ln -s real.yaml "$DC/config.yaml"; adopt_snapshot
+neg "adopted config is a symlink" "is a symlink"
+has "adopted config is a symlink: outside the sandbox" "outside the sandbox" "$out"
+
+# A user-owned symlink in the bin dir path: fine while the dir is writable (no
+# root involved), refused once replacing the binary would need root.
 reset; adopt_setup "$SB/linkdir/agentd" --config "$DC/config.yaml"; ln -s "$UL" "$SB/linkdir"
-neg "bin dir through a user-owned symlink" "goes through symlink"
+run -- --force
+check "writable bin dir via symlink: exit" 0 "$rc"
+check "writable bin dir via symlink: binary replaced via the link" "fake" "$(cat "$UL/agentd")"
+if [[ "$(id -u)" -ne 0 ]]; then
+    reset; adopt_setup "$SB/linkdir/agentd" --config "$DC/config.yaml"; ln -s "$UL" "$SB/linkdir"; chmod 555 "$UL"
+    run STUB_SUDO_RW_DIR="$UL" -- --force
+    c="$(calls)"
+    check "root-needed bin dir via symlink: exit" 1 "$rc"
+    has "root-needed bin dir via symlink: message" "goes through symlink" "$out"
+    lacks "root-needed bin dir via symlink: no bootout" "bootout" "$c"
+    lacks "root-needed bin dir via symlink: no pkill" "pkill" "$c"
+    lacks "root-needed bin dir via symlink: no sudo" "sudo" "$c"
+    check "root-needed bin dir via symlink: binary untouched" "old" "$(cat "$UL/agentd")"
+else
+    echo "skip - root-needed bin dir via symlink (20l): running as root, chmod 555 does not bind"
+fi
 
 # 20m. Adopt variants that must still work.
 reset; ADOPT_NO_WD=1 adopt_setup
@@ -965,6 +999,40 @@ check "mv fails after bootout: re-bootstrapped after the bootout" "yes" "$([[ -n
 check "mv fails after bootout: no staged file left" "" "$(find "$UL" -name '.agentd.new.*')"
 check "mv fails after bootout: binary still the old one" "old" "$(cat "$UL/agentd")"
 unchanged "mv fails after bootout: plist unchanged" "$APLIST" "$TMP/plist.orig"
+
+# 5a. the job was loaded (pid shown): put back as above.
+reset; adopt_setup
+run STUB_MV_FAIL=1 STUB_AGENTD_PRINT=$'\tstate = running\n\tpid = 4242' -- --force
+c="$(calls)"
+check "mv fails, job loaded: exit" 1 "$rc"
+has "mv fails, job loaded: restarted" "agentd was restarted" "$out"
+has "mv fails, job loaded: bootstrap of the plist" "launchctl bootstrap gui/$(id -u) $APLIST" "$c"
+# 5b. the job was not loaded and no stale process: nothing was stopped, so
+#     nothing is started.
+reset; adopt_setup
+run STUB_MV_FAIL=1 STUB_PGREP_NONE=1 -- --force
+c="$(calls)"
+check "mv fails, nothing was running: exit" 1 "$rc"
+lacks "mv fails, nothing was running: no bootout" "bootout" "$c"
+lacks "mv fails, nothing was running: no bootstrap" "bootstrap" "$c"
+lacks "mv fails, nothing was running: no restore warning" "bootstrapping" "$out"
+lacks "mv fails, nothing was running: no 'restarted' claim" "agentd was restarted" "$out"
+lacks "mv fails, nothing was running: no not-running alarm" "AGENTD IS NOT RUNNING" "$out"
+check "mv fails, nothing was running: staged file removed" "" "$(find "$UL" -name '.agentd.new.*')"
+# 5c. bootstrap refused because the job is (still) loaded with a pid.
+reset; adopt_setup
+run STUB_MV_FAIL=1 STUB_AGENTD_BOOTSTRAP_FAIL=1 STUB_AGENTD_PRINT=$'\tstate = running\n\tpid = 4242' -- --force
+check "restore refused, job running: exit" 1 "$rc"
+has "restore refused, job running: says still loaded and running" "agentd is still loaded and running" "$out"
+lacks "restore refused, job running: no 'restarted' claim" "agentd was restarted" "$out"
+lacks "restore refused, job running: no not-running alarm" "AGENTD IS NOT RUNNING" "$out"
+# 6. the staged file cannot be removed: say so and how to delete it.
+reset; adopt_setup
+run STUB_MV_FAIL=1 STUB_RM_FAIL=1 -- --force
+check "staged file undeletable: exit" 1 "$rc"
+has "staged file undeletable: warns" "Could not remove the staged binary" "$out"
+has "staged file undeletable: says how to delete it" "rm -f $UL/.agentd.new." "$out"
+rm -f "$UL"/.agentd.new.*
 
 reset; adopt_setup
 run STUB_CP_FAIL=1 -- --force

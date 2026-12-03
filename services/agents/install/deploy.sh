@@ -47,11 +47,12 @@ set -euo pipefail
 # caller's cached `sudo -n` may not carry over to the --detach child; the child
 # then stops with the "needs root" message before anything is stopped. Without
 # NOPASSWD sudo, run the deploy from a terminal instead of with --detach.
-# A plist of any other shape is refused untouched. The binary's path must not
-# run through a symlink that isn't root-owned, and the binary must be a plain
-# file. In both local shapes everything that can fail (sudo, staging the new
-# binary, the config edit) runs before agentd is stopped; if anything after the
-# stop fails, the plist is bootstrapped again.
+# A plist of any other shape is refused untouched. When sudo is needed, the
+# binary's path must not run through a symlink that isn't root-owned; the
+# binary must always be a plain file. In both local shapes everything that can
+# fail (sudo, staging the new binary, the config edit) runs before agentd is
+# stopped; if anything after the stop fails, a job this deploy booted out is
+# bootstrapped again.
 #
 # Sandbox overrides (testing only; defaults target the real install). Set all
 # five or none: a partial set is refused so a test deploy can never stop or
@@ -250,10 +251,14 @@ user_symlink_in() {
 # be used here (no cached credentials and no terminal to prompt on). Stops
 # before anything is changed and says exactly what to run instead.
 needs_root_error() {
-    local bin="$1" svc new
+    # Every path is %q-quoted so the command pastes into bash or zsh as is;
+    # the temp name comes from mktemp, like the deploy's own (no predictable
+    # name a planted symlink could redirect the root-owned copy through).
+    local bin="$1" svc tmpl target
     svc="$(printf '%q' "$SERVICE_DIR")"
-    new="$(printf '%q' "$bin.new")"
-    error "Replacing $bin needs root ($(dirname "$bin") is not writable) and sudo cannot prompt here (no terminal); nothing was changed. Run deploy.sh from a terminal instead, or by hand: make -C $svc build && sudo cp $svc/agentd $new && sudo chmod 755 $new && sudo mv -f $new $(printf '%q' "$bin") && launchctl kickstart -k gui/$(id -u)/$LABEL"
+    tmpl="$(printf '%q' "$(dirname "$bin")/.agentd.new.XXXXXX")"
+    target="$(printf '%q' "gui/$(id -u)/$LABEL")"
+    error "Replacing $bin needs root ($(dirname "$bin") is not writable) and sudo cannot prompt here (no terminal); nothing was changed. Run deploy.sh from a terminal instead, or by hand: make -C $svc build && t=\"\$(sudo mktemp $tmpl)\" && sudo cp $svc/agentd \"\$t\" && sudo chmod 755 \"\$t\" && sudo mv -f \"\$t\" $(printf '%q' "$bin") && launchctl kickstart -k $target"
 }
 
 # --- Argument parsing ---
@@ -392,13 +397,22 @@ if [[ "$ADOPT" == "true" ]]; then
                 error "Sandbox deploy: $PLIST points at ${!v}, outside the sandbox ($sandbox_root). Refusing to adopt it."
             fi
         done
+        # strip_ttyd_block writes through a symlinked config, i.e. possibly
+        # outside the sandbox.
+        if [[ -L "$ADOPT_CONFIG" ]]; then
+            error "Sandbox deploy: config $ADOPT_CONFIG (from $PLIST) is a symlink, which could lead outside the sandbox ($sandbox_root). Refusing to adopt it."
+        fi
     fi
-    # The binary may be replaced as root: the path must not run through a link
-    # a non-root user could retarget, and the binary itself must be a plain
-    # file (never write through a symlink).
-    if link="$(user_symlink_in "$adopt_bin_dir")"; then
+    # When the binary will be replaced as root (its dir isn't writable), the
+    # path must not run through a link a non-root user could retarget. This
+    # guards against a confused or edited plist steering a root write, not a
+    # race: a user-owned dir in the path can still be swapped after the check,
+    # but only by this same user, who could run the commands anyway. A
+    # writable dir (e.g. a symlinked ~/bin) needs no sudo, so it's fine.
+    if [[ ! -w "$adopt_bin_dir" ]] && link="$(user_symlink_in "$adopt_bin_dir")"; then
         error "Binary dir $adopt_bin_dir (from $PLIST) goes through symlink $link, which is not owned by root. Refusing to replace a binary through it; nothing was changed."
     fi
+    # Never write through a symlink, as root or not.
     if [[ -e "$ADOPT_BIN" || -L "$ADOPT_BIN" ]] && [[ ! -f "$ADOPT_BIN" || -L "$ADOPT_BIN" ]]; then
         error "$ADOPT_BIN (from $PLIST) is not a regular file (or is a symlink). Refusing to replace it; nothing was changed."
     fi
@@ -752,23 +766,32 @@ EOF
 
 SUDO_CMD=()      # (sudo -n) / (sudo) when the binary dir needs root
 STAGED_BIN=""    # staged new binary, not yet renamed into place
-RESTORE_PLIST="" # set once agentd may be stopped, cleared after the bootstrap
+RESTORE_PLIST="" # set once agentd was booted out, cleared after the bootstrap
 
 # restore_launchd_job — EXIT trap of deploy_local (the --detach caller exits
 # before it, so it never replaces that path's token-file trap). On a failure
-# after staging it removes the staged binary; on one after the stop it
+# after staging it removes the staged binary; on one after the bootout it
 # bootstraps the plist again, so a failed deploy doesn't leave agentd down.
 restore_launchd_job() {
     local rc=$?
-    if [[ -n "$STAGED_BIN" ]]; then
-        ${SUDO_CMD[@]+"${SUDO_CMD[@]}"} rm -f "$STAGED_BIN" || true
+    if [[ -n "$STAGED_BIN" ]] && ! ${SUDO_CMD[@]+"${SUDO_CMD[@]}"} rm -f "$STAGED_BIN" 2>/dev/null; then
+        # e.g. the sudo timestamp expired during the deploy
+        warn "Could not remove the staged binary $STAGED_BIN; delete it by hand: ${SUDO_CMD[*]+sudo }rm -f $(printf '%q' "$STAGED_BIN")"
     fi
     if [[ -n "$RESTORE_PLIST" && ! -f "$RESTORE_PLIST" ]]; then
         warn "Deploy failed before $RESTORE_PLIST was written (first install?): agentd is not running. Fix the error above and deploy again."
     elif [[ -n "$RESTORE_PLIST" ]]; then
         warn "Deploy failed after agentd was stopped; bootstrapping $RESTORE_PLIST again..."
+        local job
         if launchctl bootstrap "gui/$(id -u)" "$RESTORE_PLIST" 2>/dev/null; then
             warn "agentd was restarted from $RESTORE_PLIST (the binary may be the old or the new one). Fix the error above and deploy again."
+        # bootstrap also fails when the job is still (or again) loaded.
+        elif job="$(launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null)"; then
+            if grep -qE '^[[:space:]]*pid = [0-9]+' <<< "$job"; then
+                warn "agentd is still loaded and running (gui/$(id -u)/$LABEL; bootstrap of $RESTORE_PLIST was refused). Fix the error above and deploy again."
+            else
+                warn "agentd is loaded but has no pid (gui/$(id -u)/$LABEL). Fix the error above, then run: launchctl kickstart -k gui/$(id -u)/$LABEL"
+            fi
         else
             warn "AGENTD IS NOT RUNNING: could not bootstrap $RESTORE_PLIST. Fix the error above, then run: launchctl bootstrap gui/$(id -u) $RESTORE_PLIST"
         fi
@@ -881,10 +904,12 @@ deploy_local() {
 
     # Kill stale agentd processes (port conflict prevention)
     info "Checking for stale agentd processes..."
-    RESTORE_PLIST="$plist_file"   # from here on, re-bootstrapped on failure
     if pgrep -f "$stale_pattern" >/dev/null 2>&1 || launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
         info "Stopping existing agentd processes..."
         launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+        # Only a job this deploy stopped is put back on failure; one that
+        # wasn't loaded stays that way.
+        RESTORE_PLIST="$plist_file"
         sleep 1
         # Kill any remaining agentd processes
         pkill -f "$stale_pattern" 2>/dev/null || true

@@ -650,15 +650,17 @@ it stops before changing anything and prints the commands to run by hand.
 macOS keeps sudo credentials per terminal, so cached credentials in the calling
 terminal may not reach the `--detach` child. The child then stops with the
 `needs root` message before anything is stopped. Unless sudo is `NOPASSWD`,
-run the deploy from a terminal instead of with `--detach`. It refuses a binary
-path that runs through a symlink not owned by root, a binary that is not a
-regular file, and a plist that has neither shape, and leaves them untouched.
+run the deploy from a terminal instead of with `--detach`. When it needs sudo, it
+refuses a binary path that runs through a symlink not owned by root. It always
+refuses a binary that is not a regular file and a plist that has neither shape,
+and leaves them untouched.
 
 In both local shapes, `deploy.sh` settles sudo, stages the new binary next to
 the old one, and edits the config before it stops agentd. After the stop, only
 the rename into place (and, for a `deploy.sh` install, its env, start script and
-plist writes) remains. If one of those fails, the deploy bootstraps the plist
-again so agentd is not left stopped.
+plist writes) remains. If one of those fails and the deploy had booted the job
+out, it bootstraps the plist again so agentd is not left stopped. A job that was
+not loaded stays unloaded.
 
 **launchd:** the plist needs no change. Holders call `setsid`, and launchd does
 not signal processes outside agentd's process group when it stops the job.
