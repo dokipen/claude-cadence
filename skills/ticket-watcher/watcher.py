@@ -1544,15 +1544,23 @@ class Watcher:
         src = self.issues.list_state(self.source)
         nums = sorted(t["number"] for t in src)
         seen = set(self.s["seen"])
-        if self.new_only and not self.include_all:
-            inc = self.include
-        else:
-            inc = set(nums)
+        new_only = self.new_only and not self.include_all
+        inc = self.include if new_only else set(nums)
+        if self.new_only and self.include_all:
+            self.log_once(("incall-newonly",), "--include all overrides "
+                          "--new-only: every existing %s ticket is queued"
+                          % self.source)
+        elif not self.new_only and self.include:
+            self.log_once(("inc-ignored",), "--include %s has no effect "
+                          "without --new-only: every existing %s ticket is "
+                          "queued" % (",".join(str(n) for n in
+                                               sorted(self.include)),
+                                      self.source))
         if not self.s["baselined"]:
             self.s["baselined"] = True
             self._restart_requeued = True
             self.s["seen"] = sorted(nums)
-            if self.new_only:
+            if new_only:
                 self.log("baseline (not launched): %s" % nums)
                 skipped = [n for n in nums if n not in inc]
                 if skipped:
@@ -1578,11 +1586,15 @@ class Watcher:
             # session already exists) is not re-queued every tick.
             if not self._restart_requeued:
                 self._restart_requeued = True
-                for n in sorted(inc & set(nums)):
-                    if str(n) not in self.s["launches"] \
-                            and n not in self.s["queue"] \
-                            and str(n) not in self.s["tracked"]:
-                        self._enqueue(n)
+                req = [n for n in sorted(inc & set(nums))
+                       if str(n) not in self.s["launches"]
+                       and n not in self.s["queue"]
+                       and str(n) not in self.s["tracked"]]
+                if req:
+                    self.log("restart: %d existing %s tickets never launched, "
+                             "queued: %s" % (len(req), self.source, req))
+                for n in req:
+                    self._enqueue(n)
         extra = {}
         if self.orphans:
             self.log_once(("orphan-startup",),
@@ -2070,8 +2082,12 @@ class Watcher:
         who = t.get("assignee")
         if who:
             if not self.self_login:
-                self.log_once(("noself",), "own issues login unknown: the "
-                              "assignee check is skipped (pass --self-login)")
+                # Fail closed (#833): every existing ticket is launched by
+                # default, so an assigned one may be someone's claimed work.
+                self.log_once(("noself",), "own issues login unknown: "
+                              "assigned tickets are not launched (pass "
+                              "--self-login)")
+                reason = "assigned to %s (own login unknown)" % who
             elif who != self.self_login:
                 reason = "assigned to %s" % who
         ours = self.s["launches"].get(str(n), 0) > 0

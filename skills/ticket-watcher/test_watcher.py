@@ -1485,15 +1485,22 @@ def test_default_fresh_refine_queues_every_existing_ticket(tmp_path):
 
 def test_default_fresh_lead_respects_cap_blockers_and_worked(tmp_path):
     mk, iss, hub, clk, logs = make(tmp_path, mode="lead", new_only=False,
-                                   max_sessions=1)
+                                   max_sessions=2)
     iss.set(1, "REFINED", blockers=[{"number": 9, "state": "OPEN"}])
     iss.set(2, "REFINED", assignee="someone-else")
     iss.set(3, "REFINED")
-    iss.set(4, "REFINED")
+    iss.set(4, "REFINED", priority="HIGH")
+    iss.set(5, "REFINED")
     wt = mk()
     wt.tick()
-    assert hub.created == [("PID-lead-3", "/lead 3")]
-    assert wt.s["queue"] == [1, 2, 4]  # blocked / worked / capped wait
+    # priority first; then blocked #1 and worked #2 wait, #3 fills the cap
+    assert hub.created == [("PID-lead-4", "/lead 4"),
+                           ("PID-lead-3", "/lead 3")]
+    assert sorted(wt.s["queue"]) == [1, 2, 5]
+    assert any("#5 queued: cap of 2" in m for m in logs)
+    assert any("#1 waiting on blockers" in m for m in logs)
+    assert any("#2 already being worked: assigned to someone-else" in m
+               for m in logs)
 
 
 def test_default_include_all_is_a_noop_alias(tmp_path):
@@ -1538,7 +1545,11 @@ def test_default_restart_on_old_baselined_state_dir(tmp_path):
                     peek=mk.peek, merged_pr=lambda n: None,
                     worked=lambda n: None, local_work=lambda n, o: None,
                     self_login="me")
+    logs.clear()
     new.tick()
+    assert "restart: 2 existing BACKLOG tickets never launched, queued: " \
+        "[3, 4]" in logs
+    assert "queued #5" not in logs and "queued #6" not in logs
     names = [c[0] for c in hub.created]
     assert sorted(names) == ["PID-refine-3", "PID-refine-4", "PID-refine-5",
                              "PID-refine-6"]
@@ -1559,8 +1570,96 @@ def test_default_restart_requeue_runs_once_per_process(tmp_path):
                    local_work=lambda n, o: None, self_login="me")
     for _ in range(3):
         wt.tick()
+    assert hub.created == []
     assert sum("queued #3" == m for m in logs) == 1
     assert sum("already exists, dropping" in m for m in logs) == 1
+
+
+def test_default_restart_on_old_state_dir_lead(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", new_only=True)
+    iss.set(3, "REFINED")
+    iss.set(4, "REFINED", blockers=[{"number": 9, "state": "OPEN"}])
+    iss.set(5, "REFINED")
+    old = mk()
+    old.tick()  # old baseline: nothing launched
+    old.s["launches"]["5"] = 3  # blocked by hand at the cap (e.g. #824)
+    old.persist()
+    logs.clear()
+    new = w.Watcher("lead", hub, iss, "mac", "p-claude", "PID",
+                    str(tmp_path), clock=clk, log=logs.append,
+                    peek=mk.peek, merged_pr=lambda n: None,
+                    worked=lambda n: None, local_work=lambda n, o: None,
+                    self_login="me")
+    new.tick()
+    new.tick()
+    assert hub.created == [("PID-lead-3", "/lead 3")]
+    assert new.s["queue"] == [4]  # waits on its blocker
+    assert "queued #5" not in logs
+    assert "restart: 2 existing REFINED tickets never launched, queued: " \
+        "[3, 4]" in logs
+
+
+def test_new_only_include_on_restart_queues_only_listed(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, new_only=True)
+    for n in (3, 4):
+        iss.set(n, "BACKLOG")
+    mk().tick()
+    wt = w.Watcher("refine", hub, iss, "mac", "p-claude", "PID",
+                   str(tmp_path), clock=clk, log=logs.append, peek=mk.peek,
+                   merged_pr=lambda n: None, worked=lambda n: None,
+                   local_work=lambda n, o: None, self_login="me",
+                   new_only=True, include=[4])
+    wt.tick()
+    wt.tick()
+    assert hub.created == [("PID-refine-4", "/refine 4")]
+
+
+def test_include_flag_notes(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, new_only=True, include_all=True)
+    iss.set(3, "BACKLOG")
+    wt = mk()
+    wt.tick()
+    wt.tick()
+    assert sum("--include all overrides --new-only" in m for m in logs) == 1
+    assert not any("NOT launched" in m or "(not launched)" in m for m in logs)
+    assert any("baseline: 1 existing BACKLOG tickets queued" in m
+               for m in logs)
+    mk2, iss2, hub2, clk2, logs2 = make(tmp_path / "b", new_only=False,
+                                        include=[3])
+    iss2.set(3, "BACKLOG")
+    mk2().tick()
+    assert any("--include 3 has no effect without --new-only" in m
+               for m in logs2)
+
+
+def test_new_only_cli_flag_reaches_watcher():
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    orig = w.Watcher
+
+    def fake(*a, **k):
+        seen.clear()
+        seen.update(k, include=a[8] if len(a) > 8 else None)
+        raise Stop()
+    w.Watcher = fake
+    try:
+        for argv, new_only, inc_all in (
+                ([], False, False),
+                (["--new-only"], True, False),
+                (["--include", "all"], False, True),
+                (["--new-only", "--include", "4,5"], True, False)):
+            try:
+                _run_main_until_watcher(argv)
+            except Stop:
+                pass
+            assert seen["new_only"] is new_only
+            assert seen["include_all"] is inc_all
+        assert seen["include"] == [4, 5]
+    finally:
+        w.Watcher = orig
 
 
 # ------------------------------------------------- real-shape hub / issues
@@ -3688,14 +3787,20 @@ def test_lead_not_launched_when_assigned_to_someone_else(tmp_path):
     assert hub.created == [("PID-lead-5", "/lead 5")]
 
 
-def test_lead_assignee_check_skipped_when_own_login_unknown(tmp_path):
+def test_lead_assigned_not_launched_when_own_login_unknown(tmp_path):
+    # Fails closed (#833): any assignee may be someone's claimed work.
     mk, iss, hub, clk, logs = make(tmp_path, mode="lead", self_login=None)
     wt = mk()
     wt.tick()
     iss.set(5, "REFINED", assignee="alice")
+    iss.set(6, "REFINED")
     wt.tick()
-    assert hub.created == [("PID-lead-5", "/lead 5")]
+    wt.tick()
+    assert hub.created == [("PID-lead-6", "/lead 6")]
+    assert wt.s["queue"] == [5]
     assert sum("own issues login unknown" in m for m in logs) == 1
+    assert any("#5 already being worked: assigned to alice (own login "
+               "unknown)" in m for m in logs)
 
 
 def test_lead_worked_check_error_fails_closed(tmp_path):
@@ -5976,7 +6081,7 @@ ACTIONABLE = {
     "#%d stopped early 3 times, giving up",
     "#%d already being worked: %s, not launching",
     "#%d: already-worked check failed (%r), not launching",
-    "own issues login unknown: the assignee check is skipped "
+    "own issues login unknown: assigned tickets are not launched "
     "(pass --self-login)",
     # orphans (lead mode)
     "orphan #%d (IN_PROGRESS, no session): relaunching",
@@ -6018,6 +6123,10 @@ INFORMATIONAL = {
     "watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds",
     "baseline (not launched): %s",
     "baseline: %d existing %s tickets queued: %s",
+    "restart: %d existing %s tickets never launched, queued: %s",
+    "--include all overrides --new-only: every existing %s ticket is queued",
+    "--include %s has no effect without --new-only: every existing %s "
+    "ticket is queued",
     "queued #%d",
     "#%d queued: cap of %d sessions reached",
     "#%d queued: %d slot(s) held for orphan relaunch",
