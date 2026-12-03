@@ -5,7 +5,8 @@
 #
 # This script:
 # 1. Verifies you're not on the default branch
-# 2. Runs the project's verification command (from CLAUDE.md)
+# 2. Runs the project's verification command (from the "## Verification"
+#    section of CLAUDE.md, else AGENTS.md, else GEMINI.md; see docs/repo-config.md)
 # 3. Shows uncommitted changes (for review)
 # 4. Checks if a PR already exists for this branch
 #
@@ -53,29 +54,34 @@ fi
 echo "   Branch: ${CURRENT_BRANCH}"
 echo ""
 
-# Step 2: Run verification command from CLAUDE.md
+# Step 2: Run verification command from the repo's config file
 echo "2. Running verification..."
 VERIFY_CMD=""
 
-# Look for verification command in CLAUDE.md (bare line or fenced block under
-# the real "## Verification" heading; headings inside fenced examples are ignored)
+# The first of CLAUDE.md, AGENTS.md, GEMINI.md holding a real "## Verification"
+# heading supplies the command (bare line or fenced block; headings inside
+# fenced examples are ignored).
 PREFLIGHT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [ -f "CLAUDE.md" ]; then
-  VERIFY_CMD=$(bash "$PREFLIGHT_DIR/extract-verify-cmd.sh" CLAUDE.md)
+REPO_CONFIG="$PREFLIGHT_DIR/../../project-ops/scripts/repo-config.sh"
+VERIFY_FILE=$(bash "$REPO_CONFIG" file Verification)
+if [ -n "$VERIFY_FILE" ]; then
+  VERIFY_CMD=$(bash "$PREFLIGHT_DIR/extract-verify-cmd.sh" "$VERIFY_FILE")
 fi
 
 if [ -n "$VERIFY_CMD" ]; then
-  echo "   Running: ${VERIFY_CMD}"
+  echo "   Running (from ${VERIFY_FILE}): ${VERIFY_CMD}"
   if ! run_with_globstar "$VERIFY_CMD"; then
     echo "   ERROR: Verification failed"
     exit 2
   fi
   echo "   Verification passed"
 else
-  echo "   No verification command found in CLAUDE.md — skipping"
-  if [ -f "CLAUDE.md" ] && grep -q '^## Verification[[:space:]]*$' CLAUDE.md; then
-    echo "   Notice: CLAUDE.md has a ## Verification heading but no command was parsed from it"
-    echo "   (check for an unclosed code fence before it, or a section that holds only prose)"
+  if [ -n "$VERIFY_FILE" ]; then
+    echo "   No verification command found in ${VERIFY_FILE} — skipping"
+    echo "   Notice: ${VERIFY_FILE} has a ## Verification heading but no command was parsed from it"
+    echo "   (check for a section that holds only prose)"
+  else
+    echo "   No ## Verification section in CLAUDE.md, AGENTS.md or GEMINI.md — skipping"
   fi
 fi
 echo ""

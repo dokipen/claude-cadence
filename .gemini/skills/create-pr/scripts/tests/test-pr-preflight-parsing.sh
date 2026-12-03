@@ -516,7 +516,7 @@ CLEANUP_DIRS+=("$E2E_DIR")
 ) >/dev/null 2>&1
 E2E_PATH="$E2E_DIR/stubbin:$PATH"
 e2e_skip="$(cd "$E2E_DIR" && PATH="$E2E_PATH" bash "$PREFLIGHT" 2>&1)"
-if [[ "$e2e_skip" == *"No verification command found in CLAUDE.md — skipping"* ]]; then
+if [[ "$e2e_skip" == *"No ## Verification section in CLAUDE.md, AGENTS.md or GEMINI.md — skipping"* ]]; then
     ok "Test15a: no section prints the existing skip message"
 else
     fail "Test15a: skip message missing from output: $e2e_skip"
@@ -534,10 +534,67 @@ cat > "$E2E_DIR/CLAUDE.md" << 'EOF'
 echo VERIFY-RAN
 EOF
 e2e_run="$(cd "$E2E_DIR" && PATH="$E2E_PATH" bash "$PREFLIGHT" 2>&1)"
-if [[ "$e2e_run" == *"Running: echo VERIFY-RAN"* && "$e2e_run" == *"Verification passed"* ]]; then
+if [[ "$e2e_run" == *"Running (from CLAUDE.md): echo VERIFY-RAN"* && "$e2e_run" == *"Verification passed"* ]]; then
     ok "Test15b: pr-preflight.sh runs the bare-line command from the real section"
 else
     fail "Test15b: verify command did not run: $e2e_run"
+fi
+
+# A CLAUDE.md with no real Verification section falls through to AGENTS.md.
+printf '# Project\n\n## Ticket Provider\nprovider: github\n' > "$E2E_DIR/CLAUDE.md"
+printf '# Agents\n\n## Verification\necho AGENTS-VERIFY-RAN\n' > "$E2E_DIR/AGENTS.md"
+e2e_agents="$(cd "$E2E_DIR" && PATH="$E2E_PATH" bash "$PREFLIGHT" 2>&1)"
+if [[ "$e2e_agents" == *"Running (from AGENTS.md): echo AGENTS-VERIFY-RAN"* && "$e2e_agents" == *"Verification passed"* ]]; then
+    ok "Test15c: pr-preflight.sh falls back to AGENTS.md"
+else
+    fail "Test15c: AGENTS.md verify command did not run: $e2e_agents"
+fi
+
+# A real but prose-only section names its file in the notice.
+printf '# Agents\n\n## Verification\nRun the usual checks.\n' > "$E2E_DIR/AGENTS.md"
+e2e_prose="$(cd "$E2E_DIR" && PATH="$E2E_PATH" bash "$PREFLIGHT" 2>&1)"
+if [[ "$e2e_prose" == *"Notice: AGENTS.md has a ## Verification heading but no command was parsed from it"* ]]; then
+    ok "Test15d: prose-only section notice names AGENTS.md"
+else
+    fail "Test15d: notice missing: $e2e_prose"
+fi
+rm -f "$E2E_DIR/AGENTS.md"
+
+# ---------------------------------------------------------------------------
+# Shared fixtures — tests/fixtures/repo-config/<case>/expected.json
+# .verification: extract-verify-cmd.sh with no argument picks the file by the
+# shared precedence and prints the command.
+# ---------------------------------------------------------------------------
+echo "--- Shared fixtures (tests/fixtures/repo-config) ---"
+
+REPO_CONFIG="$SCRIPT_DIR/../../../project-ops/scripts/repo-config.sh"
+FIXTURES="$SCRIPT_DIR/../../../../tests/fixtures/repo-config"
+if [[ ! -d "$FIXTURES" ]]; then
+    fail "shared fixtures not found at $FIXTURES"
+else
+    n_cases=0
+    for case_dir in "$FIXTURES"/*/; do
+        [[ -f "$case_dir/expected.json" ]] || continue
+        n_cases=$((n_cases+1))
+        case_dir="${case_dir%/}"
+        name="$(basename "$case_dir")"
+        expected="$case_dir/expected.json"
+        want_file="$(jq -r '.verification.file // ""' "$expected")"
+        want_cmd="$(jq -r '.verification.command // ""' "$expected")"
+        got_file="$(cd "$case_dir" && bash "$REPO_CONFIG" file Verification)"
+        got_cmd="$(cd "$case_dir" && bash "$EXTRACT")"
+        if [[ "$got_file" == "$want_file" ]]; then
+            ok "fixture $name: file"
+        else
+            fail "fixture $name: file — expected '$want_file', got '$got_file'"
+        fi
+        if [[ "$got_cmd" == "$want_cmd" ]]; then
+            ok "fixture $name: command"
+        else
+            fail "fixture $name: command — expected '$want_cmd', got '$got_cmd'"
+        fi
+    done
+    if [[ $n_cases -gt 10 ]]; then ok "fixtures: ran $n_cases cases"; else fail "fixtures: only $n_cases cases found"; fi
 fi
 
 # ---------------------------------------------------------------------------

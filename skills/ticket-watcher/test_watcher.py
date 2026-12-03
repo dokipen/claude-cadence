@@ -3075,6 +3075,9 @@ def test_network_down_private_address_gets_local_network_hint(tmp_path, cause):
     (line,) = _down_logs(logs)
     assert cause in line
     assert "Local Network" in line
+    # #835: a session that outlived an agentd restart must be recreated.
+    assert w.STALE_SESSION_HINT in line
+    assert "recreate it" in line and "lost LAN" in line
 
 
 @pytest.mark.parametrize("cause", [
@@ -3095,6 +3098,7 @@ def test_network_down_public_address_has_no_local_network_hint(tmp_path, cause):
     (line,) = _down_logs(logs)
     assert cause in line
     assert "Local Network" not in line
+    assert "lost LAN" not in line
 
 
 def test_network_down_econnrefused_mentions_conditional_restart(tmp_path):
@@ -3106,6 +3110,7 @@ def test_network_down_econnrefused_mentions_conditional_restart(tmp_path):
     (line,) = _down_logs(logs)
     assert "ECONNREFUSED 127.0.0.1:4000" in line
     assert "Local Network" not in line
+    assert "lost LAN" not in line
     assert "restart" in line and "session" in line
 
 
@@ -3188,6 +3193,7 @@ def test_net_down_message_codes(cause, want):
     m = w.net_down_message(_net_err(cause))
     assert m.startswith("NETWORK DOWN %s: " % want)
     assert "Local Network" not in m
+    assert "lost LAN" not in m
 
 
 @pytest.mark.parametrize("cause", [

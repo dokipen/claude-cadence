@@ -115,6 +115,9 @@ type wireSession struct {
 	WorktreePath    string `json:"worktree_path,omitempty"`
 	RepoURL         string `json:"repo_url,omitempty"`
 	WaitingForInput bool   `json:"waiting_for_input"`
+	// StaleNetwork is set by agentd on macOS when the session predates the
+	// current agentd start and has lost Local Network access (#835).
+	StaleNetwork bool `json:"stale_network,omitempty"`
 }
 
 // agentSessionView is one entry of the discovery response.
@@ -127,6 +130,7 @@ type agentSessionView struct {
 	Ticket          *int   `json:"ticket"`
 	State           string `json:"state"`
 	WaitingForInput bool   `json:"waiting_for_input"`
+	StaleNetwork    bool   `json:"stale_network,omitempty"`
 }
 
 // agentFanOutError reports a per-agent failure during fan-out.
@@ -446,6 +450,7 @@ func toSessionView(agentName string, profiles map[string]hub.ProfileInfo, s wire
 		Ticket:          deriveTicket(s.Name, s.WorktreePath),
 		State:           s.State,
 		WaitingForInput: s.WaitingForInput,
+		StaleNetwork:    s.StaleNetwork,
 	}
 }
 

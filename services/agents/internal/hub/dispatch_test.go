@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -144,6 +145,100 @@ func TestDispatcher_ListSessions_OmitsPromptContext(t *testing.T) {
 	if v, ok := getEntry["waiting_for_input"].(bool); !ok || !v {
 		t.Errorf("GetSession must carry waiting_for_input=true, got: %v", getEntry["waiting_for_input"])
 	}
+}
+
+// TestDispatcher_StaleNetworkFlag verifies issue #835: a running session
+// created before this agentd process started carries stale_network=true on a
+// darwin platform (it has lost Local Network access for node), in both
+// listSessions and getSession, and the key is absent on other platforms and
+// for sessions created after the start.
+func TestDispatcher_StaleNetworkFlag(t *testing.T) {
+	const oldID = "550e8400-e29b-41d4-a716-446655440020"
+	const newID = "550e8400-e29b-41d4-a716-446655440021"
+
+	run := func(t *testing.T, darwin bool) (list map[string]map[string]any, get map[string]any) {
+		t.Helper()
+		orig := session.StaleNetworkPlatform
+		t.Cleanup(func() { session.StaleNetworkPlatform = orig })
+		session.StaleNetworkPlatform = func() bool { return darwin }
+
+		store := session.NewStore()
+		store.Add(&session.Session{
+			ID:           oldID,
+			Name:         "pre-restart",
+			AgentProfile: "default",
+			State:        session.StateRunning,
+			CreatedAt:    time.Now().Add(-time.Hour),
+			// A live PID keeps reconcile from stopping the session, as a
+			// pty-holder keeps a restored session's agent alive.
+			AgentPID: os.Getpid(),
+		})
+		mgr := session.NewManager(store, nil, nil, nil, map[string]config.Profile{}, 0)
+		store.Add(&session.Session{
+			ID:           newID,
+			Name:         "post-restart",
+			AgentProfile: "default",
+			State:        session.StateRunning,
+			CreatedAt:    time.Now().Add(time.Hour),
+			AgentPID:     os.Getpid(),
+		})
+		d := NewDispatcher(mgr, "127.0.0.1", "ws", "", nil)
+
+		listRaw, rpcErr := d.ListSessions(json.RawMessage(`{}`))
+		if rpcErr != nil {
+			t.Fatalf("ListSessions: unexpected error: %v", rpcErr)
+		}
+		var lr struct {
+			Sessions []map[string]any `json:"sessions"`
+		}
+		if err := json.Unmarshal(listRaw, &lr); err != nil {
+			t.Fatalf("unmarshal list: %v", err)
+		}
+		list = map[string]map[string]any{}
+		for _, s := range lr.Sessions {
+			list[s["id"].(string)] = s
+		}
+		if len(list) != 2 {
+			t.Fatalf("expected 2 sessions, got: %s", listRaw)
+		}
+
+		getRaw, rpcErr := d.GetSession(json.RawMessage(fmt.Sprintf(`{"session_id":%q}`, oldID)))
+		if rpcErr != nil {
+			t.Fatalf("GetSession: unexpected error: %v", rpcErr)
+		}
+		var gr struct {
+			Session map[string]any `json:"session"`
+		}
+		if err := json.Unmarshal(getRaw, &gr); err != nil {
+			t.Fatalf("unmarshal get: %v", err)
+		}
+		return list, gr.Session
+	}
+
+	t.Run("darwin", func(t *testing.T) {
+		list, get := run(t, true)
+		if v, ok := list[oldID]["stale_network"].(bool); !ok || !v {
+			t.Errorf("ListSessions pre-start session stale_network = %v, want true", list[oldID]["stale_network"])
+		}
+		if _, present := list[newID]["stale_network"]; present {
+			t.Errorf("ListSessions post-start session must not have stale_network, got %v", list[newID]["stale_network"])
+		}
+		if v, ok := get["stale_network"].(bool); !ok || !v {
+			t.Errorf("GetSession pre-start session stale_network = %v, want true", get["stale_network"])
+		}
+	})
+
+	t.Run("linux", func(t *testing.T) {
+		list, get := run(t, false)
+		for id, s := range list {
+			if _, present := s["stale_network"]; present {
+				t.Errorf("session %s must not have stale_network off darwin, got %v", id, s["stale_network"])
+			}
+		}
+		if _, present := get["stale_network"]; present {
+			t.Errorf("GetSession must not have stale_network off darwin, got %v", get["stale_network"])
+		}
+	})
 }
 
 // Worst-case sizing for the bounded listSessions payload test. These are

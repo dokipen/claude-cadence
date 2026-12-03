@@ -80,7 +80,7 @@ Optional `$ARGS`: `--host`, `--profile`, `--allow-profile NAME` (repeatable; let
   ```
 
   State persists, so nothing is relaunched. With an `issues` call in flight, the old watcher takes up to 18 s to exit (the call gets to save a token refresh). Relaunch only once the old PID is gone, or its final save overwrites the new watcher's state.
-- A restart does not fix a host-level outage. If agentd loses its macOS Local Network permission (e.g. after a redeploy), every process it runs gets `EHOSTUNREACH` to private addresses, and the watcher logs `NETWORK DOWN (EHOSTUNREACH <private addr>): … Local Network …`. See the `deploy-agentd` skill (#805).
+- A restart does not fix a host-level outage. If agentd loses its macOS Local Network permission (e.g. after a redeploy), every process it runs gets `EHOSTUNREACH` to private addresses, and the watcher logs `NETWORK DOWN (EHOSTUNREACH <private addr>): … Local Network …`. A session that outlived an agentd restart has the same symptom and must be recreated (#835). See the `deploy-agentd` skill (#805).
 
 ## Monitor (required after starting)
 
@@ -125,7 +125,7 @@ Log lines can carry text from other sessions' screens, hub responses and error m
 - `auth restored after N tick(s)` — the watcher's `issues` calls work again; no action needed.
 - `issues <command> killed with SIGTERM …` — a slow `issues` call was stopped and may have interrupted a token refresh. No action needed unless `AUTH EXPIRED` follows; then, when you tell the user to log in again, say the kill is the likely cause.
 - `NETWORK DOWN (<cause>): …` — the watcher has failed 3 ticks in a row on connection errors (`fetch failed`, connection refused, …). Read the logged cause:
-  - `EHOSTUNREACH` to a private address, or the line names Local Network: do **not** restart (it will not help). Tell the user agentd has likely lost its macOS Local Network permission (see the `deploy-agentd` skill, #805).
+  - `EHOSTUNREACH` to a private address, or the line names Local Network: do **not** restart (it will not help). Tell the user agentd has likely lost its macOS Local Network permission (see the `deploy-agentd` skill, #805). If this session was created before the latest agentd restart, the session itself is stale and must be recreated (#835): the hub session list marks it `stale_network` / "lost LAN".
   - Anything else, or no cause: usually the session that launched the watcher is gone (#715). Restart it from this live session: kill the saved PID and relaunch with the same `--state-dir` (see Warnings). Tell the user if a restart does not log `network restored` or new events.
 
   `network restored` on its own means the outage cleared; no action needed.

@@ -65,7 +65,7 @@ func (d *Dispatcher) CreateSession(params json.RawMessage) (json.RawMessage, *rp
 		return nil, mapSessionError(err)
 	}
 
-	return marshalResult(sessionJSON{Session: toSessionInfo(sess, true)})
+	return marshalResult(sessionJSON{Session: toSessionInfo(d.manager, sess, true)})
 }
 
 // GetSession handles the getSession JSON-RPC method. This is the per-session
@@ -81,7 +81,7 @@ func (d *Dispatcher) GetSession(params json.RawMessage) (json.RawMessage, *rpcEr
 		return nil, mapSessionError(err)
 	}
 
-	return marshalResult(sessionJSON{Session: toSessionInfo(sess, true)})
+	return marshalResult(sessionJSON{Session: toSessionInfo(d.manager, sess, true)})
 }
 
 // ListSessions handles the listSessions JSON-RPC method.
@@ -129,7 +129,7 @@ func (d *Dispatcher) ListSessions(params json.RawMessage) (json.RawMessage, *rpc
 
 	infos := make([]sessionInfo, len(sessions))
 	for i, s := range sessions {
-		infos[i] = toSessionInfo(s, false)
+		infos[i] = toSessionInfo(d.manager, s, false)
 	}
 
 	return marshalResult(sessionsJSON{Sessions: infos})
@@ -241,6 +241,10 @@ type sessionInfo struct {
 	IdleSince       *string `json:"idle_since,omitempty"`
 	PromptContext   string  `json:"prompt_context,omitempty"`
 	PromptType      string  `json:"prompt_type,omitempty"`
+	// StaleNetwork marks a live session created before this agentd process
+	// started, on macOS, where node in it has lost Local Network access
+	// (issue #835). Recreate the session to fix it.
+	StaleNetwork bool `json:"stale_network,omitempty"`
 }
 
 type sessionJSON struct {
@@ -291,7 +295,8 @@ func (r *sessionsJSON) Shrink() bool {
 // omitempty tags drop them from the JSON entirely; list-shaped responses
 // (listSessions, getDiagnostics) use this to stay bounded, while per-session
 // responses (getSession, createSession) include the prompt payload.
-func toSessionInfo(s *session.Session, includePrompt bool) sessionInfo {
+// mgr, when non-nil, derives stale_network (issue #835).
+func toSessionInfo(mgr *session.Manager, s *session.Session, includePrompt bool) sessionInfo {
 	if s == nil {
 		return sessionInfo{}
 	}
@@ -308,6 +313,9 @@ func toSessionInfo(s *session.Session, includePrompt bool) sessionInfo {
 		AgentPID:        s.AgentPID,
 		WebsocketURL:    s.WebsocketURL,
 		WaitingForInput: s.WaitingForInput,
+	}
+	if mgr != nil {
+		info.StaleNetwork = mgr.StaleNetwork(s)
 	}
 	if includePrompt {
 		info.PromptContext = s.PromptContext
@@ -405,7 +413,7 @@ func (d *Dispatcher) GetDiagnostics(ctx context.Context, params json.RawMessage)
 	for _, s := range sessions {
 		// Metadata-only for the same reason as ListSessions: this is a
 		// list-shaped response and must stay bounded.
-		info := toSessionInfo(s, false)
+		info := toSessionInfo(d.manager, s, false)
 		switch s.State {
 		case session.StateRunning:
 			byState.Running = append(byState.Running, info)
