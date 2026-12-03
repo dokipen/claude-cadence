@@ -707,6 +707,154 @@ REMOTE_TEST_LOCK_GRACE=x run status;              expect_rc "bad REMOTE_TEST_LOC
 REMOTE_TEST_LOCK_BEAT=x run status;               expect_rc "bad REMOTE_TEST_LOCK_BEAT" 2
 run release --lease 5;                            expect_rc "--lease not valid for release" 2
 
+# --- leading zeros: never octal ----------------------------------------------
+run acquire --lease 08;                           expect_rc "--lease 08 (leading zero)" 2
+run acquire --lease 010;                          expect_rc "--lease 010 (leading zero)" 2
+run acquire --lease 0;                            expect_rc "--lease 0" 2
+run acquire --lease 86401;                        expect_rc "--lease over 86400" 2
+run acquire --wait 09;                            expect_rc "--wait 09 (leading zero)" 2
+run acquire --wait 1234567890;                    expect_rc "--wait over 9 digits" 2
+REMOTE_TEST_LOCK_GRACE=090 run status;            expect_rc "REMOTE_TEST_LOCK_GRACE with leading zero" 2
+REMOTE_TEST_LOCK_BEAT=08 run status;              expect_rc "REMOTE_TEST_LOCK_BEAT with leading zero" 2
+reset
+run acquire --owner alice --lease 86400;          expect_rc "--lease 86400 accepted" 0
+
+for bad in "epoch=09" "epoch=010" "expires=08" "kpid=09"; do
+  reset
+  mkdir -p "$LOCK"
+  now=$(date +%s)
+  {
+    case "$bad" in epoch=*) echo "$bad" ;; *) echo "epoch=$now" ;; esac
+    printf 'id=ghost\nhost=old\n'
+    case "$bad" in expires=*|kpid=*) echo "$bad" ;; esac
+  } > "$LOCK/owner"
+  run status
+  expect_rc "owner $bad: status works" 0
+  expect_contains "owner $bad: owner unreadable" "$OUT" "held id=unknown"
+  run acquire --owner bob
+  expect_rc "owner $bad in fresh dir: BUSY, no crash" 75
+  touch -t "$(stamp_ago 150)" "$LOCK"
+  run acquire --owner bob
+  expect_rc "owner $bad in old dir: reclaimed" 0
+done
+reset
+mkdir -p "$LOCK"
+printf 'id=ghost\nepoch=%s\nexpires=%s\nhost=old\nkpid=1\n' "$(date +%s)" "$(( $(date +%s) + 60 ))" > "$LOCK/owner"
+echo 099999 > "$LOCK/beat"
+run status
+expect_rc "beat 099999: status works" 0
+expect_contains "beat 099999: ignored" "$OUT" "held id=ghost"
+
+# --- renew/acquire of an expired or heartbeat-stale lock -----------------------
+reset
+run acquire --owner alice --lease 1
+expect_rc "short lease: acquire" 0
+sleep 2.2
+run renew --owner alice
+expect_rc "renew of an expired lease refused" 1
+expect_contains "renew of an expired lease: message" "$ERR" "lease expired; acquire again"
+old_ep=$(owner_field epoch)
+run acquire --owner alice
+expect_rc "same-owner acquire of own expired lock" 0
+expect_contains "same-owner expired lock goes through reclaim" "$ERR" "reclaimed stale lock"
+check "own expired lock taken with a fresh epoch" "epoch $old_ep -> $(owner_field epoch)" [ "$(owner_field epoch)" -gt "$old_ep" ]
+check "own expired lock taken with a full lease" "lease $(( $(owner_field expires) - $(owner_field epoch) ))" [ "$(( $(owner_field expires) - $(owner_field epoch) ))" = 600 ]
+check "own expired lock: keepalive running" "kpid $(owner_field kpid) not running" is_keepalive "$(owner_field kpid)"
+
+reset
+run acquire --owner alice
+kp=$(owner_field kpid)
+kill "$kp"
+gone_within 2 "$kp" || true
+sleep 2.5
+REMOTE_TEST_LOCK_GRACE=1 run renew --owner alice
+expect_rc "renew with a dead heartbeat refused" 1
+expect_contains "renew with a dead heartbeat: message" "$ERR" "acquire again"
+
+# --- a keepalive exits on its own once its lease ends ---------------------------
+reset
+run acquire --owner alice --lease 1
+kp=$(owner_field kpid)
+check "lease-end keepalive started" "kpid $kp not running" is_keepalive "$kp"
+check "keepalive exits after its lease ends (no takeover)" "keepalive $kp still running" gone_within 4 "$kp"
+check "lease-end: lock left for reclaim" "lock gone" [ -d "$LOCK" ]
+
+# --- take_lock re-checks ownership right before writing -------------------------
+# A date stub plays a racer that reclaimed and retook the lock: on call
+# number $DATE_TRIGGER it rewrites the owner file as mallory.
+DATE_BIN="$ROOT/datebin"
+mkdir -p "$DATE_BIN"
+cat > "$DATE_BIN/date" <<'STUB'
+#!/usr/bin/env bash
+PATH="${PATH#*:}"
+n=$(( $(cat "$STUB_STATE/date.n" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$STUB_STATE/date.n"
+if [ "$n" = "${DATE_TRIGGER:-0}" ]; then
+  printf 'id=mallory\nepoch=%s\nexpires=%s\nhost=x\n' "$(date +%s)" "$(( $(date +%s) + 600 ))" > "$DATE_LOCK/owner"
+fi
+exec date "$@"
+STUB
+chmod +x "$DATE_BIN/date"
+
+reset
+run acquire --owner alice; expect_rc "recheck: alice acquires" 0
+kp=$(owner_field kpid)
+rm -f "$STUB_STATE/date.n"
+PATH="$DATE_BIN:$PATH" DATE_TRIGGER=2 DATE_LOCK="$LOCK" run renew --owner alice
+expect_rc "renew after the lock was retaken by another owner" 1
+check "renew did not overwrite the new owner" "owner is $(owner_field id)" [ "$(owner_field id)" = mallory ]
+check "renew recheck: old keepalive exits" "keepalive $kp still running" gone_within 2 "$kp"
+
+reset
+run acquire --owner alice; expect_rc "recheck: alice acquires again" 0
+rm -f "$STUB_STATE/date.n"
+PATH="$DATE_BIN:$PATH" DATE_TRIGGER=3 DATE_LOCK="$LOCK" run acquire --owner alice
+expect_rc "same-owner acquire after the lock was retaken: BUSY" 75
+check "same-owner acquire did not overwrite the new owner" "owner is $(owner_field id)" [ "$(owner_field id)" = mallory ]
+
+# --- the keepalive tolerates the owner file before its kpid is written ----------
+# A slow hostname widens the gap between the two owner writes; a tiny beat
+# makes the keepalive check inside it.
+HOST_BIN="$ROOT/hostbin"
+mkdir -p "$HOST_BIN"
+cat > "$HOST_BIN/hostname" <<'STUB'
+#!/usr/bin/env bash
+PATH="${PATH#*:}"
+sleep 0.5
+exec hostname "$@"
+STUB
+chmod +x "$HOST_BIN/hostname"
+reset
+PATH="$HOST_BIN:$PATH" REMOTE_TEST_LOCK_BEAT=0.05 run acquire --owner alice
+expect_rc "slow owner write, tiny beat: acquire" 0
+kp=$(owner_field kpid)
+sleep 0.5
+check "keepalive survived the gap before its kpid was written" "keepalive $kp exited" is_keepalive "$kp"
+
+# --- control characters in a lock's id/host are not printed ---------------------
+reset
+mkdir -p "$LOCK"
+printf 'id=ev\033[2Jil\nepoch=%s\nhost=h\033]0;x\007ost\n' "$(date +%s)" > "$LOCK/owner"
+run acquire --owner bob
+expect_rc "control chars: BUSY" 75
+case "$ERR" in *$'\033'*|*$'\007'*) fail "BUSY message has control characters" ;; *) ok "BUSY message has no control characters" ;; esac
+expect_contains "BUSY message shows the cleaned id" "$ERR" "held by ev[2Jil"
+run status
+case "$OUT" in *$'\033'*) fail "status has control characters" ;; *) ok "status has no control characters" ;; esac
+
+# --- the keepalive starts from an absolute script path ------------------------
+reset
+OUT=$(cd "$SCRIPT_DIR/.." && bash ./device-lock.sh acquire --owner alice 2>"$ROOT/err")
+RC=$?; ERR=$(cat "$ROOT/err"); track
+expect_rc "acquire via a relative script path" 0
+kp=$(owner_field kpid)
+sleep 0.5
+check "keepalive from a relative invocation runs" "kpid $kp not running" is_keepalive "$kp"
+case "$(ps -p "$kp" -o command= 2>/dev/null)" in
+  *" /"*device-lock.sh*) ok "keepalive runs the script by absolute path" ;;
+  *) fail "keepalive command: $(ps -p "$kp" -o command= 2>/dev/null)" ;;
+esac
+
 # --- no keepalive outlives the test ------------------------------------------
 kill_keepalives
 leaked=""

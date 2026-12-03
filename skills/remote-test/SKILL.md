@@ -49,8 +49,6 @@ LOCK="$CADENCE_ROOT/skills/remote-test/scripts/device-lock.sh"
 
 The caller needs `CADENCE_API_URL` (hub base URL), `$AGENTD_SESSION_ID` (the remote agent replies to it), and `HUB_API_TOKEN` if the hub requires one (see the `agent-service` skill, Authentication).
 
-## Choosing the host
-
 ## Devices
 
 `--device` names what the test needs:
@@ -62,7 +60,8 @@ The caller needs `CADENCE_API_URL` (hub base URL), `$AGENTD_SESSION_ID` (the rem
 | `android-device` | physical Android phone on USB | `android_host` | `device-lock.sh --device android-device` |
 
 Each phone is leased to one session at a time through `device-lock.sh`, the only device lock:
-- **Lease**: 10 min (`--lease SECS`, `REMOTE_TEST_LOCK_LEASE`). Extend it with `renew` (or by re-acquiring as the same owner) before it ends; an expired lease can be taken by the next `acquire`.
+- **Owner**: the agentd session (`$AGENTD_SESSION_ID`). Outside agentd the default owner differs per shell (`pid-$$`), so pass the same `--owner ID` to every `acquire`, `renew` and `release`.
+- **Lease**: 10 min (`--lease SECS`, 1 to 86400, or `REMOTE_TEST_LOCK_LEASE`). Extend it with `renew` (or by re-acquiring as the same owner) before it ends. Once the lease has expired or the heartbeat is lost, `renew` refuses (exit 1, `lease expired; acquire again`) and the next `acquire` (by anyone, including you) reclaims it and takes a fresh lock.
 - **Keepalive**: `acquire` starts a detached keepalive that writes a heartbeat every 30s. It belongs to the holder's agentd session, so it dies with it; a heartbeat older than 90s marks the lock stale, so a dead holder's lock frees within 2 min.
 - **Not attached**: `acquire` first checks the phone is there (`adb devices` for Android, `xcrun devicectl list devices` for the iPhone). If not, it exits 69 at once with `NOT ATTACHED: <device> is not attached to <host>: ...`, without waiting.
 - **Busy**: held by another owner past `--wait`, it exits 75 (`BUSY: held by ...`).
@@ -195,7 +194,7 @@ bash "$LOCK" renew --device ios-device
 bash "$LOCK" release --device ios-device
 ```
 
-Exit 69 means the phone is not attached; 75 means another session holds it.
+Exit 69 means the phone is not attached; 75 means another session holds it. Outside an agentd session (no `$AGENTD_SESSION_ID`), add the same `--owner ID` to all three commands.
 
 ## Limits
 
@@ -204,4 +203,4 @@ Exit 69 means the phone is not attached; 75 means another session holds it.
 - Sends are rate limited (see the `agent-service` skill, Errors); the remote agent sends once.
 - Delivery is fire-and-forget. The caller's `wait` guard and the durable comment cover a lost message.
 - One session at a time per phone. A lock is stale, and the next `acquire` takes it, when its lease (10 min, `REMOTE_TEST_LOCK_LEASE`) has expired, its heartbeat is older than 90s (`REMOTE_TEST_LOCK_GRACE`: the holder session died), or its epoch is more than 5 minutes in the future. `device-lock.sh status` shows the holder. `REMOTE_TEST_DEVICE_CHECK=0` skips the attached check.
-- The device lock is cooperative: `--owner`, `--lease` and `--force` are not authenticated, so it only coordinates sessions that trust each other (the same OS user). It refuses a lock dir that is relative, has `.` or `..` components, or is `/` or a system dir, and never deletes a lock dir holding anything besides its `owner` file.
+- The device lock is cooperative: `--owner`, `--lease` and `--force` are not authenticated, so it only coordinates sessions that trust each other (the same OS user). The lock dir must be private to that user: it refuses one owned by another user, or that is relative, has `.` or `..` components, or is `/` or a system dir, and never deletes a lock dir holding anything besides its `owner` file.
