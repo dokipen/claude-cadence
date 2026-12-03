@@ -6,6 +6,8 @@ Claude Cadence provides a structured development workflow with git worktrees, ph
 
 This repo also includes a thin Codex compatibility layer that reuses the existing Claude prompts, scripts, and `CLAUDE.md` as the source of truth. See [docs/codex-compatibility.md](docs/codex-compatibility.md).
 
+It also ships a native Antigravity (`agy`) plugin, generated from the same Claude files. See [docs/agy-compatibility.md](docs/agy-compatibility.md).
+
 ## Codex
 
 Codex support is packaged as a compatibility layer rather than a second copy of the workflow docs:
@@ -19,6 +21,27 @@ When updating Cadence workflows, edit the existing Claude files first and then r
 ```bash
 python3 scripts/sync-codex.py
 ```
+
+## Antigravity (`agy`)
+
+The Antigravity plugin lives in `.agents/plugins/cadence/`. It is generated, not hand-written:
+
+- `scripts/sync-agy.py` translates `commands/`, `skills/`, `agents/` and `.claude-plugin/plugin.json` into an `agy` bundle (`plugin.json`, `mcp_config.json`, `rules/AGENTS.md`, `agents/`, `skills/`)
+- `scripts/install-agy.sh` stages a self-contained copy and installs it with `agy plugin install`
+
+When updating Cadence workflows, edit the Claude files first, then regenerate the bundle and commit it with your change (CI runs `--check` and fails on a stale bundle):
+
+```bash
+python3 scripts/sync-agy.py
+```
+
+To use the plugin:
+
+- **In a Cadence clone:** run `agy` there; `.agents/plugins/cadence/` is discovered automatically.
+- **From another repo, in place:** `agy --add-dir /path/to/claude-cadence`. The clone's bundle and MCP servers load in place, so a `git pull` updates them. agentd `agy` profiles do this with `--add-dir {{.PluginDir}}`.
+- **Installed for every session:** `bash scripts/install-agy.sh` (needs `node` and `agy`). Rerun it after updating the clone.
+
+Under `agy`, issues-mcp runs from the plugin directory and cannot read your repo's `CLAUDE.md`, so set `ISSUES_API_URL` in the environment or `apiUrl` in `~/.issues-cli/config.json`. `/lead-watch` and `/refine-watch` still need a Claude Code host. Details are in [docs/agy-compatibility.md](docs/agy-compatibility.md).
 
 ## Installation
 
