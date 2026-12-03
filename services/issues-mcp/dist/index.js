@@ -35004,7 +35004,7 @@ function describeNetworkError(err5) {
   return formatCoded(code, hasLocation(cause) ? cause : entry);
 }
 function redactUrl(url) {
-  return url.replace(/^((?:[a-z][a-z0-9+.-]*:\/\/)?)[^/?#]*@/i, "$1");
+  return url.replace(/^((?:(?:[a-z][a-z0-9+.-]*:)?\/\/)?)[^/?#]*@/i, "$1");
 }
 function toNetworkError(error2, url) {
   if (error2 instanceof NetworkError) return error2;

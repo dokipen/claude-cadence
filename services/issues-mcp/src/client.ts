@@ -182,7 +182,7 @@ export function describeNetworkError(err: unknown): string | null {
  * credentials never reach error messages. An `@` in the path or query is kept.
  */
 export function redactUrl(url: string): string {
-  return url.replace(/^((?:[a-z][a-z0-9+.-]*:\/\/)?)[^/?#]*@/i, "$1");
+  return url.replace(/^((?:(?:[a-z][a-z0-9+.-]*:)?\/\/)?)[^/?#]*@/i, "$1");
 }
 
 /**

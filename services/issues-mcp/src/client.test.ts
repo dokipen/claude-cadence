@@ -286,6 +286,7 @@ describe("redactUrl", () => {
   it("removes userinfo when there is no scheme", () => {
     expect(redactUrl("user:pw@host:4000")).toBe("host:4000");
     expect(redactUrl("user@host")).toBe("host");
+    expect(redactUrl("//user:pw@host:4000")).toBe("//host:4000");
     expect(redactUrl("user:pw@host:4000/graphql")).toBe("host:4000/graphql");
   });
 
