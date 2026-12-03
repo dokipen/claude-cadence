@@ -835,11 +835,13 @@ log:
 dial tcp 192.168.x.x:443: connect: no route to host
 ```
 
-even though the host is otherwise reachable on the LAN.
+even though the host is otherwise reachable on the LAN. Processes started inside agent sessions fail the same way: Node reports `EHOSTUNREACH`, the `issues` CLI `fetch failed`, the issues MCP server "Authentication failed". Apple binaries such as `curl` still work, because they are exempt.
 
-**Cause:** macOS requires explicit permission for processes to access local network hosts. Interactive terminal processes inherit the terminal's Local Network permission, but launchd agents must be independently approved. macOS may silently deny connections without prompting.
+**Cause:** macOS requires explicit permission for processes to access local network hosts. Interactive terminal processes inherit the terminal's Local Network permission, but launchd agents must be independently approved, and every process an agent session starts is attributed to agentd. macOS may silently deny connections without prompting. It tracks the agent by its code signature, so an ad-hoc signed build (a bare cdhash that changes on every build) loses the permission on every deploy.
 
-**Fix:** Open **System Settings > Privacy & Security > Local Network** and enable access for `agentd`. If it does not appear by name, look for `a.out` — the default identifier for Go binaries.
+**Prevention:** `deploy.sh` signs agentd on macOS with a stable Apple identity and the identifier `com.cadence.agentd` (`AGENTD_CODESIGN_IDENTITY`, default: the first Developer ID Application, else Apple Development identity in the keychain), so the permission survives redeploys. Check with `codesign -d -r - ~/bin/agentd`: a bare `cdhash H"…"` means ad-hoc. See `skills/deploy-agentd/SKILL.md`.
+
+**Fix:** Open **System Settings > Privacy & Security > Local Network** and enable access for `agentd`. If it does not appear by name, look for `a.out` — the default identifier for unsigned Go binaries.
 
 After granting permission, restart the service:
 
