@@ -120,62 +120,34 @@ describe("handleError", () => {
       if (cause !== undefined) (e as any).cause = cause;
       return e;
     }
-    function out(): string {
-      return mockConsoleError.mock.calls.map(([msg]) => msg).join("\n");
-    }
     beforeEach(() => {
       mockIsAuthError.mockReturnValue(false);
     });
 
-    it("appends code, address and port from the cause", () => {
+    // Edge cases of the cause formatting live in network.test.ts; these only
+    // check that handleError wires the detail into its message.
+    it("appends the cause detail to the message", () => {
       handleError(fetchFailed(Object.assign(new Error("connect EHOSTUNREACH 192.168.86.28:443"),
         { code: "EHOSTUNREACH", address: "192.168.86.28", port: 443 })));
-      expect(out()).toContain("Error: fetch failed (EHOSTUNREACH 192.168.86.28:443)");
+      expect(mockConsoleError).toHaveBeenCalledTimes(1);
+      expect(mockConsoleError).toHaveBeenCalledWith(
+        "Error: fetch failed (EHOSTUNREACH 192.168.86.28:443)");
       expect(mockExit).toHaveBeenCalledWith(1);
-    });
-
-    it("falls back to hostname when there is no address", () => {
-      handleError(fetchFailed(Object.assign(new Error("getaddrinfo ENOTFOUND issues.example"),
-        { code: "ENOTFOUND", hostname: "issues.example" })));
-      expect(out()).toContain("fetch failed (ENOTFOUND issues.example)");
-    });
-
-    it("shows only the code when no address or hostname", () => {
-      handleError(fetchFailed(Object.assign(new Error("x"), { code: "ENOTFOUND" })));
-      expect(out()).toContain("fetch failed (ENOTFOUND)");
-    });
-
-    it("uses the first coded entry of an AggregateError without its own code", () => {
-      const agg = new AggregateError([
-        Object.assign(new Error("a"), { code: "ECONNREFUSED", address: "::1", port: 4000 }),
-        Object.assign(new Error("b"), { code: "ECONNREFUSED", address: "127.0.0.1", port: 4000 }),
-      ], "");
-      handleError(fetchFailed(agg));
-      expect(out()).toContain("(ECONNREFUSED ::1:4000)");
-      expect(out()).not.toContain("127.0.0.1");
-    });
-
-    it("uses an AggregateError's own code with the first entry's address", () => {
-      const agg = Object.assign(new AggregateError([
-        new Error("no code here"),
-        Object.assign(new Error("a"), { address: "::1", port: 4000 }),
-      ], ""), { code: "ECONNREFUSED" });
-      handleError(fetchFailed(agg));
-      expect(out()).toContain("(ECONNREFUSED ::1:4000)");
     });
 
     it("leaves the message unchanged with no cause", () => {
       handleError(fetchFailed());
-      expect(out()).toContain("Error: fetch failed");
-      expect(out()).not.toContain("(");
+      expect(mockConsoleError).toHaveBeenCalledTimes(1);
+      expect(mockConsoleError).toHaveBeenCalledWith("Error: fetch failed");
     });
 
-    it("leaves a non-network error with a code-less cause unchanged", () => {
-      const e = new Error("Something else");
-      (e as any).cause = new Error("inner");
+    it("does not repeat the detail when the message already names the code", () => {
+      const e = Object.assign(new Error("connect ECONNREFUSED 1.2.3.4:443"), {
+        cause: { code: "ECONNREFUSED", address: "1.2.3.4", port: 443 },
+      });
       handleError(e);
-      expect(out()).toContain("Error: Something else");
-      expect(out()).not.toContain("(");
+      expect(mockConsoleError).toHaveBeenCalledTimes(1);
+      expect(mockConsoleError).toHaveBeenCalledWith("Error: connect ECONNREFUSED 1.2.3.4:443");
     });
   });
 });

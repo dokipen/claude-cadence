@@ -1,0 +1,83 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+
+const mockBootstrapAuth = vi.fn();
+
+// Keep the real NetworkError/toNetworkError; mock only the auth bootstrap.
+vi.mock("./client.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./client.js")>();
+  return { ...actual, bootstrapAuth: () => mockBootstrapAuth() };
+});
+
+const mockGetAuthToken = vi.fn();
+const mockGetDefaultProjectName = vi.fn();
+const mockGetDefaultProjectId = vi.fn();
+const mockSetResolvedProjectId = vi.fn();
+
+vi.mock("./config.js", () => ({
+  getApiUrl: () => "http://localhost:4000/graphql",
+  getAuthToken: () => mockGetAuthToken(),
+  getDefaultProjectName: () => mockGetDefaultProjectName(),
+  getDefaultProjectId: () => mockGetDefaultProjectId(),
+  setResolvedProjectId: (id: string) => mockSetResolvedProjectId(id),
+}));
+
+const mockResolveProjectName = vi.fn();
+vi.mock("./projects.js", () => ({
+  resolveProjectName: (name: string) => mockResolveProjectName(name),
+}));
+
+const { ensureInit, initFailureMessage } = await import("./init.js");
+const { NetworkError } = await import("./client.js");
+
+function networkError() {
+  return new NetworkError(
+    "Cannot reach issues server at http://localhost:4000/graphql: fetch failed (EHOSTUNREACH 192.168.86.28:443)",
+    { cause: new TypeError("fetch failed") },
+  );
+}
+
+describe("ensureInit", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    mockGetAuthToken.mockReturnValue(undefined);
+    mockGetDefaultProjectName.mockReturnValue(undefined);
+    mockGetDefaultProjectId.mockReturnValue(undefined);
+  });
+
+  it("reports an unreachable server instead of an auth failure", async () => {
+    mockBootstrapAuth.mockRejectedValueOnce(networkError());
+
+    const err = await ensureInit().then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(NetworkError);
+    const text = initFailureMessage(err);
+    expect(text).toMatch(/^Initialization failed: /);
+    expect(text).toContain("Cannot reach issues server");
+    expect(text).toContain("EHOSTUNREACH 192.168.86.28:443");
+    expect(text).not.toContain("Authentication failed");
+  });
+
+  it("still reports Authentication failed when bootstrapAuth returns false", async () => {
+    mockBootstrapAuth.mockResolvedValueOnce(false);
+
+    const err = await ensureInit().then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(NetworkError);
+    expect(initFailureMessage(err)).toBe(
+      "Initialization failed: Authentication failed. Set ISSUES_AUTH_TOKEN or ensure `gh auth token` returns a valid token.",
+    );
+  });
+
+  // Runs last: a successful init stays cached for the rest of this module.
+  it("clears the init promise after a failure so the next call retries", async () => {
+    mockBootstrapAuth
+      .mockRejectedValueOnce(networkError())
+      .mockResolvedValueOnce(true);
+
+    await expect(ensureInit()).rejects.toBeInstanceOf(NetworkError);
+    await expect(ensureInit()).resolves.toBeUndefined();
+    expect(mockBootstrapAuth).toHaveBeenCalledTimes(2);
+  });
+});

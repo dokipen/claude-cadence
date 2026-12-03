@@ -1,3 +1,5 @@
+// Keep in sync with describeNetworkError in services/issues-mcp/src/client.ts
+// (#808): the MCP server ships a self-contained bundle, so it has its own copy.
 interface NetFields {
   code?: unknown;
   address?: unknown;
@@ -15,8 +17,22 @@ function str(value: unknown): string | undefined {
   return typeof value === "string" && value !== "" ? value : undefined;
 }
 
+// Node/undici error codes: ECONNREFUSED, EAI_AGAIN, UND_ERR_CONNECT_TIMEOUT...
+const CODE_RE = /^[A-Z][A-Z0-9_]+$/;
+
+function errorCode(f: NetFields | null | undefined): string | undefined {
+  const code = str(f?.code);
+  return code !== undefined && CODE_RE.test(code) ? code : undefined;
+}
+
 function hasLocation(f: NetFields): boolean {
   return str(f.address) !== undefined || str(f.hostname) !== undefined;
+}
+
+/** "addr:port", bracketing IPv6 addresses as Node does ("[::1]:4000"). */
+function formatAddress(address: string, port: unknown): string {
+  if (typeof port !== "number" && str(port) === undefined) return address;
+  return address.includes(":") ? `[${address}]:${String(port)}` : `${address}:${String(port)}`;
 }
 
 /**
@@ -34,19 +50,14 @@ export function describeNetworkError(err: unknown): string | null {
     ? cause.errors.map(asFields).filter((e): e is NetFields => e !== null)
     : [];
   const entry =
-    entries.find((e) => str(e.code) !== undefined) ?? entries.find(hasLocation);
+    entries.find((e) => errorCode(e) !== undefined) ?? entries.find(hasLocation);
 
-  const code = str(cause.code) ?? str(entry?.code);
+  const code = errorCode(cause) ?? errorCode(entry);
   if (!code) return null;
 
   const loc = hasLocation(cause) ? cause : entry;
   const address = str(loc?.address);
-  if (address) {
-    const port = loc?.port;
-    return typeof port === "number" || str(port) !== undefined
-      ? `${code} ${address}:${String(port)}`
-      : `${code} ${address}`;
-  }
+  if (address) return `${code} ${formatAddress(address, loc?.port)}`;
   const hostname = str(loc?.hostname);
   return hostname ? `${code} ${hostname}` : code;
 }

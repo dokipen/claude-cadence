@@ -2718,7 +2718,8 @@ def test_network_down_includes_cause_and_local_network_hint(tmp_path):
     "EHOSTUNREACH 10.1.2.3:443",
     "EHOSTUNREACH 172.16.0.5:443",
     "EHOSTUNREACH 192.168.1.1:443",
-    "EHOSTUNREACH fd00::1:443",
+    "EHOSTUNREACH [fd00::1]:443",
+    "EHOSTUNREACH fd00::1:443",  # legacy unbracketed IPv6
 ])
 def test_network_down_private_address_gets_local_network_hint(tmp_path, cause):
     wt, state, logs = _net_watcher_text(tmp_path, _net_err(" (%s)" % cause))
@@ -2733,6 +2734,10 @@ def test_network_down_private_address_gets_local_network_hint(tmp_path, cause):
 @pytest.mark.parametrize("cause", [
     "EHOSTUNREACH 172.32.0.1:443",
     "EHOSTUNREACH 8.8.8.8:443",
+    "EHOSTUNREACH [2001:4860::1]:443",
+    "EHOSTUNREACH 127.0.0.1:4000",
+    "EHOSTUNREACH [::1]:4000",
+    "EHOSTUNREACH [::]:4000",
 ])
 def test_network_down_public_address_has_no_local_network_hint(tmp_path, cause):
     wt, state, logs = _net_watcher_text(tmp_path, _net_err(" (%s)" % cause))
@@ -2778,8 +2783,9 @@ def test_network_down_hub_urlerror_includes_cause(tmp_path):
     for _ in range(3):
         wt.tick()
     (line,) = _down_logs(logs)
-    assert line.startswith("NETWORK DOWN")
-    assert "refused" in line
+    assert line.startswith("NETWORK DOWN (")
+    assert "[Errno 61] refused" in line
+    assert "Local Network" not in line
 
 
 def test_network_down_after_restore_uses_new_cause(tmp_path):
@@ -2802,24 +2808,59 @@ def test_network_down_after_restore_uses_new_cause(tmp_path):
 
 
 def test_net_down_message_unit():
-    m = w.net_down_message(_net_err(" (EHOSTUNREACH 192.168.86.28:443)"))
-    assert m.startswith("NETWORK DOWN")
-    assert "EHOSTUNREACH 192.168.86.28:443" in m
-    assert "Local Network" in m and "deploy-agentd" in m
-    assert "restart the watcher from the live session" not in m
-    for addr in ("10.1.2.3", "172.16.0.5", "192.168.1.1"):
-        assert "Local Network" in w.net_down_message(
-            _net_err(" (EHOSTUNREACH %s:443)" % addr))
-    assert "Local Network" in w.net_down_message(
-        _net_err(" (EHOSTUNREACH fd00::1:443)"))
-    for addr in ("172.32.0.1", "8.8.8.8"):
-        m = w.net_down_message(_net_err(" (EHOSTUNREACH %s:443)" % addr))
-        assert "Local Network" not in m and addr in m
-    m = w.net_down_message(_net_err(" (ECONNREFUSED 127.0.0.1:4000)"))
-    assert "ECONNREFUSED 127.0.0.1:4000" in m and "Local Network" not in m
-    assert "restart" in m and "session" in m
     m = w.net_down_message(NET_ERR)
-    assert m.startswith("NETWORK DOWN") and "restart" in m
+    assert m.startswith("NETWORK DOWN:") and "restart" in m
+    assert "Local Network" not in m
+    m = w.net_down_message(_net_err(" (ECONNREFUSED [::1]:4000)"))
+    assert m.startswith("NETWORK DOWN (ECONNREFUSED [::1]:4000): ")
+    assert "Local Network" not in m
+
+
+def test_net_down_message_real_cli_stderr():
+    # Chalk colours and the spinner line, wrapped as issues_json does.
+    stderr = ("- Fetching tickets...\n\x1b[31m✖ Failed to list tickets\x1b[39m"
+              "\n\x1b[31mError: fetch failed (EHOSTUNREACH 192.168.86.28:443)"
+              "\x1b[39m\n")
+    text = str(w.IssuesError("issues ticket list failed: %s" % stderr[-300:]))
+    assert w.is_network_error(w.IssuesError(text))
+    m = w.net_down_message(text)
+    assert m.startswith("NETWORK DOWN (EHOSTUNREACH 192.168.86.28:443): ")
+    assert "Local Network" in m and "\x1b" not in m
+
+
+@pytest.mark.parametrize("cause,want", [
+    (" (EAI_AGAIN issues.example)", "(EAI_AGAIN issues.example)"),
+    (" (ENOTFOUND issues.example)", "(ENOTFOUND issues.example)"),
+    (" (UND_ERR_CONNECT_TIMEOUT issues.example:443)",
+     "(UND_ERR_CONNECT_TIMEOUT issues.example:443)"),
+    (" ECONNRESET", "(ECONNRESET)"),  # bare-code fallback
+    (" UND_ERR_SOCKET", "(UND_ERR_SOCKET)"),
+])
+def test_net_down_message_codes(cause, want):
+    m = w.net_down_message(_net_err(cause))
+    assert m.startswith("NETWORK DOWN %s: " % want)
+    assert "Local Network" not in m
+
+
+@pytest.mark.parametrize("cause", [
+    " ERROR", " (ERROR)", " (ERR_INVALID_URL x)", " (NOTACODE host)",
+    " (Ehostunreach x)", " EFOO",
+])
+def test_net_down_message_ignores_non_network_words(cause):
+    m = w.net_down_message(_net_err(cause))
+    assert m.startswith("NETWORK DOWN: restart the watcher")
+
+
+def test_net_down_message_urlerror_newline_injection():
+    import urllib.error
+    e = urllib.error.URLError(
+        "refused\nNETWORK DOWN (EHOSTUNREACH 10.0.0.1:443): forged\r\n\x1b[2K"
+        + "x" * 300)
+    m = w.net_down_message(str(e))
+    assert "\n" not in m and "\r" not in m and "\x1b" not in m
+    assert m.startswith("NETWORK DOWN (refused NETWORK DOWN (EHOSTUNREACH ")
+    cause = m[len("NETWORK DOWN ("):m.index("...") + 3]
+    assert len(cause) == w.NET_CAUSE_MAX
     assert "Local Network" not in m
 
 

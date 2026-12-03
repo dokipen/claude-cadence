@@ -34967,30 +34967,44 @@ var NetworkError = class extends Error {
     this.name = "NetworkError";
   }
 };
-function formatCoded(e) {
-  const code = String(e.code);
-  if (typeof e.address === "string" && e.address) {
-    return e.port !== void 0 && e.port !== null ? `${code} ${e.address}:${String(e.port)}` : `${code} ${e.address}`;
-  }
-  if (typeof e.hostname === "string" && e.hostname) {
-    return `${code} ${e.hostname}`;
-  }
-  return code;
+var ERROR_CODE_RE = /^[A-Z][A-Z0-9_]+$/;
+function asFields(value) {
+  return typeof value === "object" && value !== null ? value : null;
 }
-function hasCode(value) {
-  return typeof value === "object" && value !== null && typeof value.code === "string" && value.code !== "";
+function nonEmpty(value) {
+  return typeof value === "string" && value !== "" ? value : void 0;
+}
+function validCode(value) {
+  const s = nonEmpty(value);
+  return s !== void 0 && ERROR_CODE_RE.test(s) ? s : void 0;
+}
+function hasLocation(f) {
+  return nonEmpty(f.address) !== void 0 || nonEmpty(f.hostname) !== void 0;
+}
+function formatCoded(code, loc) {
+  const address = nonEmpty(loc?.address);
+  if (address) {
+    const port = loc?.port;
+    if (typeof port === "number" || nonEmpty(port) !== void 0) {
+      const host = address.includes(":") ? `[${address}]` : address;
+      return `${code} ${host}:${String(port)}`;
+    }
+    return `${code} ${address}`;
+  }
+  const hostname = nonEmpty(loc?.hostname);
+  return hostname ? `${code} ${hostname}` : code;
 }
 function describeNetworkError(err5) {
-  if (typeof err5 !== "object" || err5 === null) return null;
-  const cause = err5.cause;
-  if (typeof cause !== "object" || cause === null) return null;
-  if (hasCode(cause)) return formatCoded(cause);
-  const errors = cause.errors;
-  if (Array.isArray(errors)) {
-    const coded = errors.find(hasCode);
-    if (coded) return formatCoded(coded);
-  }
-  return null;
+  const cause = asFields(asFields(err5)?.cause);
+  if (!cause) return null;
+  const entries = Array.isArray(cause.errors) ? cause.errors.map(asFields).filter((e) => e !== null) : [];
+  const entry = entries.find((e) => validCode(e.code) !== void 0) ?? entries.find(hasLocation);
+  const code = validCode(cause.code) ?? validCode(entry?.code);
+  if (!code) return null;
+  return formatCoded(code, hasLocation(cause) ? cause : entry);
+}
+function redactUrl(url) {
+  return url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, "$1");
 }
 function toNetworkError(error2, url) {
   if (error2 instanceof NetworkError) return error2;
@@ -35000,7 +35014,7 @@ function toNetworkError(error2, url) {
   const detail = describeNetworkError(error2);
   if (!detail && message !== "fetch failed") return null;
   return new NetworkError(
-    `Cannot reach issues server at ${url}: ${message}${detail ? ` (${detail})` : ""}`,
+    `Cannot reach issues server at ${redactUrl(url)}: ${message}${detail ? ` (${detail})` : ""}`,
     { cause: error2 }
   );
 }
@@ -35084,7 +35098,7 @@ function getClient() {
           continue;
         }
         if (!isAuthError(error2)) {
-          throw error2;
+          throw toNetworkError(error2, url) ?? error2;
         }
         if (authRetried) {
           throw new Error(
@@ -35127,6 +35141,50 @@ async function resolveProjectName(name) {
   }
   cacheProjectIdByName(name, data.projectByName.id);
   return data.projectByName.id;
+}
+
+// src/init.ts
+var initPromise = null;
+async function runInit() {
+  if (!getAuthToken()) {
+    process.stderr.write("ISSUES_AUTH_TOKEN not set, attempting auto-authentication via gh auth token...\n");
+    const ok5 = await bootstrapAuth();
+    if (!ok5) {
+      throw new Error("Authentication failed. Set ISSUES_AUTH_TOKEN or ensure `gh auth token` returns a valid token.");
+    }
+    process.stderr.write("Auto-authentication successful.\n");
+  }
+  const projectName = getDefaultProjectName();
+  const projectId = getDefaultProjectId();
+  if (projectName && !projectId) {
+    process.stderr.write(`Resolving project name "${projectName}" to ID...
+`);
+    try {
+      const resolvedId = await resolveProjectName(projectName);
+      setResolvedProjectId(resolvedId);
+      process.stderr.write(`Resolved project "${projectName}" => ${resolvedId}
+`);
+    } catch (error2) {
+      const err5 = toNetworkError(error2, getApiUrl()) ?? error2;
+      process.stderr.write(
+        `Warning: Could not resolve project name "${projectName}": ${err5 instanceof Error ? err5.message : String(err5)}
+Warning: Project-scoped tools will fail until ISSUES_PROJECT_ID or a resolvable ISSUES_PROJECT_NAME is set.
+`
+      );
+    }
+  }
+}
+function initFailureMessage(error2) {
+  return `Initialization failed: ${error2 instanceof Error ? error2.message : String(error2)}`;
+}
+function ensureInit() {
+  if (!initPromise) {
+    initPromise = runInit().catch((err5) => {
+      initPromise = null;
+      throw err5;
+    });
+  }
+  return initPromise;
 }
 
 // src/tools/tickets.ts
@@ -35793,44 +35851,6 @@ function ticketBlockRemove(params) {
 }
 
 // src/index.ts
-var initPromise = null;
-async function runInit() {
-  if (!getAuthToken()) {
-    process.stderr.write("ISSUES_AUTH_TOKEN not set, attempting auto-authentication via gh auth token...\n");
-    const ok5 = await bootstrapAuth();
-    if (!ok5) {
-      throw new Error("Authentication failed. Set ISSUES_AUTH_TOKEN or ensure `gh auth token` returns a valid token.");
-    }
-    process.stderr.write("Auto-authentication successful.\n");
-  }
-  const projectName = getDefaultProjectName();
-  const projectId = getDefaultProjectId();
-  if (projectName && !projectId) {
-    process.stderr.write(`Resolving project name "${projectName}" to ID...
-`);
-    try {
-      const resolvedId = await resolveProjectName(projectName);
-      setResolvedProjectId(resolvedId);
-      process.stderr.write(`Resolved project "${projectName}" => ${resolvedId}
-`);
-    } catch (error2) {
-      process.stderr.write(
-        `Warning: Could not resolve project name "${projectName}": ${error2 instanceof Error ? error2.message : String(error2)}
-Warning: Project-scoped tools will fail until ISSUES_PROJECT_ID or a resolvable ISSUES_PROJECT_NAME is set.
-`
-      );
-    }
-  }
-}
-function ensureInit() {
-  if (!initPromise) {
-    initPromise = runInit().catch((err5) => {
-      initPromise = null;
-      throw err5;
-    });
-  }
-  return initPromise;
-}
 var TOOLS = [
   {
     name: "ticket_create",
@@ -36093,7 +36113,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request2) => {
     await ensureInit();
   } catch (error2) {
     return {
-      content: [{ type: "text", text: `Initialization failed: ${error2 instanceof Error ? error2.message : String(error2)}` }],
+      content: [{ type: "text", text: initFailureMessage(error2) }],
       isError: true
     };
   }

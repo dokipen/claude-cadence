@@ -780,36 +780,69 @@ AUTH_MSG = 'AUTH EXPIRED: run "gh auth token | issues auth login --pat -"'
 NET_RESTART = "kill the saved PID, relaunch with the same --state-dir"
 NET_RESTORED_MSG = "network restored"
 # The issues CLI's cause suffix (services/issues-cli/src/errors.ts):
-# `fetch failed (EHOSTUNREACH 192.168.86.28:443)`.
-_NET_CAUSE_RE = re.compile(r"\((E[A-Z]+(?: [^()\s]+)?)\)")
-_NET_CODE_RE = re.compile(r"\bE[A-Z_]{3,}\b")
+# `fetch failed (EHOSTUNREACH 192.168.86.28:443)`,
+# `(ECONNREFUSED [::1]:4000)`, `(ENOTFOUND issues.example)`,
+# `(UND_ERR_CONNECT_TIMEOUT host:443)`. Only failed calls' stderr is
+# scanned (issues_json), so ticket text cannot supply a cause. Codes are
+# errno-style (E..., but not ERROR or Node's ERR_*) or undici's UND_ERR_*.
+_NET_CAUSE_RE = re.compile(
+    r"\(((?:E(?!RR)[A-Z][A-Z0-9_]+|UND_ERR_[A-Z0-9_]+)(?: [^()\s]+)?)\)")
+# Bare codes without the CLI's parentheses: known network codes only.
+_NET_CODE_RE = re.compile(
+    r"\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|ENETUNREACH"
+    r"|EHOSTUNREACH|UND_ERR_[A-Z0-9_]+)\b")
 _URLERROR_RE = re.compile(r"<urlopen error (.+)>", re.S)
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+NET_CAUSE_MAX = 120
+
+
+def _clean_cause(cause):
+    """One line, no control characters, at most NET_CAUSE_MAX chars: the
+    cause goes into a log line (no log forging)."""
+    cause = " ".join(_CTRL_RE.sub("", cause).split())
+    if len(cause) > NET_CAUSE_MAX:
+        cause = cause[:NET_CAUSE_MAX - 3] + "..."
+    return cause or None
 
 
 def _net_cause(text):
     """The cause named in a network error's text, or None."""
-    causes = _NET_CAUSE_RE.findall(text)
-    if causes:
-        return causes[-1]
+    # urllib's text first: its reason is free text and must not be read
+    # as the CLI's `(CODE addr)` suffix.
     m = _URLERROR_RE.search(text)
     if m:
-        return m.group(1).strip()
+        return _clean_cause(m.group(1))
+    causes = _NET_CAUSE_RE.findall(text)
+    if causes:
+        return _clean_cause(causes[-1])
     codes = _NET_CODE_RE.findall(text)
     return codes[-1] if codes else None
 
 
-def _is_private_addr(addr):
-    """True if `addr` (IPv4/IPv6, optional :port) is a private address."""
-    addr = addr.strip("[]")
-    # Port first: "fd00::1:443" also parses as a bare IPv6 address.
-    cands = [addr]
+def _addr_host_candidates(addr):
+    """Possible IP strings in `addr`: `[v6]:port`, `a.b.c.d:port`, a bare
+    IP, or the legacy unbracketed `fd00::1:443` form."""
+    m = re.fullmatch(r"\[([^\]]+)\](?::\d+)?", addr)
+    if m:
+        return [m.group(1)]
+    if addr.count(":") == 1:
+        return [addr.split(":", 1)[0]]
     if ":" in addr:
-        cands.insert(0, addr.rsplit(":", 1)[0].strip("[]"))
-    for c in cands:
+        # Port first: "fd00::1:443" also parses as a bare IPv6 address.
+        return [addr.rsplit(":", 1)[0], addr]
+    return [addr]
+
+
+def _is_private_addr(addr):
+    """True if `addr` (IPv4/IPv6, optional port) is a private LAN address.
+    Loopback and unspecified addresses are not: EHOSTUNREACH to them is
+    not a macOS Local Network permission problem."""
+    for c in _addr_host_candidates(addr):
         try:
-            return ipaddress.ip_address(c).is_private
+            ip = ipaddress.ip_address(c)
         except ValueError:
             continue
+        return ip.is_private and not (ip.is_loopback or ip.is_unspecified)
     return False
 
 

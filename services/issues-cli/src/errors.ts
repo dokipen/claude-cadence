@@ -18,7 +18,10 @@ export function handleError(error: unknown): never {
       }
     } else {
       const detail = describeNetworkError(error);
-      const suffix = detail ? ` (${detail})` : "";
+      // Skip the suffix when the message already names the code
+      // (e.g. "connect ECONNREFUSED 1.2.3.4:443").
+      const code = detail?.split(" ")[0];
+      const suffix = detail && code && !error.message.includes(code) ? ` (${detail})` : "";
       console.error(chalk.red(`Error: ${error.message}${suffix}`));
     }
   } else {
