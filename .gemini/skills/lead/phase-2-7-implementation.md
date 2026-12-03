@@ -31,6 +31,10 @@ For each task from the Phase 1 breakdown, delegate to an agent:
 2. For bug fixes: verify the reproduction test now passes
 3. Fix failures, re-run until all pass
 
+#### Checks this host can't run
+
+Some checks need macOS/iOS-only tooling (iOS Simulator, Xcode, `simctl`, Fastlane) or a physical Android device plugged into a Mac. This applies when the change touches iOS/macOS-only code, the ticket is labeled `platform:ios`, or verification or QA needs a real Android device. If the current host can't run the check, use the `remote-test` skill to run it on another agentd host. Do not skip the check or hand it to a human. Post the PASS/FAIL/BLOCKED/BUSY result on the PR (on the ticket if there is no PR yet).
+
 ### Phase 4: PR Creation
 
 1. Use `/create-pr` to create the pull request. Link to the issue with `Fixes #[NUMBER]`.
@@ -106,13 +110,15 @@ VISUAL_PATTERN='^services/issues-ui/'            # from ### Visual/UI changes
 
 Run **both** applicable sub-sections below. A PR that touches both agent-service and UI code requires both setup paths.
 
+If QA needs an iOS Simulator, other macOS-only tooling or a physical Android device that this host doesn't have, delegate it with the `remote-test` skill (see [Checks this host can't run](#checks-this-host-cant-run) in Phase 3) instead of asking a human to run it.
+
 #### Visual/UI changes
 
 1. **Run the QA environment setup script** from the worktree:
    ```bash
    bash "$CADENCE_ROOT/commands/lead/scripts/start-qa-env.sh" "$WORKTREE_DIR"
    ```
-   The script handles `.env.dev` setup, port discovery, and compose stack startup. It prints the QA URL (`http://HOST_IP:PORT/`) and opens it in the browser. If `.env.dev` is missing, the script copies `.env.dev.example` and continues automatically — no manual secret editing needed for UI-only QA.
+   The script handles `.env.dev` setup, port discovery, and compose stack startup. It prints the QA URL (`http://HOST_IP:PORT/`) and, if the host has `open` or `xdg-open`, tries to open it in a desktop browser. Headless Linux hosts have none, so drive the URL yourself (see [Web QA on Linux hosts](#web-qa-on-linux-hosts)). If `.env.dev` is missing, the script copies `.env.dev.example` and continues automatically — no manual secret editing needed for UI-only QA.
 
    **What requires a rebuild vs. what picks up automatically:**
    - Changes to `services/issues-ui/` (frontend) are reflected immediately via Vite HMR — no rebuild needed.
@@ -122,6 +128,24 @@ Run **both** applicable sub-sections below. A PR that touches both agent-service
      ```
 2. Wait for user feedback (user intervention required)
 3. Address issues if reported, return to Phase 5 after fixes
+
+#### Web QA on Linux hosts
+
+Drive the QA URL from `start-qa-env.sh` yourself before handing it to the user.
+
+- **Linux agentd hosts** (e.g. bootsy) have no desktop Chrome and no Claude in Chrome. Use the `browser` MCP tools: `mcp__browser__browser_navigate`, `browser_click`, `browser_type`, `browser_take_screenshot`, `browser_console_messages`, `browser_network_requests`. The session's headless Chromium starts automatically.
+- **macOS hosts** keep using Claude in Chrome (`mcp__claude-in-chrome__*`).
+- **Check the URL is reachable from the host** first, e.g. `curl -fsS -o /dev/null http://HOST_IP:PORT/` with the printed URL. If it fails, fix the stack before you browse.
+- **Hand a step to a human** when it needs one (OAuth consent for a test app, a CAPTCHA, a test-account login):
+  ```bash
+  bash "$CADENCE_ROOT/skills/headless-browser/scripts/browser.sh" takeover --reason "Click Authorize on the GitHub OAuth page"
+  ```
+  Paste the printed `NEEDS HUMAN: ...` message, with its `ssh -N -L 127.0.0.1:...` and `chrome://inspect` recipe, to the user. Say exactly what you are waiting for, then end the turn. When the user says "continue", take a fresh snapshot of the page before acting.
+- **Dedicated test accounts only.** Anything the human types during a takeover is visible to the agent through page snapshots, network logs and browser storage. Never ask for a personal or production login.
+- **Never expose CDP.** Do not bind it to `0.0.0.0` or route it through the hub. Use only the throwaway profile; never enter real credentials.
+- **Cleanup:** the browser process dies when the session ends. Its profile dir is removed by the next `browser.sh sweep` (every `start` runs one), or earlier by the watchdog or `browser.sh stop`.
+
+Popups, file pickers and native dialogs need noVNC (#819). Host setup and `--mcp-config` wiring: [headless-browser skill](../../skills/headless-browser/SKILL.md).
 
 #### Agent-service changes
 
