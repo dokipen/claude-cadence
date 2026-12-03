@@ -66,11 +66,20 @@ Before running tests, read `CLAUDE.md` for:
 When you review a PR (lead Phase 5), the PR worktree is read-only for you. The lead may be applying fixes in it while you work, and editing a file there, or restoring one from your own backup, wipes the lead's change without anyone noticing.
 
 - Running the existing test suite in the PR worktree is fine.
-- Any check that changes files, such as a mutation check or reverting the fix to confirm a test fails without it, runs in a scratch copy. Never edit, revert or restore files in the PR worktree.
-- Make the scratch copy at the path the lead's brief gives. If the brief gives none, use the PR worktree path with `-scratch-tester` appended (a sibling under the repo's `.worktrees/`), never the system temp dir (see Filesystem Scope).
-  - **Preferred:** a temporary detached worktree of the PR head: `git worktree add --detach <scratch-path> HEAD`. It holds only committed files, so install dependencies there if the tests need them.
-  - **Or:** `cp -R` of the PR worktree, which keeps uncommitted files and installed dependencies. The copy's `.git` file still points at the PR worktree's index and branch, so never run git commands that write (`commit`, `stash`, `checkout`, `reset`) inside it.
-- Remove the scratch copy when you are done, whether the check passed or failed: `git worktree remove --force <scratch-path>`, or `rm -rf <scratch-path>` for a copy. A leftover copy under `.worktrees/` is reported as an orphaned worktree to every later session that runs `create-worktree.sh`.
+- Any check that changes files, such as a mutation check or reverting the fix to confirm a test fails without it, runs in a scratch worktree. Never edit, revert or restore files in the PR worktree.
+- Use the scratch path the lead's brief gives. If it gives none, use `<main repo root>/.worktrees/<PR branch>-scratch-tester`, where the main repo root is `dirname "$(git rev-parse --path-format=absolute --git-common-dir)"` run inside the PR worktree. Never use the system temp dir (see Filesystem Scope).
+- Create the scratch worktree from inside the PR worktree as a detached checkout of the PR head:
+  ```bash
+  git worktree add --detach <scratch-path> HEAD
+  ```
+  It holds committed files only: the PR as committed, without the lead's uncommitted edits, and without untracked files such as `node_modules`, `.env` or `.qa-agents/`. Install dependencies in it if the tests need them.
+- Don't use `cp -R` of the PR worktree instead. The copy's `.git` file points at the PR worktree's git metadata, so git commands run in the copy, even `git status`, act on the PR worktree's index and branch. It also copies untracked secrets such as `.env` files and `.qa-agents/` tokens.
+- Remove the scratch worktree when you are done, whether the check passed or failed:
+  ```bash
+  git worktree remove --force <scratch-path>
+  ```
+  First check that the path ends in `-scratch-tester` and is not the PR worktree. `--force` discards uncommitted changes, so pointing it at the PR worktree destroys the lead's work.
+- If the scratch path already exists from an interrupted run, remove it the same way before creating it. If `git worktree remove` refuses because the path is not a worktree, don't `rm -rf` it: use a new suffix (`-scratch-tester-2`) and mention the leftover directory in your report.
 - Report what the scratch check showed. Don't apply changes back to the PR worktree; the lead decides on fixes.
 
 This rule is for reviews. When the lead asks you to write tests in the worktree (Phase 1b bug reproduction, or a Phase 2 test task), write them there as asked.
