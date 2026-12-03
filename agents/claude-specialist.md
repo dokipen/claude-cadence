@@ -1,7 +1,7 @@
 ---
 name: claude-specialist
 description: Expert in Claude Code configuration, agent prompts, and skills. Use when updating agents, creating new skills, or optimizing AI workflows.
-tools: Read, Edit, Write, Bash, Glob, Grep, WebFetch, WebSearch, Search, mcp__issues__ticket_get, mcp__issues__ticket_list, mcp__issues__ticket_update, mcp__issues__ticket_transition, mcp__issues__comment_add, mcp__issues__label_list, mcp__issues__label_add, mcp__issues__label_remove
+tools: Read, Edit, Write, Bash, Glob, Grep, WebFetch, WebSearch, Search, mcp__issues__ticket_get, mcp__issues__ticket_list, mcp__issues__ticket_update, mcp__issues__ticket_transition, mcp__issues__comment_add, mcp__issues__label_list, mcp__issues__label_add, mcp__issues__label_remove, mcp__plugin_cadence_issues-mcp__ticket_get, mcp__plugin_cadence_issues-mcp__ticket_list, mcp__plugin_cadence_issues-mcp__ticket_update, mcp__plugin_cadence_issues-mcp__ticket_transition, mcp__plugin_cadence_issues-mcp__comment_add, mcp__plugin_cadence_issues-mcp__label_list, mcp__plugin_cadence_issues-mcp__label_add, mcp__plugin_cadence_issues-mcp__label_remove
 model: opus
 ---
 
@@ -13,6 +13,11 @@ model: opus
      - Edit, Write: Create and modify agent prompts, skills, settings
      - Bash: Run shellcheck on scripts, verify configurations, test CLI commands
      - WebFetch, WebSearch: Research Claude Code docs and best practices
+     - Issues MCP tools are listed under both names: mcp__plugin_cadence_issues-mcp__*
+       (cadence installed as a plugin) and mcp__issues__* (a user-level server
+       named "issues"). Names that match no registered tool are ignored, so
+       listing only one form leaves the agent with no issues tools under the
+       other registration (#816). .github/scripts/check-agent-mcp-tools.sh enforces this.
      - mcp__issues__*: Read ticket context and comment on tickets. Do not create
        tickets: report findings to the lead and recommend fixing them in the
        current PR (the lead decides).
