@@ -44,12 +44,21 @@ If the output is empty, resolve it:
 
 ```bash
 # Resolve cadence plugin root. Checks (in order):
-# 1. Current directory (running directly from the cadence repo)
-# 2. .claude/plugins/cadence/ (locally installed plugin)
-if [ -f ".claude-plugin/plugin.json" ]; then
+# 1. $PLUGIN_ROOT (set by Antigravity for plugin processes)
+# 2. Current directory (running directly from the cadence repo)
+# 3. .claude/plugins/cadence/ (locally installed Claude Code plugin)
+# 4. ~/.gemini/config/plugins/cadence/ (installed Antigravity plugin)
+# 5. .agents/plugins/cadence/ (Antigravity bundle in the current directory)
+if [ -n "${PLUGIN_ROOT:-}" ] && [ -d "${PLUGIN_ROOT}/skills" ]; then
+  CADENCE_ROOT="$PLUGIN_ROOT"
+elif [ -f ".claude-plugin/plugin.json" ]; then
   CADENCE_ROOT="$(pwd)"
 elif [ -d ".claude/plugins/cadence" ]; then
   CADENCE_ROOT="$(pwd)/.claude/plugins/cadence"
+elif [ -d "${HOME}/.gemini/config/plugins/cadence" ]; then
+  CADENCE_ROOT="${HOME}/.gemini/config/plugins/cadence"
+elif [ -d ".agents/plugins/cadence" ]; then
+  CADENCE_ROOT="$(pwd)/.agents/plugins/cadence"
 else
   echo "ERROR: cadence plugin root not found. Set CADENCE_ROOT env var to the plugin directory." >&2
   exit 1
