@@ -206,6 +206,19 @@ describe("bootstrapAuth — network errors", () => {
 
     await expect(bootstrapAuth()).resolves.toBe(false);
   });
+
+  it("rejects naming the URL when the PAT exchange gets a non-GraphQL HTTP 404", async () => {
+    mockGetApiUrl.mockReturnValue("https://wrong.example.test/graphql");
+    mockRequest.mockRejectedValue(Object.assign(new Error("GraphQL Error (Code: 404): Not Found"),
+      { response: { status: 404, error: "Not Found" } }));
+
+    const err = await bootstrapAuth().then(() => false, (e) => e);
+
+    expect(err).toBeInstanceOf(Error);
+    expect(err.message).toContain("https://wrong.example.test/graphql");
+    expect(err.message).toContain("did not answer as an issues API");
+    expect(mockSetResolvedAuthToken).not.toHaveBeenCalled();
+  });
 });
 
 describe("getClient — refresh token network errors", () => {

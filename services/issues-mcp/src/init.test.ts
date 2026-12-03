@@ -14,7 +14,8 @@ const mockGetDefaultProjectId = vi.fn();
 const mockSetResolvedProjectId = vi.fn();
 
 vi.mock("./config.js", () => ({
-  getApiUrl: () => "http://localhost:4000/graphql",
+  getApiUrl: () => "https://issues.example.test/graphql",
+  resolveApiUrl: () => ({ url: "https://issues.example.test/graphql", source: "claude-md" }),
   getAuthToken: () => mockGetAuthToken(),
   getDefaultProjectName: () => mockGetDefaultProjectName(),
   getDefaultProjectId: () => mockGetDefaultProjectId(),
@@ -65,9 +66,9 @@ describe("ensureInit", () => {
 
     expect(err).toBeInstanceOf(Error);
     expect(err).not.toBeInstanceOf(NetworkError);
-    expect(initFailureMessage(err)).toBe(
-      "Initialization failed: Authentication failed. Set ISSUES_AUTH_TOKEN or ensure `gh auth token` returns a valid token.",
-    );
+    const text = initFailureMessage(err);
+    expect(text.startsWith("Initialization failed: Authentication failed")).toBe(true);
+    expect(text).toContain("https://issues.example.test/graphql");
   });
 
   // Runs last: a successful init stays cached for the rest of this module.
