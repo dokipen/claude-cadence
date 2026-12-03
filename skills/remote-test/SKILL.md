@@ -8,6 +8,8 @@ user-invokable: false
 
 Runs one test on another agentd host (default: an online macOS host) at the exact commit you pushed, and brings back a short result through `agent_session_send` plus a full ticket or PR comment.
 
+To run the app itself on this host's simulator or phone, use the `device-run` skill.
+
 ## Filesystem Scope
 
 > **IMPORTANT:** See the **Filesystem Scope** section in `CLAUDE.md`.

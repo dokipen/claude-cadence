@@ -20,6 +20,7 @@ An issue-driven, multi-agent development workflow plugin for Claude Code.
 - `project-ops` — Shared worktree management scripts
 - `deploy-agentd` — Deploy agentd safely, with the macOS signing that keeps its Local Network permission
 - `remote-test` — Delegate one test to an agent on another agentd host (iOS Simulator, iPhone or Android device on a Mac, under one device lock) and wait for the result
+- `device-run` — Run the project's app on this host's simulator or an attached phone through `mise run dev:device`, with screenshots (phones under the shared device lock)
 - `headless-browser` — Per-session headless Chromium and Playwright MCP for Linux agentd hosts, with human takeover over an SSH tunnel
 
 ### Agents (6 core specialists)
