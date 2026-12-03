@@ -6,11 +6,16 @@
 #
 # Layout:
 #   $SPOOL/                          root:root 0755. Only root writes here.
-#   $SPOOL/status                    written here, read by the workflow:
-#                                    {"sha","state","message","time"}, state is
-#                                    deploying | ok | failed | rolled-back
+#   $SPOOL/status                    the latest deploy's status:
+#                                    {"sha","token","state","message","time"},
+#                                    state is deploying | ok | failed | rolled-back
+#   $SPOOL/results/<sha>-<token>     the same, per request: what the workflow
+#                                    waits for (never overwritten by another
+#                                    request; pruned after 30 days)
 #   $SPOOL/inbox/                    owned by the runner user: untrusted
-#   $SPOOL/inbox/request             the commit sha to deploy (40 hex chars)
+#   $SPOOL/inbox/request             "<sha> <token>": the commit to deploy (40
+#                                    hex chars) and the workflow's
+#                                    <run_id>-<run_attempt>
 #   $SPOOL/inbox/releases/<sha>/agent-hub   the binary built for it
 #
 # Safety:
@@ -26,7 +31,8 @@
 #   the previous binary. Every exit writes a final status. Status messages
 #   are fixed strings: nothing read from the inbox or printed by the release
 #   is echoed into the status file or the journal.
-# - A request written while a deploy runs is picked up when it finishes.
+# - A request written while a deploy runs is picked up when it finishes,
+#   whichever way it finishes (up to 3 passes per start).
 #
 # Configuration (Environment= in the service unit; defaults are production):
 #   AUTODEPLOY_SPOOL           /srv/agent-hub
@@ -49,8 +55,12 @@ PASS="${AUTODEPLOY_PASS:-1}"
 # Owner required of the spool and binary dir. Always root in production; the
 # stub tests (test-autodeploy.sh) run unprivileged and set their own uid.
 TRUSTED_UID="${AUTODEPLOY_TRUSTED_UID:-0}"
+# A hub binary is ~12 MiB; refuse anything absurd before it fills the disk.
+MAX_RELEASE_BYTES="${AUTODEPLOY_MAX_RELEASE_BYTES:-209715200}"
 
+req=""      # the raw request this pass handles, as read
 sha=""
+token=""
 stage_dir=""
 installed_new=false   # the new binary has replaced $BINARY
 have_prev=false
@@ -63,21 +73,46 @@ log() { printf 'agent-hub-autodeploy: %s\n' "$*"; }
 write_status() {
     local tmp
     tmp="$(mktemp "$SPOOL/.status.XXXXXX")"
-    printf '{"sha":"%s","state":"%s","message":"%s","time":"%s"}\n' \
-        "$sha" "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp"
+    printf '{"sha":"%s","token":"%s","state":"%s","message":"%s","time":"%s"}\n' \
+        "$sha" "$token" "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp"
     chmod 644 "$tmp"
-    mv -f "$tmp" "$SPOOL/status"
+    if [[ -n "$sha" && -n "$token" ]]; then
+        mkdir -p "$SPOOL/results"
+        cp -p -- "$tmp" "$SPOOL/results/.$sha-$token.tmp"
+        mv -f -- "$SPOOL/results/.$sha-$token.tmp" "$SPOOL/results/$sha-$token"
+    fi
+    mv -f -- "$tmp" "$SPOOL/status"
+}
+
+as_runner() { runuser -u "$RUNNER_USER" -- "$@"; }
+
+read_request() {
+    as_runner timeout 5 head -c 128 -- "$INBOX/request" 2>/dev/null | tr -d '\n' || true
+}
+
+# If a different request arrived while this one ran, handle it now (in a new
+# pass of this script) instead of exiting: the path unit does not queue a
+# second start while this one runs.
+next_request() {
+    local next
+    next="$(read_request)"
+    if [[ -n "$next" && "$next" != "$req" && "$PASS" -lt 3 ]]; then
+        log "new request arrived during deploy; handling it next"
+        trap - EXIT
+        [[ -z "$stage_dir" ]] || rm -rf "$stage_dir"
+        AUTODEPLOY_PASS=$((PASS + 1)) exec "$0"
+    fi
 }
 
 finish() { # <state> <message> <exit code>
     log "$1: $2"
     write_status "$1" "$2"
     finished=true
+    find "$SPOOL/results" -maxdepth 1 -type f -mtime +30 -delete 2>/dev/null || true
+    next_request
     exit "$3"
 }
 fail() { finish failed "$1" 1; }
-
-as_runner() { runuser -u "$RUNNER_USER" -- "$@"; }
 
 # healthy <version|''>: the hub answers on HEALTH_URL within HEALTH_TIMEOUT,
 # reporting <version> (any version when empty).
@@ -141,10 +176,12 @@ fi
 
 # --- Read and validate the request (as the runner) ---
 
-sha="$(as_runner timeout 5 head -c 64 -- "$INBOX/request" 2>/dev/null | tr -d '\n')" || sha=""
-if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-    sha=""
-    fail "request missing or not a 40-character commit sha"
+req="$(read_request)"
+if [[ "$req" =~ ^([0-9a-f]{40})\ ([0-9]{1,20}-[0-9]{1,6})$ ]]; then
+    sha="${BASH_REMATCH[1]}"
+    token="${BASH_REMATCH[2]}"
+else
+    fail "request missing or not \"<40-character sha> <run_id>-<attempt>\""
 fi
 log "deploying $sha (pass $PASS)"
 write_status deploying "installing release"
@@ -159,10 +196,11 @@ stage_dir="$(mktemp -d "$bin_dir/.agent-hub-stage.XXXXXX")"
 chown "root:$runner_group" "$stage_dir"
 chmod 750 "$stage_dir"
 staged="$stage_dir/agent-hub"
-if ! as_runner timeout 60 cat -- "$INBOX/releases/$sha/agent-hub" > "$staged" 2>/dev/null; then
+if ! as_runner timeout 60 head -c "$((MAX_RELEASE_BYTES + 1))" -- "$INBOX/releases/$sha/agent-hub" > "$staged" 2>/dev/null; then
     fail "release binary missing or unreadable"
 fi
 [[ -s "$staged" ]] || fail "release binary is empty"
+(( $(wc -c < "$staged") <= MAX_RELEASE_BYTES )) || fail "release binary is too large"
 chown "root:$runner_group" "$staged"
 chmod 750 "$staged"
 
@@ -209,18 +247,6 @@ else
     else
         finish_state=failed; finish_msg="new release unhealthy; previous binary restored but hub still unhealthy"
     fi
-fi
-
-# --- A newer request arrived while deploying: handle it next ---
-
-next="$(as_runner timeout 5 head -c 64 -- "$INBOX/request" 2>/dev/null | tr -d '\n')" || next=""
-if [[ "$next" =~ ^[0-9a-f]{40}$ && "$next" != "$sha" && "$PASS" -lt 3 ]]; then
-    write_status "$finish_state" "$finish_msg"
-    finished=true
-    log "new request arrived during deploy; deploying it next"
-    trap - EXIT
-    [[ -z "$stage_dir" ]] || rm -rf "$stage_dir"
-    AUTODEPLOY_PASS=$((PASS + 1)) exec "$0"
 fi
 
 if [[ "$finish_state" == ok ]]; then finish ok "$finish_msg" 0; fi

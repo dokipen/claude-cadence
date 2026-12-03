@@ -122,41 +122,37 @@ jobs:
         run: make --no-print-directory build-linux VERSION="${GITHUB_SHA:0:12}"
 
       - name: Stage release and request deploy
-        id: request
         run: |
           rel="$INBOX/releases/$GITHUB_SHA"
           rm -rf "$rel"
           mkdir -p "$rel"
           chmod 755 "$rel"
           install -m 755 services/agent-hub/agent-hub-linux "$rel/agent-hub"
-          # The root script replaces status with a new file on every write,
-          # so a status from an earlier run (same sha on re-runs) keeps its
-          # inode: wait for a different one.
-          echo "status_inode=$(stat -c %i "$SPOOL/status" 2>/dev/null || echo none)" >> "$GITHUB_OUTPUT"
-          printf '%s' "$GITHUB_SHA" > "$INBOX/.request.tmp"
+          # The token (run id + attempt) is unique to this request, re-runs
+          # included: the root script writes this request's result to
+          # $SPOOL/results/<sha>-<token>, which no other request touches.
+          printf '%s %s-%s' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$INBOX/.request.tmp"
           mv -f "$INBOX/.request.tmp" "$INBOX/request"
 
       - name: Wait for the hub to deploy
-        env:
-          OLD_INODE: ${{ steps.request.outputs.status_inode }}
         run: |
+          result="$SPOOL/results/$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           deadline=$((SECONDS + 600))
           while [ "$SECONDS" -lt "$deadline" ]; do
-            if [ -f "$SPOOL/status" ] && [ "$(stat -c %i "$SPOOL/status")" != "$OLD_INODE" ] \
-                && grep -q "\"sha\":\"$GITHUB_SHA\"" "$SPOOL/status"; then
-              case "$(cat "$SPOOL/status")" in
+            if [ -f "$result" ]; then
+              case "$(cat "$result")" in
                 *'"state":"ok"'*)
-                  echo "==> agent-hub deployed: $(cat "$SPOOL/status")"
+                  echo "==> agent-hub deployed: $(cat "$result")"
                   exit 0 ;;
                 *'"state":"failed"'*|*'"state":"rolled-back"'*)
-                  echo "::error::agent-hub deploy did not succeed: $(cat "$SPOOL/status")"
+                  echo "::error::agent-hub deploy did not succeed: $(cat "$result")"
                   echo "Details on the hub host: journalctl -u agent-hub-autodeploy"
                   exit 1 ;;
               esac
             fi
             sleep 3
           done
-          echo "::error::Timed out waiting for agent-hub-autodeploy (is agent-hub-autodeploy.path active?). Last status: $(cat "$SPOOL/status" 2>/dev/null || echo none)"
+          echo "::error::Timed out waiting for agent-hub-autodeploy (is agent-hub-autodeploy.path active?). This request: $(cat "$result" 2>/dev/null || echo none). Latest status: $(cat "$SPOOL/status" 2>/dev/null || echo none)"
           exit 1
 
       - name: Prune old releases
@@ -173,7 +169,7 @@ jobs:
           {
             echo "### agent-hub deploy"
             echo ""
-            echo "- **Status:** \`$(cat "$SPOOL/status" 2>/dev/null || echo none)\`"
+            echo "- **Result:** \`$(cat "$SPOOL/results/$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" 2>/dev/null || echo none)\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   deploy:

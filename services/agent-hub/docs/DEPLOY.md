@@ -21,21 +21,22 @@ Layout on bootsy:
 
 | Path | Owner | Contents |
 |---|---|---|
-| `/srv/agent-hub/` | root, 0755 | `status`, written only by root |
-| `/srv/agent-hub/inbox/` | `github-runner` | `request` (the sha) and `releases/<sha>/agent-hub` |
+| `/srv/agent-hub/` | root, 0755 | `status` (latest deploy) and `results/<sha>-<run_id>-<attempt>` (one per request, kept 30 days), written only by root |
+| `/srv/agent-hub/inbox/` | `github-runner` | `request` (`<sha> <run_id>-<attempt>`) and `releases/<sha>/agent-hub` |
 
 How it works:
 
 1. The `deploy-hub` job runs on a self-hosted runner on bootsy, as the
    unprivileged `github-runner` user. It builds the hub with
    `VERSION=<12-char sha>` and stages it in `inbox/releases/<sha>/agent-hub`.
-   It then writes the sha to `inbox/request`.
+   It then writes the sha and a token unique to the run attempt to
+   `inbox/request`.
 2. The root unit `agent-hub-autodeploy.path` sees the request and starts
    `agent-hub-autodeploy.service`, which runs `/usr/local/sbin/agent-hub-autodeploy`:
    - root never reads or writes anything in the inbox. The request and the
      release are read, and the release's `--version` is run, as `github-runner`,
      under timeouts. The version must name the requested sha and must not be
-     dirty;
+     dirty, and the binary may be at most 200 MiB;
    - if the same build is already running and healthy, it does nothing;
    - otherwise it refreshes `agent-hub.prev`, but only while the current hub
      is healthy. It then installs the new binary and restarts the hub;
@@ -43,9 +44,17 @@ How it works:
      not happen within 30s, it restores `.prev`, restarts and checks again.
      Any abort after the install (including a systemd timeout) restores
      `.prev` too;
-   - a request written while a deploy runs is deployed when it finishes.
-3. The script writes `/srv/agent-hub/status`, which the job polls. The UI symlink
-   swap (`deploy` job) runs only if the hub deployed.
+   - a request written while a deploy runs is handled when it finishes,
+     however it finishes.
+3. The script writes the request's result to
+   `/srv/agent-hub/results/<sha>-<token>`, which the job polls. A later
+   request never overwrites it. The UI symlink swap (`deploy` job) runs
+   only if the hub deployed.
+
+Host requirements: systemd 253 or newer, for `TriggerLimitIntervalSec` on
+the path unit (bootsy runs 260). The binary's directory (`/usr/local/bin`)
+must be root-owned and not group- or world-writable, or the deploy refuses
+with "binary directory is not root-only".
 
 ### Trust (accepted risk)
 
@@ -77,7 +86,8 @@ a throwaway hub unit (never the production one).
 
 ### Troubleshooting
 
-- `cat /srv/agent-hub/status`. `state` is:
+- `cat /srv/agent-hub/status` (latest), or `ls -t /srv/agent-hub/results`
+  for a given run. `state` is:
   - `ok`: deployed, or already running;
   - `rolled-back`: the new build did not come up healthy, or the deploy was
     aborted, and the previous binary is running again;

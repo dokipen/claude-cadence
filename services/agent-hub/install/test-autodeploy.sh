@@ -117,7 +117,7 @@ reset() {
 # stage <sha> <reported version> [--no-request]
 stage() {
     mkdir -p "$INBOX/releases/$1"; fake_hub "$INBOX/releases/$1/agent-hub" "$2"
-    [[ "${3:-}" == --no-request ]] || printf '%s' "$1" > "$INBOX/request"
+    [[ "${3:-}" == --no-request ]] || printf '%s %s' "$1" "$TOKEN" > "$INBOX/request"
 }
 
 run() {
@@ -132,6 +132,8 @@ run() {
     out="$(cat "$TMP/out")"
 }
 status() { cat "$SPOOL/status" 2>/dev/null; }
+result() { cat "$SPOOL/results/$1-$2" 2>/dev/null; } # <sha> <token>
+TOKEN="100-1"
 installed() { "$BIN" --version; }
 perm() { find "$1" -maxdepth 0 -perm "$2" | grep -c .; }
 
@@ -144,8 +146,10 @@ has "status names sha" "\"sha\":\"$SHA_NEW\"" "$(status)"
 check "new binary installed" "${SHA_NEW:0:12}" "$(installed)"
 check "previous kept" "${SHA_OLD:0:12}" "$("$BIN.prev" --version)"
 has "hub restarted" "systemctl restart qa-hub" "$(cat "$CALLS")"
-has "request read as the runner" "runuser -u runner -- timeout 5 head -c 64 -- $INBOX/request" "$(cat "$CALLS")"
-has "release read as the runner" "runuser -u runner -- timeout 60 cat -- $INBOX/releases/$SHA_NEW/agent-hub" "$(cat "$CALLS")"
+has "request read as the runner" "runuser -u runner -- timeout 5 head -c 128 -- $INBOX/request" "$(cat "$CALLS")"
+has "per-request result ok" '"state":"ok"' "$(result "$SHA_NEW" "$TOKEN")"
+has "result names the token" "\"token\":\"$TOKEN\"" "$(result "$SHA_NEW" "$TOKEN")"
+has "release read as the runner" "runuser -u runner -- timeout 60 head -c 209715201 -- $INBOX/releases/$SHA_NEW/agent-hub" "$(cat "$CALLS")"
 has "version checked as the runner" "runuser -u runner -- timeout 10" "$(cat "$CALLS")"
 check "status is 0644" 1 "$(perm "$SPOOL/status" 644)"
 check "status written in the spool, not the inbox" "" "$(find "$INBOX" -name 'status' -o -name '.status.*')"
@@ -176,7 +180,7 @@ check "dirty build exit" 1 "$rc"
 check "dirty: binary unchanged" "${SHA_OLD:0:12}" "$(installed)"
 
 # 5. Release missing: refused.
-reset; printf '%s' "$SHA_NEW" > "$INBOX/request"
+reset; printf '%s %s' "$SHA_NEW" "$TOKEN" > "$INBOX/request"
 run
 check "missing release exit" 1 "$rc"
 has "missing release status" "missing or unreadable" "$(status)"
@@ -200,7 +204,7 @@ has "no service user status" "no non-root User" "$(status)"
 reset; stage "$SHA_NEW" "${SHA_NEW:0:12}"; chmod 777 "$SPOOL"
 run
 check "writable spool exit" 1 "$rc"
-lacks "writable spool: request not read" "head -c 64" "$(cat "$CALLS")"
+lacks "writable spool: request not read" "head -c 128" "$(cat "$CALLS")"
 chmod 755 "$SPOOL"
 
 # 9. Binary dir writable by others: refused.
@@ -244,11 +248,47 @@ check "re-signalled: previous binary restored" "${SHA_OLD:0:12}" "$(installed)"
 
 # 13. A newer request lands during the deploy: deployed next.
 reset; stage "$SHA_NEW" "${SHA_NEW:0:12}"; stage "$SHA_NEXT" "${SHA_NEXT:0:12}" --no-request
-run STUB_NEW_REQUEST="$SHA_NEXT"
+run STUB_NEW_REQUEST="$SHA_NEXT 101-1"
 check "queued request exit" 0 "$rc"
 has "queued request: final status names it" "\"sha\":\"$SHA_NEXT\"" "$(status)"
-has "queued request: ok" '"state":"ok"' "$(status)"
+has "queued request: ok" '"state":"ok"' "$(result "$SHA_NEXT" 101-1)"
+has "queued request: first result kept" '"state":"ok"' "$(result "$SHA_NEW" "$TOKEN")"
 check "queued request installed" "${SHA_NEXT:0:12}" "$(installed)"
 has "queued request: second pass logged" "pass 2" "$out"
+
+# 14. A request lands during a deploy that fails: still handled next.
+reset; stage "$SHA_NEW" "abcdef123456"; stage "$SHA_NEXT" "${SHA_NEXT:0:12}" --no-request
+# The mismatch fails before any restart, so queue the next request up front
+# via the version check: swap the request as the runner reads the release.
+cat > "$INBOX/releases/$SHA_NEW/agent-hub" <<EOF
+#!/usr/bin/env bash
+printf '%s 102-1' "$SHA_NEXT" > "$INBOX/request"
+echo abcdef123456
+EOF
+run
+check "queued after failure: exit" 0 "$rc"
+has "queued after failure: first failed" '"state":"failed"' "$(result "$SHA_NEW" "$TOKEN")"
+has "queued after failure: second ok" '"state":"ok"' "$(result "$SHA_NEXT" 102-1)"
+check "queued after failure: installed" "${SHA_NEXT:0:12}" "$(installed)"
+
+# 15. Re-run of the same sha (new token): gets its own result.
+reset; stage "$SHA_NEW" "${SHA_NEW:0:12}"; run
+TOKEN="100-2"; stage "$SHA_NEW" "${SHA_NEW:0:12}"; run
+has "re-run: own result" "already deployed" "$(result "$SHA_NEW" 100-2)"
+has "re-run: earlier result kept" '"message":"deployed"' "$(result "$SHA_NEW" 100-1)"
+TOKEN="100-1"
+
+# 16. Oversized release: refused.
+reset; stage "$SHA_NEW" "${SHA_NEW:0:12}"
+run AUTODEPLOY_MAX_RELEASE_BYTES=10
+check "oversized exit" 1 "$rc"
+has "oversized status" "too large" "$(status)"
+check "oversized: binary unchanged" "${SHA_OLD:0:12}" "$(installed)"
+
+# 17. Request without a token: refused.
+reset; stage "$SHA_NEW" "${SHA_NEW:0:12}"; printf '%s' "$SHA_NEW" > "$INBOX/request"
+run
+check "tokenless exit" 1 "$rc"
+lacks "tokenless: no restart" "restart" "$(cat "$CALLS")"
 
 if [[ $fails -eq 0 ]]; then echo "all passed"; else echo "$fails failed"; exit 1; fi
