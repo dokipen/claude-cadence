@@ -31,6 +31,10 @@ For each task from the Phase 1 breakdown, delegate to an agent:
 2. For bug fixes: verify the reproduction test now passes
 3. Fix failures, re-run until all pass
 
+#### Checks this host can't run
+
+Some checks need macOS/iOS-only tooling (iOS Simulator, Xcode, `simctl`, Fastlane) or a physical Android device plugged into a Mac. This applies when the change touches iOS/macOS-only code, the ticket is labeled `platform:ios`, or verification or QA needs a real Android device. If the current host can't run the check, use the `remote-test` skill to run it on another agentd host. Do not skip the check or hand it to a human. Post the PASS/FAIL/BLOCKED/BUSY result on the PR (on the ticket if there is no PR yet).
+
 ### Phase 4: PR Creation
 
 1. Use `/create-pr` to create the pull request. Link to the issue with `Fixes #[NUMBER]`.
@@ -105,6 +109,8 @@ VISUAL_PATTERN='^services/issues-ui/'            # from ### Visual/UI changes
 ```
 
 Run **both** applicable sub-sections below. A PR that touches both agent-service and UI code requires both setup paths.
+
+If QA needs an iOS Simulator, other macOS-only tooling or a physical Android device that this host doesn't have, delegate it with the `remote-test` skill (see [Checks this host can't run](#checks-this-host-cant-run) in Phase 3) instead of asking a human to run it.
 
 #### Visual/UI changes
 
