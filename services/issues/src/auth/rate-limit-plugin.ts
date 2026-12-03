@@ -25,20 +25,22 @@ export interface RateLimitConfig {
   windowMs: number;
 }
 
+/**
+ * Parse a positive integer from an env value, falling back on unset, empty,
+ * non-numeric or non-positive input. A NaN limit would silently disable the
+ * limiter (`hits >= NaN` is always false), so invalid values must not pass.
+ */
+export function parsePositiveInt(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === "") return fallback;
+  const n = Number(value.trim());
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
 export function loadConfig(): RateLimitConfig {
   return {
-    authMaxRequests: parseInt(
-      process.env.RATE_LIMIT_AUTH_MAX || "10",
-      10,
-    ),
-    generalMaxRequests: parseInt(
-      process.env.RATE_LIMIT_GENERAL_MAX || "100",
-      10,
-    ),
-    windowMs: parseInt(
-      process.env.RATE_LIMIT_WINDOW_MS || "60000",
-      10,
-    ),
+    authMaxRequests: parsePositiveInt(process.env.RATE_LIMIT_AUTH_MAX, 10),
+    generalMaxRequests: parsePositiveInt(process.env.RATE_LIMIT_GENERAL_MAX, 100),
+    windowMs: parsePositiveInt(process.env.RATE_LIMIT_WINDOW_MS, 60000),
   };
 }
 
