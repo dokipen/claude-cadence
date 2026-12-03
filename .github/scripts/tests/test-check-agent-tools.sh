@@ -2,11 +2,13 @@
 # Self-test for check-agent-tools.sh: it must pass on the real agents/ and on
 # good fixture agents, and fail on fixtures that break each check.
 #
-# Usage: bash .github/scripts/tests/test-check-agent-tools.sh   (from repo root)
+# Usage: bash .github/scripts/tests/test-check-agent-tools.sh   (from any cwd)
 
 set -euo pipefail
 
-CHECK=".github/scripts/check-agent-tools.sh"
+TESTS_DIR=$(cd "$(dirname "$0")" && pwd)
+CHECK="$TESTS_DIR/../check-agent-tools.sh"
+REPO_ROOT=$(cd "$TESTS_DIR/../../.." && pwd)
 U="mcp__issues__"
 P="mcp__plugin_cadence_issues-mcp__"
 
@@ -44,7 +46,7 @@ agent() {
   printf -- '---\nname: %s\ndescription: test agent\ntools: %s\n---\n\nBody.\n' "$name" "$tools" >"$dir/$name.md"
 }
 
-expect pass "real agents/" agents
+expect pass "real agents/" "$REPO_ROOT/agents"
 
 good="$WORK/good"
 agent "$good" code-reviewer "Read, Grep, Bash, ${U}ticket_get, ${P}ticket_get"
@@ -99,6 +101,76 @@ d="$WORK/no-frontmatter"
 mkdir -p "$d"
 printf 'Just a body.\n' >"$d/bare.md"
 expect pass "no frontmatter warns" "$d" "WARNING: $d/bare.md: no frontmatter"
+
+# raw <dir> <file> <content>: write a fixture file verbatim (printf format).
+raw() {
+  local dir="$1" file="$2" content="$3"
+  mkdir -p "$(dirname "$dir/$file")"
+  # shellcheck disable=SC2059 # content is a printf format on purpose
+  printf -- "$content" >"$dir/$file"
+}
+
+FORM_MSG="only the single-line comma form"
+
+d="$WORK/block-list"
+raw "$d" tester.md '---\nname: tester\ntools:\n  - Read\n  - mcp__issues__ticket_get\n---\n'
+expect fail "block-list tools:" "$d" "$FORM_MSG"
+
+d="$WORK/flow-list"
+raw "$d" tester.md '---\nname: tester\ntools: [Read, mcp__issues__ticket_get]\n---\n'
+expect fail "flow-list tools:" "$d" "$FORM_MSG"
+
+d="$WORK/quoted-scalar"
+raw "$d" tester.md '---\nname: tester\ntools: "Read, mcp__issues__ticket_get"\n---\n'
+expect fail "quoted tools: value" "$d" "$FORM_MSG"
+
+d="$WORK/trailing-comment"
+mkdir -p "$d"
+printf -- '---\nname: tester\ntools: Read, %sticket_get # note\n---\n' "$U" >"$d/tester.md"
+expect fail "tools: with a trailing comment" "$d" "$FORM_MSG"
+
+d="$WORK/dup-tools"
+mkdir -p "$d"
+printf -- '---\nname: tester\ntools: Read\ntools: Read, %sticket_get\n---\n' "$U" >"$d/tester.md"
+expect fail "duplicate tools: key" "$d" "duplicate tools: key"
+
+d="$WORK/dup-name"
+raw "$d" tester.md '---\nname: tester\nname: ticket-refiner\ntools: Read\n---\n'
+expect fail "duplicate name: key" "$d" "duplicate name: key"
+
+d="$WORK/reviewer-no-tools"
+raw "$d" code-reviewer.md '---\nname: code-reviewer\ndescription: reviewer\n---\n'
+expect fail "reviewer with no tools: line" "$d" "has no tools: line"
+
+d="$WORK/reviewer-write-pattern"
+agent "$d" security-engineer 'Read, Write(*)'
+expect fail "reviewer lists Write(*)" "$d" "lists Write(*)"
+
+d="$WORK/tester-bare-server"
+agent "$d" tester "Read, mcp__issues"
+expect fail "tester lists bare mcp__issues" "$d" "lists mcp__issues, which grants ticket_create"
+
+d="$WORK/tester-wildcard"
+agent "$d" tester "Read, ${U}*, ${P}*"
+expect fail "tester lists mcp__issues__*" "$d" "which grants ticket_create"
+
+d="$WORK/bom"
+mkdir -p "$d"
+printf '\357\273\277---\nname: tester\ntools: Read, %sticket_get\n---\n' "$U" >"$d/tester.md"
+expect fail "BOM file with a one-sided name" "$d" "lists ${U}ticket_get but not ${P}ticket_get"
+
+d="$WORK/delim-space"
+mkdir -p "$d"
+printf -- '--- \nname: tester\ntools: Read, %sticket_get\n---  \n' "$U" >"$d/tester.md"
+expect fail "--- with trailing whitespace, one-sided name" "$d" "lists ${U}ticket_get but not ${P}ticket_get"
+
+d="$WORK/quoted-name"
+raw "$d" other.md '---\nname: "code-reviewer"\ntools: Read, Edit\n---\n'
+expect fail "quoted name code-reviewer in other file lists Edit" "$d" "code-reviewer is a read-only review agent but lists Edit"
+
+d="$WORK/subdir"
+agent "$d/nested/deeper" tester "Read, ${U}ticket_get"
+expect fail "agent in a subdirectory with a one-sided name" "$d" "nested/deeper/tester.md: lists ${U}ticket_get but not ${P}ticket_get"
 
 echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
