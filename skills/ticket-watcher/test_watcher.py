@@ -6896,7 +6896,10 @@ def test_profile_allowed_own_info_unknown():
         "gen": {"repo": "", "type": "claude"}}}]
     assert w.profile_allowed(ag, "same", "box", "mac", "own") is not None
     assert w.profile_allowed(ag, "gen", "box", "mac", "own") is not None
-    assert w.profile_allowed(ag, "own", "box", "mac", "own") is None
+    # the own name is exempt only on the watcher's own host
+    assert w.profile_allowed(ag, "own", "mac", "mac", "own") is None
+    assert w.profile_allowed(ag, "own", "box", "mac", "own") is not None
+    assert w.profile_allowed(ag, "own", "box", "mac", "own", ["own"]) is None
     assert w.profile_allowed(ag, "gen", "box", "mac", "own", ["gen"]) is None
     # an own profile with no repo makes every repo match impossible
     ag2 = [{"name": "mac", "online": True,
@@ -7016,3 +7019,83 @@ def test_adopt_live_lists_sessions_before_tickets(tmp_path):
     with pytest.raises(RuntimeError):
         wt._adopt_live()
     assert calls == []
+
+
+@pytest.mark.parametrize("info,ok", [
+    ({"repo": "acme/app", "type": "claude"}, True),
+    ({"repo": "acme/other", "type": "claude"}, False),
+    ({"repo": "acme/app", "type": "shell"}, False),
+    ({"repo": "", "type": "claude"}, False)])
+def test_own_profile_name_on_other_host_needs_repo_rule(info, ok):
+    ag = _own_agents(own=info)
+    why = w.profile_allowed(ag, "own", "box", "mac", "own")
+    assert (why is None) is ok
+    assert w.profile_allowed(ag, "own", "box", "mac", "own", ["own"]) is None
+    assert w.profile_allowed(ag, "own", "mac", "mac", "own") is None
+
+
+def test_preload_counts_untracked_other_host_session_before_first_launch(
+        tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
+                                           hub_cls=MultiHub, max_sessions=2)
+    iss.set(3, "REFINED")
+    wt.tick()  # one tracked session on the watcher host
+    assert len(hub.created) == 1
+    hub.add_on("box", "PID-lead-9")  # live, untracked, on another host
+    iss.set(1, "REFINED")  # first in launch order, untagged
+    iss.set(2, "REFINED", labels=["host:box"])
+    wt.tick()
+    assert len(hub.created) == 1  # neither launched: cap of 2 is full
+    assert any("#1 queued: cap of 2 sessions reached" in m for m in logs)
+    assert any("count toward the cap: PID-lead-9 on box" in m for m in logs)
+
+
+def test_preload_error_is_silent_and_box_ticket_fails_closed(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
+                                           hub_cls=MultiHub)
+    hub.sess_error["box"] = RuntimeError("box down")
+    iss.set(1, "REFINED")
+    iss.set(2, "REFINED", labels=["host:box"])
+    wt.tick()
+    wt.tick()
+    assert [c[2] for c in hub.create_calls] == ["PID-lead-1"]
+    errs = [m for m in logs if "#2 launch error" in m]
+    assert len(errs) == 1 and "box down" in errs[0]
+    assert 2 in wt.s["queue"]
+    assert not any(m.startswith("#1 launch error") for m in logs)
+    hub.sess_error.clear()
+    wt.tick()
+    assert hub.create_calls[-1][:3] == ("box", "p-claude", "PID-lead-2")
+
+
+def test_target_computed_once_per_ticket_per_tick(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
+                                           hub_cls=MultiHub)
+    seen = []
+    real = wt._target
+
+    def spy(t):
+        seen.append((t or {}).get("number"))
+        return real(t)
+    wt._target = spy
+    iss.set(1, "REFINED")
+    iss.set(2, "REFINED", labels=["host:box"])
+    iss.set(3, "REFINED", labels=["model:BAD"])
+    wt.tick()
+    assert sorted(seen) == [1, 2, 3]
+    assert hub.agents_calls == 1
+
+
+@pytest.mark.parametrize("labels,mode", [
+    (["model:BAD"], "lead"), (["manual-only"], "lead"),
+    (["model:BAD"], "refine"), (["manual-only"], "refine")])
+def test_held_or_manual_ticket_with_existing_session_is_dropped(
+        tmp_path, labels, mode):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, mode, hub_cls=MultiHub)
+    hub.add_on("mac", "PID-%s-2" % mode)
+    iss.set(2, _BACK[mode], labels=labels)
+    wt.tick()
+    assert "#2: session PID-%s-2 already exists, dropping" % mode in logs
+    assert 2 not in wt.s["queue"] and hub.create_calls == []
+    assert not any(m.startswith("#2 held") or "manual-only" in m
+                   for m in logs)

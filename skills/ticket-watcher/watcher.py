@@ -1291,11 +1291,12 @@ def _profile_info(agents, host, profile):
 
 def profile_allowed(agents, profile, host, own_host, own_profile, allow=()):
     """None when a `profile:` label may name `profile` on `host` (#822),
-    else the hold reason. Allowed: the watcher's own profile, an
-    --allow-profile name, or a non-shell profile on `host` for the same
-    (non-empty) repo as the watcher's own profile on its own host. Generic
-    (no repo) and shell profiles need --allow-profile."""
-    if profile == own_profile or profile in allow:
+    else the hold reason. Allowed: the watcher's own profile on its own
+    host, an --allow-profile name, or a non-shell profile on `host` for the
+    same (non-empty) repo as the watcher's own profile on its own host.
+    Generic (no repo) and shell profiles need --allow-profile; so does a
+    same-named profile on another host that fails the repo/shell rule."""
+    if profile in allow or (profile == own_profile and host == own_host):
         return None
     own = _profile_info(agents, own_host, own_profile) or {}
     mine = normalize_repo(own.get("repo"))
@@ -2256,7 +2257,9 @@ class Watcher:
         by_num = dict(extra or {})
         by_num.update({t["number"]: t for t in src})
         existing = None  # host -> session names, fetched once per tick
-        for n in self._launch_order(by_num):
+        targets = {}  # n -> _target() result, resolved once per tick
+        order = self._launch_order(by_num)
+        for n in order:
             try:
                 if existing is None:
                     if any(q in self.s["orphans"] for q in self.s["queue"]):
@@ -2265,13 +2268,40 @@ class Watcher:
                         lst = self.hub.sessions(self.host)
                     existing = {self.host: {x["name"] for x in lst}}
                     self._count_live_untracked(lst)
-                self._launch_one(n, by_num, existing)
+                    self._preload_hosts(order, by_num, existing, targets)
+                self._launch_one(n, by_num, existing, targets)
             except AuthExpired:
                 raise
             except Exception as e:
                 self._note_net(e)
                 self.log_once(("launcherr", n, repr(e)),
                               "#%d launch error: %r" % (n, e))
+
+    def _preload_hosts(self, order, by_num, existing, targets):
+        """Before any launch this tick (#822): resolve the queued tickets'
+        targets (into `targets`; no logs, no hub call for unlabeled ones) and
+        load each other target host's session list, so live untracked
+        sessions there count toward the cap from the first launch. A host
+        whose list fails is left out: its tickets fail closed in
+        _launch_one."""
+        hosts = []
+        for n in order:
+            if self.name(n) in existing[self.host]:
+                continue  # dropped as existing; its host does not matter
+            tgt, reasons = targets[n] = self._target(by_num.get(n))
+            if tgt is not None and not tgt["manual"] \
+                    and tgt["host"] not in existing \
+                    and tgt["host"] not in hosts:
+                hosts.append(tgt["host"])
+        for host in hosts:
+            try:
+                lst = self.hub.sessions_strict(host)
+            except AuthExpired:
+                raise
+            except Exception:
+                continue  # retried (and logged) by that host's launch
+            existing[host] = {x["name"] for x in lst}
+            self._count_live_untracked(lst, host)
 
     def _count_live_untracked(self, lst, host=None):
         # Any live session with our name pattern holds a slot, whoever made
@@ -2295,7 +2325,7 @@ class Watcher:
         self.log_once(key, "%d live untracked session(s) count toward the "
                       "cap: %s" % (len(live), ", ".join(shown)))
 
-    def _launch_one(self, n, by_num, existing):
+    def _launch_one(self, n, by_num, existing, targets=None):
         name = self.name(n)
         if name in existing[self.host]:
             self.log("#%d: session %s already exists, dropping" % (n, name))
@@ -2305,7 +2335,10 @@ class Watcher:
         t = by_num.get(n)
         # Session labels (#822) pick host, profile and flags. Manual-only and
         # invalid labels keep the ticket queued without taking a cap slot.
-        tgt, reasons = self._target(t)
+        if targets and n in targets:
+            tgt, reasons = targets[n]
+        else:
+            tgt, reasons = self._target(t)
         if tgt is None:
             self._log_held(n, reasons)
             return
