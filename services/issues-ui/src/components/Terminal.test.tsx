@@ -48,6 +48,11 @@ vi.mock("../styles/agents.module.css", () => ({ default: {} }));
 // Mock xterm CSS import
 vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 
+// The OSC 52 wiring is tested against a real xterm parser in
+// utils/osc52Clipboard.test.ts; here we only check Terminal loads it.
+const loadOsc52Clipboard = vi.hoisted(() => vi.fn());
+vi.mock("../utils/osc52Clipboard", () => ({ loadOsc52Clipboard }));
+
 import { Terminal } from "./Terminal";
 
 // ---------------------------------------------------------------------------
@@ -275,6 +280,32 @@ describe("Terminal", () => {
     const opts = xtermInstances[0].options;
     expect(opts.rightClickSelectsWord).toBe(true);
     expect(opts.macOptionIsMeta).toBe(true);
+  });
+
+  // 7c. Option+drag must force a browser-side selection on macOS while the
+  // session captures the mouse, so Cmd+C works as a copy fallback (issue #804)
+  it("constructs xterm.js Terminal with macOptionClickForcesSelection: true", () => {
+    render(<Terminal agentName="agent-1" sessionId="sess-1" />);
+
+    expect(xtermInstances[0].options.macOptionClickForcesSelection).toBe(true);
+  });
+
+  // 7d. OSC 52 copies from the session reach the viewer's clipboard (issue #804)
+  it("loads OSC 52 clipboard support on each terminal it creates, including after reconnect", () => {
+    loadOsc52Clipboard.mockClear();
+    render(<Terminal agentName="agent-1" sessionId="sess-1" />);
+    expect(loadOsc52Clipboard).toHaveBeenCalledTimes(1);
+    expect(loadOsc52Clipboard).toHaveBeenLastCalledWith(xtermInstances[0], screen.getByTestId("terminal-container"));
+
+    act(() => {
+      MockWebSocket.instances[0].simulateOpen();
+      MockWebSocket.instances[0].simulateClose();
+    });
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(xtermInstances).toHaveLength(2);
+    expect(loadOsc52Clipboard).toHaveBeenLastCalledWith(xtermInstances[1], screen.getByTestId("terminal-container"));
   });
 
   // 10. Mismatched subprotocol triggers error overlay without retrying

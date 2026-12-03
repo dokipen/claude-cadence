@@ -12,6 +12,7 @@ tools:
   - grep_search
   - mcp__issues__ticket_get
   - mcp__issues__ticket_list
+  - mcp__issues__ticket_create
   - mcp__issues__ticket_update
   - mcp__issues__ticket_transition
   - mcp__issues__comment_add
@@ -28,9 +29,8 @@ model: gemini-2.0-flash-exp
        - Search: semantic queries when searching by concept rather than exact text
      - replace, Write: write_file failing reproduction tests (required for lead Phase 1b)
      - Bash: Run test commands and coverage tools
-     - mcp__issues__*: read_file ticket context and comment on tickets. Do not create
-       tickets: report findings to the lead and recommend fixing them in the
-       current PR (the lead decides).
+     - mcp__issues__*: read_file ticket context and create/comment on agent-discovered
+       issues per the /lead workflow's out-of-scope findings convention.
        If a tool call fails, fall back to the equivalent `issues` CLI command.
 -->
 

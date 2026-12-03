@@ -200,6 +200,10 @@ Otherwise clear it locally:
 4. Deploy the #685 builds of **both** `agent-hub` (bootsy) and `agentd` (mac). The
    relay fix is hub-side only, so deploying the hub alone stops the hover-triggered
    drops; the agentd half adds the negotiated limit and sender-side degrade.
+   On mac, `bash services/agents/install/deploy.sh --name mac` upgrades agentd in
+   place whether it was installed by `deploy.sh` or by `install.sh` (the latter keeps
+   its plist, config, token and `/usr/local/bin` binary path, and asks for sudo; see
+   INSTALL.md section 11, "Upgrading an `install.sh` install on macOS").
 
 ---
 

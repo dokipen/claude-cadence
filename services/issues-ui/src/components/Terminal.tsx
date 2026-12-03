@@ -5,6 +5,7 @@ import "@xterm/xterm/css/xterm.css";
 import styles from "../styles/agents.module.css";
 import { useDarkMode } from "../hooks/useDarkMode";
 import { validateAgentProfile, validateSessionId } from "../utils/validateSession";
+import { loadOsc52Clipboard } from "../utils/osc52Clipboard";
 
 type ConnectionState = "connecting" | "connected" | "reconnecting" | "disconnected" | "error";
 
@@ -174,11 +175,18 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
       fastScrollSensitivity: 5,
       rightClickSelectsWord: true,
       macOptionIsMeta: true,
+      // Option+drag makes a browser-side selection even while the session has
+      // mouse tracking on (Claude Code's fullscreen UI), so Cmd+C still works
+      // as a fallback to OSC 52. xterm.js 6 needs this set to force selection
+      // on macOS, where it ignores Shift.
+      macOptionClickForcesSelection: true,
       theme: isDarkRef.current ? DARK_THEME : LIGHT_THEME,
     });
 
     const fit = new FitAddon();
     term.loadAddon(fit);
+    // Copies made inside the session (OSC 52) land on the viewer's clipboard.
+    loadOsc52Clipboard(term, container);
     term.open(container);
     fit.fit();
 

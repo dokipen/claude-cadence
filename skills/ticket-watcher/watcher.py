@@ -10,6 +10,7 @@ Python 3 stdlib only (optional `websockets` for `peek`).
 import argparse
 import collections
 import hashlib
+import ipaddress
 import itertools
 import json
 import os
@@ -776,9 +777,98 @@ class IssuesError(RuntimeError):
 
 
 AUTH_MSG = 'AUTH EXPIRED: run "gh auth token | issues auth login --pat -"'
-NET_MSG = ("NETWORK DOWN: restart the watcher from the live session "
-           "(kill the saved PID, relaunch with the same --state-dir)")
+NET_RESTART = "kill the saved PID, relaunch with the same --state-dir"
 NET_RESTORED_MSG = "network restored"
+# The issues CLI's cause suffix (services/issues-cli/src/errors.ts):
+# `fetch failed (EHOSTUNREACH 192.168.86.28:443)`,
+# `(ECONNREFUSED [::1]:4000)`, `(ENOTFOUND issues.example)`,
+# `(UND_ERR_CONNECT_TIMEOUT host:443)`. Only failed calls' stderr is
+# scanned (issues_json), so ticket text cannot supply a cause. Codes are
+# errno-style (E..., but not ERROR or Node's ERR_*) or undici's UND_ERR_*.
+_NET_CAUSE_RE = re.compile(
+    r"\(((?:E(?!RR)[A-Z][A-Z0-9_]+|UND_ERR_[A-Z0-9_]+)(?: [^()\s]+)?)\)")
+# Bare codes without the CLI's parentheses: known network codes only.
+_NET_CODE_RE = re.compile(
+    r"\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|ENETUNREACH"
+    r"|EHOSTUNREACH|UND_ERR_[A-Z0-9_]+)\b")
+_URLERROR_RE = re.compile(r"<urlopen error (.+)>", re.S)
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+NET_CAUSE_MAX = 120
+
+
+def _clean_cause(cause):
+    """One line, no control characters, at most NET_CAUSE_MAX chars: the
+    cause goes into a log line (no log forging)."""
+    cause = " ".join(_CTRL_RE.sub("", cause).split())
+    if len(cause) > NET_CAUSE_MAX:
+        cause = cause[:NET_CAUSE_MAX - 3] + "..."
+    return cause or None
+
+
+def _net_cause(text):
+    """The cause named in a network error's text, or None."""
+    # urllib's text first: its reason is free text and must not be read
+    # as the CLI's `(CODE addr)` suffix.
+    m = _URLERROR_RE.search(text)
+    if m:
+        return _clean_cause(m.group(1))
+    causes = _NET_CAUSE_RE.findall(text)
+    if causes:
+        return _clean_cause(causes[-1])
+    codes = _NET_CODE_RE.findall(text)
+    return _clean_cause(codes[-1]) if codes else None
+
+
+def _addr_host_candidates(addr):
+    """Possible IP strings in `addr`: `[v6]:port`, `a.b.c.d:port`, a bare
+    IP, or the legacy unbracketed `fd00::1:443` form."""
+    m = re.fullmatch(r"\[([^\]]+)\](?::\d+)?", addr)
+    if m:
+        return [m.group(1)]
+    if addr.count(":") == 1:
+        return [addr.split(":", 1)[0]]
+    if ":" in addr:
+        # Port first: "fd00::1:443" also parses as a bare IPv6 address.
+        return [addr.rsplit(":", 1)[0], addr]
+    return [addr]
+
+
+def _is_private_addr(addr):
+    """True if `addr` (IPv4/IPv6, optional port) is a private LAN address.
+    Loopback and unspecified addresses are not: EHOSTUNREACH to them is
+    not a macOS Local Network permission problem."""
+    for c in _addr_host_candidates(addr):
+        try:
+            ip = ipaddress.ip_address(c)
+        except ValueError:
+            continue
+        # Judge an IPv4-mapped IPv6 address (::ffff:a.b.c.d) by its IPv4
+        # address: older Pythons call the whole ::ffff:0:0/96 range private.
+        if ip.version == 6 and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return ip.is_private and not (ip.is_loopback or ip.is_unspecified)
+    return False
+
+
+def net_down_message(text):
+    """The NETWORK DOWN log line for the latest network error text (#808).
+    EHOSTUNREACH to a private address is agentd's macOS Local Network
+    permission (#805), which a restart does not fix; other causes are
+    usually the launching session's dead network proxy (#715)."""
+    cause = _net_cause(text or "")
+    if not cause:
+        return "NETWORK DOWN: restart the watcher from the live session (%s)" \
+            % NET_RESTART
+    code, _, addr = cause.partition(" ")
+    if code == "EHOSTUNREACH" and addr and _is_private_addr(addr):
+        return ("NETWORK DOWN (%s): likely agentd lost macOS Local Network "
+                "permission (see the deploy-agentd skill, #805); restarting "
+                "the watcher will not help" % cause)
+    return ("NETWORK DOWN (%s): a restart helps only if the session that "
+            "launched the watcher exited or restarted (its network proxy "
+            "died): %s" % (cause, NET_RESTART))
+
+
 # The issues CLI's auth-error line (services/issues-cli/src/errors.ts), at
 # the start of a stderr line, possibly wrapped in chalk colour codes.
 _AUTH_ERR_RE = re.compile(
@@ -1059,6 +1149,7 @@ class Watcher:
         self._net_hit = False
         self._net_unknown = False
         self._net_fails = 0
+        self._net_text = ""  # latest network error text this outage
         self.net_logged = False
         self._once = set()
         self._peeks = 0
@@ -1212,6 +1303,7 @@ class Watcher:
         """Record a network error seen anywhere in this tick."""
         if is_network_error(e):
             self._net_hit = True
+            self._net_text = str(e)
             return True
         return False
 
@@ -1220,11 +1312,12 @@ class Watcher:
             self._net_fails += 1
             if self._net_fails >= NET_DOWN_AFTER and not self.net_logged:
                 self.net_logged = True
-                self.log(NET_MSG)
+                self.log(net_down_message(self._net_text))
             return
         if self._net_unknown:
             return
         self._net_fails = 0
+        self._net_text = ""
         self._once.discard(("tickerr", "net"))
         if self.net_logged:
             self.net_logged = False
@@ -2148,7 +2241,7 @@ class Watcher:
     def _maybe_reap_idle_refine(self, n, key, tr, now, kind, unsent, tstate,
                                 ctx):
         """A refine can legitimately finish leaving its ticket in BACKLOG
-        (e.g. blocked). Once the session has sat at an empty idle input box
+        (e.g. the criteria need a human decision). Once the session has sat at an empty idle input box
         for `refine_idle_reap` minutes with the ticket still BACKLOG, delete
         and untrack it. It is never relaunched: the ticket is already in
         `seen` and `launches`. Question menus / free-text prompts (HUMAN) and
