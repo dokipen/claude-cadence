@@ -333,13 +333,13 @@ func (a *ConnectedAgent) RegisterTerminalRelay(sessionID uuid.UUID) (<-chan []by
 // The lookup, payload copy, and non-blocking sends all happen while holding
 // terminalMu. Channels are only closed while holding terminalMu, so a send
 // can never race a close. The sends are non-blocking (select/default), so
-// holding the lock across them cannot stall other terminalMu users.
+// holding the lock across them cannot stall other terminalMu users. Drops
+// are logged once per frame, after the lock is released.
 func (a *ConnectedAgent) DeliverTerminalFrame(sessionID uuid.UUID, payload []byte) bool {
 	a.terminalMu.Lock()
-	defer a.terminalMu.Unlock()
-
 	set := a.terminalChannels[sessionID]
 	if len(set) == 0 {
+		a.terminalMu.Unlock()
 		return false
 	}
 
@@ -348,7 +348,7 @@ func (a *ConnectedAgent) DeliverTerminalFrame(sessionID uuid.UUID, payload []byt
 	buf := make([]byte, len(payload))
 	copy(buf, payload)
 
-	delivered := false
+	delivered, dropped := false, 0
 	for relay := range set {
 		select {
 		case relay.ch <- buf:
@@ -356,13 +356,35 @@ func (a *ConnectedAgent) DeliverTerminalFrame(sessionID uuid.UUID, payload []byt
 		default:
 			// Channel full — drop the frame for this browser rather than
 			// blocking the read loop.
-			slog.Warn("terminal relay channel full, dropping frame",
-				"session_id", sessionID,
-				"payload_len", len(payload),
-			)
+			dropped++
 		}
 	}
+	browsers := len(set)
+	a.terminalMu.Unlock()
+
+	if dropped > 0 {
+		slog.Warn("terminal relay channel full, dropping frame",
+			"session_id", sessionID,
+			"payload_len", len(payload),
+			"dropped_for", dropped,
+			"browsers", browsers,
+		)
+	}
 	return delivered
+}
+
+// HasTerminalRelay reports whether a browser has sessionID's terminal open on
+// the relay path.
+func (a *ConnectedAgent) HasTerminalRelay(sessionID uuid.UUID) bool {
+	return a.TerminalRelayCount(sessionID) > 0
+}
+
+// TerminalRelayCount returns how many browsers have sessionID's terminal open
+// on the relay path.
+func (a *ConnectedAgent) TerminalRelayCount(sessionID uuid.UUID) int {
+	a.terminalMu.Lock()
+	defer a.terminalMu.Unlock()
+	return len(a.terminalChannels[sessionID])
 }
 
 // CloseTerminalChannel closes every browser relay channel for a single session

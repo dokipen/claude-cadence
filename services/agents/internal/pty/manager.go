@@ -85,9 +85,13 @@ type session struct {
 }
 
 // emit appends PTY output to the ring buffer and fans it out to active writers.
+//
+// The ring buffer write and the writer-list copy happen together under s.mu,
+// so a connection registering in addWriter sees each chunk exactly once:
+// either in its snapshot or live, never both.
 func (s *session) emit(chunk []byte) {
-	_, _ = s.rb.Write(chunk)
 	s.mu.Lock()
+	_, _ = s.rb.Write(chunk)
 	writers := append([]io.Writer(nil), s.writers...)
 	s.mu.Unlock()
 	for _, w := range writers {
@@ -115,6 +119,22 @@ func (s *session) forceRepaint(stop <-chan struct{}, gap time.Duration) {
 		return
 	}
 	defer s.repaintMu.Unlock()
+	s.repaintLocked(stop, gap)
+}
+
+// forceRepaintAfter is forceRepaint for a viewer joining a shared output
+// stream (see PTYManager.Repaint). A repaint already running may have drawn
+// before the newcomer was listening, so instead of being dropped this one
+// waits for it to finish and then runs its own. A repaint lasts about gap, so
+// the wait is short.
+func (s *session) forceRepaintAfter(stop <-chan struct{}, gap time.Duration) {
+	s.repaintMu.Lock()
+	defer s.repaintMu.Unlock()
+	s.repaintLocked(stop, gap)
+}
+
+// repaintLocked does the bump and restore; the caller holds repaintMu.
+func (s *session) repaintLocked(stop <-chan struct{}, gap time.Duration) {
 	s.sizeMu.Lock()
 	size, err := s.getsize()
 	if err != nil {
@@ -505,7 +525,7 @@ func (m *PTYManager) Repaint(ctx context.Context, id string) error {
 	case <-sess.done:
 		return nil
 	}
-	sess.forceRepaint(ctx.Done(), gapDur)
+	sess.forceRepaintAfter(ctx.Done(), gapDur)
 	return nil
 }
 
@@ -569,9 +589,9 @@ func (w *connWriter) Write(p []byte) (int, error) {
 }
 
 // addWriter registers w to receive PTY output and returns the ring buffer
-// snapshot taken at that instant. Both happen under s.mu, which emit also
-// takes to copy the writer list, so no output is missed or duplicated
-// between the snapshot and the first live write.
+// snapshot taken at that instant. Both happen under s.mu, which emit holds
+// while it writes the ring buffer and copies the writer list, so no output
+// is missed or duplicated between the snapshot and the first live write.
 func (s *session) addWriter(w io.Writer) []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -616,7 +636,23 @@ func (s *session) removeWriter(w io.Writer) {
 //
 // Several connections may be open on one session at once: each receives all
 // PTY output, any of them may send input, and the last resize wins.
+//
+// Writes to conn have no deadline, so a client that stops reading stalls the
+// session's output for every viewer. Use this only for a trusted in-process
+// client such as the hub relay's loopback; serve remote clients with
+// ServeTerminalTimeout.
 func (m *PTYManager) ServeTerminal(ctx context.Context, id string, conn *websocket.Conn, skipReplay bool) error {
+	return m.ServeTerminalTimeout(ctx, id, conn, skipReplay, 0)
+}
+
+// ServeTerminalTimeout is ServeTerminal with a deadline on each write to conn.
+// PTY output is written to each viewer in turn on the session's read
+// goroutine, so one client that stops reading would freeze the session for
+// every other viewer and stop the PTY being drained. When a write takes longer
+// than writeTimeout, coder/websocket closes conn; the read loop then ends,
+// this connection's writer is removed and the other viewers carry on. Zero
+// means no deadline.
+func (m *PTYManager) ServeTerminalTimeout(ctx context.Context, id string, conn *websocket.Conn, skipReplay bool, writeTimeout time.Duration) error {
 	sess, err := m.Get(id)
 	if err != nil {
 		return err
@@ -626,7 +662,13 @@ func (m *PTYManager) ServeTerminal(ctx context.Context, id string, conn *websock
 		msg := make([]byte, len(data)+1)
 		msg[0] = '0'
 		copy(msg[1:], data)
-		return conn.Write(ctx, websocket.MessageBinary, msg)
+		wctx := ctx
+		if writeTimeout > 0 {
+			var cancel context.CancelFunc
+			wctx, cancel = context.WithTimeout(ctx, writeTimeout)
+			defer cancel()
+		}
+		return conn.Write(wctx, websocket.MessageBinary, msg)
 	}
 
 	// Register this connection's writer alongside any others, taking the

@@ -2,6 +2,7 @@ package pty_test
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"strings"
@@ -49,6 +50,12 @@ func (c *fanoutClient) close() {
 // startFanoutServer serves ServeTerminal for id and returns its WS URL.
 func startFanoutServer(t *testing.T, m *internalpty.PTYManager, id string) string {
 	t.Helper()
+	return startFanoutServerTimeout(t, m, id, 0)
+}
+
+// startFanoutServerTimeout serves ServeTerminalTimeout for id.
+func startFanoutServerTimeout(t *testing.T, m *internalpty.PTYManager, id string, writeTimeout time.Duration) string {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen failed: %v", err)
@@ -60,7 +67,8 @@ func startFanoutServer(t *testing.T, m *internalpty.PTYManager, id string) strin
 			return
 		}
 		defer conn.CloseNow()
-		_ = m.ServeTerminal(r.Context(), id, conn, false)
+		conn.SetReadLimit(1 << 20)
+		_ = m.ServeTerminalTimeout(r.Context(), id, conn, false, writeTimeout)
 	})
 	srv := &http.Server{Handler: mux}
 	go srv.Serve(ln) //nolint:errcheck
@@ -107,8 +115,7 @@ func waitForWriters(t *testing.T, m *internalpty.PTYManager, id string, n int) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	// Not fatal: the output checks that follow show what the count means.
-	t.Errorf("session %q: want %d writers, have %d", id, n, m.WriterCount(id))
+	t.Fatalf("session %q: want %d writers, have %d", id, n, m.WriterCount(id))
 }
 
 func newFanoutSession(t *testing.T, id string) *internalpty.PTYManager {
@@ -211,5 +218,77 @@ func TestServeTerminal_FanOut_RemoveOnlyOwnWriter(t *testing.T) {
 	waitForWriters(t, m, id, 0)
 	if m.HasActiveWriter(id) {
 		t.Error("session still reports an active writer after every client left")
+	}
+}
+
+// TestServeTerminal_FanOut_InputFromEveryClient checks that input typed on
+// either of two open connections reaches the PTY, and both see the echo.
+func TestServeTerminal_FanOut_InputFromEveryClient(t *testing.T) {
+	const id = "fanout-input"
+	m := newFanoutSession(t, id)
+	wsURL := startFanoutServer(t, m, id)
+
+	a := dialFanoutClient(t, wsURL)
+	waitForWriters(t, m, id, 1)
+	b := dialFanoutClient(t, wsURL)
+	waitForWriters(t, m, id, 2)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for name, cl := range map[string]*fanoutClient{"a": a, "b": b} {
+		marker := "TYPED_BY_" + strings.ToUpper(name)
+		if err := cl.conn.Write(ctx, websocket.MessageBinary, []byte("0"+marker+"\n")); err != nil {
+			t.Fatalf("client %s: write input: %v", name, err)
+		}
+		for other, ocl := range map[string]*fanoutClient{"a": a, "b": b} {
+			if !ocl.waitFor(marker, 5*time.Second) {
+				t.Errorf("input from client %s not echoed to client %s; got %q", name, other, ocl.output())
+			}
+		}
+	}
+}
+
+// TestServeTerminalTimeout_StuckClientDoesNotFreezeOthers checks that with a
+// write deadline, a client that stops reading is dropped and the other viewer
+// keeps receiving output. Without it, emit would block on the stuck client's
+// write and freeze every viewer of the session.
+func TestServeTerminalTimeout_StuckClientDoesNotFreezeOthers(t *testing.T) {
+	const id = "fanout-stuck"
+	m := internalpty.NewPTYManager(internalpty.PTYConfig{})
+	// Waits for a line of input, then floods far more output than the
+	// socket buffers of a client that never reads can absorb.
+	script := `read x; head -c 33554432 /dev/zero | tr '\0' A; echo; echo FLOOD_DONE; sleep 30`
+	if err := m.Create(id, t.TempDir(), []string{"sh", "-c", script}, nil, 80, 24); err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	t.Cleanup(func() { m.Destroy(id) })
+	wsURL := startFanoutServerTimeout(t, m, id, 500*time.Millisecond)
+
+	viewer := dialFanoutClient(t, wsURL)
+	waitForWriters(t, m, id, 1)
+
+	// The stuck client connects but never reads.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	stuck, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial stuck client: %v", err)
+	}
+	t.Cleanup(func() { stuck.CloseNow() })
+	waitForWriters(t, m, id, 2)
+
+	if err := m.WriteInput(id, []byte("go\n")); err != nil {
+		t.Fatalf("WriteInput failed: %v", err)
+	}
+	if !viewer.waitFor("FLOOD_DONE", 45*time.Second) {
+		t.Fatalf("viewer froze behind a client that stopped reading (got %d bytes)", len(viewer.output()))
+	}
+	waitForWriters(t, m, id, 1)
+}
+
+func TestRepaint_UnknownSession(t *testing.T) {
+	m := internalpty.NewPTYManager(internalpty.PTYConfig{})
+	if err := m.Repaint(context.Background(), "no-such-session"); !errors.Is(err, internalpty.ErrSessionNotFound) {
+		t.Fatalf("Repaint on unknown session: got %v, want ErrSessionNotFound", err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -17,69 +18,106 @@ import (
 )
 
 // relayDispatcher answers getTerminalEndpoint with the relay path and treats
-// every session as a TUI session.
-type relayDispatcher struct{ stubDispatcher }
+// every session as a TUI session, or as a shell session when shell is set.
+type relayDispatcher struct {
+	stubDispatcher
+	shell bool
+}
 
 func (*relayDispatcher) GetTerminalEndpoint(_ json.RawMessage) (json.RawMessage, *rpcError) {
 	return json.RawMessage(`{"relay":true}`), nil
 }
 
+func (d *relayDispatcher) IsShellSession(_ string) bool { return d.shell }
+
 func TestClaimRelay(t *testing.T) {
 	c := &Client{}
+	ctx := context.Background()
 	connA, connB := &websocket.Conn{}, &websocket.Conn{}
 	const id = "12345678-1234-1234-1234-123456789abc"
 
-	releaseA, ok := c.claimRelay(id, connA)
+	ctxA, _, releaseA, ok := c.claimRelay(ctx, id, connA, false)
 	if !ok {
-		t.Fatal("first claim on a connection was refused")
+		t.Fatal("first claim was refused")
 	}
-	if _, ok := c.claimRelay(strings.ToUpper(id), connA); ok {
-		t.Fatal("second claim for the same session on the same connection was granted; " +
+	if _, _, _, ok := c.claimRelay(ctx, strings.ToUpper(id), connA, true); ok {
+		t.Fatal("a join on the same connection started a second relay; " +
 			"two relays would deliver every byte twice")
 	}
+	if ctxA.Err() != nil {
+		t.Fatal("a join stopped the running relay")
+	}
 
-	// A new hub connection may claim while the old relay winds down, and the
-	// old relay's release must not drop the new claim.
-	releaseB, ok := c.claimRelay(id, connB)
+	// Not a join (first browser after the others left): the running relay is
+	// replaced so the newcomer gets a fresh replay or repaint.
+	ctxA2, _, releaseA2, ok := c.claimRelay(ctx, id, connA, false)
 	if !ok {
-		t.Fatal("claim on a new hub connection was refused by a stale relay")
+		t.Fatal("a non-join claim was refused")
 	}
-	releaseA()
-	if _, ok := c.claimRelay(id, connB); ok {
-		t.Fatal("stale release dropped the live claim")
+	if ctxA.Err() == nil {
+		t.Fatal("the replaced relay was not stopped")
+	}
+	releaseA() // the replaced relay exits; must not drop the new claim
+	if _, _, _, ok := c.claimRelay(ctx, id, connA, true); ok {
+		t.Fatal("a stale release dropped the live claim")
 	}
 
+	// A join on a new hub connection does not reuse a relay writing to the
+	// old one; the old relay is stopped.
+	_, _, releaseB, ok := c.claimRelay(ctx, id, connB, true)
+	if !ok {
+		t.Fatal("a join on a new hub connection reused the old connection's relay")
+	}
+	if ctxA2.Err() == nil {
+		t.Fatal("the old connection's relay was not stopped")
+	}
+	releaseA2()
+
+	// A join while the relay is shutting down starts a new one rather than
+	// attaching to a relay that will never feed it.
+	c.relayChMu.Lock()
+	c.relayOwner[id].cancel()
+	c.relayChMu.Unlock()
+	_, _, releaseB2, ok := c.claimRelay(ctx, id, connB, true)
+	if !ok {
+		t.Fatal("a join attached to a relay that is shutting down")
+	}
 	releaseB()
-	if release, ok := c.claimRelay(id, connB); !ok {
-		t.Fatal("claim refused after the relay was released")
-	} else {
-		release()
+	releaseB2()
+
+	c.relayChMu.Lock()
+	n := len(c.relayOwner)
+	c.relayChMu.Unlock()
+	if n != 0 {
+		t.Fatalf("claims left after every relay was released: %d", n)
 	}
 }
 
-// TestDispatch_TerminalEndpointSharesRelay checks the agentd side of #806:
-// when a second browser asks for the same session's terminal on one hub
-// connection, agentd reuses the running relay instead of starting another
-// (which would register a second PTY writer, doubling the output the hub
-// fans out), and makes the TUI repaint so the newcomer gets a screen.
-func TestDispatch_TerminalEndpointSharesRelay(t *testing.T) {
+// relayHarness runs a PTY session behind a Client whose hub connection goes
+// to a fake hub that records the terminal output relayed to it.
+type relayHarness struct {
+	t      *testing.T
+	c      *Client
+	conn   *websocket.Conn
+	ctx    context.Context
+	ptyMgr *pty.PTYManager
+	id     string
+	reqID  int
+	mu     sync.Mutex
+	out    strings.Builder
+}
+
+func newRelayHarness(t *testing.T, script string, shell bool) *relayHarness {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping relay integration test in short mode")
 	}
-
-	ptyMgr := pty.NewPTYManager(pty.PTYConfig{})
-	sessUUID := uuid.New()
-	id := sessUUID.String()
-	// Prints a marker on every SIGWINCH, so a repaint shows up as output.
-	script := `trap 'echo WINCH' WINCH; echo READY; while :; do sleep 0.05; done`
-	if err := ptyMgr.Create(id, t.TempDir(), []string{"sh", "-c", script}, nil, 80, 24); err != nil {
+	h := &relayHarness{t: t, ptyMgr: pty.NewPTYManager(pty.PTYConfig{}), id: uuid.New().String()}
+	if err := h.ptyMgr.Create(h.id, t.TempDir(), []string{"sh", "-c", script}, nil, 80, 24); err != nil {
 		t.Fatalf("Create PTY session failed: %v", err)
 	}
-	t.Cleanup(func() { ptyMgr.Destroy(id) })
+	t.Cleanup(func() { h.ptyMgr.Destroy(h.id) })
 
-	// Fake hub: collects the terminal output the relay sends it.
-	var mu sync.Mutex
-	var out strings.Builder
 	hubReady := make(chan struct{})
 	mockHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
@@ -98,60 +136,120 @@ func TestDispatch_TerminalEndpointSharesRelay(t *testing.T) {
 				continue // JSON-RPC responses
 			}
 			if _, payload, err := decodeTerminalFrame(data); err == nil && len(payload) > 1 && payload[0] == '0' {
-				mu.Lock()
-				out.Write(payload[1:])
-				mu.Unlock()
+				h.mu.Lock()
+				h.out.Write(payload[1:])
+				h.mu.Unlock()
 			}
 		}
 	}))
 	t.Cleanup(mockHub.Close)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
+	h.ctx = ctx
 	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(mockHub.URL, "http"), nil)
 	if err != nil {
 		t.Fatalf("dial mock hub: %v", err)
 	}
 	t.Cleanup(func() { conn.CloseNow() })
 	<-hubReady
+	h.conn = conn
+	h.c = &Client{relayCh: make(map[string]chan []byte), dispatcher: &relayDispatcher{shell: shell}, ptyMgr: h.ptyMgr}
+	return h
+}
 
-	c := &Client{relayCh: make(map[string]chan []byte), dispatcher: &relayDispatcher{}, ptyMgr: ptyMgr}
-	params, _ := json.Marshal(getTerminalEndpointParams{SessionID: id})
-	req := request{JSONRPC: "2.0", ID: "1", Method: "getTerminalEndpoint", Params: params}
+// open sends getTerminalEndpoint as the hub does when a browser opens the
+// session's terminal; join is what the hub sets when others already have it open.
+func (h *relayHarness) open(join bool) {
+	h.reqID++
+	params, _ := json.Marshal(getTerminalEndpointParams{SessionID: h.id, Join: join})
+	h.c.dispatchSessionAsync(h.ctx, h.conn, request{JSONRPC: "2.0", ID: strconv.Itoa(h.reqID), Method: "getTerminalEndpoint", Params: params})
+}
 
-	countWinch := func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		return strings.Count(out.String(), "WINCH")
-	}
-	waitWinch := func(atLeast int, what string) {
-		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			if countWinch() >= atLeast {
-				return
-			}
-			time.Sleep(20 * time.Millisecond)
+func (h *relayHarness) count(marker string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return strings.Count(h.out.String(), marker)
+}
+
+func (h *relayHarness) waitCount(marker string, atLeast int, what string) {
+	h.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if h.count(marker) >= atLeast {
+			return
 		}
-		t.Fatalf("%s: want at least %d WINCH markers in relay output, have %d", what, atLeast, countWinch())
+		time.Sleep(20 * time.Millisecond)
 	}
+	h.t.Fatalf("%s: want at least %d %q in relay output, have %d", what, atLeast, marker, h.count(marker))
+}
+
+func (h *relayHarness) waitWriters(n int, what string) {
+	h.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if h.ptyMgr.WriterCount(h.id) == n {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.t.Fatalf("%s: want %d PTY writers (relays), have %d", what, n, h.ptyMgr.WriterCount(h.id))
+}
+
+// TestDispatch_TerminalEndpointJoinSharesRelay checks the agentd side of
+// #806: when a second browser joins a TUI session, agentd reuses the running
+// relay instead of starting another (which would register a second PTY
+// writer, doubling the output the hub fans out), and makes the TUI repaint
+// so the newcomer gets a screen.
+func TestDispatch_TerminalEndpointJoinSharesRelay(t *testing.T) {
+	// Prints a marker on every SIGWINCH, so a repaint shows up as output.
+	h := newRelayHarness(t, `trap 'echo WINCH' WINCH; while :; do sleep 0.05; done`, false)
 
 	// First browser: starts the relay, whose ServeTerminal repaints (two
 	// SIGWINCHes: bump and restore; sh may run its trap once for both).
-	c.dispatchSessionAsync(ctx, conn, req)
-	waitWinch(1, "first viewer")
-	if n := ptyMgr.WriterCount(id); n != 1 {
-		t.Fatalf("after first viewer: want 1 PTY writer, have %d", n)
-	}
-	// Let any trailing output settle before counting.
+	h.open(false)
+	h.waitCount("WINCH", 1, "first viewer")
+	h.waitWriters(1, "first viewer")
+	// The repaint is done once its two signals are handled; wait out the
+	// rest of it so a trailing marker is not mistaken for the join's.
 	time.Sleep(300 * time.Millisecond)
-	before := countWinch()
+	before := h.count("WINCH")
 
-	// Second browser on the same hub connection: no new relay, but a repaint.
-	req.ID = "2"
-	c.dispatchSessionAsync(ctx, conn, req)
-	waitWinch(before+1, "second viewer repaint")
-	if n := ptyMgr.WriterCount(id); n != 1 {
-		t.Fatalf("after second viewer: want the relay shared (1 PTY writer), have %d", n)
+	// Second browser joins: no new relay, but a repaint.
+	h.open(true)
+	h.waitCount("WINCH", before+1, "joining viewer repaint")
+	h.waitWriters(1, "joining viewer")
+}
+
+// TestDispatch_TerminalEndpointReopenShellReplays covers the case the
+// shared relay must not break: the only browser on a shell session leaves
+// (agentd's relay keeps running) and a browser opens it again. The relay is
+// replaced and the newcomer gets the ring-buffer history, as before #806.
+// That holds even when the hub says join, since a reload can reach the hub
+// before the old socket's close does: a shell session never reuses its relay,
+// and always has exactly one.
+func TestDispatch_TerminalEndpointReopenShellReplays(t *testing.T) {
+	h := newRelayHarness(t, `echo HISTORY_MARK; sleep 30`, true)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if buf, _ := h.ptyMgr.ReadBuffer(h.id); strings.Contains(string(buf), "HISTORY_MARK") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("session never printed its history marker")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
+
+	h.open(false)
+	h.waitCount("HISTORY_MARK", 1, "first viewer's replay")
+	h.waitWriters(1, "first viewer")
+
+	h.open(false) // the browser reloaded: a new first viewer
+	h.waitCount("HISTORY_MARK", 2, "reopened viewer's replay")
+	h.waitWriters(1, "reopened viewer (old relay replaced)")
+
+	h.open(true) // reload raced the old socket's close: the hub says join
+	h.waitCount("HISTORY_MARK", 3, "viewer opened with join on a shell session")
+	h.waitWriters(1, "shell join (relay replaced, not doubled)")
 }

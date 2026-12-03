@@ -119,6 +119,10 @@ func (c *Client) runTerminalRelay(
 		// process-internal and not reachable from external hosts.
 		conn.SetReadLimit(int64(ptyMgr.BufferSize() + sharedrelay.TtydFramePrefixLen))
 		defer conn.CloseNow()
+		// No write deadline here: this loopback conn is read by the output
+		// goroutine below, which a slow browser cannot stall (the hub drops
+		// frames per browser instead). A deadline that closed this conn would
+		// make that goroutine report the PTY as exited and destroy the session.
 		_ = ptyMgr.ServeTerminal(r.Context(), ptySessID, conn, skipReplay)
 	})
 

@@ -254,7 +254,7 @@ func TestDeliverTerminalFrame_FullBrowserDoesNotStarveOthers(t *testing.T) {
 		a.DeliverTerminalFrame(sessionUUID, []byte("fill"))
 	}
 	for i := 0; i < terminalChannelBufSize; i++ {
-		<-live
+		recvOrFail(t, "live (draining)", live)
 	}
 
 	if !a.DeliverTerminalFrame(sessionUUID, []byte("next")) {
@@ -288,4 +288,54 @@ func TestCloseTerminalChannel_ClosesEveryBrowser(t *testing.T) {
 	// The owners' cleanups run afterwards and must not panic.
 	cleanup1()
 	cleanup2()
+}
+
+// TestCloseTerminalChannels_ClosesEveryBrowserOfEverySession checks the
+// agent-disconnect path closes every browser on every session.
+func TestCloseTerminalChannels_ClosesEveryBrowserOfEverySession(t *testing.T) {
+	a := &ConnectedAgent{terminalChannels: make(map[uuid.UUID]relaySet)}
+	var chans []<-chan []byte
+	var cleanups []func()
+	for _, s := range []uuid.UUID{uuid.New(), uuid.New()} {
+		for i := 0; i < 2; i++ {
+			ch, cleanup := a.RegisterTerminalRelay(s)
+			chans = append(chans, ch)
+			cleanups = append(cleanups, cleanup)
+		}
+	}
+
+	a.CloseTerminalChannels()
+	for i, ch := range chans {
+		if _, ok := <-ch; ok {
+			t.Errorf("browser %d's channel still open after CloseTerminalChannels", i)
+		}
+	}
+	for _, cleanup := range cleanups {
+		cleanup() // must not panic after the bulk close
+	}
+	if n := len(a.terminalChannels); n != 0 {
+		t.Errorf("sessions left registered: %d", n)
+	}
+}
+
+// TestHasTerminalRelay checks the flag the proxy sends agentd as join.
+func TestHasTerminalRelay(t *testing.T) {
+	s := uuid.New()
+	a := &ConnectedAgent{terminalChannels: make(map[uuid.UUID]relaySet)}
+	if a.HasTerminalRelay(s) {
+		t.Fatal("HasTerminalRelay true with no browser")
+	}
+	_, c1 := a.RegisterTerminalRelay(s)
+	_, c2 := a.RegisterTerminalRelay(s)
+	if !a.HasTerminalRelay(s) || a.TerminalRelayCount(s) != 2 {
+		t.Fatalf("want 2 browsers, have %d", a.TerminalRelayCount(s))
+	}
+	c1()
+	if !a.HasTerminalRelay(s) {
+		t.Fatal("HasTerminalRelay false with one browser left")
+	}
+	c2()
+	if a.HasTerminalRelay(s) {
+		t.Fatal("HasTerminalRelay true after every browser left")
+	}
 }

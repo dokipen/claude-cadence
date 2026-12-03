@@ -24,6 +24,11 @@ import (
 	"github.com/dokipen/claude-cadence/services/agents/internal/wsauth"
 )
 
+// directTerminalWriteTimeout bounds each write to a client of the direct
+// terminal server. Output is fanned out to every viewer of a session in turn,
+// so a client that stops reading must not hold the others up for long.
+const directTerminalWriteTimeout = 10 * time.Second
+
 func main() {
 	// A PTY holder is this binary re-executed by agentd (see pty.HolderMain).
 	// Dispatch before any daemon setup: the holder takes no flags or config.
@@ -280,7 +285,9 @@ func main() {
 			if sess, lookupErr := manager.Get(sessionID); lookupErr == nil {
 				skipReplay = sess.ProfileType != "shell"
 			}
-			if err := ptyManager.ServeTerminal(r.Context(), sessionID, conn, skipReplay); err != nil {
+			// A client that stops reading is dropped after directTerminalWriteTimeout
+			// rather than freezing the session for its other viewers (#806).
+			if err := ptyManager.ServeTerminalTimeout(r.Context(), sessionID, conn, skipReplay, directTerminalWriteTimeout); err != nil {
 				slog.Warn("terminal session ended with error", "session_id", sessionID, "error", err)
 			}
 		})))

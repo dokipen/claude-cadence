@@ -213,6 +213,9 @@ type destroySessionParams struct {
 
 type getTerminalEndpointParams struct {
 	SessionID string `json:"session_id"`
+	// Join is set by the hub when another browser already has the session's
+	// terminal open, so the running relay is reused (see claimRelay).
+	Join bool `json:"join,omitempty"`
 }
 
 type terminalEndpointResult struct {

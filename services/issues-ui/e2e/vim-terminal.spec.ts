@@ -392,9 +392,10 @@ test.describe("vim nocompatible input regression", () => {
    * cancelling the agentd-side relay), meaning any reconnect fires oldCancel
    * and reproduces the freeze.
    *
-   * The fix removes oldCancel(): relay#1 self-terminates via the writerGen
-   * generation check once ServeTerminal#2 atomically replaces the writers
-   * entry, eliminating the nil-writers gap.
+   * The fix removed oldCancel(). Since #806 each ServeTerminal removes only
+   * its own writer on exit, so there is no nil-writers gap; and agentd runs
+   * one relay per session, replacing it (with a fresh replay) when a browser
+   * opens a shell session.
    *
    * Reproduction: pre-launch vim on WS1, let WS1 close (relay#1 stays alive
    * on agentd), then open WS2 — triggering oldCancel and the nil-writers
@@ -496,8 +497,8 @@ test.describe("vim nocompatible input regression", () => {
    *      and permanently freeze.
    *
    * On the fix (no oldCancel):
-   *   relay#0, relay#1, relay#2 run concurrently. writerGen atomically transfers
-   *   sess.writers without a nil gap. The final relay replays the ring buffer once;
+   *   each connect replaces agentd's relay for the session (since #806, one
+   *   relay per session), with no nil-writers gap. The final relay replays the ring buffer once;
    *   xterm.js receives one coherent replay and vim remains fully responsive.
    *
    * The test intercepts WebSocket frames via Playwright's page.on("websocket")
@@ -615,8 +616,9 @@ test.describe("vim nocompatible input regression", () => {
     //   capability responses that arrive at vim out-of-sequence, freezing it.
     //
     // With the fix (oldCancel removed):
-    //   relay#0, relay#1, relay#2 start concurrently; writerGen atomically
-    //   transfers writers from relay#0→#1→#2 without a nil window.
+    //   each connect replaces agentd's relay for the session (since #806, one
+    //   relay per session; shell sessions always get a fresh one) with no
+    //   nil-writers window.
     //   The final relay's ServeTerminal replays the ring buffer once; xterm.js
     //   gets a single coherent replay and vim remains responsive.
     const sessionBtn = page.locator(`[data-session-id="${sessionId}"]`);
