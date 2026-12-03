@@ -35,7 +35,7 @@ export const AgentLauncher = forwardRef<AgentLauncherHandle, AgentLauncherProps>
   const singleMatch = profiles.length === 1;
   // Launch commands are Claude Code slash commands, so default to a Claude
   // profile rather than whichever sorts first (e.g. `<repo>-agy`, #832).
-  const defaultProfile = profiles.find((e) => isClaudeProfile(e.profileName, e.profile)) ?? profiles[0];
+  const defaultProfile = profiles.find((e) => isClaudeProfile(e.profileName, e.profile, repoUrl)) ?? profiles[0];
 
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);

@@ -2,7 +2,7 @@
 import { describe, it, expect } from "vitest";
 import { create } from "@bufbuild/protobuf";
 import { AgentSchema, AgentProfileSchema } from "../gen/hub/v1/hub_pb";
-import { isClaudeProfile, pickClaudeProfileKey } from "./claudeProfile";
+import { isClaudeProfile, pickClaudeProfileKey, repoBaseName } from "./claudeProfile";
 import type { Agent } from "../types";
 
 const REPO = "https://github.com/example/repandmate";
@@ -19,6 +19,8 @@ describe("isClaudeProfile", () => {
     ["claude-reviewer", true],
     ["claude", true],
     ["repo_claude_opus", true],
+    ["repandmate-claude4", true],
+    ["Repandmate-Claude", true],
     ["repandmate-agy", false],
     ["repandmate-gemini", false],
     ["repandmate-codex", false],
@@ -76,5 +78,51 @@ describe("pickClaudeProfileKey", () => {
       "generic-claude": profile(""),
     });
     expect(pickClaudeProfileKey(agent, REPO)).toBeUndefined();
+  });
+});
+
+describe("isClaudeProfile with a repo whose name contains claude", () => {
+  const CC = "https://github.com/dokipen/claude-cadence";
+  it.each([
+    ["claude-cadence-claude", true],
+    ["claude-cadence-agy", false],
+    ["claude-cadence-gemini", false],
+    ["claude-reviewer", true],
+  ])("%s -> %s", (key, expected) => {
+    expect(isClaudeProfile(key, profile(CC), CC)).toBe(expected);
+  });
+
+  it("still matches <repo>-claude for a repo named claude", () => {
+    const C = "https://github.com/o/claude";
+    expect(isClaudeProfile("claude-claude", profile(C), C)).toBe(true);
+    expect(isClaudeProfile("claude-agy", profile(C), C)).toBe(false);
+  });
+
+  it("picks nothing when claude-cadence has only agy/gemini profiles", () => {
+    const agent = agentWith({ "claude-cadence-agy": profile(CC), "claude-cadence-gemini": profile(CC) });
+    expect(pickClaudeProfileKey(agent, CC)).toBeUndefined();
+  });
+
+  it("picks claude-cadence-claude over claude-cadence-agy", () => {
+    const agent = agentWith({ "claude-cadence-agy": profile(CC), "claude-cadence-claude": profile(CC) });
+    expect(pickClaudeProfileKey(agent, CC)).toBe("claude-cadence-claude");
+  });
+});
+
+describe("repoBaseName", () => {
+  it.each([
+    ["https://github.com/example/repandmate", "repandmate"],
+    ["https://github.com/example/RepAndMate.git", "repandmate"],
+    ["git@github.com:example/repandmate.git", "repandmate"],
+    ["git@gitlab.com:o/repandmate.git", "repandmate"],
+    ["https://gitlab.com/o/repandmate/", "repandmate"],
+  ])("%s -> %s", (url, base) => {
+    expect(repoBaseName(url)).toBe(base);
+  });
+
+  it("prefers <repo>-claude for an SSH, non-GitHub repo URL", () => {
+    const SSH = "git@gitlab.com:o/repandmate.git";
+    const agent = agentWith({ "claude-reviewer": profile(SSH), "repandmate-claude": profile(SSH) });
+    expect(pickClaudeProfileKey(agent, SSH)).toBe("repandmate-claude");
   });
 });
