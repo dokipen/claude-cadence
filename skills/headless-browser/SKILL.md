@@ -141,7 +141,7 @@ Deletion is guarded:
 - Profiles are throwaway: no real user cookies or credentials. Keeping a signed-in profile needs a separate decision and dedicated test accounts.
 - Takeover goes through an SSH tunnel only, and is for dedicated test accounts only.
 - Chromium gets its own `HOME` and XDG dirs under the session dir, and runs with `--disable-crash-reporter`.
-- **Headed mode.** x11vnc (`-localhost -noipv6`) and websockify bind 127.0.0.1 only, and Xvfb runs with `-nolisten tcp`. `start` checks all four processes with `ss` and kills everything if any listens elsewhere. Xvfb only accepts clients holding the session's xauth cookie (`<dir>/xauth`, mode 600).
+- **Headed mode.** x11vnc (`-localhost -noipv6 -rfbportv6 0`; without `-rfbportv6 0`, libvncserver also binds `[::1]:5900`) and websockify bind 127.0.0.1 only, and Xvfb runs with `-nolisten tcp`. `start` checks all four processes with `ss` and kills everything if any listens elsewhere. Xvfb only accepts clients holding the session's xauth cookie (`<dir>/xauth`, mode 600).
 - The VNC password (8 random characters, `<dir>/vncpass`, mode 600) is defence in depth only. The human types it into noVNC's prompt; it is never in the URL or browser history. `takeover` prints it, so it reaches the agent transcript and the hub logs; `status` never prints it. CDP on loopback is already unauthenticated, so this falls under the single-tenant accepted risk above. Dedicated test accounts only.
 - `HB_NOVNC_DIR` is served by websockify over the tunnel, so it must be an absolute path, not `/`, with no `..`, and hold `vnc.html`.
 

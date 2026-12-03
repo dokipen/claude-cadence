@@ -517,8 +517,12 @@ start_headed_helpers() {
     pw="$(rand_alnum 8)" || fail_start "cannot generate the VNC password"
     printf '%s\n' "$pw" > "$DIR/vncpass"
     chmod 600 "$DIR/vncpass"
+    # -noipv6 stops only x11vnc's own IPv6 socket. -localhost also hands
+    # libvncserver "-listenv6 localhost", and libvncserver's IPv6 port defaults
+    # to 5900 whatever -rfbport says, so it would bind [::1]:5900.
+    # -rfbportv6 0 (passed through to libvncserver) turns that listener off.
     LAUNCH=("$X11VNC" -display ":$DISPLAY_NUM" -auth "$DIR/xauth" -localhost -noipv6
-        -rfbport @PORT@ -passwdfile "$DIR/vncpass" -forever -shared -quiet)
+        -rfbportv6 0 -rfbport @PORT@ -passwdfile "$DIR/vncpass" -forever -shared -quiet)
     start_listener x11vnc x11vnc.pid "$DIR/x11vnc.log" "$DIR/vncpass" 5900 5999 "$timeout"
     VNC_PORT="$LISTEN_PORT"
     printf '%s\n' "$VNC_PORT" > "$DIR/vnc_port"
