@@ -23,7 +23,7 @@ The watcher and every session it launches need the issues tooling on the agentd 
 
 The watcher checks the CLI, the issues API URL and the hub URL at startup. If any is missing, it exits with one line, `watcher prerequisites missing: …`, naming each missing piece and its fix, instead of polling and failing on every tick.
 
-**Fallback when the CLI is not installed** on the host (no `npm link`, no shim on PATH): sessions can still use the issues MCP tools (`mcp__issues__*`) for ticket operations. Bash in a session can get the CLI from a `SessionStart` hook in `.claude/settings.local.json` that appends a shell function to `$CLAUDE_ENV_FILE`. This setup was verified on an agentd host in #815. Use the main checkout's absolute path as a literal, with no variables:
+**Fallback when the CLI is not installed** on the host (no `npm link`, no shim on PATH): sessions can still use the issues MCP tools (`mcp__issues__*`) for ticket operations. Bash in a session can get the CLI from a `SessionStart` hook in `.claude/settings.local.json` that appends a shell function to `$CLAUDE_ENV_FILE`. This setup was verified on an agentd host in #815. Use the main checkout's absolute path as a literal, with no variables (if it contains spaces, wrap it in double quotes inside the function):
 
 ```json
 {"hooks": {"SessionStart": [{"hooks": [{"type": "command",
