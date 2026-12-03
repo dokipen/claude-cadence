@@ -137,6 +137,7 @@ case "$1 ${2:-}" in
         exit 0 ;;
     esac
     printf 'color \033[31mred\033[0m bell\007 c1\302\233[1m end\n'
+    printf 'split a\302\001\233b end\n'
     head -c 600 /dev/zero | tr '\0' L
     echo
     echo "READY: hot reload on"
@@ -403,6 +404,10 @@ expect_rc "wait for ready line" 0
 run wait --pattern 'color' --timeout 5
 expect_rc "wait matches the noisy line" 0
 check "matched line has no control characters" "matched line: $OUT" no_ctrl "$OUT"
+run wait --pattern 'split a' --timeout 5
+expect_rc "wait matches a C1 pair split by a C0 byte" 0
+check "matched: C0 removal does not join a C1 pair" "matched line: $OUT" no_ctrl "$OUT"
+expect_contains "matched: split pair fully removed" "$OUT" "split ab end"
 run wait --pattern 'never-printed' --timeout 1
 expect_rc "wait timeout" 124
 
@@ -415,6 +420,7 @@ expect_contains "logs show output" "$OUT" "READY"
 check "logs --lines 3 prints at most 3 lines" "$(printf '%s\n' "$OUT" | wc -l | tr -d ' ') lines" [ "$(printf '%s\n' "$OUT" | wc -l | tr -d ' ')" -le 3 ]
 run logs
 check "logs strip control characters" "logs: $OUT" no_ctrl "$OUT"
+check "logs: C0 removal does not join a C1 pair" "logs: $(printf '%s\n' "$OUT" | grep split)" [ "$(printf '%s\n' "$OUT" | grep '^split')" = "split ab end" ]
 check "logs cut long lines to 500" "longest line $(max_len "$OUT")" [ "$(max_len "$OUT")" -le 500 ]
 expect_contains "logs keep the text around escapes" "$OUT" "color [31mred[0m bell c1[1m end"
 

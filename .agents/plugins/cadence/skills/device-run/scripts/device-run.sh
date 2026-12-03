@@ -186,7 +186,7 @@ remote_hint() {
 
 # Strips control characters but tab and newline, and cuts each line.
 sanitize() {
-  LC_ALL=C perl -pe 's/\xc2[\x80-\x9f]//g; s/[\x00-\x08\x0b-\x1f\x7f]//g; s/^([^\n]{'"$MAX_LINE"'})[^\n]*/$1/'
+  LC_ALL=C perl -pe 's/[\x00-\x08\x0b-\x1f\x7f]//g; s/\xc2[\x80-\x9f]//g; s/^([^\n]{'"$MAX_LINE"'})[^\n]*/$1/'
 }
 
 # phys_dir DIR: DIR with symlinks resolved.
@@ -438,6 +438,8 @@ cmd_check() {
     exit "$EXIT_NO_MISE"
   }
   command -v jq >/dev/null 2>&1 || die "jq is required"
+  command -v perl >/dev/null 2>&1 ||
+    die "perl is required (it starts the task in its own process group and sanitizes its output)"
   json=$(mise tasks ls --json 2>/dev/null) || json="[]"
   if ! printf '%s' "$json" |
        jq -e 'any(.[]; .name == "dev:device" and ((.global // false) | not))' >/dev/null 2>&1; then
