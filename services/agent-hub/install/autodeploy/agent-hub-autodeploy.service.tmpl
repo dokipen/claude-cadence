@@ -1,0 +1,17 @@
+# Installs a staged agent-hub release and restarts the hub (#809). Started by
+# __NAME__.path; runs as root because it replaces the hub binary and restarts
+# its unit. Rendered by install-autodeploy.sh.
+[Unit]
+Description=Install a staged agent-hub release
+
+[Service]
+Type=oneshot
+ExecStart=__SCRIPT_PATH__
+Environment=AUTODEPLOY_SPOOL=__SPOOL__
+Environment=AUTODEPLOY_UNIT=__HUB_UNIT__
+Environment=AUTODEPLOY_BINARY=__BINARY__
+Environment=AUTODEPLOY_HEALTH_URL=__HEALTH_URL__
+TimeoutStartSec=180
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=__NAME__

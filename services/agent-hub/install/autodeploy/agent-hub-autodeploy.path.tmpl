@@ -1,0 +1,11 @@
+# Starts __NAME__.service when the deploy workflow writes a deploy request
+# (#809). Rendered by install-autodeploy.sh.
+[Unit]
+Description=Watch for agent-hub deploy requests
+
+[Path]
+PathChanged=__SPOOL__/request
+Unit=__NAME__.service
+
+[Install]
+WantedBy=paths.target
