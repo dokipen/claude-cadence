@@ -626,7 +626,7 @@ else
     info "Reading HUB_AGENT_TOKEN from $HUB_HOST..."
     # The hub's env file is mode 0600 and may be owned by root (#809): read it with sudo.
     HUB_AGENT_TOKEN="$(ssh -- "$HUB_HOST" "set -o pipefail; sudo -n grep '^HUB_AGENT_TOKEN=' /etc/agent-hub/env | cut -d= -f2-")" || \
-        error "SSH to $HUB_HOST failed or env file not found. Deploy agent-hub first."
+        error "Could not read HUB_AGENT_TOKEN from $HUB_HOST:/etc/agent-hub/env: ssh failed, the file is missing (deploy agent-hub first), or passwordless sudo is unavailable there (set AGENTD_DEPLOY_HUB_TOKEN instead)."
     if [[ -z "$HUB_AGENT_TOKEN" ]]; then
         error "Could not read HUB_AGENT_TOKEN from $HUB_HOST:/etc/agent-hub/env. Deploy agent-hub first."
     fi
