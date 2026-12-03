@@ -41,16 +41,18 @@ valid_name() {
 }
 
 # alive PID: the process exists and is not a zombie. A process of another
-# uid (kill -0 gives EPERM) counts as alive.
+# uid counts as alive: kill -0 fails with EPERM there, so a failed kill -0
+# still means "exists" when ps can see the pid. Linux checks /proc first.
 alive() {
-    local p="$1" st err
+    local p="$1" st
     is_uint "$p" || return 1
-    if is_linux; then
-        [[ -d "/proc/$p" ]] || return 1
-    elif ! err="$(kill -0 "$p" 2>&1)"; then
-        [[ "$err" == *"ermitted"* ]] || return 1
+    if is_linux && [[ -d "/proc/$p" ]]; then
+        :
+    elif ! kill -0 "$p" 2>/dev/null; then
+        [[ -n "$(ps -p "$p" -o pid= 2>/dev/null)" ]] || return 1
     fi
-    st="$(ps -o stat= -p "$p" 2>/dev/null)" || return 1
+    # Zombies are dead. If ps cannot see the pid (e.g. hidepid), trust the above.
+    st="$(ps -o stat= -p "$p" 2>/dev/null || true)"
     [[ "$st" != *Z* ]]
 }
 
@@ -91,13 +93,24 @@ term_then_kill() {
 }
 
 mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
+# owner_mode PATH -> "uid octal-mode" (GNU stat first, then BSD).
+owner_mode() { stat -c '%u %a' "$1" 2>/dev/null || stat -f '%u %Lp' "$1"; }
+
+# check_root_perms: STATE_ROOT is owned by us and not group/other-writable.
+check_root_perms() {
+    local info uid mode me
+    info="$(owner_mode "$STATE_ROOT")" || die "cannot stat $STATE_ROOT"
+    uid="${info%% *}"; mode="${info##* }"; me="$(id -u)"
+    [[ "$uid" == "$me" ]] || die "$STATE_ROOT is owned by uid $uid, not $me; refusing"
+    (( (8#$mode & 8#022) == 0 )) || die "$STATE_ROOT is group- or other-writable (mode $mode); refusing"
+}
 
 # ensure_root: create STATE_ROOT and its marker when STATE_ROOT is missing or
 # empty. A non-empty STATE_ROOT without the marker is not ours: refuse.
 ensure_root() {
     [[ -n "$STATE_ROOT" && "$STATE_ROOT" != "/" ]] || die "refusing state root '$STATE_ROOT'"
     [[ ! -L "$STATE_ROOT" ]] || die "state root $STATE_ROOT is a symlink; refusing"
-    [[ -f "$STATE_ROOT/$MARKER" ]] && return 0
+    if [[ -f "$STATE_ROOT/$MARKER" ]]; then check_root_perms; return 0; fi
     if [[ -d "$STATE_ROOT" ]]; then
         local entries=("$STATE_ROOT"/* "$STATE_ROOT"/.[!.]*)
         local e
@@ -105,13 +118,16 @@ ensure_root() {
             [[ -e "$e" || -L "$e" ]] && die "$STATE_ROOT is not empty and has no $MARKER marker; refusing to use it"
         done
     fi
-    (umask 077 && mkdir -p "$STATE_ROOT" && : > "$STATE_ROOT/$MARKER")
+    (umask 077 && mkdir -p "$STATE_ROOT" && : > "$STATE_ROOT/$MARKER") \
+        || die "cannot create $STATE_ROOT/$MARKER"
+    check_root_perms
 }
 
 # require_root: STATE_ROOT carries the marker. Nothing is deleted without it.
 require_root() {
     [[ -n "$STATE_ROOT" && "$STATE_ROOT" != "/" && ! -L "$STATE_ROOT" && -f "$STATE_ROOT/$MARKER" ]] \
         || die "$STATE_ROOT has no $MARKER marker; refusing to delete anything under it"
+    check_root_perms
 }
 
 # safe_rm DIR: remove DIR only when it is exactly STATE_ROOT/<valid name>,
@@ -231,15 +247,24 @@ assert_loopback_only() {
 release_lock() { if [[ -n "$LOCK" ]]; then rmdir "$LOCK" 2>/dev/null || true; fi; LOCK=""; }
 
 # lock_session TIMEOUT: serialise start per session with a mkdir lock. A lock
-# older than TIMEOUT+10s is stale and removed.
+# older than TIMEOUT+10s is stale: it is renamed away (atomic, so only one
+# waiter steals it) and removed. Gives up after TIMEOUT+15s.
 lock_session() {
-    local l="$STATE_ROOT/.$SESSION.lock" stale=$(( $1 + 10 )) age m
+    local l="$STATE_ROOT/.$SESSION.lock" stale=$(( $1 + 10 )) deadline m said=""
+    deadline=$(( $(date +%s) + $1 + 15 ))
     while ! mkdir "$l" 2>/dev/null; do
-        if m="$(mtime "$l" 2>/dev/null)"; then
-            age=$(( $(date +%s) - m ))
-            if (( age > stale )); then
-                echo "browser.sh: removing stale lock $l (${age}s old)" >&2
-                rmdir "$l" 2>/dev/null || true
+        [[ -e "$l" ]] || die "cannot create lock $l (permissions, read-only or full disk?)"
+        if [[ -z "$said" ]]; then
+            echo "browser.sh: waiting for lock $l (another start of $SESSION is running)" >&2
+            said=1
+        fi
+        (( $(date +%s) < deadline )) || die "timed out after $(( $1 + 15 ))s waiting for lock $l"
+        if m="$(mtime "$l" 2>/dev/null)" && (( $(date +%s) - m > stale )); then
+            # Re-check just before stealing, then rename it away atomically.
+            if m="$(mtime "$l" 2>/dev/null)" && (( $(date +%s) - m > stale )) \
+                && mv "$l" "$l.stale.$$" 2>/dev/null; then
+                echo "browser.sh: removed stale lock $l" >&2
+                rmdir "$l.stale.$$" 2>/dev/null || true
                 continue
             fi
         fi
@@ -381,19 +406,23 @@ cmd_status() {
     return 1
 }
 
-# safe_url URL: scheme://host/path only. Drops userinfo, query and fragment
-# (OAuth codes, tokens) and control characters.
+# safe_url URL: scheme://host for http(s) pages, "(non-http page)" for any
+# other scheme. Paths, queries and fragments can carry tokens (OAuth codes,
+# /reset/<token>), so they are dropped. At most 200 characters.
 safe_url() {
-    local u="${1//[[:cntrl:]]/}" scheme rest auth path=""
-    u="${u%%#*}"; u="${u%%\?*}"
-    if [[ "$u" == *://* ]]; then
-        scheme="${u%%://*}"; rest="${u#*://}"
-        auth="${rest%%/*}"
-        [[ "$rest" == */* ]] && path="/${rest#*/}"
-        auth="${auth##*@}"
-        u="$scheme://$auth$path"
+    local u="${1//[[:cntrl:]]/}" scheme rest auth
+    [[ -n "$u" ]] || return 0
+    scheme="${u%%:*}"
+    scheme="$(printf '%s' "$scheme" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$u" != *://* || ( "$scheme" != http && "$scheme" != https ) ]]; then
+        printf '(non-http page)'
+        return 0
     fi
-    printf '%s' "$u"
+    rest="${u#*://}"
+    auth="${rest%%[/?#]*}"
+    auth="${auth##*@}"
+    u="$scheme://$auth"
+    printf '%s' "${u:0:200}"
 }
 
 cmd_takeover() {
@@ -444,7 +473,17 @@ cmd_takeover() {
 cmd_sweep() {
     [[ -e "$STATE_ROOT" || -L "$STATE_ROOT" ]] || return 0
     require_root
-    local d name owner
+    local d name owner m lock_max=50
+    if is_uint "${HB_START_TIMEOUT:-20}"; then lock_max=$(( 10#${HB_START_TIMEOUT:-20} + 30 )); fi
+    # Leftover start locks (older than HB_START_TIMEOUT+30s) and stolen ones.
+    for d in "$STATE_ROOT"/.*.lock "$STATE_ROOT"/.*.lock.stale.*; do
+        [[ -d "$d" && ! -L "$d" ]] || continue
+        if [[ "$d" != *.lock.stale.* ]]; then
+            m="$(mtime "$d" 2>/dev/null)" || continue
+            (( $(date +%s) - m > lock_max )) || continue
+        fi
+        rmdir "$d" 2>/dev/null && echo "removed lock ${d##*/}"
+    done
     for d in "$STATE_ROOT"/*; do
         [[ -L "$d" ]] && continue
         [[ -d "$d" ]] || continue

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests for install-host.sh. uname, id, stat, npx, npm, install and chmod are
-# stubbed on PATH (a canary checks this first), so nothing is installed for real.
+# Tests for install-host.sh. uname, id, stat, ls, find, node, npx, npm, install
+# and chmod are stubbed on PATH (a canary checks this first), so nothing is installed for real.
 # Run: bash skills/headless-browser/scripts/tests/test-install-host.sh
 set -euo pipefail
 
@@ -46,7 +46,20 @@ cat > "$STUBS/stat" <<'EOF'
 if [[ -n "${STUB_STAT_PATH:-}" && "${*: -1}" == "$STUB_STAT_PATH" ]]; then echo "$STUB_STAT"; exit 0; fi
 exit 1
 EOF
-for c in npx npm install chmod; do
+# ls -A PATH: prints STUB_LS for STUB_LS_PATH; other paths do not exist.
+cat > "$STUBS/ls" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${STUB_LS_PATH:-}" && "${*: -1}" == "$STUB_LS_PATH" ]]; then printf '%s\n' "$STUB_LS"; exit 0; fi
+exit 2
+EOF
+# find DIR ...: records the call; prints STUB_FIND_BAD when DIR is STUB_FIND_DIR.
+cat > "$STUBS/find" <<'EOF'
+#!/usr/bin/env bash
+echo "find $*" >> "$CALLS"
+if [[ -n "${STUB_FIND_DIR:-}" && "$1" == "$STUB_FIND_DIR" ]]; then echo "$STUB_FIND_BAD"; fi
+exit 0
+EOF
+for c in node npx npm install chmod; do
     cat > "$STUBS/$c" <<EOF
 #!/usr/bin/env bash
 echo "PLAYWRIGHT_BROWSERS_PATH=\${PLAYWRIGHT_BROWSERS_PATH:-} $c \$*" >> "\$CALLS"
@@ -56,7 +69,7 @@ chmod +x "$STUBS"/*
 
 # Canary: every command that could touch the real system resolves to a stub.
 hash -r
-for c in uname id stat npx npm install chmod; do
+for c in uname id stat ls find node npx npm install chmod; do
     resolved="$(PATH="$STUBS:$PATH" command -v "$c")"
     if [[ "$resolved" != "$STUBS/$c" ]]; then
         echo "ABORT - stub for $c not first on PATH ($resolved)"; exit 1
@@ -84,13 +97,17 @@ check "darwin makes no calls" "" "$(calls)"
 run STUB_UID=1000
 check "non-root exits 1" 1 "$rc"
 has "non-root message" "run with sudo" "$out"
-lacks "non-root runs no npx" "npx" "$(calls)"
+lacks "non-root runs nothing" "npm" "$(calls)"
 
 # 3. Linux as root, defaults. SUDO_USER is not the default user.
 run SUDO_USER=admin
 check "root install exits 0" 0 "$rc"
 c="$(calls)"
-has "npx installs chromium with deps" "PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright npx -y playwright@1.65.1 install --with-deps chromium" "$c"
+has "lockfile playwright-core installs chromium with deps" "PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright node /opt/agentd-browser/node_modules/.bin/playwright-core install --with-deps chromium" "$c"
+lacks "never npx" "npx" "$c"
+check "npm ci before chromium install" "npm ci" "$(grep -E -o 'npm ci|playwright-core install' "$CALLS" | head -n 1)"
+has "tree check browsers path" "find /opt/ms-playwright ! -type l ( ! -user root -o -perm -0002 -o -perm -0020 ) -print" "$c"
+has "tree check tools dir" "find /opt/agentd-browser ! -type l" "$c"
 has "tools dir created root-owned" "install -d -m 0755 -o root -g root /opt/agentd-browser" "$c"
 has "package files copied" "install -m 0644 -o root -g root $SKILL_DIR/package.json $SKILL_DIR/package-lock.json /opt/agentd-browser/" "$c"
 has "npm ci from lockfile" "npm ci --ignore-scripts --no-audit --no-fund --prefix /opt/agentd-browser" "$c"
@@ -100,22 +117,24 @@ has "chmod tools dir" "chmod -R a+rX /opt/agentd-browser" "$c"
 has "state root 0700 owned by agentd" "install -d -m 0700 -o agentd -g agentdgrp /var/lib/agentd/browsers" "$c"
 has "state root marker" "install -m 0600 -o agentd -g agentdgrp /dev/null /var/lib/agentd/browsers/.hb-root" "$c"
 lacks "SUDO_USER ignored" "-o admin" "$c"
+lacks "no state-root note for the default" "NOTE:" "$out"
 has "prints profile wiring" '"args":["{{.PluginDir}}/skills/headless-browser/scripts/mcp-server.sh"],"env":{"AGENTD_SESSION_ID":"{{.SessionID}}"}' "$out"
 
 # 4. Options.
-run -- --user svc --browsers-path /usr/local/pw --tools-dir /opt/x/tools --state-root /x/state
+run -- --user svc --browsers-path /usr/local/pw --tools-dir /opt/x/tools --state-root /var/lib/hb/state
 check "options exit 0" 0 "$rc"
 c="$(calls)"
-has "--browsers-path" "PLAYWRIGHT_BROWSERS_PATH=/usr/local/pw npx -y playwright@1.65.1" "$c"
+has "--browsers-path" "PLAYWRIGHT_BROWSERS_PATH=/usr/local/pw node /opt/x/tools/node_modules/.bin/playwright-core" "$c"
 has "--tools-dir" "npm ci --ignore-scripts --no-audit --no-fund --prefix /opt/x/tools" "$c"
-has "--user and --state-root" "install -d -m 0700 -o svc -g agentdgrp /x/state" "$c"
+has "--user and --state-root" "install -d -m 0700 -o svc -g agentdgrp /var/lib/hb/state" "$c"
+has "non-default state root note" "NOTE: /var/lib/hb/state is not the default. Set HB_STATE_ROOT=/var/lib/hb/state" "$out"
 
 # 5. Unknown option.
 run -- --bogus
 check "unknown option exits 2" 2 "$rc"
 
 # 6. Install dirs must be plain paths under /opt/ or /usr/local/.
-for bad in / /opt /tmp/pw /opt/../etc /opt/./x relative/pw; do
+for bad in / /opt /tmp/pw /opt/../etc /opt/./x relative/pw /usr/local/bin /usr/local/lib /usr/local/share /usr/local/etc; do
     run -- --tools-dir "$bad"
     check "tools dir '$bad' rejected" 1 "$rc"
     lacks "tools dir '$bad': no npx" "npx" "$(calls)"
@@ -123,6 +142,30 @@ done
 run -- --browsers-path /home/x/pw
 check "browsers path outside /opt rejected" 1 "$rc"
 has "rejection message" "must be a path under /opt/ or /usr/local/" "$out"
+
+# 6b. --state-root: under /var/lib/ or /opt/, plain, and an existing
+# non-empty dir needs the .hb-root marker.
+for bad in / /var/lib /var/lib/ /tmp/state /home/agentd/b /var/lib/../etc /var/lib/./x /var/lib//x relative; do
+    run -- --state-root "$bad"
+    check "state root '$bad' rejected" 1 "$rc"
+    lacks "state root '$bad': nothing installed" "npm" "$(calls)"
+done
+run -- --state-root /opt/hb-state
+check "state root under /opt accepted" 0 "$rc"
+run STUB_LS_PATH=/var/lib/agentd/browsers STUB_LS="important.db" -- --state-root /var/lib/agentd/browsers
+check "non-empty unmarked state root refused" 1 "$rc"
+has "unmarked state root message" "not empty and has no .hb-root marker" "$out"
+lacks "unmarked state root: nothing installed" "npm" "$(calls)"
+run STUB_LS_PATH=/var/lib/agentd/browsers STUB_LS=$'.hb-root\ns1'
+check "marked state root accepted" 0 "$rc"
+run STUB_LS_PATH=/var/lib/agentd/browsers STUB_LS=""
+check "empty state root accepted" 0 "$rc"
+
+# 6c. Tree check after install fails on a stray owner or writable file.
+run STUB_FIND_DIR=/opt/agentd-browser STUB_FIND_BAD=/opt/agentd-browser/node_modules/evil.js
+check "bad tools tree fails" 1 "$rc"
+has "bad tree message" "evil.js" "$out"
+lacks "bad tree: no state root" "install -d -m 0700" "$(calls)"
 
 # 7. Existing install dirs must be root-owned and not group/other-writable.
 run STUB_STAT_PATH=/opt/agentd-browser STUB_STAT="1001 755"
@@ -140,6 +183,8 @@ check "root-owned 0755 tools dir accepted" 0 "$rc"
 # 8. Version pins agree: install-host.sh, package.json, package-lock.json.
 pin="$(sed -n 's/^PLAYWRIGHT_MCP_VERSION=//p' "$INSTALL")"
 check "install-host pin" 0.0.86 "$pin"
+lacks "no separate playwright pin" "PLAYWRIGHT_VERSION=" "$(cat "$INSTALL")"
+check "lockfile pins playwright-core" "cli.js" "$(jq -r '.packages["node_modules/playwright-core"].bin["playwright-core"]' "$SKILL_DIR/package-lock.json")"
 check "package.json pin is exact" "$pin" "$(jq -r '.dependencies["@playwright/mcp"]' "$SKILL_DIR/package.json")"
 check "package.json private" true "$(jq -r '.private' "$SKILL_DIR/package.json")"
 check "lockfile pin" "$pin" "$(jq -r '.packages["node_modules/@playwright/mcp"].version' "$SKILL_DIR/package-lock.json")"

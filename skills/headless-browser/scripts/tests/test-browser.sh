@@ -44,6 +44,11 @@ alive() { if kill -0 "$1" 2>/dev/null; then echo yes; else echo no; fi; }
 wait_for() { local i; for ((i = 0; i < 80; i++)); do "$@" && return 0; sleep 0.1; done; return 1; }
 gone() { ! kill -0 "$1" 2>/dev/null; }
 absent() { [[ ! -e "$1" ]]; }
+# ts_ago SECONDS: a touch -t timestamp SECONDS ago (BSD date -r, else GNU -d).
+ts_ago() {
+    local t=$(( $(date +%s) - $1 ))
+    date -r "$t" +%Y%m%d%H%M.%S 2>/dev/null || date -d "@$t" +%Y%m%d%H%M.%S
+}
 last_launch() { tail -n 1 "$STUB_LAUNCHES"; }
 
 # --- stubs ---
@@ -177,10 +182,28 @@ lacks "reason has no CR" $'\r' "$out"
 has "reason stripped of control chars" "NEEDS HUMAN: log in[31m nowplease" "$out"
 out="$(STUB_CURL_JSON='[{"type":"other","url":"chrome://x"},{"type":"page","url":"https://u:pw@idp.example.com/cb?code=secret#frag"}]' \
     HB_SESSION=s1 HB_SSH_HOST=bootsy bash "$BROWSER" takeover)"
-has "takeover URL is scheme://host/path" 'click "inspect" on the page (https://idp.example.com/cb)' "$out"
+has "takeover URL is scheme://host" 'click "inspect" on the page (https://idp.example.com)'$'\n' "$out"
+lacks "takeover URL drops path" "/cb" "$out"
 lacks "takeover URL drops query" "secret" "$out"
 lacks "takeover URL drops fragment" "frag" "$out"
 lacks "takeover URL drops userinfo" "pw@" "$out"
+takeover_url() { # json -> takeover output
+    STUB_CURL_JSON="$1" HB_SESSION=s1 HB_SSH_HOST=bootsy bash "$BROWSER" takeover
+}
+out="$(takeover_url '[{"type":"page","url":"HTTP://app.example.com/reset/tok123SECRET"}]')"
+has "path token: host only" "(http://app.example.com)" "$out"
+lacks "path token dropped" "tok123SECRET" "$out"
+out="$(takeover_url '[{"type":"page","url":"data:text/html,<b>dataSECRET</b>"}]')"
+has "data: URL is non-http" "((non-http page))" "$out"
+lacks "data: payload dropped" "dataSECRET" "$out"
+out="$(takeover_url '[{"type":"page","url":"javascript:alert(jsSECRET)"}]')"
+has "javascript: URL is non-http" "((non-http page))" "$out"
+lacks "javascript: payload dropped" "jsSECRET" "$out"
+long="https://$(printf 'a%.0s' $(seq 1 300)).example.com/x"
+out="$(takeover_url "[{\"type\":\"page\",\"url\":\"$long\"}]")"
+line3="$(grep '^3\.' <<< "$out")"
+url3="${line3#*(}"; url3="${url3%)}"
+check "takeover URL capped at 200 chars" 200 "${#url3}"
 # shellcheck disable=SC2016  # '$(id)' is a literal hostile value
 for bad in "-oProxyCommand=x" "bad host" "host;rm" '$(id)'; do
     rc=0; out="$(HB_SESSION=s1 HB_SSH_HOST="$bad" bash "$BROWSER" takeover 2>&1)" || rc=$?
@@ -374,7 +397,9 @@ R1=$!
 wait_for test -f "$ROOT/race/pid" || true
 STUB_RELEASE="$REL" HB_SESSION=race HB_OWNER_PID=$O1 bash "$BROWSER" start > "$TMP/race2" 2>&1 &
 R2=$!
-sleep 0.5
+# Release only once start 2 is observably waiting on the lock.
+wait_for grep -q "waiting for lock" "$TMP/race2" || true
+has "start 2 waited on the lock" "waiting for lock" "$(cat "$TMP/race2")"
 touch "$REL"
 rc1=0; wait "$R1" || rc1=$?
 rc2=0; wait "$R2" || rc2=$?
@@ -386,11 +411,13 @@ has "start 2 reports the same browser" "pid=$PR" "$(cat "$TMP/race2")"
 check "lock released" no "$(exists "$ROOT/.race.lock")"
 HB_SESSION=race bash "$BROWSER" stop > /dev/null
 
-# 10d. A stale lock is removed.
-mkdir "$ROOT/.stale.lock"; touch -t 202001010000 "$ROOT/.stale.lock"
+# 10d. A stale lock (older than HB_START_TIMEOUT+10s, younger than the +30s
+# that sweep cleans up) is stolen by start.
+mkdir "$ROOT/.stale.lock"; touch -t "$(ts_ago 20)" "$ROOT/.stale.lock"
 rc=0; out="$(HB_SESSION=stale HB_OWNER_PID=$O1 bash "$BROWSER" start 2>&1)" || rc=$?
 check "start past a stale lock" 0 "$rc"
-has "stale lock reported" "removing stale lock" "$out"
+has "stale lock reported" "removed stale lock" "$out"
+check "stale lock gone" no "$(exists "$ROOT/.stale.lock")"
 HB_SESSION=stale bash "$BROWSER" stop > /dev/null
 
 # 11. stop never kills an unrelated process named in the pid file.
@@ -417,6 +444,33 @@ HB_SESSION=prefix bash "$BROWSER" stop > /dev/null
 sleep 0.3
 check "profile2 process survives stop" yes "$(alive "$PFX")"
 
+# 10e. A fresh lock held past the deadline (HB_START_TIMEOUT+15s) makes start
+# give up. The lock is dated in the future so it never turns stale.
+mkdir "$ROOT/.held.lock"; touch -t 209901010000 "$ROOT/.held.lock"
+rc=0; out="$(HB_START_TIMEOUT=1 HB_SESSION=held HB_OWNER_PID=$O1 bash "$BROWSER" start 2>&1)" || rc=$?
+check "held lock: start times out" 1 "$rc"
+has "held lock: deadline message" "timed out after 16s waiting for lock" "$out"
+check "held lock: no launch dir" no "$(exists "$ROOT/held")"
+rmdir "$ROOT/.held.lock"
+
+# 10f. sweep removes old start locks and stolen ones, keeps fresh ones.
+mkdir "$ROOT/.oldlock.lock" "$ROOT/.freshlock.lock" "$ROOT/.x.lock.stale.123"
+touch -t 202001010000 "$ROOT/.oldlock.lock"
+out="$(bash "$BROWSER" sweep)"
+has "sweep removes old lock" "removed lock .oldlock.lock" "$out"
+has "sweep removes stolen lock" "removed lock .x.lock.stale.123" "$out"
+check "sweep keeps fresh lock" yes "$(exists "$ROOT/.freshlock.lock")"
+rmdir "$ROOT/.freshlock.lock"
+
+# 10g. Unwritable state root: start fails at once instead of waiting.
+UW="$TMP/unwritable"
+mkdir -p "$UW"; : > "$UW/.hb-root"; chmod 500 "$UW"
+rc=0; out="$(HB_STATE_ROOT="$UW" HB_SESSION=uw HB_OWNER_PID=$O1 bash "$BROWSER" start 2>&1)" || rc=$?
+chmod 700 "$UW"
+check "unwritable root: start fails" 1 "$rc"
+has "unwritable root: lock message" "cannot create lock" "$out"
+lacks "unwritable root: did not wait" "waiting for lock" "$out"
+
 # 12. State root marker.
 FOREIGN="$TMP/foreign"
 mkdir -p "$FOREIGN/data"; echo 999999 > "$FOREIGN/data/owner"; touch -t 202001010000 "$FOREIGN/data"
@@ -433,6 +487,15 @@ mkdir -p "$TMP/emptyroot"
 HB_STATE_ROOT="$TMP/emptyroot" HB_SESSION=e1 HB_OWNER_PID=$O1 bash "$BROWSER" start > /dev/null
 check "empty root gets marker" yes "$(exists "$TMP/emptyroot/.hb-root")"
 HB_STATE_ROOT="$TMP/emptyroot" HB_SESSION=e1 bash "$BROWSER" stop > /dev/null
+
+# 12b. The state root must be ours and not group/other-writable.
+chmod 770 "$TMP/emptyroot"
+rc=0; out="$(HB_STATE_ROOT="$TMP/emptyroot" HB_SESSION=e1 HB_OWNER_PID=$O1 bash "$BROWSER" start 2>&1)" || rc=$?
+check "group-writable root refused by start" 1 "$rc"
+has "group-writable root message" "group- or other-writable" "$out"
+rc=0; HB_STATE_ROOT="$TMP/emptyroot" bash "$BROWSER" sweep > /dev/null 2>&1 || rc=$?
+check "group-writable root refused by sweep" 1 "$rc"
+chmod 700 "$TMP/emptyroot"
 
 # 13. mcp-server.sh.
 new_owner; OM=$OWNER

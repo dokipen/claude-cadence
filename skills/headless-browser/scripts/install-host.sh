@@ -6,12 +6,13 @@
 #                                  [--tools-dir DIR] [--state-root DIR]
 set -euo pipefail
 
-# Exact pins. @playwright/mcp is installed from ../package.json and
-# ../package-lock.json with `npm ci`; keep this in step with package.json.
+# Exact pins come from ../package.json and ../package-lock.json, installed
+# with `npm ci`; keep this in step with package.json. Chromium is installed by
+# the playwright-core that lockfile pins (a 1.66 alpha, pulled in by
+# @playwright/mcp 0.0.86), so the browser build matches the MCP and nothing
+# is fetched with npx.
 PLAYWRIGHT_MCP_VERSION=0.0.86
-# Chromium build for the host. @playwright/mcp 0.0.86 depends on a playwright
-# 1.66 alpha; that is fine because it only talks CDP to this 1.65.1 Chromium.
-PLAYWRIGHT_VERSION=1.65.1
+DEFAULT_STATE_ROOT=/var/lib/agentd/browsers
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(cd "$HERE/.." && pwd)"
@@ -25,7 +26,7 @@ fi
 user=agentd
 browsers_path=/opt/ms-playwright
 tools_dir=/opt/agentd-browser
-state_root=/var/lib/agentd/browsers
+state_root="$DEFAULT_STATE_ROOT"
 
 die() { echo "install-host.sh: $*" >&2; exit 1; }
 need_val() { [[ $# -ge 2 && -n "$2" ]] || { echo "install-host.sh: $1 needs a value" >&2; exit 2; }; }
@@ -42,24 +43,56 @@ done
 
 [[ "$(id -u)" == 0 ]] || die "run with sudo"
 
+# plain_path LABEL DIR: no '.', '..' or empty components.
+plain_path() {
+    [[ "/$2/" != *"/../"* && "/$2/" != *"/./"* && "$2" != *//* ]] || die "$1 '$2' must not contain '.', '..' or '//'"
+}
+
 # check_install_dir LABEL DIR: DIR is a plain path under /opt/ or /usr/local/,
-# and if it exists it is owned by root and not group- or other-writable.
+# not a standard system dir, and if it exists it is owned by root and not
+# group- or other-writable.
 check_install_dir() {
     local label="$1" d="$2" info uid mode
     [[ "$d" =~ ^/(opt|usr/local)/[A-Za-z0-9._/-]+$ ]] || die "$label '$d' must be a path under /opt/ or /usr/local/"
-    [[ "/$d/" != *"/../"* && "/$d/" != *"/./"* && "$d" != *//* ]] || die "$label '$d' must not contain '.', '..' or '//'"
+    plain_path "$label" "$d"
+    case "$d" in
+        /usr/local/bin|/usr/local/sbin|/usr/local/lib|/usr/local/lib64|/usr/local/share|/usr/local/include|/usr/local/etc|/usr/local/src)
+            die "$label '$d' is a standard system dir; use a dedicated dir" ;;
+    esac
     if info="$(stat -c '%u %a' "$d" 2>/dev/null)"; then
         uid="${info%% *}"; mode="${info##* }"
         [[ "$uid" == 0 ]] || die "$label $d exists and is not owned by root (uid $uid); refusing"
         (( (8#$mode & 8#022) == 0 )) || die "$label $d is group- or other-writable (mode $mode); refusing"
     fi
 }
+# check_state_root DIR: a plain path under /var/lib/ or /opt/. An existing
+# non-empty dir must already carry browser.sh's .hb-root marker.
+check_state_root() {
+    local d="$1" entries
+    [[ "$d" =~ ^/(var/lib|opt)/[A-Za-z0-9._-][A-Za-z0-9._/-]*$ ]] || die "--state-root '$d' must be a path under /var/lib/ or /opt/"
+    plain_path --state-root "$d"
+    if entries="$(ls -A "$d" 2>/dev/null)" && [[ -n "$entries" ]]; then
+        grep -qx '.hb-root' <<< "$entries" || die "--state-root $d is not empty and has no .hb-root marker; refusing"
+    fi
+}
+
+# check_tree DIR: nothing under DIR (symlinks aside: their mode is always 777)
+# is owned by anyone but root or is group- or other-writable.
+check_tree() {
+    local bad
+    bad="$(find "$1" ! -type l \( ! -user root -o -perm -0002 -o -perm -0020 \) -print 2>/dev/null | head -n 5)"
+    [[ -z "$bad" ]] || die "$1 has files not owned by root or writable by group/other, e.g.:
+$bad"
+}
+
 browsers_path="${browsers_path%/}"
 tools_dir="${tools_dir%/}"
+state_root="${state_root%/}"
 check_install_dir --browsers-path "$browsers_path"
 check_install_dir --tools-dir "$tools_dir"
+check_state_root "$state_root"
 
-for tool in npx npm; do
+for tool in node npm; do
     command -v "$tool" >/dev/null 2>&1 || die "$tool not found on PATH; install Node.js first"
 done
 [[ -f "$SKILL_DIR/package.json" && -f "$SKILL_DIR/package-lock.json" ]] \
@@ -68,20 +101,25 @@ done
 id "$user" >/dev/null 2>&1 || die "no such user '$user'"
 group="$(id -gn "$user")"
 
-echo "==> Chromium and system libraries (playwright@$PLAYWRIGHT_VERSION) into $browsers_path"
-PLAYWRIGHT_BROWSERS_PATH="$browsers_path" npx -y "playwright@$PLAYWRIGHT_VERSION" install --with-deps chromium
-
 echo "==> @playwright/mcp@$PLAYWRIGHT_MCP_VERSION into $tools_dir (npm ci from the committed lockfile)"
 install -d -m 0755 -o root -g root "$tools_dir"
 install -m 0644 -o root -g root "$SKILL_DIR/package.json" "$SKILL_DIR/package-lock.json" "$tools_dir/"
 npm ci --ignore-scripts --no-audit --no-fund --prefix "$tools_dir"
 
+echo "==> Chromium and system libraries (lockfile playwright-core) into $browsers_path"
+PLAYWRIGHT_BROWSERS_PATH="$browsers_path" node "$tools_dir/node_modules/.bin/playwright-core" install --with-deps chromium
+
 chmod -R a+rX "$browsers_path"
 chmod -R a+rX "$tools_dir"
+check_tree "$browsers_path"
+check_tree "$tools_dir"
 
 echo "==> state root $state_root (owner $user:$group, 0700)"
 install -d -m 0700 -o "$user" -g "$group" "$state_root"
 install -m 0600 -o "$user" -g "$group" /dev/null "$state_root/.hb-root"
+if [[ "$state_root" != "$DEFAULT_STATE_ROOT" ]]; then
+    echo "NOTE: $state_root is not the default. Set HB_STATE_ROOT=$state_root in /etc/agentd/env or in the MCP \"env\" object."
+fi
 
 cat <<'EOF'
 

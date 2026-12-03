@@ -27,12 +27,12 @@ sudo bash /var/lib/agentd/plugins/claude-cadence/skills/headless-browser/scripts
 
 It does four things:
 
-- Installs Chromium and its system libraries into `/opt/ms-playwright` (`playwright@1.65.1`, exact pin).
 - Installs `@playwright/mcp@0.0.86` into `/opt/agentd-browser` with `npm ci --ignore-scripts`, from this skill's committed `package.json` and `package-lock.json`.
+- Installs Chromium and its system libraries into `/opt/ms-playwright` with the lockfile's own `playwright-core` (`install --with-deps chromium`). Nothing is fetched with npx.
 - Creates `/var/lib/agentd/browsers` (mode 0700, owned by the agentd user) with a `.hb-root` marker.
-- Refuses install dirs outside `/opt/` or `/usr/local/`, and existing ones that are not root-owned or are group- or other-writable.
+- Checks paths. Install dirs must be under `/opt/` or `/usr/local/` and not a standard system dir such as `/usr/local/bin`. Existing ones must be root-owned and not group- or other-writable, and after the install nothing in them may be. The state root must be under `/var/lib/` or `/opt/`, and an existing non-empty one must already carry `.hb-root`.
 
-`--user` defaults to `agentd`. Re-running it is safe.
+`--user` defaults to `agentd`. Re-running it is safe. A non-default `--state-root` also needs `HB_STATE_ROOT` set to match, in `/etc/agentd/env` or the MCP `env` object.
 
 ## Profile Wiring
 
@@ -73,7 +73,7 @@ bash "$B" start      # idempotent; --json for JSON
 bash "$B" stop       # kill the browser and delete the profile
 ```
 
-The session id comes from `AGENTD_SESSION_ID`. State lives in `/var/lib/agentd/browsers/<session>/`. `start` is locked per session, so the MCP wrapper and the agent can both call it safely.
+The session id comes from `AGENTD_SESSION_ID`. State lives in `/var/lib/agentd/browsers/<session>/`. `start` is locked per session, so the MCP wrapper and the agent can both call it safely. A second `start` waits for the first; a lock older than `HB_START_TIMEOUT`+10s is stolen, and `start` gives up after `HB_START_TIMEOUT`+15s.
 
 ## Human Takeover
 
@@ -91,12 +91,12 @@ The output names the real port and host:
 NEEDS HUMAN: log in to staging as the QA test user
 1. On your Mac: ssh -N -L 127.0.0.1:9333:127.0.0.1:<port> -- bootsy
 2. Open chrome://inspect/#devices in Chrome, click Configure..., add localhost:9333
-3. Under Remote Target, click "inspect" on the page (https://staging.example.com/login)
+3. Under Remote Target, click "inspect" on the page (https://staging.example.com)
 4. Do the step in the DevTools screencast, then tell the agent "continue"
 5. When done, close the tunnel (Ctrl-C in the ssh terminal)
 ```
 
-The page URL shows only scheme, host and path. Query strings and fragments (OAuth codes, tokens) are dropped.
+The page URL shows only scheme and host, capped at 200 characters. Paths, query strings and fragments can carry tokens (OAuth codes, `/reset/<token>`), so they are dropped. Pages that are not http(s), such as `data:` or `javascript:`, show as `(non-http page)`.
 
 `HB_SSH_HOST` overrides the host (letters, digits, `.`, `_`, `@`, `-`). `HB_LOCAL_PORT` overrides 9333 (1024 to 65535).
 
@@ -112,7 +112,8 @@ So the process dies at session end. The directory goes at the next sweep, or ear
 
 Deletion is guarded:
 
-- `browser.sh` deletes only under a state root that holds the `.hb-root` marker. It refuses a non-empty root without one.
+- `browser.sh` deletes only under a state root that holds the `.hb-root` marker, is owned by the session's uid, and is not group- or other-writable. It refuses a non-empty root without the marker.
+- Sweep also removes start locks older than `HB_START_TIMEOUT`+30s.
 - Sweep skips symlinked session dirs.
 - `stop` and `sweep` kill a pid only if its command line still has this session's exact `--user-data-dir`. A reused pid is never killed.
 
