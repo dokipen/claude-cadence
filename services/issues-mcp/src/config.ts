@@ -1,4 +1,7 @@
 import { execSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 const DEFAULT_API_URL = "http://localhost:4000/graphql";
 
@@ -37,8 +40,152 @@ export function setResolvedRefreshToken(token: string): void {
   _resolvedRefreshToken = token;
 }
 
-export function getApiUrl(): string {
-  return process.env.ISSUES_API_URL ?? DEFAULT_API_URL;
+/**
+ * Where the API URL came from. `claude-md-untrusted` is a CLAUDE.md `api_url`
+ * that failed the trust gate (not loopback): the client must refuse to send
+ * any request or credential to it.
+ */
+export type ApiUrlSource = "env" | "cli-config" | "claude-md" | "claude-md-untrusted" | "default";
+
+export interface ResolvedApiUrl {
+  url: string;
+  source: ApiUrlSource;
+}
+
+function readFileOrUndefined(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Normalizes a file-sourced URL: trims it, and gives a URL whose path is empty
+ * or only slashes the path `/graphql`, keeping any query string. Returns
+ * undefined (so the caller falls through to the next source) for a value that
+ * does not parse as a URL, whose scheme is not http or https, or that carries
+ * userinfo (a username or password).
+ */
+export function normalizeConfiguredUrl(raw: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+  if (parsed.username !== "" || parsed.password !== "") return undefined;
+  if (/^\/*$/.test(parsed.pathname)) parsed.pathname = "/graphql";
+  return parsed.href;
+}
+
+/**
+ * True when `url` points at this machine: `localhost`, 127.0.0.0/8 or `[::1]`.
+ * `*.localhost` is not trusted: how it resolves depends on the system resolver.
+ */
+export function isLoopbackUrl(url: string): boolean {
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (host === "localhost") return true;
+  if (host === "[::1]") return true;
+  // WHATWG URL parsing canonicalizes IPv4 (e.g. 127.1 -> 127.0.0.1).
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
+/** `apiUrl` from `<home>/.issues-cli/config.json`, if set; missing or malformed files are skipped. */
+function readCliConfigApiUrl(home: string): string | undefined {
+  const text = readFileOrUndefined(join(home, ".issues-cli", "config.json"));
+  if (text === undefined) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed && typeof parsed === "object") {
+      const apiUrl = (parsed as { apiUrl?: unknown }).apiUrl;
+      if (typeof apiUrl === "string" && apiUrl.trim() !== "") return apiUrl.trim();
+    }
+  } catch {
+    // Malformed JSON: fall through to the next source.
+  }
+  return undefined;
+}
+
+/**
+ * `api_url` from the `## Ticket Provider` section of `<cwd>/CLAUDE.md`, parsed
+ * like skills/ticket-provider/scripts/detect-provider.sh: fenced blocks are
+ * skipped, the section ends at the next `## ` heading, keys sit at column 0 and
+ * the value is the first whitespace token. Returns undefined when the section
+ * names a provider other than issues-api.
+ */
+function readClaudeMdApiUrl(cwd: string): string | undefined {
+  const text = readFileOrUndefined(join(cwd, "CLAUDE.md"));
+  if (text === undefined) return undefined;
+  let inFence = false;
+  let inSection = false;
+  let provider: string | undefined;
+  let apiUrl: string | undefined;
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.replace(/\r/g, "");
+    if (line.startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (/^## Ticket Provider\s*$/.test(line)) {
+      inSection = true;
+      continue;
+    }
+    if (!inSection) continue;
+    if (line.startsWith("## ")) {
+      inSection = false;
+      continue;
+    }
+    const value = (key: string) => line.slice(key.length).trim().split(/\s+/)[0] || undefined;
+    if (line.startsWith("provider:")) provider = value("provider:");
+    else if (line.startsWith("api_url:")) apiUrl = value("api_url:");
+  }
+  if (provider !== undefined && provider !== "issues-api") return undefined;
+  return apiUrl;
+}
+
+/**
+ * Resolves the issues API URL. Pure: reads fresh on every call (the client
+ * pins the result once per process). In order:
+ *   1. ISSUES_API_URL (verbatim)
+ *   2. `<home>/.issues-cli/config.json` `apiUrl`
+ *   3. `<cwd>/CLAUDE.md` `## Ticket Provider` `api_url` (provider must be issues-api if set)
+ *   4. http://localhost:4000/graphql
+ * Sources 2 and 3 are normalized (see normalizeConfiguredUrl); a value that
+ * does not parse, is not http/https, or carries userinfo is skipped. A
+ * CLAUDE.md URL whose host is not loopback is returned as `claude-md-untrusted`
+ * and does NOT fall through to the default: the client fails closed naming it.
+ * To use such a server, set it as the CLI apiUrl or ISSUES_API_URL; both rank
+ * above CLAUDE.md.
+ * `cwd` defaults to CLAUDE_PROJECT_DIR when set, else process.cwd().
+ */
+export function resolveApiUrl(opts: { cwd?: string; home?: string } = {}): ResolvedApiUrl {
+  const envUrl = process.env.ISSUES_API_URL;
+  if (envUrl !== undefined && envUrl.trim() !== "") {
+    return { url: envUrl, source: "env" };
+  }
+
+  const home = opts.home ?? homedir();
+  const cliUrl = readCliConfigApiUrl(home);
+  const cliNormalized = cliUrl === undefined ? undefined : normalizeConfiguredUrl(cliUrl);
+  if (cliNormalized) return { url: cliNormalized, source: "cli-config" };
+
+  const projectDir = process.env.CLAUDE_PROJECT_DIR;
+  const cwd = opts.cwd ?? (projectDir && projectDir.trim() !== "" ? projectDir : process.cwd());
+  const mdUrl = readClaudeMdApiUrl(cwd);
+  const mdNormalized = mdUrl === undefined ? undefined : normalizeConfiguredUrl(mdUrl);
+  if (mdNormalized) {
+    return { url: mdNormalized, source: isLoopbackUrl(mdNormalized) ? "claude-md" : "claude-md-untrusted" };
+  }
+
+  return { url: DEFAULT_API_URL, source: "default" };
 }
 
 export function getAuthToken(): string | undefined {

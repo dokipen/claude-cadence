@@ -11155,16 +11155,16 @@ var require_printer = __commonJS({
       },
       // Document
       Document: {
-        leave: (node2) => join(node2.definitions, "\n\n")
+        leave: (node2) => join2(node2.definitions, "\n\n")
       },
       OperationDefinition: {
         leave(node2) {
-          const varDefs = hasMultilineItems(node2.variableDefinitions) ? wrap("(\n", join(node2.variableDefinitions, "\n"), "\n)") : wrap("(", join(node2.variableDefinitions, ", "), ")");
-          const prefix = wrap("", node2.description, "\n") + join(
+          const varDefs = hasMultilineItems(node2.variableDefinitions) ? wrap("(\n", join2(node2.variableDefinitions, "\n"), "\n)") : wrap("(", join2(node2.variableDefinitions, ", "), ")");
+          const prefix = wrap("", node2.description, "\n") + join2(
             [
               node2.operation,
-              join([node2.name, varDefs]),
-              join(node2.directives, " ")
+              join2([node2.name, varDefs]),
+              join2(node2.directives, " ")
             ],
             " "
           );
@@ -11172,7 +11172,7 @@ var require_printer = __commonJS({
         }
       },
       VariableDefinition: {
-        leave: ({ variable, type, defaultValue, directives, description }) => wrap("", description, "\n") + variable + ": " + type + wrap(" = ", defaultValue) + wrap(" ", join(directives, " "))
+        leave: ({ variable, type, defaultValue, directives, description }) => wrap("", description, "\n") + variable + ": " + type + wrap(" = ", defaultValue) + wrap(" ", join2(directives, " "))
       },
       SelectionSet: {
         leave: ({ selections }) => block(selections)
@@ -11180,11 +11180,11 @@ var require_printer = __commonJS({
       Field: {
         leave({ alias, name, arguments: args, directives, selectionSet }) {
           const prefix = wrap("", alias, ": ") + name;
-          let argsLine = prefix + wrap("(", join(args, ", "), ")");
+          let argsLine = prefix + wrap("(", join2(args, ", "), ")");
           if (argsLine.length > MAX_LINE_LENGTH) {
-            argsLine = prefix + wrap("(\n", indent(join(args, "\n")), "\n)");
+            argsLine = prefix + wrap("(\n", indent(join2(args, "\n")), "\n)");
           }
-          return join([argsLine, join(directives, " "), selectionSet], " ");
+          return join2([argsLine, join2(directives, " "), selectionSet], " ");
         }
       },
       Argument: {
@@ -11192,14 +11192,14 @@ var require_printer = __commonJS({
       },
       // Fragments
       FragmentSpread: {
-        leave: ({ name, directives }) => "..." + name + wrap(" ", join(directives, " "))
+        leave: ({ name, directives }) => "..." + name + wrap(" ", join2(directives, " "))
       },
       InlineFragment: {
-        leave: ({ typeCondition, directives, selectionSet }) => join(
+        leave: ({ typeCondition, directives, selectionSet }) => join2(
           [
             "...",
             wrap("on ", typeCondition),
-            join(directives, " "),
+            join2(directives, " "),
             selectionSet
           ],
           " "
@@ -11215,7 +11215,7 @@ var require_printer = __commonJS({
           description
         }) => wrap("", description, "\n") + // Note: fragment variable definitions are experimental and may be changed
         // or removed in the future.
-        `fragment ${name}${wrap("(", join(variableDefinitions, ", "), ")")} on ${typeCondition} ${wrap("", join(directives, " "), " ")}` + selectionSet
+        `fragment ${name}${wrap("(", join2(variableDefinitions, ", "), ")")} on ${typeCondition} ${wrap("", join2(directives, " "), " ")}` + selectionSet
       },
       // Value
       IntValue: {
@@ -11237,17 +11237,17 @@ var require_printer = __commonJS({
         leave: ({ value }) => value
       },
       ListValue: {
-        leave: ({ values }) => "[" + join(values, ", ") + "]"
+        leave: ({ values }) => "[" + join2(values, ", ") + "]"
       },
       ObjectValue: {
-        leave: ({ fields }) => "{" + join(fields, ", ") + "}"
+        leave: ({ fields }) => "{" + join2(fields, ", ") + "}"
       },
       ObjectField: {
         leave: ({ name, value }) => name + ": " + value
       },
       // Directive
       Directive: {
-        leave: ({ name, arguments: args }) => "@" + name + wrap("(", join(args, ", "), ")")
+        leave: ({ name, arguments: args }) => "@" + name + wrap("(", join2(args, ", "), ")")
       },
       // Type
       NamedType: {
@@ -11261,138 +11261,138 @@ var require_printer = __commonJS({
       },
       // Type System Definitions
       SchemaDefinition: {
-        leave: ({ description, directives, operationTypes }) => wrap("", description, "\n") + join(["schema", join(directives, " "), block(operationTypes)], " ")
+        leave: ({ description, directives, operationTypes }) => wrap("", description, "\n") + join2(["schema", join2(directives, " "), block(operationTypes)], " ")
       },
       OperationTypeDefinition: {
         leave: ({ operation, type }) => operation + ": " + type
       },
       ScalarTypeDefinition: {
-        leave: ({ description, name, directives }) => wrap("", description, "\n") + join(["scalar", name, join(directives, " ")], " ")
+        leave: ({ description, name, directives }) => wrap("", description, "\n") + join2(["scalar", name, join2(directives, " ")], " ")
       },
       ObjectTypeDefinition: {
-        leave: ({ description, name, interfaces, directives, fields }) => wrap("", description, "\n") + join(
+        leave: ({ description, name, interfaces, directives, fields }) => wrap("", description, "\n") + join2(
           [
             "type",
             name,
-            wrap("implements ", join(interfaces, " & ")),
-            join(directives, " "),
+            wrap("implements ", join2(interfaces, " & ")),
+            join2(directives, " "),
             block(fields)
           ],
           " "
         )
       },
       FieldDefinition: {
-        leave: ({ description, name, arguments: args, type, directives }) => wrap("", description, "\n") + name + (hasMultilineItems(args) ? wrap("(\n", indent(join(args, "\n")), "\n)") : wrap("(", join(args, ", "), ")")) + ": " + type + wrap(" ", join(directives, " "))
+        leave: ({ description, name, arguments: args, type, directives }) => wrap("", description, "\n") + name + (hasMultilineItems(args) ? wrap("(\n", indent(join2(args, "\n")), "\n)") : wrap("(", join2(args, ", "), ")")) + ": " + type + wrap(" ", join2(directives, " "))
       },
       InputValueDefinition: {
-        leave: ({ description, name, type, defaultValue, directives }) => wrap("", description, "\n") + join(
-          [name + ": " + type, wrap("= ", defaultValue), join(directives, " ")],
+        leave: ({ description, name, type, defaultValue, directives }) => wrap("", description, "\n") + join2(
+          [name + ": " + type, wrap("= ", defaultValue), join2(directives, " ")],
           " "
         )
       },
       InterfaceTypeDefinition: {
-        leave: ({ description, name, interfaces, directives, fields }) => wrap("", description, "\n") + join(
+        leave: ({ description, name, interfaces, directives, fields }) => wrap("", description, "\n") + join2(
           [
             "interface",
             name,
-            wrap("implements ", join(interfaces, " & ")),
-            join(directives, " "),
+            wrap("implements ", join2(interfaces, " & ")),
+            join2(directives, " "),
             block(fields)
           ],
           " "
         )
       },
       UnionTypeDefinition: {
-        leave: ({ description, name, directives, types }) => wrap("", description, "\n") + join(
-          ["union", name, join(directives, " "), wrap("= ", join(types, " | "))],
+        leave: ({ description, name, directives, types }) => wrap("", description, "\n") + join2(
+          ["union", name, join2(directives, " "), wrap("= ", join2(types, " | "))],
           " "
         )
       },
       EnumTypeDefinition: {
-        leave: ({ description, name, directives, values }) => wrap("", description, "\n") + join(["enum", name, join(directives, " "), block(values)], " ")
+        leave: ({ description, name, directives, values }) => wrap("", description, "\n") + join2(["enum", name, join2(directives, " "), block(values)], " ")
       },
       EnumValueDefinition: {
-        leave: ({ description, name, directives }) => wrap("", description, "\n") + join([name, join(directives, " ")], " ")
+        leave: ({ description, name, directives }) => wrap("", description, "\n") + join2([name, join2(directives, " ")], " ")
       },
       InputObjectTypeDefinition: {
-        leave: ({ description, name, directives, fields }) => wrap("", description, "\n") + join(["input", name, join(directives, " "), block(fields)], " ")
+        leave: ({ description, name, directives, fields }) => wrap("", description, "\n") + join2(["input", name, join2(directives, " "), block(fields)], " ")
       },
       DirectiveDefinition: {
-        leave: ({ description, name, arguments: args, repeatable, locations }) => wrap("", description, "\n") + "directive @" + name + (hasMultilineItems(args) ? wrap("(\n", indent(join(args, "\n")), "\n)") : wrap("(", join(args, ", "), ")")) + (repeatable ? " repeatable" : "") + " on " + join(locations, " | ")
+        leave: ({ description, name, arguments: args, repeatable, locations }) => wrap("", description, "\n") + "directive @" + name + (hasMultilineItems(args) ? wrap("(\n", indent(join2(args, "\n")), "\n)") : wrap("(", join2(args, ", "), ")")) + (repeatable ? " repeatable" : "") + " on " + join2(locations, " | ")
       },
       SchemaExtension: {
-        leave: ({ directives, operationTypes }) => join(
-          ["extend schema", join(directives, " "), block(operationTypes)],
+        leave: ({ directives, operationTypes }) => join2(
+          ["extend schema", join2(directives, " "), block(operationTypes)],
           " "
         )
       },
       ScalarTypeExtension: {
-        leave: ({ name, directives }) => join(["extend scalar", name, join(directives, " ")], " ")
+        leave: ({ name, directives }) => join2(["extend scalar", name, join2(directives, " ")], " ")
       },
       ObjectTypeExtension: {
-        leave: ({ name, interfaces, directives, fields }) => join(
+        leave: ({ name, interfaces, directives, fields }) => join2(
           [
             "extend type",
             name,
-            wrap("implements ", join(interfaces, " & ")),
-            join(directives, " "),
+            wrap("implements ", join2(interfaces, " & ")),
+            join2(directives, " "),
             block(fields)
           ],
           " "
         )
       },
       InterfaceTypeExtension: {
-        leave: ({ name, interfaces, directives, fields }) => join(
+        leave: ({ name, interfaces, directives, fields }) => join2(
           [
             "extend interface",
             name,
-            wrap("implements ", join(interfaces, " & ")),
-            join(directives, " "),
+            wrap("implements ", join2(interfaces, " & ")),
+            join2(directives, " "),
             block(fields)
           ],
           " "
         )
       },
       UnionTypeExtension: {
-        leave: ({ name, directives, types }) => join(
+        leave: ({ name, directives, types }) => join2(
           [
             "extend union",
             name,
-            join(directives, " "),
-            wrap("= ", join(types, " | "))
+            join2(directives, " "),
+            wrap("= ", join2(types, " | "))
           ],
           " "
         )
       },
       EnumTypeExtension: {
-        leave: ({ name, directives, values }) => join(["extend enum", name, join(directives, " "), block(values)], " ")
+        leave: ({ name, directives, values }) => join2(["extend enum", name, join2(directives, " "), block(values)], " ")
       },
       InputObjectTypeExtension: {
-        leave: ({ name, directives, fields }) => join(["extend input", name, join(directives, " "), block(fields)], " ")
+        leave: ({ name, directives, fields }) => join2(["extend input", name, join2(directives, " "), block(fields)], " ")
       },
       // Schema Coordinates
       TypeCoordinate: {
         leave: ({ name }) => name
       },
       MemberCoordinate: {
-        leave: ({ name, memberName }) => join([name, wrap(".", memberName)])
+        leave: ({ name, memberName }) => join2([name, wrap(".", memberName)])
       },
       ArgumentCoordinate: {
-        leave: ({ name, fieldName, argumentName }) => join([name, wrap(".", fieldName), wrap("(", argumentName, ":)")])
+        leave: ({ name, fieldName, argumentName }) => join2([name, wrap(".", fieldName), wrap("(", argumentName, ":)")])
       },
       DirectiveCoordinate: {
-        leave: ({ name }) => join(["@", name])
+        leave: ({ name }) => join2(["@", name])
       },
       DirectiveArgumentCoordinate: {
-        leave: ({ name, argumentName }) => join(["@", name, wrap("(", argumentName, ":)")])
+        leave: ({ name, argumentName }) => join2(["@", name, wrap("(", argumentName, ":)")])
       }
     };
-    function join(maybeArray, separator = "") {
+    function join2(maybeArray, separator = "") {
       var _maybeArray$filter$jo;
       return (_maybeArray$filter$jo = maybeArray === null || maybeArray === void 0 ? void 0 : maybeArray.filter((x) => x).join(separator)) !== null && _maybeArray$filter$jo !== void 0 ? _maybeArray$filter$jo : "";
     }
     function block(array2) {
-      return wrap("{\n", indent(join(array2, "\n")), "\n}");
+      return wrap("{\n", indent(join2(array2, "\n")), "\n}");
     }
     function wrap(start, maybeString, end = "") {
       return maybeString != null && maybeString !== "" ? start + maybeString + end : "";
@@ -34849,6 +34849,9 @@ var gql = (chunks, ...variables) => {
 
 // src/config.ts
 import { execSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 var DEFAULT_API_URL = "http://localhost:4000/graphql";
 var resolvedProjectId;
 var projectNameCache = /* @__PURE__ */ new Map();
@@ -34869,8 +34872,96 @@ function setResolvedAuthToken(token) {
 function setResolvedRefreshToken(token) {
   _resolvedRefreshToken = token;
 }
-function getApiUrl() {
-  return process.env.ISSUES_API_URL ?? DEFAULT_API_URL;
+function readFileOrUndefined(path) {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return void 0;
+  }
+}
+function normalizeConfiguredUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    return void 0;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return void 0;
+  if (parsed.username !== "" || parsed.password !== "") return void 0;
+  if (/^\/*$/.test(parsed.pathname)) parsed.pathname = "/graphql";
+  return parsed.href;
+}
+function isLoopbackUrl(url) {
+  let host;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (host === "localhost") return true;
+  if (host === "[::1]") return true;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+function readCliConfigApiUrl(home) {
+  const text = readFileOrUndefined(join(home, ".issues-cli", "config.json"));
+  if (text === void 0) return void 0;
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object") {
+      const apiUrl = parsed.apiUrl;
+      if (typeof apiUrl === "string" && apiUrl.trim() !== "") return apiUrl.trim();
+    }
+  } catch {
+  }
+  return void 0;
+}
+function readClaudeMdApiUrl(cwd) {
+  const text = readFileOrUndefined(join(cwd, "CLAUDE.md"));
+  if (text === void 0) return void 0;
+  let inFence = false;
+  let inSection = false;
+  let provider;
+  let apiUrl;
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.replace(/\r/g, "");
+    if (line.startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (/^## Ticket Provider\s*$/.test(line)) {
+      inSection = true;
+      continue;
+    }
+    if (!inSection) continue;
+    if (line.startsWith("## ")) {
+      inSection = false;
+      continue;
+    }
+    const value = (key) => line.slice(key.length).trim().split(/\s+/)[0] || void 0;
+    if (line.startsWith("provider:")) provider = value("provider:");
+    else if (line.startsWith("api_url:")) apiUrl = value("api_url:");
+  }
+  if (provider !== void 0 && provider !== "issues-api") return void 0;
+  return apiUrl;
+}
+function resolveApiUrl(opts = {}) {
+  const envUrl = process.env.ISSUES_API_URL;
+  if (envUrl !== void 0 && envUrl.trim() !== "") {
+    return { url: envUrl, source: "env" };
+  }
+  const home = opts.home ?? homedir();
+  const cliUrl = readCliConfigApiUrl(home);
+  const cliNormalized = cliUrl === void 0 ? void 0 : normalizeConfiguredUrl(cliUrl);
+  if (cliNormalized) return { url: cliNormalized, source: "cli-config" };
+  const projectDir = process.env.CLAUDE_PROJECT_DIR;
+  const cwd = opts.cwd ?? (projectDir && projectDir.trim() !== "" ? projectDir : process.cwd());
+  const mdUrl = readClaudeMdApiUrl(cwd);
+  const mdNormalized = mdUrl === void 0 ? void 0 : normalizeConfiguredUrl(mdUrl);
+  if (mdNormalized) {
+    return { url: mdNormalized, source: isLoopbackUrl(mdNormalized) ? "claude-md" : "claude-md-untrusted" };
+  }
+  return { url: DEFAULT_API_URL, source: "default" };
 }
 function getAuthToken() {
   if (_resolvedToken) return _resolvedToken;
@@ -34927,7 +35018,7 @@ function createRawClient(url, token) {
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   }
-  return new GraphQLClient(url, { headers });
+  return new GraphQLClient(url, { headers, redirect: "error" });
 }
 function isAuthError(error2) {
   const err5 = error2;
@@ -35006,17 +35097,93 @@ function describeNetworkError(err5) {
 function redactUrl(url) {
   return url.replace(/^((?:(?:[a-z][a-z0-9+.-]*:)?\/\/)?)[^/?#]*@/i, "$1");
 }
+function displayUrl(url) {
+  try {
+    const u = new URL(url);
+    if ((u.protocol === "http:" || u.protocol === "https:") && u.host !== "") {
+      return `${u.protocol}//${u.host}${u.pathname}`;
+    }
+  } catch {
+  }
+  return redactUrl(url).replace(/[?#].*$/s, "");
+}
+function describeApiUrlSource(source) {
+  switch (source) {
+    case "env":
+      return "ISSUES_API_URL";
+    case "cli-config":
+      return "~/.issues-cli/config.json apiUrl";
+    case "claude-md":
+    case "claude-md-untrusted":
+      return "CLAUDE.md api_url";
+    case "default":
+      return "built-in default";
+  }
+}
+function describeServer(url, source) {
+  return `${displayUrl(url)} (from ${describeApiUrlSource(source)})`;
+}
+var NOT_WRONG_SERVER_4XX = /* @__PURE__ */ new Set([401, 403, 408, 429]);
+function isRefusedRedirect(error2) {
+  if (typeof error2 !== "object" || error2 === null) return false;
+  if (error2.response !== void 0) return false;
+  const cause = error2.cause;
+  return cause instanceof Error && cause.message === "unexpected redirect";
+}
+function toRedirectRefusedError(error2, url, source) {
+  if (!isRefusedRedirect(error2)) return null;
+  return new Error(
+    `Issues server at ${describeServer(url, source)} answered with an HTTP redirect, which issues-mcp does not follow (so credentials are never forwarded to another host). Set the URL to the final GraphQL endpoint: check ISSUES_API_URL, ~/.issues-cli/config.json apiUrl, or the CLAUDE.md Ticket Provider api_url.`,
+    { cause: error2 }
+  );
+}
+function toNotIssuesApiError(error2, url, source) {
+  const redirectRefused = toRedirectRefusedError(error2, url, source);
+  if (redirectRefused) return redirectRefused;
+  if (typeof error2 !== "object" || error2 === null) return null;
+  const response = error2.response;
+  if (typeof response !== "object" || response === null) return null;
+  if (Array.isArray(response.errors)) return null;
+  const status = response.status;
+  if (typeof status !== "number") return null;
+  const redirect = status >= 300 && status < 400;
+  const clientError = status >= 400 && status < 500 && !NOT_WRONG_SERVER_4XX.has(status);
+  if (!redirect && !clientError) return null;
+  return new Error(
+    `Issues server at ${describeServer(url, source)} did not answer as an issues API (HTTP ${status}). Check ISSUES_API_URL, ~/.issues-cli/config.json apiUrl, or the CLAUDE.md Ticket Provider api_url.`,
+    { cause: error2 }
+  );
+}
 function toNetworkError(error2, url) {
   if (error2 instanceof NetworkError) return error2;
   if (typeof error2 !== "object" || error2 === null) return null;
+  if (isRefusedRedirect(error2)) return null;
   if (error2.response !== void 0) return null;
   const message = error2 instanceof Error ? error2.message : String(error2.message ?? "");
   const detail = describeNetworkError(error2);
   if (!detail && message !== "fetch failed") return null;
   return new NetworkError(
-    `Cannot reach issues server at ${redactUrl(url)}: ${message}${detail ? ` (${detail})` : ""}`,
+    `Cannot reach issues server at ${displayUrl(url)}: ${message}${detail ? ` (${detail})` : ""}`,
     { cause: error2 }
   );
+}
+var UntrustedServerError = class extends Error {
+  constructor(url) {
+    super(
+      `issues-mcp will not send credentials to ${displayUrl(url)} (from CLAUDE.md api_url): it is not a loopback address. To use it, set apiUrl in ~/.issues-cli/config.json or set ISSUES_API_URL.`
+    );
+    this.name = "UntrustedServerError";
+  }
+};
+var pinnedServer;
+function getServer() {
+  if (!pinnedServer) pinnedServer = resolveApiUrl();
+  return pinnedServer;
+}
+function getTrustedServer() {
+  const server2 = getServer();
+  if (server2.source === "claude-md-untrusted") throw new UntrustedServerError(server2.url);
+  return server2;
 }
 var RefreshFailedError = class extends Error {
   constructor(message, cause) {
@@ -35145,12 +35312,11 @@ function toolErrorMessage(error2) {
   const text = error2 instanceof Error ? error2.message : String(error2);
   return capText(stripTerminalControls(text, true), LOCAL_TEXT_MAX);
 }
-var AUTH_FAILED_MESSAGE = "Authentication failed: token expired and automatic re-authentication failed. Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token.";
-async function exchangeGhPat(url) {
+async function exchangeGhPat(server2) {
   const ghPat = getGhPat();
   if (!ghPat) return null;
   try {
-    const unauthClient = createRawClient(url);
+    const unauthClient = createRawClient(server2.url);
     const result = await unauthClient.request(
       AUTHENTICATE_WITH_PAT,
       { token: ghPat }
@@ -35161,8 +35327,10 @@ async function exchangeGhPat(url) {
     return newToken;
   } catch (error2) {
     redactSecret(error2, ghPat);
-    const networkError = toNetworkError(error2, url);
+    const networkError = toNetworkError(error2, server2.url);
     if (networkError) throw networkError;
+    const notIssuesApi = toNotIssuesApiError(error2, server2.url, server2.source);
+    if (notIssuesApi) throw notIssuesApi;
     if (process.env.DEBUG) {
       process.stderr.write(`PAT exchange failed: ${describeRequestFailure(error2)}
 `);
@@ -35170,13 +35338,14 @@ async function exchangeGhPat(url) {
     return null;
   }
 }
-async function tryAuth(url) {
+async function tryAuth(server2) {
   let rejection;
   let refreshFailure;
+  let refreshNotIssuesApi = null;
   const refreshToken = getRefreshToken();
   if (refreshToken) {
     try {
-      const client = createRawClient(url);
+      const client = createRawClient(server2.url);
       const result = await client.request(
         REFRESH_TOKEN_MUTATION,
         { refreshToken }
@@ -35187,34 +35356,57 @@ async function tryAuth(url) {
       return { token: newToken };
     } catch (error2) {
       redactSecret(error2, refreshToken);
-      const networkError = toNetworkError(error2, url);
+      const networkError = toNetworkError(error2, server2.url);
       if (networkError) throw networkError;
+      refreshNotIssuesApi = toNotIssuesApiError(error2, server2.url, server2.source);
       if (process.env.DEBUG) {
         process.stderr.write(`Auth refresh failed: ${describeRequestFailure(error2)}
 `);
       }
-      const reason = refreshRejectionReason(error2);
-      if (reason !== null) {
-        rejection = reason;
-      } else {
-        refreshFailure = new RefreshFailedError(`refresh failed: ${describeRequestFailure(error2)}`, error2);
+      if (!refreshNotIssuesApi) {
+        const reason = refreshRejectionReason(error2);
+        if (reason !== null) {
+          rejection = reason;
+        } else {
+          refreshFailure = new RefreshFailedError(
+            `refresh failed against issues server ${describeServer(server2.url, server2.source)}: ${describeRequestFailure(error2)}`,
+            error2
+          );
+        }
       }
     }
   }
-  const token = await exchangeGhPat(url);
-  if (token === null && refreshFailure) {
-    throw refreshFailure;
+  const token = await exchangeGhPat(server2);
+  if (token === null) {
+    if (refreshNotIssuesApi) throw refreshNotIssuesApi;
+    if (refreshFailure) throw refreshFailure;
   }
   return { token, rejection };
 }
 async function bootstrapAuth() {
+  const server2 = getTrustedServer();
   if (getAuthToken()) return true;
-  const url = getApiUrl();
-  const newToken = await exchangeGhPat(url);
+  const newToken = await exchangeGhPat(server2);
   return newToken !== null;
 }
+function reauthFailedError(server2, rejection) {
+  return new Error(
+    `Authentication failed against issues server ${describeServer(server2.url, server2.source)}: token expired and automatic re-authentication failed. Run \`gh auth login\` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token.` + (rejection ? ` Refresh token rejected: ${rejection}` : "")
+  );
+}
 function getClient() {
-  const url = getApiUrl();
+  const server2 = getServer();
+  if (server2.source === "claude-md-untrusted") {
+    const refused = createRawClient(server2.url);
+    const refuse = async () => {
+      throw new UntrustedServerError(server2.url);
+    };
+    for (const method of ["request", "rawRequest", "batchRequests"]) {
+      refused[method] = refuse;
+    }
+    return refused;
+  }
+  const url = server2.url;
   const token = getAuthToken();
   const client = createRawClient(url, token);
   const originalRequest = client.request.bind(client);
@@ -35240,15 +35432,15 @@ function getClient() {
           continue;
         }
         if (!isAuthError(error2)) {
-          throw toNetworkError(error2, url) ?? error2;
+          throw toNetworkError(error2, url) ?? toRedirectRefusedError(error2, url, server2.source) ?? error2;
         }
         if (authRetried) {
-          throw new Error(AUTH_FAILED_MESSAGE);
+          throw reauthFailedError(server2);
         }
         authRetried = true;
-        const { token: newToken, rejection } = await tryAuth(url);
+        const { token: newToken, rejection } = await tryAuth(server2);
         if (!newToken) {
-          throw new Error(rejection ? `${AUTH_FAILED_MESSAGE} Refresh token rejected: ${rejection}` : AUTH_FAILED_MESSAGE);
+          throw reauthFailedError(server2, rejection);
         }
         const retryClient = createRawClient(url, newToken);
         currentRequest = retryClient.request.bind(retryClient);
@@ -35283,12 +35475,24 @@ async function resolveProjectName(name) {
 
 // src/init.ts
 var initPromise = null;
+var serverAnnounced = false;
 async function runInit() {
+  const { url, source } = getServer();
+  if (source === "claude-md-untrusted") {
+    throw new UntrustedServerError(url);
+  }
+  if (!serverAnnounced) {
+    serverAnnounced = true;
+    process.stderr.write(`issues-mcp: using issues server ${describeServer(url, source)}
+`);
+  }
   if (!getAuthToken()) {
     process.stderr.write("ISSUES_AUTH_TOKEN not set, attempting auto-authentication via gh auth token...\n");
     const ok5 = await bootstrapAuth();
     if (!ok5) {
-      throw new Error("Authentication failed. Set ISSUES_AUTH_TOKEN or ensure `gh auth token` returns a valid token.");
+      throw new Error(
+        `Authentication failed against issues server ${describeServer(url, source)}. Set ISSUES_AUTH_TOKEN or ensure \`gh auth token\` returns a valid token.`
+      );
     }
     process.stderr.write("Auto-authentication successful.\n");
   }
@@ -35303,7 +35507,7 @@ async function runInit() {
       process.stderr.write(`Resolved project "${projectName}" => ${resolvedId}
 `);
     } catch (error2) {
-      const err5 = toNetworkError(error2, getApiUrl()) ?? error2;
+      const err5 = toNetworkError(error2, url) ?? error2;
       process.stderr.write(
         `Warning: Could not resolve project name "${projectName}": ${toolErrorMessage(err5)}
 Warning: Project-scoped tools will fail until ISSUES_PROJECT_ID or a resolvable ISSUES_PROJECT_NAME is set.
