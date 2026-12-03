@@ -216,8 +216,8 @@ export class RefreshFailedError extends Error {
   }
 }
 
-// Keep stripTerminalControls, sanitizeServerText and redactSecret in sync with
-// services/issues-cli/src/sanitize.ts, and isRequestError, graphQLErrorsOf,
+// Keep stripTerminalControls, sanitizeServerText, capText and redactSecret in
+// sync with services/issues-cli/src/sanitize.ts, and isRequestError, graphQLErrorsOf,
 // refreshRejectionReason, describeUnexpectedResponse and describeRequestFailure
 // with services/issues-cli/src/request-errors.ts (#812): the MCP server ships
 // a self-contained bundle, so it has its own copy.
@@ -235,29 +235,39 @@ const ESCAPE_SEQUENCE_RE =
 const CONTROL_RE = /[\x00-\x1f\x7f-\x9f]/g;
 // The same, except line feed and tab.
 const CONTROL_KEEP_LINES_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
-// Bidi marks, embeddings, overrides and isolates, which can reorder what is displayed.
-const BIDI_RE = /[؜‎‏‪-‮⁦-⁩]/g;
+// Invisible format characters, removed outright: bidi marks, embeddings,
+// overrides and isolates (which can reorder what is displayed), zero-width
+// space, non-joiner and joiner, word joiner, BOM, and the tag block (which can
+// hide text from a reader but not from an agent). Written as escapes: the
+// characters themselves in this source would be a Trojan Source hazard.
+const INVISIBLE_RE = /[\u{61c}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}\u{2066}-\u{2069}\u{feff}\u{e0000}-\u{e007f}]/gu;
 
 /**
- * Strip escape sequences, control characters and bidi controls. Each control
- * becomes a space; with `keepLineBreaks`, line feeds and tabs are kept.
+ * Strip escape sequences, control characters and invisible format characters
+ * (bidi controls, zero-width characters, tags). Each control becomes a space;
+ * with `keepLineBreaks`, line feeds and tabs are kept.
  */
 export function stripTerminalControls(text: string, keepLineBreaks = false): string {
   return text
     .replace(ESCAPE_SEQUENCE_RE, "")
     .replace(keepLineBreaks ? CONTROL_KEEP_LINES_RE : CONTROL_RE, " ")
-    .replace(BIDI_RE, "");
+    .replace(INVISIBLE_RE, "");
 }
 
 /**
  * Make text that came from the server safe to pass to a terminal, a log or an
- * agent as one line: strips escape sequences, control characters and bidi
- * controls, collapses whitespace (line breaks included), and caps the length.
+ * agent as one line: strips escape sequences, control characters and invisible
+ * format characters, collapses whitespace (line breaks included), and caps the
+ * length.
  */
 export function sanitizeServerText(text: string, max: number = SERVER_TEXT_MAX): string {
-  const clean = stripTerminalControls(text).replace(/\s+/g, " ").trim();
-  const chars = Array.from(clean); // By code point, so the cut never splits a surrogate pair.
-  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : clean;
+  return capText(stripTerminalControls(text).replace(/\s+/g, " ").trim(), max);
+}
+
+/** Cap `text` at `max` code points, ending in an ellipsis when cut. */
+export function capText(text: string, max: number): string {
+  const chars = Array.from(text); // By code point, so the cut never splits a surrogate pair.
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : text;
 }
 
 /**
@@ -405,23 +415,28 @@ export function describeRequestFailure(error: unknown): string {
   return sanitizeServerText(String(error));
 }
 
+/** Longest message of this server's own passed on; longer than server text, still bounded. */
+export const LOCAL_TEXT_MAX = 500;
+
 /**
  * The text a tool returns for an error it caught. A request error is described
- * from its parts (describeRequestFailure): a ClientError's own message is a
- * JSON dump of the request (query and variables) and the raw response, so it
- * is never passed on. Errors built in this server (validation messages,
- * NetworkError, RefreshFailedError...) keep their text, line breaks included,
- * stripped of escape and control characters.
+ * from its parts (describeRequestFailure, which also lists at most
+ * ERRORS_LISTED GraphQL errors): a ClientError's own message is a JSON dump of
+ * the request (query and variables) and the raw response, so it is never
+ * passed on. Errors built in this server (validation messages, NetworkError,
+ * RefreshFailedError...) keep their text, line breaks included, stripped of
+ * escape and control characters and capped at LOCAL_TEXT_MAX: they can still
+ * embed server text, such as a project name.
  */
 export function toolErrorMessage(error: unknown): string {
   if (error instanceof NetworkError || error instanceof RefreshFailedError) {
-    return stripTerminalControls(error.message, true);
+    return capText(stripTerminalControls(error.message, true), LOCAL_TEXT_MAX);
   }
   if (isRequestError(error) || describeUnexpectedResponse(error) !== null || describeNetworkError(error) !== null) {
     return describeRequestFailure(error);
   }
-  if (error instanceof Error) return stripTerminalControls(error.message, true);
-  return stripTerminalControls(String(error), true);
+  const text = error instanceof Error ? error.message : String(error);
+  return capText(stripTerminalControls(text, true), LOCAL_TEXT_MAX);
 }
 
 const AUTH_FAILED_MESSAGE =

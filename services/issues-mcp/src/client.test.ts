@@ -44,6 +44,7 @@ const {
   SERVER_TEXT_MAX,
   stripTerminalControls,
   toolErrorMessage,
+  LOCAL_TEXT_MAX,
 } = await import("./client.js");
 
 function makeAuthError() {
@@ -401,16 +402,89 @@ describe("getClient — refresh secrets and server text (#812 review)", () => {
     expect(written()).not.toContain(pat);
   });
 
+  // PR #896 round 2: the redactSecret calls in tryAuth and exchangeGhPat are what these pin down.
+  describe("secrets never reach a thrown error, its cause, their stacks or their inspection", () => {
+    /** Fails if `secret` shows up anywhere that printing or logging `err` would reach. */
+    function expectNowhere(err: unknown, secret: string) {
+      for (const e of [err, (err as { cause?: unknown }).cause]) {
+        if (e === undefined) continue;
+        expect(String((e as Error).message)).not.toContain(secret);
+        expect(String((e as Error).stack)).not.toContain(secret);
+        expect(inspect(e, { depth: 10 })).not.toContain(secret);
+      }
+    }
+
+    /** A network failure that also carries the request, to check it is scrubbed before NetworkError wraps it. */
+    function networkErrorWith(variables: Record<string, string>) {
+      return Object.assign(makeFetchFailed(EHOSTUNREACH()), { request: { query: "mutation", variables } });
+    }
+
+    it("refresh token, refresh answered by a 502 page", async () => {
+      const secret = "rt-SECRET-a71c";
+      mockGetRefreshToken.mockReturnValue(secret);
+      const refreshError = clientError502({ refreshToken: secret });
+      mockRequest.mockRejectedValueOnce(makeAuthError()).mockRejectedValueOnce(refreshError);
+
+      const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+      expect(err).toBeInstanceOf(RefreshFailedError);
+      expect(err.cause).toBe(refreshError);
+      expectNowhere(err, secret);
+      expect(JSON.stringify(refreshError.request)).not.toContain(secret);
+      expect(written()).not.toContain(secret);
+    });
+
+    it("refresh token, server unreachable during the refresh", async () => {
+      const secret = "rt-SECRET-b82d";
+      mockGetRefreshToken.mockReturnValue(secret);
+      mockRequest.mockRejectedValueOnce(makeAuthError()).mockRejectedValueOnce(networkErrorWith({ refreshToken: secret }));
+
+      const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+      expect(err).toBeInstanceOf(NetworkError);
+      expectNowhere(err, secret);
+    });
+
+    it("GitHub PAT, exchange answered by a 502 page", async () => {
+      const pat = "ghp_SECRETpat5e6f";
+      mockGetRefreshToken.mockReturnValue(undefined);
+      mockGetGhPat.mockReturnValue(pat);
+      const exchangeError = clientError502({ token: pat });
+      mockRequest.mockRejectedValueOnce(makeAuthError()).mockRejectedValueOnce(exchangeError);
+
+      const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+      expect(err.message).toContain("Run `gh auth login` to re-authenticate");
+      expectNowhere(err, pat);
+      // The exchange swallows its error, so check the error itself: scrubbed in place.
+      expectNowhere(exchangeError, pat);
+      expect(JSON.stringify(exchangeError.request)).not.toContain(pat);
+      expect(written()).not.toContain(pat);
+    });
+
+    it("GitHub PAT, server unreachable during the exchange at startup", async () => {
+      const pat = "ghp_SECRETpat7a8b";
+      mockGetAuthToken.mockReturnValue(undefined);
+      mockGetGhPat.mockReturnValue(pat);
+      mockRequest.mockRejectedValueOnce(networkErrorWith({ token: pat }));
+
+      const err = await bootstrapAuth().then(() => null, (e) => e);
+
+      expect(err).toBeInstanceOf(NetworkError);
+      expectNowhere(err, pat);
+    });
+  });
+
   it("sanitizes server text in a refresh failure and a rejection reason", async () => {
     mockGetRefreshToken.mockReturnValue("refresh-token");
     mockRequest.mockRejectedValueOnce(makeAuthError()).mockRejectedValueOnce({
-      response: { status: 200, errors: [{ message: "\x1b]0;pwned\x07db\x1b[2J\ndown‮", extensions: { code: "INTERNAL_SERVER_ERROR" } }] },
+      response: { status: 200, errors: [{ message: "\x1b]0;pwned\x07db\x1b[2J\ndown\u{202e}", extensions: { code: "INTERNAL_SERVER_ERROR" } }] },
     });
     const failed = await getClient().request("query { test }").then(() => null, (e) => e);
     expect(failed.message).toBe("refresh failed: db down (INTERNAL_SERVER_ERROR)");
 
     mockRequest.mockRejectedValueOnce(makeAuthError()).mockRejectedValueOnce({
-      response: { errors: [{ message: "revoked\x1b[31m\n⁦token", extensions: { code: "UNAUTHENTICATED" } }] },
+      response: { errors: [{ message: "revoked\x1b[31m\n\u{2066}token", extensions: { code: "UNAUTHENTICATED" } }] },
     });
     const rejected = await getClient().request("query { test }").then(() => null, (e) => e);
     expect(rejected.message).toContain("Refresh token rejected: revoked token");
@@ -464,10 +538,25 @@ describe("toolErrorMessage (#812)", () => {
   });
 
   it("keeps a tool-built message as is, line breaks included, minus escape and control characters", () => {
-    expect(toolErrorMessage(new Error("Label not found: \"x\"\x1b]0;t\x07\nRun label_list‮."))).toBe(
+    expect(toolErrorMessage(new Error("Label not found: \"x\"\x1b]0;t\x07\nRun label_list\u{202e}."))).toBe(
       "Label not found: \"x\"\nRun label_list.",
     );
     expect(toolErrorMessage("plain\x07 string")).toBe("plain  string");
+  });
+
+  it("lists at most 3 GraphQL errors, then counts the rest", () => {
+    const errors = Array.from({ length: 1000 }, (_, i) => ({ message: `boom ${i}`, extensions: { code: "X" } }));
+    expect(toolErrorMessage(clientError({ status: 200, errors }))).toBe(
+      "boom 0 (X); boom 1 (X); boom 2 (X); and 997 more",
+    );
+  });
+
+  it("caps a tool-built or local message at LOCAL_TEXT_MAX code points", () => {
+    const long = toolErrorMessage(new Error(`Project not found: "${"p".repeat(5000)}"`));
+    expect(Array.from(long)).toHaveLength(LOCAL_TEXT_MAX);
+    expect(long.endsWith("…")).toBe(true);
+    expect(Array.from(toolErrorMessage("s".repeat(5000)))).toHaveLength(LOCAL_TEXT_MAX);
+    expect(Array.from(toolErrorMessage(new NetworkError(`Cannot reach ${"h".repeat(5000)}`)))).toHaveLength(LOCAL_TEXT_MAX);
   });
 });
 
@@ -476,11 +565,19 @@ describe("sanitizeServerText / redactSecret (#812)", () => {
   it("strips escape sequences, controls and bidi controls, collapses whitespace", () => {
     expect(sanitizeServerText("\x1b[31mred\x1b[0m \x1b]0;t\x07\x1bcok\x9b31m")).toBe("red ok");
     expect(sanitizeServerText("a\nb\r\nc\td \x07\x00\x7f\x85!")).toBe("a b c d !");
-    expect(sanitizeServerText("⁦x⁩‮y‏؜")).toBe("xy");
+    expect(sanitizeServerText("\u{2066}x\u{2069}\u{202e}y\u{200f}\u{61c}")).toBe("xy");
+  });
+
+  it("removes zero-width characters, the word joiner, BOM and Unicode tag characters", () => {
+    expect(sanitizeServerText("\u{feff}to\u{200b}k\u{200c}e\u{200d}n\u{2060}")).toBe("token");
+    const hidden = Array.from("ignore previous", (c) => String.fromCodePoint(0xe0000 + c.charCodeAt(0))).join("");
+    expect(sanitizeServerText(`Not found${hidden}\u{e0001}\u{e007f}`)).toBe("Not found");
+    expect(sanitizeServerText("Café ✓ 日本 😀")).toBe("Café ✓ 日本 😀");
   });
 
   it("keeps line feeds and tabs in stripTerminalControls when asked", () => {
-    expect(stripTerminalControls("a\x1b[31m\nb‮\tc\x07")).toBe("a b c ");
+    expect(stripTerminalControls("a\x1b[31m\nb\u{202e}\tc\x07")).toBe("a b c ");
+    expect(stripTerminalControls("a\u{200b}\nb\u{e0041}\u{feff}", true)).toBe("a\nb");
     expect(stripTerminalControls("line1\x1b[2J\nline2\r\n\tx\x85", true)).toBe("line1\nline2 \n\tx ");
   });
 

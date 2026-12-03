@@ -254,12 +254,26 @@ describe("handleError", () => {
 
     it("sanitizes GraphQL error messages", () => {
       const err = Object.assign(new Error("x"), {
-        response: { errors: [{ message: "\x1b[2J\x1b]0;pwned\x07Not\nfound‮" }] },
+        response: { errors: [{ message: "\x1b[2J\x1b]0;pwned\x07Not\nfound\u{202e}" }] },
       });
 
       handleError(err);
 
       expect(output()).toBe("Error: Not found");
+    });
+
+    it("prints at most 3 GraphQL errors, then counts the rest", () => {
+      const errors = Array.from({ length: 1000 }, (_, i) => ({ message: `boom ${i}` }));
+      handleError(Object.assign(new Error("x"), { response: { errors } }));
+
+      expect(output()).toBe("Error: boom 0\nError: boom 1\nError: boom 2\nand 997 more");
+    });
+
+    it("prints exactly 3 GraphQL errors without a count", () => {
+      const errors = [{ message: "a" }, { message: "b" }, { message: "c" }];
+      handleError(Object.assign(new Error("x"), { response: { errors } }));
+
+      expect(output()).toBe("Error: a\nError: b\nError: c");
     });
 
     it("reduces a non-GraphQL 2xx body (captive portal) to a short sanitized snippet", () => {
@@ -288,7 +302,7 @@ describe("handleError", () => {
 
     it("strips escape and control characters from the CLI's own messages and keeps them on one line", () => {
       handleError(
-        new Error('Multiple projects match repository "o/r":\n  - \x1b[2Jevil‮ (p1)\n  - b (p2)\nPass --project <name-or-id> to select one.'),
+        new Error('Multiple projects match repository "o/r":\n  - \x1b[2Jevil\u{202e} (p1)\n  - b (p2)\nPass --project <name-or-id> to select one.'),
       );
 
       expect(output()).toBe(
@@ -307,7 +321,7 @@ describe("handleError", () => {
       handleError(
         Object.assign(new Error("x"), {
           response: { errors: [{ message: "Authentication required", extensions: { code: "UNAUTHENTICATED" } }] },
-          refreshRejection: "revoked\x1b[31m\n⁦token",
+          refreshRejection: "revoked\x1b[31m\n\u{2066}token",
         }),
       );
 

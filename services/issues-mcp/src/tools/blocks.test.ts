@@ -177,7 +177,7 @@ describe("ticketBlockAdd", () => {
   it("returns a structured, sanitized description of a request error, never its dump", async () => {
     const response = {
       status: 400,
-      errors: [{ message: "Cannot block a closed\x1b[2J ticket‮", extensions: { code: "BAD_USER_INPUT" } }],
+      errors: [{ message: "Cannot block a closed\x1b[2J ticket\u{202e}", extensions: { code: "BAD_USER_INPUT" } }],
     };
     const request = { query: "mutation AddBlockRelation($blockerId: ID!)", variables: { blockerId: "a", blockedId: "b" } };
     mockRequest.mockRejectedValue(

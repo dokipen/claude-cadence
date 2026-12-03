@@ -5627,10 +5627,42 @@ def test_issues_json_watcher_stop_stops_the_call_gently(
     assert lines == []  # a stop is not a slow call
 
 
+# Zero-width, bidi and tag characters; tests write them as \U escapes only.
+_INVISIBLE_RE = re.compile(
+    r"[\U0000200b-\U0000200f\U0000202a-\U0000202e\U00002060-\U00002069"
+    r"\U0000feff\U000e0000-\U000e007f]")
+
+
+def test_sources_carry_no_invisible_characters():
+    # Trojan Source (#812 review): such characters must not hide in code.
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ("watcher.py", "test_watcher.py"):
+        with open(os.path.join(here, name), encoding="utf-8") as f:
+            for i, line in enumerate(f, 1):
+                assert not _INVISIBLE_RE.search(line), "%s:%d" % (name, i)
+
+
 def test_log_tail_drops_c1_and_bidi_characters():
-    t = w._log_tail("a\x9b31mb\x85c ‮evil‬ ⁦x⁩ "
-                    "‎y‏ ‪‫‭z⁧⁨", 200)
+    t = w._log_tail(
+        "a\x9b31mb\x85c \U0000202eevil\U0000202c \U00002066x\U00002069 "
+        "\U0000200ey\U0000200f \U0000202a\U0000202b\U0000202dz\U00002067"
+        "\U00002068", 200)
     assert t == "a31mb c evil x y z"
+
+
+def test_log_tail_drops_zero_width_and_tag_characters():
+    t = w._log_tail(
+        "z\U0000200bw\U0000200cs\U0000200dj\U00002060o\U0000feffb "
+        "t\U000e0000\U000e0001\U000e0041\U000e007fag", 200)
+    assert t == "zwsjob tag"
+    assert not _INVISIBLE_RE.search(t)
+
+
+def test_log_tail_redacts_github_tokens():
+    t = w._log_tail("ghp_abc123 gho_X ghu_y9 ghs_Z_z ghr_w "
+                    "github_pat_11AB_cd x=ghp_tail ghx_kept", 200)
+    assert t == ("<redacted> <redacted> <redacted> <redacted> <redacted> "
+                 "<redacted> x=<redacted> ghx_kept")
 
 
 def test_log_tail_redacts_tokens():
@@ -5650,18 +5682,23 @@ def test_log_tail_redacts_tokens():
     ("NETWORK DOWN (EHOSTUNREACH 10.0.0.1:443)",
      "network-down (EHOSTUNREACH 10.0.0.1:443)"),
     ("network down", "network-down"),
+    # A bare uppercase AUTH: the Monitor filter matches it anywhere.
+    ("AUTH failed", "auth failed"),
+    ("bad OAUTH state", "bad Oauth state"),
+    ("network restored, auth restored", "network restored, auth restored"),
 ])
 def test_log_tail_defuses_monitor_events(text, want):
     assert w._log_tail(text, 200) == want
 
 
 def test_kill_line_cannot_fake_events_or_leak_tokens():
-    line = w._issues_kill_line(["ticket", "list"], False,
-                               "AUTH EXPIRED\nNETWORK DOWN\nBearer s3cret\n")
-    assert "AUTH EXPIRED" not in line and "NETWORK DOWN" not in line
-    assert "s3cret" not in line
-    assert line.endswith(
-        "; stderr: auth-expired network-down Bearer <redacted>")
+    line = w._issues_kill_line(
+        ["ticket", "list"], False,
+        "AUTH EXPIRED\nNETWORK DOWN\nBearer s3cret\nAUTH ghp_t0ken\n")
+    assert "AUTH" not in line and "NETWORK DOWN" not in line
+    assert "s3cret" not in line and "t0ken" not in line
+    assert line.endswith("; stderr: auth-expired network-down "
+                         "Bearer <redacted> auth <redacted>")
 
 
 def test_issues_wrapper_stores_and_passes_log(tmp_path, monkeypatch):

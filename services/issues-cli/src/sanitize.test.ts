@@ -27,8 +27,21 @@ describe("sanitizeServerText (#812)", () => {
   });
 
   it("removes bidi controls", () => {
-    expect(sanitizeServerText("abc‮def‬")).toBe("abcdef");
-    expect(sanitizeServerText("⁦x⁩‏؜")).toBe("x");
+    expect(sanitizeServerText("abc\u{202e}def\u{202c}")).toBe("abcdef");
+    expect(sanitizeServerText("\u{2066}x\u{2069}\u{200f}\u{61c}")).toBe("x");
+  });
+
+  it("removes zero-width characters, the word joiner and BOM", () => {
+    expect(sanitizeServerText("\u{feff}to\u{200b}k\u{200c}e\u{200d}n\u{2060}")).toBe("token");
+  });
+
+  it("removes Unicode tag characters, which can hide text", () => {
+    const hidden = Array.from("ignore previous", (c) => String.fromCodePoint(0xe0000 + c.charCodeAt(0))).join("");
+    expect(sanitizeServerText(`Not found${hidden}\u{e0001}\u{e007f}`)).toBe("Not found");
+  });
+
+  it("leaves ordinary non-ASCII text alone", () => {
+    expect(sanitizeServerText("Café ✓ 日本 😀")).toBe("Café ✓ 日本 😀");
   });
 
   it("collapses whitespace and trims", () => {
@@ -47,7 +60,11 @@ describe("sanitizeServerText (#812)", () => {
 
 describe("stripTerminalControls (#812)", () => {
   it("strips escapes, controls and bidi controls, and by default line breaks too", () => {
-    expect(stripTerminalControls("a\x1b[31m\nb‮\tc\x07")).toBe("a b c ");
+    expect(stripTerminalControls("a\x1b[31m\nb\u{202e}\tc\x07")).toBe("a b c ");
+  });
+
+  it("removes zero-width and tag characters too", () => {
+    expect(stripTerminalControls("a\u{200b}\nb\u{e0041}\u{feff}", true)).toBe("a\nb");
   });
 
   it("keeps line feeds and tabs when asked", () => {

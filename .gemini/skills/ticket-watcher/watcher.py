@@ -824,12 +824,16 @@ def _clean_cause(cause):
 
 
 # Characters a log line must not carry: C0/C1 controls (ESC, the 8-bit CSI
-# \x9b, ...) and bidi marks, overrides and isolates, which make text read
-# differently than it is. Whitespace controls are left to split().
+# \x9b, ...), zero-width characters, bidi marks, overrides and isolates, and
+# Unicode tags, which hide text or make it read differently than it is.
+# Whitespace controls are left to split(). Written as \U escapes: no
+# invisible characters in this source (Trojan Source).
 _LOG_UNSAFE_RE = re.compile(
     r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f"
-    r"‎‏‪-‮⁦-⁩]")
+    r"\U0000200b-\U0000200f\U0000202a-\U0000202e\U00002060-\U00002069"
+    r"\U0000feff\U000e0000-\U000e007f]")
 _JWT_RE = re.compile(r"\beyJ[\w-]*\.[\w-]+\.[\w-]*", re.A)
+_GITHUB_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_|github_pat_)\w+", re.A)
 _BEARER_RE = re.compile(r"\b(bearer) \S+", re.I)
 # Monitor events (#812): CLI text must not pass for the watcher's own.
 _EVENT_WORDS_RE = re.compile(r"\b(?:auth expired|network down)\b", re.I)
@@ -837,15 +841,22 @@ _EVENT_WORDS_RE = re.compile(r"\b(?:auth expired|network down)\b", re.I)
 
 def _log_tail(text, limit):
     """The end of `text` as one log-safe line of at most `limit` chars:
-    no ANSI, control or bidi characters, whitespace (line breaks too)
-    collapsed, JWTs and bearer tokens redacted, and the Monitor's
-    `AUTH EXPIRED` / `NETWORK DOWN` defused (`auth-expired`). CLI output
-    must not forge log lines or Monitor events, nor leak a token."""
+    no ANSI, control, zero-width, bidi or tag characters, whitespace (line
+    breaks too) collapsed, JWTs and GitHub and bearer tokens redacted.
+
+    Only the words a Monitor reacts to are defused: `AUTH EXPIRED` and
+    `NETWORK DOWN` (any case) become `auth-expired` / `network-down`, and
+    any other uppercase `AUTH` (the Monitor filter matches it anywhere)
+    becomes `auth`. The filter's other words are harmless here, as the
+    line always starts with `issues <cmd> killed with`. CLI output must
+    not forge log lines or Monitor events, nor leak a token."""
     text = " ".join(_LOG_UNSAFE_RE.sub("", strip_ansi(text)).split())
     text = _JWT_RE.sub("<redacted>", text)
+    text = _GITHUB_TOKEN_RE.sub("<redacted>", text)
     text = _BEARER_RE.sub(r"\1 <redacted>", text)
     text = _EVENT_WORDS_RE.sub(
         lambda m: m.group(0).lower().replace(" ", "-"), text)
+    text = text.replace("AUTH", "auth")
     if len(text) > limit:
         text = "..." + text[-(limit - 3):]
     return text
@@ -1025,8 +1036,15 @@ def _issues_run(args, log=None):
     The CLI runs in its own session (process group), stdin /dev/null. A
     call still running after ISSUES_TIMEOUT seconds is stopped by
     _stop_issues; the kill is logged through `log` (one line) and raised
-    as IssuesError (a network error). A watcher stopped mid-call stops
-    the call the same way, unlogged, before it exits."""
+    as IssuesError (a network error). A watcher stopped mid-call
+    (SIGTERM, SIGINT, SystemExit) stops the call the same way, unlogged,
+    before it exits.
+
+    The own session also means a watcher that is SIGKILLed or crashes,
+    or a kill sent to its process group, no longer reaches an in-flight
+    call: the CLI runs on alone. It can finish and save a refresh, but a
+    hung one keeps the auth lock fresh with its heartbeat until it exits,
+    so other `issues` calls wait up to 15 s and then go on unlocked."""
     try:
         p = subprocess.Popen(["issues", *args], stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,

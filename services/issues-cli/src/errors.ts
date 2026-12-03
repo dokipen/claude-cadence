@@ -2,7 +2,7 @@ import chalk from "chalk";
 // client.js must not import this module: that would be an import cycle.
 import { isAuthError, is429Error, RefreshFailedError } from "./client.js";
 import { messageWithNetworkDetail } from "./network.js";
-import { describeRequestFailure, describeUnexpectedResponse, isRequestError } from "./request-errors.js";
+import { describeRequestFailure, describeUnexpectedResponse, ERRORS_LISTED, isRequestError } from "./request-errors.js";
 import { sanitizeServerText } from "./sanitize.js";
 
 /** Longest message of the CLI's own printed; longer than server text, still bounded. */
@@ -30,10 +30,14 @@ export function handleError(error: unknown): never {
     const response = (error as { response?: { status?: unknown; errors?: unknown } }).response;
     const errors = Array.isArray(response?.errors) ? (response.errors as Array<{ message?: unknown } | null>) : [];
     if (errors.length > 0) {
-      // Server text: sanitized, since it reaches terminals, logs and agents.
-      for (const err of errors) {
+      // Server text: sanitized and bounded (each message and the number of
+      // them), since it reaches terminals, logs and agents.
+      for (const err of errors.slice(0, ERRORS_LISTED)) {
         const message = typeof err?.message === "string" ? err.message : "unknown error";
         console.error(chalk.red(`Error: ${sanitizeServerText(message)}`));
+      }
+      if (errors.length > ERRORS_LISTED) {
+        console.error(chalk.red(`and ${errors.length - ERRORS_LISTED} more`));
       }
     } else if (isRequestError(error) || describeUnexpectedResponse(error) !== null) {
       // A ClientError with no GraphQL errors (a proxy's 502 page), or a 2xx

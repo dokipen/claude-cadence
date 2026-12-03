@@ -891,7 +891,7 @@ describe("getClient refresh hardening (#812 review)", () => {
       serve(
         {
           response: {
-            errors: [{ message: "\x1b[31mrevoked\x1b[0m\n‮evil\x07  token", extensions: { code: "UNAUTHENTICATED" } }],
+            errors: [{ message: "\x1b[31mrevoked\x1b[0m\n\u{202e}evil\x07  token", extensions: { code: "UNAUTHENTICATED" } }],
           },
         },
         () => { throw authError; },
@@ -982,15 +982,62 @@ describe("getClient refresh hardening (#812 review)", () => {
       expect(apiCalls()).toHaveLength(1);
     });
 
-    it("rethrows the early refresh's failure instead of refreshing again at once", async () => {
-      serve({ response: { status: 502 } });
+    // PR #896 round 2: the 401 shows the server is reachable again, so a failed early refresh is retried.
+    it("refreshes again after a failed early refresh once the server answers 401", async () => {
+      let refreshes = 0;
+      mockRequest.mockImplementation(async (doc: unknown) => {
+        if (isRefreshDoc(doc)) {
+          refreshes++;
+          if (refreshes === 1) throw { response: { status: 502 } };
+          return refreshOk;
+        }
+        if (sentWith[sentWith.length - 1].auth === "Bearer new-access") return { data: "ok" };
+        throw makeAuthError();
+      });
+
+      await expect(getClient().request("query { me { id } }")).resolves.toEqual({ data: "ok" });
+
+      expect(refreshCalls()).toHaveLength(2);
+      expect(apiCalls().map((c) => c.auth)).toEqual([`Bearer ${old}`, "Bearer new-access"]);
+      expect(mockSetAuthTokens).toHaveBeenCalledWith("new-access", "new-refresh");
+    });
+
+    it("reports the second refresh's failure when that one fails too", async () => {
+      let refreshes = 0;
+      mockRequest.mockImplementation(async (doc: unknown) => {
+        if (isRefreshDoc(doc)) {
+          refreshes++;
+          throw refreshes === 1 ? { response: { status: 502 } } : new TypeError("fetch failed");
+        }
+        throw makeAuthError();
+      });
 
       const err = (await getClient().request("query { me { id } }").catch((e: unknown) => e)) as Error;
 
       expect(err).toBeInstanceOf(RefreshFailedError);
-      expect(err.message).toBe("refresh failed: HTTP 502");
-      expect(refreshCalls()).toHaveLength(1);
+      expect(err.message).toBe("refresh failed: fetch failed");
+      expect(refreshCalls()).toHaveLength(2);
       expect(apiCalls()).toHaveLength(1);
+    });
+
+    it("reports a rejection of the second refresh as an auth error", async () => {
+      let refreshes = 0;
+      const authError = makeAuthError();
+      mockRequest.mockImplementation(async (doc: unknown) => {
+        if (isRefreshDoc(doc)) {
+          refreshes++;
+          throw refreshes === 1
+            ? { response: { status: 502 } }
+            : { response: { errors: [{ message: "Invalid or revoked refresh token", extensions: { code: "UNAUTHENTICATED" } }] } };
+        }
+        throw authError;
+      });
+
+      const err = await getClient().request("query { me { id } }").catch((e: unknown) => e);
+
+      expect(err).toBe(authError);
+      expect((err as { refreshRejection?: string }).refreshRejection).toBe("Invalid or revoked refresh token");
+      expect(refreshCalls()).toHaveLength(2);
     });
 
     it("uses a token another process stored after the early refresh failed", async () => {

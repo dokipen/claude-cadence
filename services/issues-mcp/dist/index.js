@@ -35028,14 +35028,16 @@ var SERVER_TEXT_MAX = 200;
 var ESCAPE_SEQUENCE_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[PX^_][^\x1b]*(?:\x1b\\)?|\x1b[ -/]*[0-~]|\x9b[0-?]*[ -/]*[@-~]/g;
 var CONTROL_RE = /[\x00-\x1f\x7f-\x9f]/g;
 var CONTROL_KEEP_LINES_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
-var BIDI_RE = /[؜‎‏‪-‮⁦-⁩]/g;
+var INVISIBLE_RE = /[\u{61c}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}\u{2066}-\u{2069}\u{feff}\u{e0000}-\u{e007f}]/gu;
 function stripTerminalControls(text, keepLineBreaks = false) {
-  return text.replace(ESCAPE_SEQUENCE_RE, "").replace(keepLineBreaks ? CONTROL_KEEP_LINES_RE : CONTROL_RE, " ").replace(BIDI_RE, "");
+  return text.replace(ESCAPE_SEQUENCE_RE, "").replace(keepLineBreaks ? CONTROL_KEEP_LINES_RE : CONTROL_RE, " ").replace(INVISIBLE_RE, "");
 }
 function sanitizeServerText(text, max = SERVER_TEXT_MAX) {
-  const clean = stripTerminalControls(text).replace(/\s+/g, " ").trim();
-  const chars = Array.from(clean);
-  return chars.length > max ? `${chars.slice(0, max - 1).join("")}\u2026` : clean;
+  return capText(stripTerminalControls(text).replace(/\s+/g, " ").trim(), max);
+}
+function capText(text, max) {
+  const chars = Array.from(text);
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}\u2026` : text;
 }
 function redactSecret(error2, secret) {
   if (typeof error2 !== "object" || error2 === null || !secret) return;
@@ -35132,15 +35134,16 @@ function describeRequestFailure(error2) {
   }
   return sanitizeServerText(String(error2));
 }
+var LOCAL_TEXT_MAX = 500;
 function toolErrorMessage(error2) {
   if (error2 instanceof NetworkError || error2 instanceof RefreshFailedError) {
-    return stripTerminalControls(error2.message, true);
+    return capText(stripTerminalControls(error2.message, true), LOCAL_TEXT_MAX);
   }
   if (isRequestError(error2) || describeUnexpectedResponse(error2) !== null || describeNetworkError(error2) !== null) {
     return describeRequestFailure(error2);
   }
-  if (error2 instanceof Error) return stripTerminalControls(error2.message, true);
-  return stripTerminalControls(String(error2), true);
+  const text = error2 instanceof Error ? error2.message : String(error2);
+  return capText(stripTerminalControls(text, true), LOCAL_TEXT_MAX);
 }
 var AUTH_FAILED_MESSAGE = "Authentication failed: token expired and automatic re-authentication failed. Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token.";
 async function exchangeGhPat(url) {

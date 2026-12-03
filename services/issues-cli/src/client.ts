@@ -193,10 +193,8 @@ export function tokenExpiryMs(token: string): number | null {
   }
 }
 
-/** How an early refresh for `token` went, when it did not produce a new token. */
-type EarlyOutcome =
-  | { token: string; kind: "rejected"; reason: string }
-  | { token: string; kind: "failed"; error: RefreshFailedError };
+/** The server rejected the early refresh of `token`'s session, for `reason`. */
+type EarlyRejection = { token: string; reason: string };
 
 /** One stderr line under DEBUG; the CLI otherwise stays quiet about an early refresh. */
 function debugEarlyRefresh(what: string): void {
@@ -286,8 +284,8 @@ export function getClient(): GraphQLClient {
 
   // Set once the early refresh has been tried; concurrent requests wait for it.
   let earlyRefresh: Promise<void> | undefined;
-  // Set when that refresh did not produce a token, for the reactive path below.
-  let earlyOutcome: EarlyOutcome | undefined;
+  // Set when the server rejected that refresh, for the reactive path below.
+  let earlyRejection: EarlyRejection | undefined;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (client as any).request = async (documentOrOptions: any, variables?: any, requestHeaders?: any) => {
@@ -303,17 +301,12 @@ export function getClient(): GraphQLClient {
           if (outcome.kind === "refreshed") {
             switchToken(outcome.token);
           } else if (outcome.kind === "rejected") {
-            earlyOutcome = { token, kind: "rejected", reason: outcome.reason };
+            earlyRejection = { token, reason: outcome.reason };
             debugEarlyRefresh(`refresh token rejected: ${outcome.reason}`);
           }
         } catch (error) {
           // Send with the current token anyway: it may still be valid.
-          if (error instanceof RefreshFailedError) {
-            earlyOutcome = { token, kind: "failed", error };
-            debugEarlyRefresh(error.message);
-          } else {
-            debugEarlyRefresh(sanitizeServerText(String(error)));
-          }
+          debugEarlyRefresh(error instanceof RefreshFailedError ? error.message : sanitizeServerText(String(error)));
         }
       })();
     }
@@ -354,12 +347,13 @@ export function getClient(): GraphQLClient {
           throw error;
         };
 
-        // The early refresh already tried this token's refresh and it did not
-        // work. Unless another process has stored a new pair since, refreshing
-        // again would only repeat it (#812).
-        if (earlyOutcome && earlyOutcome.token === currentToken && getStoredAuthToken() === currentToken) {
-          if (earlyOutcome.kind === "rejected") rejectWith(earlyOutcome.reason);
-          if (earlyOutcome.kind === "failed") throw earlyOutcome.error;
+        // The server already rejected this token's refresh during the early
+        // refresh. Unless another process has stored a new pair since, refreshing
+        // again would only be rejected again (#812). A failed early refresh (a
+        // RefreshFailedError) is not reused: the server has just answered, so it
+        // is reachable now, and whatever made the refresh fail may have cleared.
+        if (earlyRejection && earlyRejection.token === currentToken && getStoredAuthToken() === currentToken) {
+          rejectWith(earlyRejection.reason);
         }
 
         // Throws RefreshFailedError when the refresh fails for a non-auth reason.

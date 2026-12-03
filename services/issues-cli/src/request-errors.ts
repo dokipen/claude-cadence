@@ -26,8 +26,8 @@ function responseOf(error: unknown): GraphQLErrorShape["response"] {
 
 /** Longest error code printed; real codes are short. */
 const CODE_MAX = 64;
-/** GraphQL errors listed in one description; the rest are counted. */
-const ERRORS_LISTED = 3;
+/** GraphQL errors listed in one description or printout; the rest are counted. */
+export const ERRORS_LISTED = 3;
 /** Longest piece of an unexpected response body printed. */
 const BODY_SNIPPET_MAX = 80;
 
