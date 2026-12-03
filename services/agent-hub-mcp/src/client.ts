@@ -50,10 +50,14 @@ function displayUrl(baseUrl: string): string {
  * points at the hub directly (agentd on the hub's own host, with
  * hub.url ws://127.0.0.1:...), so the request skips the proxy.
  */
+// The hub's bearer-auth rejection (tokenAuth in services/agent-hub/internal/rest/middleware.go).
+// Session-token 401s ("missing X-Agent-Session-Token ...") must keep the generic hint.
+const BEARER_AUTH_401 = /missing or invalid authorization header/;
+
 function unauthenticatedWithoutToken(baseUrl: string): string {
   return (
-    `unauthenticated — no bearer token was sent (HUB_API_TOKEN is unset) to ${displayUrl(baseUrl)}, ` +
-    "and this hub requires one. If the hub's proxy adds the token, point sessions at the proxy: " +
+    `unauthenticated — the hub rejected a request to ${displayUrl(baseUrl)} sent without a bearer token ` +
+    "(HUB_API_TOKEN is unset). If the hub's proxy adds the token, point sessions at the proxy: " +
     "set hub.api_url in this host's agentd config (it becomes AGENT_HUB_URL) and restart agentd. " +
     "Otherwise provide HUB_API_TOKEN to sessions"
   );
@@ -125,7 +129,9 @@ export async function hubRequest(req: HubRequest): Promise<unknown> {
   if (!res.ok) {
     const hubMsg = extractError(text);
     const hint =
-      res.status === 401 && !token ? unauthenticatedWithoutToken(baseUrl) : describeStatus(res.status);
+      res.status === 401 && !token && hubMsg !== undefined && BEARER_AUTH_401.test(hubMsg)
+        ? unauthenticatedWithoutToken(baseUrl)
+        : describeStatus(res.status);
     throw new HubError(
       `agent-hub returned HTTP ${res.status} (${hint})` + (hubMsg ? `: ${hubMsg}` : ""),
       res.status

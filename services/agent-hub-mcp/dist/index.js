@@ -17118,8 +17118,9 @@ function displayUrl(baseUrl) {
     return "(unparseable URL)";
   }
 }
+var BEARER_AUTH_401 = /missing or invalid authorization header/;
 function unauthenticatedWithoutToken(baseUrl) {
-  return `unauthenticated \u2014 no bearer token was sent (HUB_API_TOKEN is unset) to ${displayUrl(baseUrl)}, and this hub requires one. If the hub's proxy adds the token, point sessions at the proxy: set hub.api_url in this host's agentd config (it becomes AGENT_HUB_URL) and restart agentd. Otherwise provide HUB_API_TOKEN to sessions`;
+  return `unauthenticated \u2014 the hub rejected a request to ${displayUrl(baseUrl)} sent without a bearer token (HUB_API_TOKEN is unset). If the hub's proxy adds the token, point sessions at the proxy: set hub.api_url in this host's agentd config (it becomes AGENT_HUB_URL) and restart agentd. Otherwise provide HUB_API_TOKEN to sessions`;
 }
 function extractError(body) {
   if (!body) return void 0;
@@ -17164,7 +17165,7 @@ async function hubRequest(req) {
   const text = await res.text();
   if (!res.ok) {
     const hubMsg = extractError(text);
-    const hint = res.status === 401 && !token ? unauthenticatedWithoutToken(baseUrl) : describeStatus(res.status);
+    const hint = res.status === 401 && !token && hubMsg !== void 0 && BEARER_AUTH_401.test(hubMsg) ? unauthenticatedWithoutToken(baseUrl) : describeStatus(res.status);
     throw new HubError(
       `agent-hub returned HTTP ${res.status} (${hint})` + (hubMsg ? `: ${hubMsg}` : ""),
       res.status
