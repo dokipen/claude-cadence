@@ -16,11 +16,72 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$SCRIPT_DIR/../device-lock.sh"
 
 ROOT="$(mktemp -d)"
-trap 'rm -rf "$ROOT"' EXIT
+KPIDS="$ROOT/kpids"
+: > "$KPIDS"
+
+# Every acquire/renew starts a keepalive; track their pids (from the owner
+# files) so none outlives the test.
+track() {
+  local f
+  for f in "$ROOT"/locks/*/owner "$ROOT"/agentd/locks/*/owner; do
+    [ -f "$f" ] && sed -n 's/^kpid=//p' "$f" >> "$KPIDS"
+  done
+  return 0
+}
+is_keepalive() { ps -p "$1" -o command= 2>/dev/null | grep -q '_keepalive'; }
+kill_keepalives() {
+  local p
+  track
+  while read -r p; do
+    if is_keepalive "$p"; then kill "$p" 2>/dev/null; fi
+  done < <(sort -u "$KPIDS")
+  return 0
+}
+trap 'kill_keepalives; rm -rf "$ROOT"' EXIT
 
 export REMOTE_TEST_LOCK_DIR="$ROOT/locks"
 export REMOTE_TEST_LOCK_POLL=0.1
-unset AGENTD_SESSION_ID REMOTE_TEST_LOCK_TTL
+export REMOTE_TEST_LOCK_BEAT=0.2
+unset AGENTD_SESSION_ID REMOTE_TEST_LOCK_TTL REMOTE_TEST_LOCK_LEASE REMOTE_TEST_LOCK_GRACE REMOTE_TEST_DEVICE_CHECK
+
+# Stub adb and xcrun, controlled by files in $STUB_STATE. Default: a phone
+# in the "device" state, and a paired iPhone with a connected tunnel.
+export STUB_STATE="$ROOT/stubstate"
+FAKE_BIN="$ROOT/fakebin"
+mkdir -p "$STUB_STATE" "$FAKE_BIN"
+cat > "$FAKE_BIN/adb" <<'STUB'
+#!/usr/bin/env bash
+[ "${1:-}" = devices ] || exit 1
+state=$(cat "$STUB_STATE/adb" 2>/dev/null || echo device)
+[ "$state" = fail ] && exit 1
+echo "List of devices attached"
+[ "$state" = none ] || printf 'emulator-5554\t%s\n' "$state"
+echo
+STUB
+cat > "$FAKE_BIN/xcrun" <<'STUB'
+#!/usr/bin/env bash
+mode=$(cat "$STUB_STATE/xcrun" 2>/dev/null || echo paired)
+out="" prev=""
+for a; do [ "$prev" = --json-output ] && out="$a"; prev="$a"; done
+[ "$1 $2 $3" = "devicectl list devices" ] && [ -n "$out" ] || exit 64
+printf '%s\n' "$out" > "$STUB_STATE/xcrun.out"
+dev() {
+  printf '{"result":{"devices":[{"hardwareProperties":{"platform":"%s"},"connectionProperties":{"pairingState":"%s","tunnelState":"%s"}}]}}\n' "$1" "$2" "$3" > "$out"
+}
+case "$mode" in
+  fail) exit 1 ;;
+  garbage) echo 'not json {' > "$out" ;;
+  empty) echo '{"result":{"devices":[]}}' > "$out" ;;
+  paired) dev iOS paired connected ;;
+  unpaired) dev iOS unpaired disconnected ;;
+  unavailable) dev iOS paired unavailable ;;
+  watch) dev watchOS paired connected ;;
+esac
+STUB
+chmod +x "$FAKE_BIN/adb" "$FAKE_BIN/xcrun"
+export PATH="$FAKE_BIN:$PATH"
+stub() { printf '%s\n' "$2" > "$STUB_STATE/$1"; }
+stub_reset() { rm -f "$STUB_STATE"/*; }
 
 LOCK="$REMOTE_TEST_LOCK_DIR/android-device"
 
@@ -29,6 +90,7 @@ run() {
   OUT=$(bash "$SCRIPT" "$@" 2>"$ROOT/err")
   RC=$?
   ERR=$(cat "$ROOT/err")
+  track
 }
 
 expect_rc() {
@@ -50,8 +112,21 @@ check() {
 }
 
 owner_field() { sed -n "s/^$1=//p" "$LOCK/owner" 2>/dev/null; }
+# owner_of DEVICE FIELD
+owner_of() { sed -n "s/^$2=//p" "$REMOTE_TEST_LOCK_DIR/$1/owner" 2>/dev/null; }
 
-reset() { rm -rf "$REMOTE_TEST_LOCK_DIR"; }
+reset() { kill_keepalives; rm -rf "$REMOTE_TEST_LOCK_DIR"; stub_reset; }
+
+# gone_within SECS PID: true once PID is no longer a keepalive.
+gone_within() {
+  local i=0 n=$(( $1 * 10 ))
+  while [ "$i" -lt "$n" ]; do
+    is_keepalive "$2" || return 0
+    sleep 0.1
+    i=$((i + 1))
+  done
+  ! is_keepalive "$2"
+}
 
 # --- acquire --------------------------------------------------------------
 reset
@@ -61,11 +136,16 @@ check "acquire creates lock dir" "acquire creates lock dir" [ -d "$LOCK" ]
 check "owner file has id" "owner file id: $(owner_field id)" [ "$(owner_field id)" = alice ]
 case "$(owner_field epoch)" in ''|*[!0-9]*) fail "owner file epoch: $(owner_field epoch)" ;; *) ok "owner file has epoch" ;; esac
 check "owner file has host" "owner file has no host" [ -n "$(owner_field host)" ]
+check "default lease is 600s" "expires-epoch=$(( $(owner_field expires) - $(owner_field epoch) ))" [ "$(( $(owner_field expires) - $(owner_field epoch) ))" = 600 ]
+check "owner file kpid is a running keepalive" "kpid $(owner_field kpid) not a keepalive" is_keepalive "$(owner_field kpid)"
+check "beat file written" "no beat file" [ -s "$LOCK/beat" ]
 
 run status
 expect_rc "status of held lock" 0
 expect_contains "status shows holder" "$OUT" "held id=alice epoch="
 expect_contains "status shows not stale" "$OUT" "stale=no"
+expect_contains "status shows expires_in" "$OUT" "expires_in="
+expect_contains "status shows beat_age" "$OUT" "beat_age="
 
 # --- second owner is BUSY -------------------------------------------------
 run acquire --owner bob
@@ -311,6 +391,7 @@ for round in 1 2 3; do
     ( bash "$SCRIPT" acquire --owner "racer$i" 2>/dev/null; echo $? > "$ROOT/race/$i" ) &
   done
   wait
+  track
   wins=0; busy=0
   for i in 1 2 3 4 5; do
     case "$(cat "$ROOT/race/$i")" in
@@ -364,6 +445,275 @@ OUT=$(cd "$ROOT/elsewhere/r" && env -u REMOTE_TEST_LOCK_DIR bash "$SCRIPT" acqui
 RC=$?; ERR=$(cat "$ROOT/err")
 expect_rc "non-matching clone path" 1
 expect_contains "error names REMOTE_TEST_LOCK_DIR" "$ERR" "REMOTE_TEST_LOCK_DIR"
+
+# --- attach check: android-device -----------------------------------------
+for st in unauthorized offline none fail; do
+  reset
+  stub adb "$st"
+  start=$(date +%s)
+  run acquire --owner alice --wait 30
+  elapsed=$(( $(date +%s) - start ))
+  expect_rc "android $st: NOT ATTACHED" 69
+  expect_contains "android $st: message names device and host" "$ERR" "NOT ATTACHED: android-device is not attached to "
+  check "android $st: did not wait (${elapsed}s)" "android $st waited ${elapsed}s" [ "$elapsed" -lt 3 ]
+  check "android $st: lock untouched" "android $st created a lock dir" [ ! -e "$LOCK" ]
+done
+stub adb unauthorized
+run acquire --owner alice
+expect_contains "android unauthorized: detail shows state" "$ERR" "emulator-5554 unauthorized"
+
+# held by someone else and not attached: 69, not BUSY
+reset
+run acquire --owner alice; expect_rc "android attached: acquire" 0
+stub adb offline
+run acquire --owner bob --wait 30
+expect_rc "android offline while held: NOT ATTACHED, not BUSY" 69
+run status
+expect_rc "status needs no attached device" 0
+run release --owner alice
+expect_rc "release needs no attached device" 0
+
+# escape hatch
+REMOTE_TEST_DEVICE_CHECK=0 run acquire --owner alice
+expect_rc "REMOTE_TEST_DEVICE_CHECK=0 skips the check" 0
+
+# --- attach check: ios-device ---------------------------------------------
+IOS="$REMOTE_TEST_LOCK_DIR/ios-device"
+reset
+run acquire --device ios-device --owner alice
+expect_rc "ios-device: paired iPhone, acquire" 0
+check "ios-device: lock dir" "no ios-device lock" [ -d "$IOS" ]
+xout=$(cat "$STUB_STATE/xcrun.out")
+check "ios-device: devicectl temp dir removed" "temp dir ${xout%/*} left" [ ! -e "${xout%/*}" ]
+run acquire --device ios-device --owner bob
+expect_rc "ios-device: second owner BUSY" 75
+expect_contains "ios-device: BUSY message" "$ERR" "BUSY: held by alice"
+run release --device ios-device --owner alice
+expect_rc "ios-device: release" 0
+check "ios-device: released" "ios-device lock kept" [ ! -d "$IOS" ]
+
+for m in unpaired unavailable empty watch fail garbage; do
+  reset
+  stub xcrun "$m"
+  start=$(date +%s)
+  run acquire --device ios-device --owner alice --wait 30
+  elapsed=$(( $(date +%s) - start ))
+  expect_rc "ios $m: NOT ATTACHED" 69
+  expect_contains "ios $m: message names device and host" "$ERR" "NOT ATTACHED: ios-device is not attached to "
+  check "ios $m: did not wait (${elapsed}s)" "ios $m waited ${elapsed}s" [ "$elapsed" -lt 3 ]
+  check "ios $m: lock untouched" "ios $m created a lock dir" [ ! -e "$IOS" ]
+done
+stub xcrun fail
+run acquire --device ios-device --owner alice
+expect_contains "ios devicectl failure: detail" "$ERR" "devicectl failed"
+stub xcrun garbage
+run acquire --device ios-device --owner alice
+expect_contains "ios malformed JSON: detail" "$ERR" "devicectl failed"
+xout=$(cat "$STUB_STATE/xcrun.out")
+check "ios malformed JSON: temp dir removed" "temp dir ${xout%/*} left" [ ! -e "${xout%/*}" ]
+REMOTE_TEST_DEVICE_CHECK=0 run acquire --device ios-device --owner alice
+expect_rc "ios: REMOTE_TEST_DEVICE_CHECK=0 skips the check" 0
+
+# other device names are not checked
+reset
+stub xcrun fail
+stub adb none
+run acquire --device ios-simulator --owner alice
+expect_rc "ios-simulator: unchecked" 0
+
+# --- lease ------------------------------------------------------------------
+reset
+run acquire --owner alice --lease 1
+expect_rc "lease 1s: acquire" 0
+kp=$(owner_field kpid)
+check "--lease sets expires" "expires-epoch=$(( $(owner_field expires) - $(owner_field epoch) ))" [ "$(( $(owner_field expires) - $(owner_field epoch) ))" = 1 ]
+sleep 2.2
+run status
+expect_contains "expired lease flagged stale" "$OUT" "stale=yes"
+run acquire --owner bob
+expect_rc "expired lease reclaimed by another owner" 0
+check "expired lease: new owner" "owner is $(owner_field id)" [ "$(owner_field id)" = bob ]
+check "expired lease: old keepalive exits" "old keepalive $kp still running" gone_within 2 "$kp"
+
+REMOTE_TEST_LOCK_LEASE=77 run acquire --owner bob
+check "REMOTE_TEST_LOCK_LEASE sets the lease" "lease $(( $(owner_field expires) - $(owner_field epoch) ))" [ "$(( $(owner_field expires) - $(owner_field epoch) ))" = 77 ]
+REMOTE_TEST_LOCK_TTL=55 run acquire --owner bob
+check "REMOTE_TEST_LOCK_TTL is a lease alias" "lease $(( $(owner_field expires) - $(owner_field epoch) ))" [ "$(( $(owner_field expires) - $(owner_field epoch) ))" = 55 ]
+REMOTE_TEST_LOCK_LEASE=33 REMOTE_TEST_LOCK_TTL=55 run acquire --owner bob
+check "REMOTE_TEST_LOCK_LEASE wins over _TTL" "lease $(( $(owner_field expires) - $(owner_field epoch) ))" [ "$(( $(owner_field expires) - $(owner_field epoch) ))" = 33 ]
+REMOTE_TEST_LOCK_LEASE=33 run acquire --owner bob --ttl 44
+check "--ttl wins over env" "lease $(( $(owner_field expires) - $(owner_field epoch) ))" [ "$(( $(owner_field expires) - $(owner_field epoch) ))" = 44 ]
+
+# an expired owner file written by hand
+reset
+mkdir -p "$LOCK"
+now=$(date +%s)
+printf 'id=ghost\nepoch=%s\nexpires=%s\nhost=old\nkpid=1\n' "$((now - 20))" "$((now - 5))" > "$LOCK/owner"
+echo "$now" > "$LOCK/beat"
+run acquire --owner bob
+expect_rc "hand-written expired lock reclaimed" 0
+
+# an invalid expires makes the owner file unreadable
+reset
+mkdir -p "$LOCK"
+printf 'id=ghost\nepoch=%s\nexpires=soon\nhost=old\n' "$(date +%s)" > "$LOCK/owner"
+run status
+expect_contains "invalid expires: owner unreadable" "$OUT" "held id=unknown"
+printf 'id=ghost\nepoch=%s\nexpires=%s\nhost=old\nkpid=12345678901\n' "$(date +%s)" "$(( $(date +%s) + 60 ))" > "$LOCK/owner"
+run status
+expect_contains "over-long kpid: owner unreadable" "$OUT" "held id=unknown"
+
+# --- legacy owner file (no expires=, no kpid=) ----------------------------
+reset
+mkdir -p "$LOCK"
+printf 'id=ghost\nepoch=%s\nhost=old\n' "$(( $(date +%s) - 500 ))" > "$LOCK/owner"
+run status
+expect_contains "legacy 500s old: not stale (default lease 600)" "$OUT" "stale=no"
+expect_contains "legacy: expires_in from epoch + lease" "$OUT" "expires_in=10"
+run acquire --owner bob
+expect_rc "legacy 500s old: BUSY" 75
+printf 'id=ghost\nepoch=%s\nhost=old\n' "$(( $(date +%s) - 700 ))" > "$LOCK/owner"
+run acquire --owner bob
+expect_rc "legacy 700s old: reclaimed" 0
+check "legacy: reclaimed by bob" "owner is $(owner_field id)" [ "$(owner_field id)" = bob ]
+# no heartbeat rule without kpid=
+reset
+mkdir -p "$LOCK"
+printf 'id=ghost\nepoch=%s\nhost=old\n' "$(( $(date +%s) - 30 ))" > "$LOCK/owner"
+REMOTE_TEST_LOCK_GRACE=1 run acquire --owner bob
+expect_rc "legacy: no heartbeat rule" 75
+
+# --- renew ------------------------------------------------------------------
+reset
+run acquire --owner alice --lease 100
+old_exp=$(owner_field expires); old_kp=$(owner_field kpid)
+sleep 1.1
+run renew --owner alice --lease 1000
+expect_rc "renew by owner" 0
+check "renew extends expires" "expires $old_exp -> $(owner_field expires)" [ "$(owner_field expires)" -gt "$old_exp" ]
+check "renew sets a fresh epoch" "expires-epoch=$(( $(owner_field expires) - $(owner_field epoch) ))" [ "$(( $(owner_field expires) - $(owner_field epoch) ))" = 1000 ]
+new_kp=$(owner_field kpid)
+check "renew starts a new keepalive" "kpid unchanged ($new_kp)" [ "$new_kp" != "$old_kp" ]
+check "new keepalive runs" "kpid $new_kp not running" is_keepalive "$new_kp"
+check "old keepalive exits after renew" "old keepalive $old_kp still running" gone_within 2 "$old_kp"
+run renew --owner bob
+expect_rc "renew by non-owner" 1
+expect_contains "renew by non-owner: message" "$ERR" "held by alice"
+check "renew by non-owner keeps owner" "owner is $(owner_field id)" [ "$(owner_field id)" = alice ]
+REMOTE_TEST_LOCK_LEASE=50 AGENTD_SESSION_ID=alice run renew
+expect_rc "renew with AGENTD_SESSION_ID owner and env lease" 0
+check "renew uses REMOTE_TEST_LOCK_LEASE" "lease $(( $(owner_field expires) - $(owner_field epoch) ))" [ "$(( $(owner_field expires) - $(owner_field epoch) ))" = 50 ]
+run release --owner alice
+run renew --owner alice
+expect_rc "renew of a free lock" 1
+expect_contains "renew of a free lock: message" "$ERR" "free"
+check "renew does not create a lock" "renew created a lock" [ ! -e "$LOCK" ]
+run renew --owner alice --wait 3;    expect_rc "--wait not valid for renew" 2
+
+# --- heartbeat ----------------------------------------------------------------
+# A dead keepalive (the holder's session died) lets the lock go after GRACE.
+reset
+run acquire --owner alice
+kp=$(owner_field kpid)
+kill "$kp"
+check "killed keepalive is gone" "keepalive $kp survived kill" gone_within 2 "$kp"
+REMOTE_TEST_LOCK_GRACE=1 run acquire --owner bob
+expect_rc "fresh lock with dead keepalive: still BUSY inside grace" 75
+sleep 2.5
+REMOTE_TEST_LOCK_GRACE=1 run status
+expect_contains "dead heartbeat flagged stale" "$OUT" "stale=yes"
+run status
+expect_contains "dead heartbeat within default grace: not stale" "$OUT" "stale=no"
+REMOTE_TEST_LOCK_GRACE=1 run acquire --owner bob
+expect_rc "dead heartbeat: another owner acquires" 0
+check "dead heartbeat: bob owns lock" "owner is $(owner_field id)" [ "$(owner_field id)" = bob ]
+
+# A running keepalive keeps the lock alive past GRACE.
+reset
+run acquire --owner alice
+sleep 3
+REMOTE_TEST_LOCK_GRACE=1 run status
+expect_contains "live keepalive: not stale past grace" "$OUT" "stale=no"
+REMOTE_TEST_LOCK_GRACE=1 run acquire --owner bob
+expect_rc "live keepalive: lock held past grace" 75
+check "live keepalive: owner kept" "owner is $(owner_field id)" [ "$(owner_field id)" = alice ]
+
+# The keepalive exits after release.
+kp=$(owner_field kpid)
+check "keepalive running before release" "keepalive $kp not running" is_keepalive "$kp"
+run release --owner alice
+expect_rc "release with keepalive running" 0
+check "keepalive exits after release" "keepalive $kp still running" gone_within 2 "$kp"
+leftover=$(find "$REMOTE_TEST_LOCK_DIR" -maxdepth 1 -name 'android-device*' | wc -l | tr -d ' ')
+check "no lock or aside left after release" "$leftover left" [ "$leftover" = 0 ]
+
+# The keepalive stops when another owner takes over the path.
+reset
+run acquire --owner alice
+kp=$(owner_field kpid)
+printf 'id=mallory\nepoch=%s\nhost=x\n' "$(date +%s)" > "$LOCK/owner"
+check "keepalive exits on owner change" "keepalive $kp still running" gone_within 2 "$kp"
+
+# The keepalive holds none of the caller's stdio: a pipe reader sees EOF
+# as soon as acquire exits.
+reset
+start=$(date +%s)
+bash "$SCRIPT" acquire --owner alice 2>&1 | cat >/dev/null
+elapsed=$(( $(date +%s) - start ))
+track
+check "acquire returns without waiting on the keepalive (${elapsed}s)" "pipe held ${elapsed}s" [ "$elapsed" -lt 2 ]
+
+# The keepalive inherits the environment (agentd reaps by AGENTD_SESSION_ID).
+# A sleep stub, which only the keepalive calls, records what it sees.
+ENV_BIN="$ROOT/envbin"
+mkdir -p "$ENV_BIN"
+cat > "$ENV_BIN/sleep" <<'STUB'
+#!/usr/bin/env bash
+echo "${AGENTD_SESSION_ID:-unset}" >> "$STUB_STATE/sleep.env"
+PATH="${PATH#*:}"
+exec sleep "$@"
+STUB
+chmod +x "$ENV_BIN/sleep"
+reset
+PATH="$ENV_BIN:$PATH" AGENTD_SESSION_ID=sess-env-test run acquire
+sleep 0.5
+check "keepalive inherits AGENTD_SESSION_ID" "keepalive saw: $(sort -u "$STUB_STATE/sleep.env" 2>/dev/null | tr '\n' ' ')" grep -qx sess-env-test "$STUB_STATE/sleep.env"
+
+# --- host session vs delegated run --------------------------------------------
+# A session on the device host holds the phone; a delegated run waits.
+for dev in ios-device android-device; do
+  reset
+  run acquire --device "$dev" --owner host-session
+  expect_rc "$dev: host session acquires" 0
+  rm -f "$ROOT/waiter.rc"
+  ( bash "$SCRIPT" acquire --device "$dev" --owner remote-run --wait 20 2>/dev/null
+    echo $? > "$ROOT/waiter.rc" ) &
+  WAITER=$!
+  sleep 1
+  check "$dev: delegated run is waiting" "waiter finished early (rc $(cat "$ROOT/waiter.rc" 2>/dev/null))" [ ! -e "$ROOT/waiter.rc" ]
+  check "$dev: host session still holds it" "owner is $(owner_of "$dev" id)" [ "$(owner_of "$dev" id)" = host-session ]
+  run release --device "$dev" --owner host-session
+  expect_rc "$dev: host session releases" 0
+  wait "$WAITER"
+  track
+  check "$dev: delegated run acquires (rc 0)" "waiter rc $(cat "$ROOT/waiter.rc" 2>/dev/null)" [ "$(cat "$ROOT/waiter.rc" 2>/dev/null)" = 0 ]
+  check "$dev: owner is remote-run" "owner is $(owner_of "$dev" id)" [ "$(owner_of "$dev" id)" = remote-run ]
+done
+
+# --- usage: lease/grace/beat values ------------------------------------------
+run acquire --lease abc;                          expect_rc "non-numeric --lease" 2
+REMOTE_TEST_LOCK_LEASE=x run status;              expect_rc "bad REMOTE_TEST_LOCK_LEASE" 2
+REMOTE_TEST_LOCK_GRACE=x run status;              expect_rc "bad REMOTE_TEST_LOCK_GRACE" 2
+REMOTE_TEST_LOCK_BEAT=x run status;               expect_rc "bad REMOTE_TEST_LOCK_BEAT" 2
+run release --lease 5;                            expect_rc "--lease not valid for release" 2
+
+# --- no keepalive outlives the test ------------------------------------------
+kill_keepalives
+leaked=""
+while read -r p; do
+  gone_within 2 "$p" || leaked="$leaked $p"
+done < <(sort -u "$KPIDS")
+check "no keepalive processes leaked" "keepalives still running:$leaked" [ -z "$leaked" ]
 
 echo
 echo "Results: $PASS passed, $FAIL failed"
