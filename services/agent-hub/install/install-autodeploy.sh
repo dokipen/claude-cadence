@@ -3,8 +3,9 @@ set -euo pipefail
 
 # One-time setup on the hub host for agent-hub autodeploy from GitHub Actions
 # (#809). The "Deploy Issues UI + agent-hub" workflow runs on self-hosted
-# runners on the hub host as an unprivileged user. It stages a release in a
-# spool it owns and writes a request; a root systemd path unit installed here
+# runners on the hub host as an unprivileged user. It stages a release in the
+# spool's inbox (the only part it owns; the spool itself and the status file
+# in it are root's) and writes a request; a root systemd path unit installed here
 # picks it up and runs agent-hub-autodeploy, which installs the release,
 # restarts the hub, checks its version and rolls back if it is unhealthy.
 # No sudo rights are given to the runner user.
@@ -12,7 +13,8 @@ set -euo pipefail
 # Usage: bash install/install-autodeploy.sh [options]
 #   --host <ssh-host>        hub host (default: bootsy)
 #   --runner-user <user>     user the GitHub runners run as (default: github-runner)
-#   --spool <dir>            runner-owned spool (default: /srv/agent-hub)
+#   --spool <dir>            spool: root-owned, with a runner-owned inbox/
+#                            (default: /srv/agent-hub)
 #   --hub-unit <name>        hub systemd unit (default: agent-hub)
 #   --binary <path>          installed hub binary (default: /usr/local/bin/agent-hub)
 #   --health-url <url>       hub version URL on the host
@@ -87,6 +89,7 @@ fi
 render() { # template -> stdout
     sed -e "s|__NAME__|$NAME|g" \
         -e "s|__SPOOL__|$SPOOL|g" \
+        -e "s|__RUNNER_USER__|$RUNNER_USER|g" \
         -e "s|__HUB_UNIT__|$HUB_UNIT|g" \
         -e "s|__BINARY__|$BINARY|g" \
         -e "s|__HEALTH_URL__|$HEALTH_URL|g" \
@@ -108,7 +111,8 @@ info "Installing on $HOST (runner user $RUNNER_USER, spool $SPOOL, hub unit $HUB
 # shellcheck disable=SC2029  # values validated above; expanded locally on purpose
 ssh -- "$HOST" "set -e; \
     id -u $RUNNER_USER >/dev/null; \
-    sudo install -d -m 755 -o $RUNNER_USER -g $RUNNER_USER $SPOOL $SPOOL/releases; \
+    sudo install -d -m 755 -o root -g root $SPOOL; \
+    sudo install -d -m 755 -o $RUNNER_USER -g $RUNNER_USER $SPOOL/inbox $SPOOL/inbox/releases; \
     sudo install -D -m 755 -o root -g root $remote_tmp/agent-hub-autodeploy.sh $SCRIPT_PATH; \
     sudo install -D -m 644 -o root -g root $remote_tmp/$NAME.path $UNITS_DIR/$NAME.path; \
     sudo install -D -m 644 -o root -g root $remote_tmp/$NAME.service $UNITS_DIR/$NAME.service; \
@@ -117,4 +121,4 @@ ssh -- "$HOST" "set -e; \
     sudo systemctl enable --now $NAME.path 2>/dev/null || sudo systemctl start $NAME.path; \
     systemctl is-active $NAME.path"
 
-info "Autodeploy installed: the workflow stages releases in $HOST:$SPOOL and $NAME.path deploys them."
+info "Autodeploy installed: the workflow stages releases in $HOST:$SPOOL/inbox and $NAME.path deploys them."

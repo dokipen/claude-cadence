@@ -72,17 +72,23 @@ jobs:
 
   deploy-hub:
     # Builds agent-hub on the runner (on the hub host), stages it in the
-    # runner-owned spool and requests a deploy. The root
+    # spool's runner-owned inbox and requests a deploy. The root
     # agent-hub-autodeploy.path unit installs it, restarts the hub, checks
-    # /api/v1/version and rolls back if unhealthy; this job waits for its
-    # status. One-time host setup: services/agent-hub/install/install-autodeploy.sh.
-    # A hub restart drops every agentd's hub connection for a few seconds;
-    # sessions keep running.
+    # /api/v1/version and rolls back if unhealthy; this job waits for the
+    # root-written status. One-time host setup:
+    # services/agent-hub/install/install-autodeploy.sh. See
+    # services/agent-hub/docs/DEPLOY.md. A hub restart drops every agentd's
+    # hub connection for a few seconds; sessions keep running.
+    #
+    # Production hub builds come from main only: a dispatch from another
+    # branch skips this job, and with it the UI deploy.
     needs: build
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       SPOOL: /srv/agent-hub
+      INBOX: /srv/agent-hub/inbox
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -104,8 +110,8 @@ jobs:
 
       - name: Check autodeploy is installed
         run: |
-          if [ ! -d "$SPOOL/releases" ] || [ ! -w "$SPOOL/releases" ]; then
-            echo "::error::$SPOOL/releases is missing or not writable: run services/agent-hub/install/install-autodeploy.sh once on the hub host."
+          if [ ! -d "$INBOX/releases" ] || [ ! -w "$INBOX/releases" ]; then
+            echo "::error::$INBOX/releases is missing or not writable: run services/agent-hub/install/install-autodeploy.sh once on the hub host."
             exit 1
           fi
 
@@ -116,21 +122,28 @@ jobs:
         run: make --no-print-directory build-linux VERSION="${GITHUB_SHA:0:12}"
 
       - name: Stage release and request deploy
+        id: request
         run: |
-          rel="$SPOOL/releases/$GITHUB_SHA"
+          rel="$INBOX/releases/$GITHUB_SHA"
           rm -rf "$rel"
           mkdir -p "$rel"
+          chmod 755 "$rel"
           install -m 755 services/agent-hub/agent-hub-linux "$rel/agent-hub"
-          # Drop a status left by an earlier run of this sha (re-runs).
-          rm -f "$SPOOL/status"
-          printf '%s' "$GITHUB_SHA" > "$SPOOL/.request.tmp"
-          mv -f "$SPOOL/.request.tmp" "$SPOOL/request"
+          # The root script replaces status with a new file on every write,
+          # so a status from an earlier run (same sha on re-runs) keeps its
+          # inode: wait for a different one.
+          echo "status_inode=$(stat -c %i "$SPOOL/status" 2>/dev/null || echo none)" >> "$GITHUB_OUTPUT"
+          printf '%s' "$GITHUB_SHA" > "$INBOX/.request.tmp"
+          mv -f "$INBOX/.request.tmp" "$INBOX/request"
 
       - name: Wait for the hub to deploy
+        env:
+          OLD_INODE: ${{ steps.request.outputs.status_inode }}
         run: |
-          deadline=$((SECONDS + 240))
+          deadline=$((SECONDS + 600))
           while [ "$SECONDS" -lt "$deadline" ]; do
-            if [ -f "$SPOOL/status" ] && grep -q "\"sha\":\"$GITHUB_SHA\"" "$SPOOL/status"; then
+            if [ -f "$SPOOL/status" ] && [ "$(stat -c %i "$SPOOL/status")" != "$OLD_INODE" ] \
+                && grep -q "\"sha\":\"$GITHUB_SHA\"" "$SPOOL/status"; then
               case "$(cat "$SPOOL/status")" in
                 *'"state":"ok"'*)
                   echo "==> agent-hub deployed: $(cat "$SPOOL/status")"
@@ -143,14 +156,16 @@ jobs:
             fi
             sleep 3
           done
-          echo "::error::Timed out waiting for agent-hub-autodeploy (is agent-hub-autodeploy.path active?)"
+          echo "::error::Timed out waiting for agent-hub-autodeploy (is agent-hub-autodeploy.path active?). Last status: $(cat "$SPOOL/status" 2>/dev/null || echo none)"
           exit 1
 
       - name: Prune old releases
         if: always()
         run: |
-          # Keep the 5 newest releases (the deployed one is among them).
-          ls -1dt "$SPOOL/releases"/*/ 2>/dev/null | tail -n +6 | xargs -r rm -rf
+          # Keep the 5 newest releases, and always this run's (root may still
+          # be reading it if the wait timed out).
+          ls -1dt "$INBOX/releases"/*/ 2>/dev/null | tail -n +6 \
+            | grep -v "/$GITHUB_SHA/\$" | xargs -r rm -rf
 
       - name: Post hub summary
         if: always()

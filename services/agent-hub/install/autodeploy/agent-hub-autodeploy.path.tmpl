@@ -4,8 +4,9 @@
 Description=Watch for agent-hub deploy requests
 
 [Path]
-PathChanged=__SPOOL__/request
+PathChanged=__SPOOL__/inbox/request
 Unit=__NAME__.service
+TriggerLimitIntervalSec=0
 
 [Install]
 WantedBy=paths.target
