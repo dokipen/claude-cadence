@@ -415,7 +415,7 @@ cmd_status() {
     return 1
 }
 
-# safe_url URL: scheme://host for http(s) pages, "(non-http page)" for any
+# safe_url URL: scheme://host for http(s) pages, "non-http page" for any
 # other scheme. Paths, queries and fragments can carry tokens (OAuth codes,
 # /reset/<token>), so they are dropped. At most 200 characters.
 safe_url() {
@@ -424,7 +424,7 @@ safe_url() {
     scheme="${u%%:*}"
     scheme="$(printf '%s' "$scheme" | tr '[:upper:]' '[:lower:]')"
     if [[ "$u" != *://* || ( "$scheme" != http && "$scheme" != https ) ]]; then
-        printf '(non-http page)'
+        printf 'non-http page'
         return 0
     fi
     rest="${u#*://}"
