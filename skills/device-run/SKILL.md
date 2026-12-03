@@ -81,7 +81,7 @@ Use a phone only when the user asks for one; otherwise use the simulator. `--tar
    ```bash
    bash "$DR" screenshot
    ```
-   The last line is the PNG's absolute path. Read it to view it. Take as many as you need. `--out PATH` picks the file. It must be a `.png` inside the worktree or the state dir, and it is replaced only by a valid PNG.
+   The last line is the PNG's absolute path. Read it to view it. Take as many as you need. `--out PATH` picks the file. It must be a `.png` inside the worktree or the state dir, and it is replaced only by a valid PNG. It will overwrite an existing PNG there, tracked assets included, so prefer the default path.
 5. **Stop** when done, pass or fail, every time:
    ```bash
    bash "$DR" stop
@@ -130,5 +130,5 @@ The task contract has not settled how `dev:device` is told which target to use. 
 - `DEVICE_RUN_LEASE`: default phone lock lease (1800).
 - `DEVICE_RUN_POLL`: seconds between log polls in `wait` (1).
 - `DEVICE_RUN_STOP_TIMEOUT`: seconds `stop` waits after TERM before KILL (20).
-- `AGENTD_SESSION_ID`: lock owner; outside agentd a generated id kept in the state dir is used, so all commands share it.
+- `AGENTD_SESSION_ID`: the lock owner is `<session>-<hash of the state dir>` (`local-...` outside agentd), so each worktree owns its own lock, even within one session. It is kept in the state dir, so all commands share it.
 - `REMOTE_TEST_LOCK_*`: passed through to `device-lock.sh`.

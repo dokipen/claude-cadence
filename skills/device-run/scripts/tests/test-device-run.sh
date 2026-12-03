@@ -53,26 +53,36 @@ track() {
   done
   return 0
 }
-is_keepalive() { ps -p "$1" -o command= 2>/dev/null | grep -q '_keepalive'; }
 alive() { local s; s=$(ps -p "$1" -o stat= 2>/dev/null | tr -d ' '); [ -n "$s" ] && [ "${s#Z}" = "$s" ]; }
 group_alive() {
   ps -A -o pgid= -o stat= 2>/dev/null |
     awk -v g="$1" '$1 == g && $2 !~ /^Z/ { found = 1 } END { exit !found }'
 }
+# leftovers: one ps snapshot; prints "group PGID", "pid PID" and
+# "keepalive PID" for each tracked process still alive (pids above 1 only).
+leftovers() {
+  ps -A -o pid= -o pgid= -o stat= -o command= 2>/dev/null |
+    awk -v gf="$PGIDS" -v xf="$XPIDS" -v kf="$KPIDS" '
+      BEGIN {
+        while ((getline l < gf) > 0) if (l ~ /^[0-9]+$/ && l > 1) g[l] = 1
+        while ((getline l < xf) > 0) if (l ~ /^[0-9]+$/ && l > 1) x[l] = 1
+        while ((getline l < kf) > 0) if (l ~ /^[0-9]+$/ && l > 1) k[l] = 1
+      }
+      $3 ~ /^Z/ { next }
+      ($2 in g) && !(("group " $2) in seen) { seen["group " $2] = 1; print "group " $2 }
+      ($1 in x) { print "pid " $1 }
+      ($1 in k) && /_keepalive/ { print "keepalive " $1 }'
+}
 cleanup_procs() {
-  local p
+  local kind p
   track
-  while read -r p; do
-    case "$p" in ''|0|1|*[!0-9]*) continue ;; esac
-    group_alive "$p" && kill -KILL -- "-$p" 2>/dev/null
-  done < <(sort -u "$PGIDS")
-  while read -r p; do
-    case "$p" in ''|0|1|*[!0-9]*) continue ;; esac
-    alive "$p" && kill -KILL "$p" 2>/dev/null
-  done < <(sort -u "$XPIDS")
-  while read -r p; do
-    [ -n "$p" ] && is_keepalive "$p" && kill "$p" 2>/dev/null
-  done < <(sort -u "$KPIDS")
+  while read -r kind p; do
+    case "$kind" in
+      group) kill -KILL -- "-$p" 2>/dev/null ;;
+      pid) kill -KILL "$p" 2>/dev/null ;;
+      keepalive) kill "$p" 2>/dev/null ;;
+    esac
+  done < <(leftovers)
   return 0
 }
 trap 'cleanup_procs; rm -rf "$ROOT"' EXIT
@@ -126,7 +136,7 @@ case "$1 ${2:-}" in
         sleep 0.5
         exit 0 ;;
     esac
-    printf 'color \033[31mred\033[0m bell\007 end\n'
+    printf 'color \033[31mred\033[0m bell\007 c1\302\233[1m end\n'
     head -c 600 /dev/zero | tr '\0' L
     echo
     echo "READY: hot reload on"
@@ -147,6 +157,10 @@ case "$1 ${2:-}" in
   "simctl io")
     printf '%s\n' "$*" > "$STUB_STATE/simctl.args"
     for out; do :; done
+    if [ "$(cat "$STUB_STATE/shot" 2>/dev/null)" = slow ]; then
+      dirname "$out" > "$STUB_STATE/simctl.started"
+      sleep 1
+    fi
     if [ "$(cat "$STUB_STATE/shot" 2>/dev/null)" = junk ]; then
       echo "not a png" > "$out"
     else
@@ -235,7 +249,8 @@ lock_lease() {
 run_field() { sed -n "s/^$1=//p" "$DEVICE_RUN_STATE_DIR/run" 2>/dev/null; }
 env_field() { sed -n "s/^$1=//p" "$STUB_STATE/run.env" 2>/dev/null; }
 is_png() { [ "$(head -c 8 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = 89504e470d0a1a0a ]; }
-has_ctrl() { printf '%s' "$1" | LC_ALL=C grep -q "$(printf '[\001-\010\033\177]')"; }
+has_ctrl() { printf '%s' "$1" | LC_ALL=C grep -q "$(printf '[\001-\010\033\177]')" || has_c1 "$1"; }
+has_c1() { printf '%s' "$1" | LC_ALL=C grep -q "$(printf '\302[\200-\237]')"; }
 max_len() { printf '%s\n' "$1" | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }'; }
 
 # gone_within SECS PGID: true once the process group is empty.
@@ -272,6 +287,7 @@ wait_for() {
 # shellcheck disable=SC2012
 perm_of() { ls -ld "$1" 2>/dev/null | cut -c1-10; }
 no_ctrl() { ! has_ctrl "$1"; }
+lock_live() { bash "$LOCK_SH" status --device "$1" 2>/dev/null | grep -q 'stale=no'; }
 shot_tmps() { find "$1" -maxdepth 1 -name '.device-run-shot.*' 2>/dev/null; }
 
 # --- usage ------------------------------------------------------------------
@@ -400,7 +416,7 @@ check "logs --lines 3 prints at most 3 lines" "$(printf '%s\n' "$OUT" | wc -l | 
 run logs
 check "logs strip control characters" "logs: $OUT" no_ctrl "$OUT"
 check "logs cut long lines to 500" "longest line $(max_len "$OUT")" [ "$(max_len "$OUT")" -le 500 ]
-expect_contains "logs keep the text around escapes" "$OUT" "color [31mred[0m bell end"
+expect_contains "logs keep the text around escapes" "$OUT" "color [31mred[0m bell c1[1m end"
 
 run screenshot
 expect_rc "simulator screenshot" 0
@@ -411,6 +427,20 @@ check "screenshot file is private" "mode $(perm_of "$shot")" [ "$(perm_of "$shot
 expect_contains "screenshot in state dir" "$shot" "/screenshots/"
 expect_contains "simctl uses booted by default" "$(cat "$STUB_STATE/simctl.args")" "simctl io booted screenshot"
 check "no temp dirs left beside screenshots" "left: $(shot_tmps "${shot%/*}")" [ -z "$(shot_tmps "${shot%/*}")" ]
+check "no temp dirs left in the state tmp dir" "left: $(shot_tmps "$DEVICE_RUN_STATE_DIR/tmp")" [ -z "$(shot_tmps "$DEVICE_RUN_STATE_DIR/tmp")" ]
+stub shot slow
+bash "$SCRIPT" screenshot --out "$DEVICE_RUN_STATE_DIR/sig.png" >/dev/null 2>&1 &
+sp=$!
+wait_for 3 "$STUB_STATE/simctl.started"
+captmp=$(cat "$STUB_STATE/simctl.started" 2>/dev/null)
+kill -TERM "$sp" 2>/dev/null
+wait "$sp"
+src=$?
+rm -f "$STUB_STATE/shot"
+check "screenshot temp dir is under the state dir (same file system)" "temp dir '$captmp'" [ "${captmp#"$DEVICE_RUN_STATE_DIR"/tmp/}" != "$captmp" ]
+check "TERM during screenshot exits 143" "exit $src" [ "$src" = 143 ]
+check "TERM during screenshot removes the temp dir" "left: $captmp" [ ! -e "$captmp" ]
+check "TERM during screenshot leaves no target" "target written" [ ! -e "$DEVICE_RUN_STATE_DIR/sig.png" ]
 run screenshot --out "$DEVICE_RUN_STATE_DIR/out/shot.png"
 expect_rc "screenshot --out in state dir" 0
 check "screenshot --out path printed" "printed '$OUT'" is_png "$(printf '%s\n' "$OUT" | tail -n 1)"
@@ -556,6 +586,7 @@ run stop
 reset
 perl -e 'setpgrp(0, 0); exec @ARGV or die' -- sleep 30 &
 other=$!
+disown "$other" 2>/dev/null
 echo "$other" >> "$XPIDS"
 i=0
 while [ "$i" -lt 20 ] && [ "$(ps -p "$other" -o pgid= 2>/dev/null | tr -d ' ')" != "$other" ]; do sleep 0.1; i=$((i + 1)); done
@@ -576,7 +607,6 @@ printf 'pid=%s\ndevice=ios-simulator\nlog=%s\n' "$other" "$ROOT/none.log" > "$DE
 run stop
 check "pid without a recorded identity not signalled" "pid $other was killed" alive "$other"
 kill "$other" 2>/dev/null
-wait "$other" 2>/dev/null
 for bad in 1 0; do
   printf 'pid=%s\nident=x\ndevice=ios-simulator\nlog=%s\n' "$bad" "$ROOT/none.log" > "$DEVICE_RUN_STATE_DIR/run"
   run stop
@@ -612,6 +642,135 @@ expect_rc "start while a run is live" 1
 expect_contains "live run: message" "$ERR" "start already in progress or live run"
 run stop
 
+# --- identity from /proc/<pid>/stat ------------------------------------------------
+reset
+run start --settle 0
+case "$(run_field ident)" in
+  proc:[0-9]*) idsrc=proc ;;
+  '') idsrc=none ;;
+  *) idsrc="lstart" ;;
+esac
+if [ -r /proc/self/stat ]; then
+  check "identity comes from /proc on this host" "ident '$(run_field ident)'" [ "$idsrc" = proc ]
+else
+  check "identity comes from ps on this host" "ident '$(run_field ident)'" [ "$idsrc" = lstart ]
+fi
+run stop
+# A fake proc root whose command name holds ") " must still yield field 22.
+perl -e 'setpgrp(0, 0); exec @ARGV or die' -- sleep 30 &
+other=$!
+disown "$other" 2>/dev/null
+echo "$other" >> "$XPIDS"
+i=0
+while [ "$i" -lt 20 ] && [ "$(ps -p "$other" -o pgid= 2>/dev/null | tr -d ' ')" != "$other" ]; do sleep 0.1; i=$((i + 1)); done
+mkdir -p "$ROOT/fakeproc/$other" "$DEVICE_RUN_STATE_DIR"
+chmod 700 "$DEVICE_RUN_STATE_DIR"
+printf '%s (we) ird) x (y) S 1 %s %s 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 4242 1000 7\n' "$other" "$other" "$other" > "$ROOT/fakeproc/$other/stat"
+printf 'pid=%s\nident=proc:4241\ndevice=ios-simulator\nlog=%s\n' "$other" "$ROOT/none.log" > "$DEVICE_RUN_STATE_DIR/run"
+OUT=$(DEVICE_RUN_PROC_ROOT="$ROOT/fakeproc" bash "$SCRIPT" stop 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err")
+check "/proc identity mismatch: not signalled" "pid $other was killed" alive "$other"
+printf 'pid=%s\nident=proc:4242\ndevice=ios-simulator\nlog=%s\n' "$other" "$ROOT/none.log" > "$DEVICE_RUN_STATE_DIR/run"
+OUT=$(DEVICE_RUN_PROC_ROOT="$ROOT/fakeproc" bash "$SCRIPT" stop 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err")
+check "/proc identity (field 22 after the last ')') matches: signalled" "pid $other survived: $OUT $ERR" pid_gone_within 3 "$other"
+
+# --- stale start guards are reclaimed --------------------------------------------
+reset
+sleep 0 &
+deadpid=$!
+wait "$deadpid"
+mkdir -p "$DEVICE_RUN_STATE_DIR/start.guard"
+chmod 700 "$DEVICE_RUN_STATE_DIR"
+printf '%s\n' "$deadpid" > "$DEVICE_RUN_STATE_DIR/start.guard/pid"
+echo "x" > "$DEVICE_RUN_STATE_DIR/start.guard/ident"
+run start --settle 0
+expect_rc "start reclaims a guard whose starter is gone" 0
+expect_contains "stale guard: note" "$ERR" "stale start guard"
+run stop
+mkdir -p "$DEVICE_RUN_STATE_DIR/start.guard"
+printf '%s\n' "$$" > "$DEVICE_RUN_STATE_DIR/start.guard/pid"
+echo "Mon Jan  1 00:00:00 2001" > "$DEVICE_RUN_STATE_DIR/start.guard/ident"
+run start --settle 0
+expect_rc "start reclaims a guard whose pid now has another identity" 0
+run stop
+check "no moved-aside guards left" "left: $(find "$DEVICE_RUN_STATE_DIR" -maxdepth 1 -name 'start.guard*')" [ -z "$(find "$DEVICE_RUN_STATE_DIR" -maxdepth 1 -name 'start.guard*')" ]
+
+# --- two worktrees in one session never share a lock owner -------------------------
+reset
+STATE_A="$ROOT/stateA"
+STATE_B="$ROOT/stateB"
+OUT=$(AGENTD_SESSION_ID=sess-x DEVICE_RUN_STATE_DIR="$STATE_A" bash "$SCRIPT" start --device android-device --settle 0 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err")
+sed -n 's/^pid=//p' "$STATE_A/run" >> "$PGIDS"
+expect_rc "worktree A takes the phone" 0
+owner_a=$(lock_owner android-device)
+OUT=$(AGENTD_SESSION_ID=sess-x DEVICE_RUN_STATE_DIR="$STATE_B" bash "$SCRIPT" start --device android-device --wait 0 --settle 0 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err")
+expect_rc "worktree B in the same session is BUSY" 75
+check "B's failed start leaves A's lock" "owner now $(lock_owner android-device)" [ "$(lock_owner android-device)" = "$owner_a" ]
+OUT=$(AGENTD_SESSION_ID=sess-x DEVICE_RUN_STATE_DIR="$STATE_B" bash "$SCRIPT" stop 2>"$ROOT/err"); RC=$?
+expect_rc "B's stop" 0
+check "B's stop leaves A's lock" "owner now $(lock_owner android-device)" [ "$(lock_owner android-device)" = "$owner_a" ]
+check "A's lock is still live" "status: $(bash "$LOCK_SH" status --device android-device)" lock_live android-device
+OUT=$(AGENTD_SESSION_ID=sess-x DEVICE_RUN_STATE_DIR="$STATE_A" bash "$SCRIPT" stop 2>"$ROOT/err"); RC=$?
+check "A's stop releases A's lock" "lock left" [ ! -e "$REMOTE_TEST_LOCK_DIR/android-device" ]
+
+# --- our own leftover lock is reclaimed by start -------------------------------------
+reset
+run start --device android-device --settle 0
+pid=$(run_field pid)
+kill -KILL -- "-$pid" 2>/dev/null
+gone_within 3 "$pid" >/dev/null
+rm -f "${DEVICE_RUN_STATE_DIR:?}/run"
+run start --device android-device --wait 0 --settle 0
+expect_rc "start reclaims our own leftover lock" 0
+expect_contains "leftover lock: note" "$ERR" "reclaiming our own leftover"
+run stop
+
+# --- a corrupt run file still releases our phone lock ------------------------------
+reset
+run start --device android-device --settle 0
+pid=$(run_field pid)
+kill -KILL -- "-$pid" 2>/dev/null
+gone_within 3 "$pid" >/dev/null
+printf 'pid=0\ndevice=android-device\n' > "$DEVICE_RUN_STATE_DIR/run"
+run start --settle 0
+expect_rc "start over a corrupt run file" 0
+check "start over a corrupt run file releases our phone lock" "lock left" [ ! -e "$REMOTE_TEST_LOCK_DIR/android-device" ]
+run stop
+run start --device android-device --settle 0
+pid=$(run_field pid)
+kill -KILL -- "-$pid" 2>/dev/null
+gone_within 3 "$pid" >/dev/null
+printf 'garbage\n' > "$DEVICE_RUN_STATE_DIR/run"
+run stop
+check "stop with a corrupt run file releases our phone lock" "lock left" [ ! -e "$REMOTE_TEST_LOCK_DIR/android-device" ]
+
+# --- status sanitizes the lock status ----------------------------------------------
+reset
+run start --device android-device --settle 0
+ep=$(date +%s)
+printf 'id=evil\302\233[2Jx\nepoch=%s\nexpires=%s\nhost=h\n' "$ep" "$((ep + 600))" > "$REMOTE_TEST_LOCK_DIR/android-device/owner"
+OUT=$(LC_ALL=C bash "$SCRIPT" status 2>"$ROOT/err"); RC=$?
+expect_contains "status shows the lock holder" "$OUT" "lock=held id=evil"
+check "status strips C1 controls from the lock status" "status: $OUT" no_ctrl "$OUT"
+bash "$SCRIPT" stop >/dev/null 2>&1
+bash "$LOCK_SH" release --device android-device --force >/dev/null 2>&1
+
+# --- a signal while waiting for the lock leaves others' locks alone ------------------
+reset
+bash "$LOCK_SH" acquire --device android-device --owner someone-else >/dev/null 2>&1
+track
+bash "$SCRIPT" start --device android-device --wait 20 --settle 0 >/dev/null 2>&1 &
+bg=$!
+wait_for 5 "$DEVICE_RUN_STATE_DIR/start.guard/pid"
+sleep 0.3
+for p in $(ps -A -o pid= -o ppid= | awk -v pp="$bg" '$2 == pp { print $1 }'); do kill -TERM "$p" 2>/dev/null; done
+kill -TERM "$bg" 2>/dev/null
+wait "$bg"
+bgrc=$?
+check "start signalled during the lock wait exits" "exit $bgrc" [ "$bgrc" != 0 ]
+check "signalled start leaves the other owner's lock" "owner $(lock_owner android-device)" [ "$(lock_owner android-device)" = someone-else ]
+check "signalled start frees the guard" "guard left" [ ! -e "$DEVICE_RUN_STATE_DIR/start.guard" ]
+bash "$LOCK_SH" release --device android-device --owner someone-else >/dev/null 2>&1
+
 # --- android happy path: lock taken, renewed and released --------------------------
 reset
 run start --device android-device --target emulator-5554 --settle 0 --lease 120
@@ -641,7 +800,10 @@ check "android process gone" "group $pid running" gone_within 3 "$pid"
 reset
 OUT=$(AGENTD_SESSION_ID=sess-42 bash "$SCRIPT" start --device android-device --settle 0 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err"); track
 expect_rc "android start in a session" 0
-check "session id owns the lock" "owner $(lock_owner android-device)" [ "$(lock_owner android-device)" = sess-42 ]
+case "$(lock_owner android-device)" in
+  sess-42-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ok "session id plus state-dir hash owns the lock" ;;
+  *) fail "lock owner '$(lock_owner android-device)', want sess-42-<8 hex>" ;;
+esac
 run stop
 check "stop from another shell releases the session's lock" "lock left" [ ! -e "$REMOTE_TEST_LOCK_DIR/android-device" ]
 
@@ -688,7 +850,7 @@ case "$*" in *lstart*) exit 1 ;; esac
 exec /bin/ps "$@"
 STUB
 chmod +x "$PSFAIL_BIN/ps"
-OUT=$(PATH="$PSFAIL_BIN:$PATH" bash "$SCRIPT" start --device android-device --settle 0 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err"); track
+OUT=$(PATH="$PSFAIL_BIN:$PATH" DEVICE_RUN_PROC_ROOT="$ROOT/noproc" bash "$SCRIPT" start --device android-device --settle 0 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err"); track
 expect_rc "start fails before recording the run" 1
 check "failed start releases the lock" "lock left" [ ! -e "$REMOTE_TEST_LOCK_DIR/android-device" ]
 check "failed start leaves no run file" "run file left" [ ! -e "$DEVICE_RUN_STATE_DIR/run" ]
@@ -735,18 +897,8 @@ check "ios-device stop releases the lock" "lock left" [ ! -e "$REMOTE_TEST_LOCK_
 # --- nothing leaked ----------------------------------------------------------------
 reset
 sleep 0.5
-leaked=""
-while read -r p; do
-  case "$p" in ''|0|1|*[!0-9]*) continue ;; esac
-  group_alive "$p" && leaked="$leaked group:$p"
-done < <(sort -u "$PGIDS")
-while read -r p; do
-  case "$p" in ''|0|1|*[!0-9]*) continue ;; esac
-  alive "$p" && leaked="$leaked pid:$p"
-done < <(sort -u "$XPIDS")
-while read -r p; do
-  [ -n "$p" ] && is_keepalive "$p" && leaked="$leaked keepalive:$p"
-done < <(sort -u "$KPIDS")
+track
+leaked=$(leftovers | tr '\n' ' ')
 check "no run, child or keepalive processes leaked" "still running:$leaked" [ -z "$leaked" ]
 
 # --- no stack-specific commands in the skill's scripts ---------------------------

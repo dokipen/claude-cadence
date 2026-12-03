@@ -65,29 +65,42 @@
 #             absolute path as the last line. ios-simulator: xcrun simctl io;
 #             android-device: adb exec-out screencap; ios-device:
 #             pymobiledevice3, else idevicescreenshot. Phones need our lock.
-#             The capture goes to a temp file beside the target and is moved
-#             into place only if it is a PNG; a failed capture leaves the
-#             target untouched.
+#             The capture goes to a temp dir (under <state dir>/tmp when that
+#             is on the target's file system, else beside the target;
+#             removed on exit, INT and TERM) and is moved into place only if
+#             it is a PNG; a failed capture leaves the target untouched. An
+#             existing PNG at --out (in the worktree or the state dir) is
+#             overwritten.
 # stop        Stops the run's process group (TERM, then KILL after
 #             $DEVICE_RUN_STOP_TIMEOUT seconds), releases our device lock and
 #             clears the run state (logs and screenshots are kept). Exits 0
 #             if nothing is running.
 #
 # Signalling rule: the run file records the task's pid (also its process
-# group id) and the leader's start time (`ps -o lstart=`, which exec does
-# not change) as its identity. pids 0 and 1, and a run file without a valid
+# group id) and the leader's start time as its identity: field 22
+# (starttime, in clock ticks) of /proc/<pid>/stat where that exists
+# (Linux), else `ps -o lstart=`; exec changes neither. pids 0 and 1, and a run file without a valid
 # pid, are rejected outright. The group is signalled only if (a) the leader
 # is alive and its start time equals the recorded identity, or (b) the
 # leader is gone, an identity was recorded, and live processes are still in
 # the process group whose id is the recorded pid (a pgid cannot be reused
 # while its group has members, so these are the task's orphaned children,
-# e.g. a dev server left behind by mise). A live leader with another start
-# time is a reused pid and is never signalled. start's own just-launched
+# e.g. a dev server left behind by mise; this relies on the OS not handing
+# out a pid while it is the id of a live process group, which holds on
+# Linux and macOS). A live leader with another start time is a reused pid
+# and is never signalled. start's own just-launched
 # child is killed by its group in the same way when it dies while settling.
 #
-# Output from the task (wait's matched line, logs and log tails) has
-# control characters other than tab and newline removed, and each line is
-# cut to 500 bytes.
+# Output from the task (wait's matched line, logs and log tails) and the
+# lock status that status prints have control characters other than tab and
+# newline removed (C0, DEL and the UTF-8 encoded C1 range U+0080-U+009F),
+# and each line is cut to 500 bytes.
+#
+# Lock owner: ${AGENTD_SESSION_ID:-local}-<8 hex digits of the cksum of the
+# absolute state dir path> (session id cut to [A-Za-z0-9._:-]), kept in <state dir>/owner-id. It is unique per
+# worktree, so two worktrees in one agentd session never renew or release
+# each other's phone lock. start reclaims a lock this owner already holds
+# when no run of this worktree is live (a leftover of an earlier run).
 #
 # The device lock's keepalive and the dev:device task inherit this
 # environment, so when agentd reaps a dead session's jobs they die with it
@@ -96,8 +109,9 @@
 #
 # State dir: $DEVICE_RUN_STATE_DIR, else <git dir of this worktree>/device-run
 # (mode 700; refused if it is a symlink or not owned by the current user).
-# It holds the run file, logs/, screenshots/, the start guard and the
-# generated lock owner id. The script runs under umask 077, so all of these
+# It holds the run file, logs/, screenshots/, tmp/, the start guard and
+# the lock owner id. A corrupt run file is removed after releasing any
+# phone lock our owner holds (nothing is signalled). The script runs under umask 077, so all of these
 # are private; the dev:device task runs with the caller's umask.
 #
 # Environment:
@@ -105,7 +119,9 @@
 #   DEVICE_RUN_LEASE         default phone lock lease in seconds (1800)
 #   DEVICE_RUN_POLL          seconds between log polls in wait (1)
 #   DEVICE_RUN_STOP_TIMEOUT  seconds to wait after TERM before KILL (20)
-#   AGENTD_SESSION_ID        lock owner (else a generated, persisted id)
+#   AGENTD_SESSION_ID        lock owner prefix (else "local")
+#   DEVICE_RUN_PROC_ROOT     proc file system for process identities
+#                            (default /proc; for tests)
 #   REMOTE_TEST_LOCK_*       passed through to device-lock.sh
 #
 # Exit codes:
@@ -169,7 +185,9 @@ remote_hint() {
 }
 
 # Strips control characters but tab and newline, and cuts each line.
-sanitize() { LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C cut -c "1-$MAX_LINE"; }
+sanitize() {
+  LC_ALL=C perl -pe 's/\xc2[\x80-\x9f]//g; s/[\x00-\x08\x0b-\x1f\x7f]//g; s/^([^\n]{'"$MAX_LINE"'})[^\n]*/$1/'
+}
 
 # phys_dir DIR: DIR with symlinks resolved.
 phys_dir() { ( CDPATH="" cd -P -- "$1" 2>/dev/null && pwd -P ); }
@@ -252,9 +270,25 @@ clear_run() { rm -f "$RUN_FILE"; }
 
 # --- processes ------------------------------------------------------------------
 
-# proc_ident PID: the process's start time, whitespace-normalized; empty if
-# there is no such process.
+PROC_ROOT="${DEVICE_RUN_PROC_ROOT:-/proc}"
+
+# proc_ident PID: the process's start time; empty if there is no such
+# process. From /proc/<pid>/stat field 22 ("proc:<ticks>") where readable,
+# parsed after the last ")" so a command name with spaces or parentheses
+# cannot shift the fields; else `ps -o lstart=`, whitespace-normalized.
 proc_ident() {
+  local line rest t
+  if [ -r "$PROC_ROOT/$1/stat" ] && { read -r line < "$PROC_ROOT/$1/stat"; } 2>/dev/null; then
+    rest="${line##*)}"
+    # shellcheck disable=SC2086  # split the fields after the command name
+    set -- $rest
+    # $1 is field 3 (state), so field 22 is $20.
+    if [ $# -ge 20 ]; then
+      t="${20}"
+      case "$t" in ''|*[!0-9]*) ;; *) printf 'proc:%s\n' "$t"; return 0 ;; esac
+    fi
+    return 0
+  fi
   LC_ALL=C ps -p "$1" -o lstart= 2>/dev/null | tr -s ' \t' '  ' | sed 's/^ //; s/ $//'
 }
 
@@ -326,20 +360,39 @@ kill_group() {
 
 # --- lock -------------------------------------------------------------------------
 
-# The lock owner to use when there is no run file: $AGENTD_SESSION_ID, else
-# the id kept in the state dir (generated when $1 is "new").
+# owner_for_env: ${AGENTD_SESSION_ID:-local}-<8 hex of the state dir's
+# cksum>. The session part keeps only [A-Za-z0-9._:-], so device-lock's
+# status shows the id unchanged.
+owner_for_env() {
+  local crc sid
+  crc=$(printf '%s' "$STATE" | cksum | awk '{ print $1 }')
+  sid=$(printf '%s' "${AGENTD_SESSION_ID:-}" | LC_ALL=C tr -cd 'A-Za-z0-9._:-')
+  printf '%s-%08x\n' "${sid:-local}" "$crc"
+}
+
+# resolve_owner [new]: the lock owner of this state dir. "new" (start)
+# computes it for the current environment and stores it in owner-id; else
+# the stored one (the owner of the last start here), or the computed one.
 resolve_owner() {
   local f="$STATE/owner-id" id=""
-  if [ -n "${AGENTD_SESSION_ID:-}" ]; then
-    printf '%s\n' "$AGENTD_SESSION_ID"
-    return 0
-  fi
-  { read -r id < "$f"; } 2>/dev/null || true
-  if [ -z "$id" ] && [ "${1:-}" = new ]; then
-    id="device-run-$(short_host | tr -cd 'A-Za-z0-9.-')-$(date +%s)-$$-${RANDOM}"
+  if [ "${1:-}" = new ]; then
+    id=$(owner_for_env)
     printf '%s\n' "$id" > "$f" || die "cannot write $f"
+  else
+    { read -r id < "$f"; } 2>/dev/null || true
+    case "$id" in *=*) id="" ;; esac
+    [ -n "$id" ] || id=$(owner_for_env)
   fi
   printf '%s\n' "$id"
+}
+
+# release_own_phone_locks: releases any phone lock our owner holds.
+release_own_phone_locks() {
+  local owner dev
+  owner=$(resolve_owner)
+  for dev in ios-device android-device; do
+    release_lock "$dev" "$owner"
+  done
 }
 
 # lock_held_by DEVICE OWNER: the device lock is held, not stale, by OWNER.
@@ -448,28 +501,45 @@ start_cleanup() {
   if [ "$GUARD_OWNED" = 1 ]; then rm -rf "$GUARD"; fi
 }
 
-# Takes the start guard (an atomic mkdir holding the starter's pid). A
-# guard whose starter is gone, or that never got a pid within 60s, is
-# reclaimed once.
+# guard_state DIR: the guard's contents, to detect a change.
+guard_state() { cat "$1/pid" "$1/ident" 2>/dev/null || true; }
+
+# Takes the start guard: an atomic mkdir holding the starter's pid and
+# identity. A guard whose starter is gone (no such pid, or one with another
+# identity), or that got no pid within 60s, is reclaimed once: moved aside
+# to a unique name, checked to be the guard judged stale (else put back),
+# then removed, so a racing reclaimer never deletes a fresh guard.
 take_guard() {
-  local holder="" try
+  local holder="" hident="" try judged aside
   GUARD="$STATE/start.guard"
   for try in 1 2; do
     if mkdir "$GUARD" 2>/dev/null; then
       GUARD_OWNED=1
+      proc_ident "$$" > "$GUARD/ident" || true
       printf '%s\n' "$$" > "$GUARD/pid"
       return 0
     fi
     [ "$try" = 1 ] || break
-    holder=""
+    judged=$(guard_state "$GUARD")
+    holder=""; hident=""
     { read -r holder < "$GUARD/pid"; } 2>/dev/null || true
+    { read -r hident < "$GUARD/ident"; } 2>/dev/null || true
     if valid_pid "$holder"; then
-      kill -0 "$holder" 2>/dev/null && break
+      if proc_present "$holder" && { [ -z "$hident" ] || [ "$(proc_ident "$holder")" = "$hident" ]; }; then
+        break
+      fi
     elif [ -z "$(find "$GUARD" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
       break
     fi
-    note "removing a stale start guard (starter ${holder:-unknown} is gone)"
-    rm -rf "$GUARD"
+    aside="$STATE/start.guard.stale.$$.${RANDOM}"
+    mv "$GUARD" "$aside" 2>/dev/null || continue
+    if [ "$(guard_state "$aside")" != "$judged" ]; then
+      [ -e "$GUARD" ] || mv "$aside" "$GUARD" 2>/dev/null || true
+      rm -rf "$aside" 2>/dev/null || true
+      break
+    fi
+    note "removed a stale start guard (starter ${holder:-unknown} is gone)"
+    rm -rf "$aside"
   done
   die "start already in progress or live run in this worktree (start guard $GUARD${holder:+ held by pid $holder})"
 }
@@ -493,7 +563,8 @@ cmd_start() {
     if is_phone "$R_DEVICE"; then release_lock "$R_DEVICE" "$R_OWNER"; fi
     clear_run
   elif [ -e "$RUN_FILE" ]; then
-    note "removing an unreadable run file"
+    note "removing an unreadable run file (releasing our phone locks, signalling nothing)"
+    release_own_phone_locks
     clear_run
   fi
 
@@ -506,10 +577,16 @@ cmd_start() {
   OWNER=""
   if is_phone "$DEVICE"; then
     OWNER=$(resolve_owner new)
+    if lock_held_by "$DEVICE" "$OWNER"; then
+      note "reclaiming our own leftover $DEVICE lock (owner $OWNER; no run of this worktree is live)"
+    fi
+    # Set before acquire, so a signal during --wait still releases it
+    # (a release by a non-owner is refused, so this is harmless).
+    LOCK_TAKEN=1
     rc=0
     "$LOCK_SH" acquire --device "$DEVICE" --owner "$OWNER" --lease "$LEASE" --wait "$WAIT" >&2 || rc=$?
     case "$rc" in
-      0) LOCK_TAKEN=1; note "took the $DEVICE lock (owner $OWNER, lease ${LEASE}s)" ;;
+      0) note "took the $DEVICE lock (owner $OWNER, lease ${LEASE}s)" ;;
       69) remote_hint "$DEVICE" >&2; exit "$EXIT_UNAVAILABLE" ;;
       75) exit "$EXIT_BUSY" ;;
       *) die "device-lock.sh acquire failed (exit $rc)" ;;
@@ -602,7 +679,8 @@ cmd_status() {
   init_state
   if read_run && run_alive "$R_PID" "$R_IDENT"; then
     if is_phone "$R_DEVICE"; then
-      lock=$("$LOCK_SH" status --device "$R_DEVICE" 2>/dev/null) || lock="unknown"
+      lock=$("$LOCK_SH" status --device "$R_DEVICE" 2>/dev/null | sanitize | tr '\n' ' ') || lock="unknown"
+      lock="${lock% }"
     fi
     echo "running device=$R_DEVICE pid=$R_PID log=$R_LOG lock=$lock"
   else
@@ -686,8 +764,11 @@ resolve_out() {
 }
 
 SHOT_TMP=""
+# fs_of DIR: the file system DIR is on (df -P's first column).
+fs_of() { df -P "$1" 2>/dev/null | awk 'NR == 2 { print $1 }'; }
+
 cmd_screenshot() {
-  local ts n rc cap
+  local ts n rc cap tmpbase
   need_live_run
   if is_phone "$R_DEVICE" && ! lock_held_by "$R_DEVICE" "$R_OWNER"; then
     die "the $R_DEVICE lock is not held by this run (owner $R_OWNER); not touching the device"
@@ -704,9 +785,20 @@ cmd_screenshot() {
       n=$((n + 1))
     done
   fi
-  SHOT_TMP=$(mktemp -d "${SHOT%/*}/.device-run-shot.XXXXXX") ||
-    die "cannot create a temp dir beside $SHOT"
-  trap 'rm -rf "$SHOT_TMP"' EXIT
+  # The temp dir goes under the state dir when the move into place stays on
+  # one file system (an atomic rename), else beside the target. It is
+  # removed however the script ends.
+  trap 'rm -rf "${SHOT_TMP:-}"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  mkdir -p "$STATE/tmp" || die "cannot create $STATE/tmp"
+  tmpbase="$STATE/tmp"
+  if [ "$(fs_of "$STATE/tmp")" != "$(fs_of "${SHOT%/*}")" ]; then
+    tmpbase="${SHOT%/*}"
+  fi
+  SHOT_TMP=$(mktemp -d "$tmpbase/.device-run-shot.XXXXXX") ||
+    die "cannot create a temp dir in $tmpbase"
   cap="$SHOT_TMP/shot.png"
 
   rc=0
@@ -747,7 +839,6 @@ cmd_screenshot() {
 }
 
 cmd_stop() {
-  local owner dev
   init_state
   if read_run; then
     if kill_group "$R_PID" "$R_IDENT"; then
@@ -759,12 +850,9 @@ cmd_stop() {
     clear_run
   else
     if [ -e "$RUN_FILE" ]; then note "removing an unreadable run file (not signalling anything)"; fi
+    release_own_phone_locks
     clear_run
     echo "stopped (nothing was running)"
-    owner=$(resolve_owner)
-    for dev in ios-device android-device; do
-      release_lock "$dev" "$owner"
-    done
   fi
   return 0
 }
