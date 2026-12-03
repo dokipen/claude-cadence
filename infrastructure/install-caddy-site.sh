@@ -127,6 +127,9 @@ ${vhost} {
 
 	# Issues service — GraphQL API
 	handle /graphql {
+		# 127.0.0.1, not localhost: compose publishes port 4000 on IPv4 loopback only (#844).
+		# The issues service runs with TRUST_PROXY=true and uses the first X-Forwarded-For entry as
+		# the client IP: do not set trusted_proxies here or add a proxy in front without revisiting that.
 		reverse_proxy 127.0.0.1:4000
 	}
 

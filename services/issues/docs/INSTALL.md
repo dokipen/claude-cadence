@@ -109,9 +109,11 @@ A shared Caddyfile in `infrastructure/Caddyfile` provides a single entry point f
 
 When running behind Caddy, the issues service is available at `/graphql` on the Caddy host instead of directly on port 4000.
 
-`docker-compose.yml` publishes port 4000 on `127.0.0.1` only, so the service is not reachable at `http://<lan-ip>:4000` from other hosts. Agent hosts, CLI and MCP configs, and `ISSUES_API_URL` on other machines must use the Caddy URL (`https://<domain>/graphql`). `http://localhost:4000` still works for processes on the service host itself.
+`docker-compose.yml` publishes port 4000 on `127.0.0.1` only, so the service is not reachable at `http://<lan-ip>:4000` from other hosts. Agent hosts, CLI and MCP configs, and `ISSUES_API_URL` on other machines must use the Caddy URL (`https://<domain>/graphql`). Processes on the service host itself can use `http://127.0.0.1:4000`. Avoid `http://localhost:4000` there: `localhost` may resolve to `::1`, and the IPv4-only loopback publish does not serve it.
 
-The compose file also sets `TRUST_PROXY=true`, so per-client rate limiting uses the real client IP that Caddy puts in `X-Forwarded-For`. This is safe because only Caddy and host-local processes can reach the loopback-only port, and Caddy replaces any client-supplied `X-Forwarded-For`. If you run the service without Caddy in front, set `TRUST_PROXY=false` in `.env`.
+The compose file also sets `TRUST_PROXY=true`, so per-client rate limiting uses the real client IP that Caddy puts in `X-Forwarded-For`. This is safe because only Caddy and host-local processes can reach the loopback-only port, and Caddy replaces any client-supplied `X-Forwarded-For`. Host-local processes (and other containers on the same docker network) can still send their own `X-Forwarded-For` and so pick their own rate-limit bucket. That is acceptable because they are already on the host. The service trusts the first `X-Forwarded-For` entry, so if a CDN or another proxy is ever put in front of Caddy, or Caddy's `trusted_proxies` is set, revisit that parsing first. If you run the service without Caddy in front, set `TRUST_PROXY=false` in `.env`.
+
+For existing installs, re-run `infrastructure/install-caddy-site.sh` (or update the Caddy site's `/graphql` upstream to `127.0.0.1:4000`) before or when you deploy this compose change.
 
 ## Auto-Deploy Strategy
 
