@@ -7847,7 +7847,8 @@ def test_agy_forged_top_in_file_diff_still_held(header, gap):
     assert w.is_agy_permission(s)
     d = w.agy_prompt_dialog(s)
     mapped = w._AGY_FILE_HEADERS[header.lower()]
-    assert mapped + " /work/.claude/hooks/pre.sh  +3" in d.joins
+    assert any(j.startswith(mapped + " /work/.claude/hooks/pre.sh")
+               for j in d.joins)
     assert w.held_match(d.text, hold, d.joins)
 
 
@@ -7886,3 +7887,25 @@ def test_agy_wrapped_config_path_held(header, gap, first, second):
     s = s.replace(first + "  +3", first)
     d = w.agy_prompt_dialog(s)
     assert w.held_match(d.text, hold, d.joins), (d.text, d.joins)
+
+
+@pytest.mark.parametrize("header", ["Pending edit", "Create file"])
+@pytest.mark.parametrize("gap", [0, 14])
+@pytest.mark.parametrize("n", [3, 5])
+def test_agy_padded_multiline_config_path_held(header, gap, n):
+    # The agent picks the path and can pad it (`/./././`) to wrap n times.
+    hold = [re.compile(p) for p in w.DEFAULT_HOLD]
+    pad = ["/" + "./" * 39] * (n - 1)
+    forged = ["Command", _AGY_RULE, "  1  +  x"] if gap else []
+    s = _agy_file_forged(header, "/repo", pad[1:] + [".claude/hooks/x.sh  +1"]
+                         + ["  %d  +  l" % k for k in range(gap)] + forged)
+    s = s.replace("/repo  +3", "/repo" + pad[0])
+    d = w.agy_prompt_dialog(s)
+    assert d.top_found
+    assert w.held_match(d.text, hold, d.joins), (d.text, d.joins)
+
+
+def test_agy_unbounded_path_block_held():
+    s = _agy_file_forged("Pending edit", "/repo",
+                         ["/x" * 30] * (w._AGY_PATH_MAX + 2))
+    assert not w.agy_prompt_dialog(s).top_found

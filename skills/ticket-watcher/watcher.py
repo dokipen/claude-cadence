@@ -706,6 +706,9 @@ _AGY_HEADERS = frozenset(["command"]) | frozenset(_AGY_FILE_HEADERS)
 _AGY_PATH_LINE = re.compile(r"^[\w./@+~-]+(?:\s+\+\d+)?(?:\s+-\d+)?$")
 _AGY_REQUEST = re.compile(r"^\s*Requesting permission for:", re.I)
 _AGY_FORGE_SCAN = 12  # lines above a top searched for a forged one
+# A diff line of a file dialog: `  1  +  hello`, `  12  -  x`.
+_AGY_DIFF_LINE = re.compile(r"^\s+\d+\s")
+_AGY_PATH_MAX = 12  # lines a file dialog's path may wrap onto before held
 
 AgyMenu = collections.namedtuple(
     "AgyMenu", "question option1 selected nav q lines")
@@ -805,23 +808,41 @@ def agy_prompt_dialog(ctx, max_lines=60):
         if not hits:
             break
         outer = min(hits)
+    def path_block(i):
+        """The path of file header i: every non-blank line after its rule
+        up to the first diff line or blank line. The agent picks the path
+        and can pad it (`/./././`) to wrap onto many lines, so no line count
+        is assumed. None when it runs past _AGY_PATH_MAX lines (held)."""
+        block = []
+        for x in lines[i + 2:q]:
+            if not x.strip():
+                if block:
+                    break
+                continue
+            if _AGY_DIFF_LINE.match(x):
+                break
+            block.append(x.strip()[:MAX_LINE_LEN])
+            if len(block) > _AGY_PATH_MAX:
+                return None
+        return block
+
     # A file diff is never cut short, and a long diff line wraps to column 0,
     # so a forged top can sit any distance below a real file header. Every
     # file header in the window, whatever the distance, adds `<Header>
-    # <path line>` to the extra strings the hold list is matched against
-    # (#923 review). Stale earlier frames add only their own paths.
+    # <path>` (its path block joined with and without spaces) to the extra
+    # strings the hold list is matched against (#923 review). Stale earlier
+    # frames add only their own paths.
     paths = []
     for i in range(lo, q):
         fh = _AGY_FILE_HEADERS.get(lines[i].strip().lower())
         if fh and is_top(i):
-            nxt = [x.strip() for x in lines[i + 2:q] if x.strip()][:2]
-            if nxt:
-                paths.append(fh + " " + nxt[0][:MAX_LINE_LEN])
-            if len(nxt) == 2 and _AGY_PATH_LINE.match(nxt[1][:MAX_LINE_LEN]):
-                # a wrapped path (`.claude/ho` + `oks/pre.sh  +3`): both the
-                # no-space and the space join
-                a, b = nxt[0][:MAX_LINE_LEN], nxt[1][:MAX_LINE_LEN]
-                paths += [fh + " " + a + b, fh + " " + a + " " + b]
+            block = path_block(i)
+            if block is None:  # fail closed: a path we cannot bound
+                return _dialog([x.strip() for x in lines[lo:q + 1]], [],
+                               False)
+            if block:
+                paths += [fh + " " + "".join(block),
+                          fh + " " + " ".join(block)]
     header = lines[top].strip()
     rest = [x for x in lines[top + 2:q] if x.strip()]
     file_header = _AGY_FILE_HEADERS.get(header.lower())
@@ -829,13 +850,8 @@ def agy_prompt_dialog(ctx, max_lines=60):
     # else is matched in full, diff included (fails closed).
     if outer == top and file_header and "file" in m.question.lower() \
             and rest and _AGY_PATH_LINE.match(rest[0].strip()):
-        extra = []
-        if len(rest) >= 2:
-            cont = rest[1].strip()
-            if _AGY_PATH_LINE.match(cont[:MAX_LINE_LEN]):  # `x.yml  +3`
-                extra.append(file_header + " " + rest[0].strip() + cont)
-        return _dialog([file_header] + [x.strip() for x in rest[:1]]
-                       + [m.question], extra + paths, True)
+        return _dialog([file_header] + path_block(top) + [m.question],
+                       paths, True)
     if outer != top:
         # Map a file header, so the file patterns (anchored on Claude's
         # header names) still apply to the widened text.
