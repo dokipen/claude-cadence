@@ -34,13 +34,13 @@ func TestRegisterTerminalRelay_StaleCleanupDoesNotClobberLiveRegistration(t *tes
 	sessionUUID := uuid.MustParse("12345678-1234-1234-1234-123456789abc")
 
 	a := &ConnectedAgent{
-		terminalChannels: make(map[uuid.UUID]*terminalRelay),
+		terminalChannels: make(map[uuid.UUID]relaySet),
 	}
 
-	// First registration (stale).
+	// First registration (a browser that leaves).
 	_, cleanup1 := a.RegisterTerminalRelay(sessionUUID)
 
-	// Second registration for the same session (live replacement).
+	// Second registration for the same session (another browser).
 	ch2, cleanup2 := a.RegisterTerminalRelay(sessionUUID)
 
 	// Stale cleanup must not remove the live channel.
@@ -79,7 +79,7 @@ func TestRegisterTerminalRelay_StaleCleanupDoesNotClobberLiveRegistration(t *tes
 func TestTerminalRelayCloseIsIdempotent(t *testing.T) {
 	a := &ConnectedAgent{
 		Name:             "test",
-		terminalChannels: make(map[uuid.UUID]*terminalRelay),
+		terminalChannels: make(map[uuid.UUID]relaySet),
 	}
 
 	sessA := uuid.New()
@@ -117,7 +117,7 @@ func TestTerminalRelayCloseIsIdempotent(t *testing.T) {
 func TestDeliverTerminalFrame_NoRaceWithClose(t *testing.T) {
 	sessionUUID := uuid.New()
 	a := &ConnectedAgent{
-		terminalChannels: make(map[uuid.UUID]*terminalRelay),
+		terminalChannels: make(map[uuid.UUID]relaySet),
 	}
 
 	const iterations = 2000
@@ -175,4 +175,117 @@ func TestDeliverTerminalFrame_NoRaceWithClose(t *testing.T) {
 	if n != 0 {
 		t.Errorf("expected no relays left registered, got %d", n)
 	}
+}
+
+// recvOrFail reads one frame from ch, failing if none arrives or ch closed.
+func recvOrFail(t *testing.T, name string, ch <-chan []byte) []byte {
+	t.Helper()
+	select {
+	case got, ok := <-ch:
+		if !ok {
+			t.Fatalf("%s: channel closed", name)
+		}
+		return got
+	case <-time.After(time.Second):
+		t.Fatalf("%s: no frame delivered", name)
+	}
+	return nil
+}
+
+// TestDeliverTerminalFrame_FansOutToEveryBrowser covers #806 on the hub: every
+// browser open on a session receives each frame, and one browser leaving
+// (the watcher's 3 s peek) leaves the others streaming.
+func TestDeliverTerminalFrame_FansOutToEveryBrowser(t *testing.T) {
+	sessionUUID := uuid.New()
+	a := &ConnectedAgent{terminalChannels: make(map[uuid.UUID]relaySet)}
+
+	viewer, cleanupViewer := a.RegisterTerminalRelay(sessionUUID)
+	defer cleanupViewer()
+	peek, cleanupPeek := a.RegisterTerminalRelay(sessionUUID)
+
+	if !a.DeliverTerminalFrame(sessionUUID, []byte("both")) {
+		t.Fatal("DeliverTerminalFrame returned false with two browsers registered")
+	}
+	if got := recvOrFail(t, "viewer", viewer); string(got) != "both" {
+		t.Errorf("viewer got %q, want %q", got, "both")
+	}
+	if got := recvOrFail(t, "peek", peek); string(got) != "both" {
+		t.Errorf("peek got %q, want %q", got, "both")
+	}
+
+	cleanupPeek()
+	if _, ok := <-peek; ok {
+		t.Error("peek channel not closed by its cleanup")
+	}
+
+	if !a.DeliverTerminalFrame(sessionUUID, []byte("after")) {
+		t.Fatal("DeliverTerminalFrame returned false after the peek left: the viewer was dropped")
+	}
+	if got := recvOrFail(t, "viewer", viewer); string(got) != "after" {
+		t.Errorf("viewer got %q after peek left, want %q", got, "after")
+	}
+
+	cleanupViewer()
+	a.terminalMu.Lock()
+	n := len(a.terminalChannels)
+	a.terminalMu.Unlock()
+	if n != 0 {
+		t.Errorf("session still registered after its last browser left (%d entries)", n)
+	}
+	if a.DeliverTerminalFrame(sessionUUID, []byte("nobody")) {
+		t.Error("DeliverTerminalFrame returned true with no browser registered")
+	}
+}
+
+// TestDeliverTerminalFrame_FullBrowserDoesNotStarveOthers checks that a
+// browser whose buffer is full loses frames on its own while the others
+// still receive them.
+func TestDeliverTerminalFrame_FullBrowserDoesNotStarveOthers(t *testing.T) {
+	sessionUUID := uuid.New()
+	a := &ConnectedAgent{terminalChannels: make(map[uuid.UUID]relaySet)}
+
+	stuck, cleanupStuck := a.RegisterTerminalRelay(sessionUUID)
+	defer cleanupStuck()
+	live, cleanupLive := a.RegisterTerminalRelay(sessionUUID)
+	defer cleanupLive()
+
+	// Fill both buffers, then drain only the live browser.
+	for i := 0; i < terminalChannelBufSize; i++ {
+		a.DeliverTerminalFrame(sessionUUID, []byte("fill"))
+	}
+	for i := 0; i < terminalChannelBufSize; i++ {
+		<-live
+	}
+
+	if !a.DeliverTerminalFrame(sessionUUID, []byte("next")) {
+		t.Fatal("DeliverTerminalFrame returned false although one browser had room")
+	}
+	if got := recvOrFail(t, "live", live); string(got) != "next" {
+		t.Errorf("live browser got %q, want %q", got, "next")
+	}
+	if len(stuck) != terminalChannelBufSize {
+		t.Errorf("stuck browser holds %d frames, want its full buffer of %d", len(stuck), terminalChannelBufSize)
+	}
+}
+
+// TestCloseTerminalChannel_ClosesEveryBrowser checks that the relay-end path
+// (session exited) closes every browser open on the session.
+func TestCloseTerminalChannel_ClosesEveryBrowser(t *testing.T) {
+	sessionUUID := uuid.New()
+	a := &ConnectedAgent{terminalChannels: make(map[uuid.UUID]relaySet)}
+
+	ch1, cleanup1 := a.RegisterTerminalRelay(sessionUUID)
+	defer cleanup1()
+	ch2, cleanup2 := a.RegisterTerminalRelay(sessionUUID)
+	defer cleanup2()
+
+	a.CloseTerminalChannel(sessionUUID)
+	for name, ch := range map[string]<-chan []byte{"first": ch1, "second": ch2} {
+		if _, ok := <-ch; ok {
+			t.Errorf("%s browser's channel still open after CloseTerminalChannel", name)
+		}
+	}
+	// The owners' cleanups run afterwards and must not panic.
+	cleanup1()
+	cleanup2()
 }

@@ -357,7 +357,7 @@ func TestRelayIntegration_VimNocompatible_OutputDelivery(t *testing.T) {
 //   - The exact ~1-5ms nil-writers window between relay#1's ServeTerminal exiting
 //     and relay#2's ServeTerminal registering. Reliably targeting that window would
 //     require either test hooks in production code or a lower-level pty package test.
-//     The atomic writer handoff is validated by the writerGen logic in ServeTerminal.
+//     Each ServeTerminal removes only its own writer on exit (#806), so there is no such window.
 func TestRelayIntegration_StrictModeReconnect_WritersContinuous(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping relay integration test in short mode")
@@ -483,8 +483,10 @@ func TestRelayIntegration_StrictModeReconnect_WritersContinuous(t *testing.T) {
 
 	// Step 6: Simulate React strict mode — wait 16ms then start relay#2 on the
 	// SAME Client. With the fix, RegisterRelaySession does NOT cancel relay#1's
-	// context; relay#1 stays alive until relay#2's ServeTerminal atomically
-	// replaces it via the generation-based writer handoff.
+	// context; relay#1 stays alive while relay#2's ServeTerminal
+	// registers its own writer alongside relay#1's. (dispatchSessionAsync
+	// now shares one relay per session per hub connection, see claimRelay; this
+	// test drives runTerminalRelay directly.)
 	time.Sleep(16 * time.Millisecond)
 
 	relayCtx2, relayCancel2 := context.WithCancel(testCtx)

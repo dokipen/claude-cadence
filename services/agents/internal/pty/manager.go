@@ -65,8 +65,7 @@ type session struct {
 	cmd       *exec.Cmd
 	master    *os.File // PTY master
 	rb        *RingBuffer
-	writers   []io.Writer   // active WS writers (stub for future broadcast)
-	writerGen uint64        // incremented each time a new writer is registered; used to avoid stale cleanup
+	writers   []io.Writer   // one per connected terminal client; emit fans output out to all of them
 	done      chan struct{} // closed when PTY read goroutine exits AND cmd.Wait() has returned
 	waitOnce  sync.Once     // ensures cmd.Wait() is called exactly once
 	waitErr   error         // result of cmd.Wait(), set by waitOnce
@@ -484,6 +483,46 @@ func (m *PTYManager) HasActiveWriter(id string) bool {
 	return len(sess.writers) > 0
 }
 
+// Repaint makes a TUI session redraw for a viewer that joined an output
+// stream already being served, such as a second browser on a session's
+// shared hub relay: ServeTerminal's repaint ran when that stream connected,
+// not now. It waits the same resize window ServeTerminal does, so the
+// joining viewer's initial resize lands first and the redraw happens at the
+// final size, then bumps and restores the row count. ctx cancels the wait
+// and cuts the gap short. Returns ErrSessionNotFound if id is unknown.
+func (m *PTYManager) Repaint(ctx context.Context, id string) error {
+	sess, err := m.Get(id)
+	if err != nil {
+		return err
+	}
+	resizeWait, gapDur := repaintResizeWait, repaintGap
+	timer := time.NewTimer(resizeWait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		return nil
+	case <-sess.done:
+		return nil
+	}
+	sess.forceRepaint(ctx.Done(), gapDur)
+	return nil
+}
+
+// WriterCount returns how many terminal connections are receiving the
+// session's output, or 0 if the session does not exist.
+func (m *PTYManager) WriterCount(id string) int {
+	m.mu.RLock()
+	sess, ok := m.sessions[id]
+	m.mu.RUnlock()
+	if !ok {
+		return 0
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return len(sess.writers)
+}
+
 // GetSlavePath returns the /dev/pts/N slave path for the given session, or
 // an empty string if the session does not exist or has no slave path recorded.
 func (p *PTYManager) GetSlavePath(id string) string {
@@ -515,10 +554,48 @@ type resizeMsg struct {
 	Rows    uint16 `json:"rows"`
 }
 
-// writerFunc is a function that implements io.Writer.
-type writerFunc func([]byte) (int, error)
+// connWriter sends PTY output to one terminal connection. It is used by
+// pointer so a connection can find and remove its own entry in
+// session.writers.
+type connWriter struct {
+	writeFrame func([]byte) error
+}
 
-func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+func (w *connWriter) Write(p []byte) (int, error) {
+	if err := w.writeFrame(p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// addWriter registers w to receive PTY output and returns the ring buffer
+// snapshot taken at that instant. Both happen under s.mu, which emit also
+// takes to copy the writer list, so no output is missed or duplicated
+// between the snapshot and the first live write.
+func (s *session) addWriter(w io.Writer) []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snapshot := s.rb.Snapshot()
+	s.writers = append(s.writers, w)
+	return snapshot
+}
+
+// removeWriter unregisters w, leaving every other connection's writer in
+// place.
+func (s *session) removeWriter(w io.Writer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := make([]io.Writer, 0, len(s.writers))
+	for _, x := range s.writers {
+		if x != w {
+			kept = append(kept, x)
+		}
+	}
+	if len(kept) == 0 {
+		kept = nil
+	}
+	s.writers = kept
+}
 
 // ServeTerminal handles a WebSocket terminal connection for an existing session.
 // It speaks the ttyd binary framing protocol (same as the existing ttyd implementation)
@@ -537,7 +614,8 @@ func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 // the PTY row count is bumped and restored with a gap between, prompting the TUI
 // to perform a full repaint at the final size.
 //
-// A new connection displaces any prior active connection on the same session.
+// Several connections may be open on one session at once: each receives all
+// PTY output, any of them may send input, and the last resize wins.
 func (m *PTYManager) ServeTerminal(ctx context.Context, id string, conn *websocket.Conn, skipReplay bool) error {
 	sess, err := m.Get(id)
 	if err != nil {
@@ -551,37 +629,21 @@ func (m *PTYManager) ServeTerminal(ctx context.Context, id string, conn *websock
 		return conn.Write(ctx, websocket.MessageBinary, msg)
 	}
 
-	wf := writerFunc(func(p []byte) (int, error) {
-		if err := writeFrame(p); err != nil {
-			return 0, err
-		}
-		return len(p), nil
-	})
-
-	// Capture snapshot and register writer atomically under sess.mu.
-	// This prevents bytes written between snapshot capture and writer registration
-	// from being missed or duplicated: the PTY read goroutine blocks on sess.mu
-	// while snapshotting writers, so the snapshot and registration are seen
-	// atomically relative to the fan-out path.
+	// Register this connection's writer alongside any others, taking the
+	// snapshot atomically with the registration (see addWriter). On
+	// disconnect only this connection's writer is removed, so other viewers
+	// of the session keep receiving output (#806).
 	//
-	// Note: the PTY read goroutine releases sess.mu before calling w.Write, so
-	// ServeTerminal's conn.Write (called via wf) does not hold sess.mu. Concurrent
-	// writes to the same *websocket.Conn from the PTY goroutine and the snapshot
-	// replay below are safe because coder/websocket serialises writes internally.
-	sess.mu.Lock()
-	snapshot := sess.rb.Snapshot()
-	sess.writerGen++
-	myGen := sess.writerGen
-	sess.writers = []io.Writer{wf}
-	sess.mu.Unlock()
+	// emit releases sess.mu before calling w.Write, so the fan-out does not
+	// hold sess.mu while writing to the conn. Concurrent writes to the same
+	// *websocket.Conn from the PTY goroutine and the snapshot replay below are
+	// safe because coder/websocket serialises writes internally.
+	wf := &connWriter{writeFrame: writeFrame}
+	snapshot := sess.addWriter(wf)
 	rctx, cancel := context.WithCancel(ctx)
 	defer func() {
 		cancel()
-		sess.mu.Lock()
-		if sess.writerGen == myGen {
-			sess.writers = nil
-		}
-		sess.mu.Unlock()
+		sess.removeWriter(wf)
 	}()
 
 	firstResize := make(chan struct{})
