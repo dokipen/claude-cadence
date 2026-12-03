@@ -145,7 +145,7 @@ Drive the QA URL from `start-qa-env.sh` yourself before handing it to the user.
 - **Never expose CDP.** Do not bind it to `0.0.0.0` or route it through the hub. Use only the throwaway profile; never enter real credentials.
 - **Cleanup:** the browser process dies when the session ends. Its profile dir is removed by the next `browser.sh sweep` (every `start` runs one), or earlier by the watchdog or `browser.sh stop`.
 
-Popups, file pickers and native dialogs need noVNC (#819). Host setup and `--mcp-config` wiring: [headless-browser skill](../../skills/headless-browser/SKILL.md).
+For popups, file pickers and native dialogs, use headed mode (`HB_HEADED=1` / `browser.sh start --headed`) and its noVNC takeover. Host setup and `--mcp-config` wiring: [headless-browser skill](../../skills/headless-browser/SKILL.md).
 
 #### Agent-service changes
 
