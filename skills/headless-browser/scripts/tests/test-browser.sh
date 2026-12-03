@@ -760,7 +760,7 @@ check "websockify launched once" 1 "$(hcount websockify)"
 check "state pid files match launches" "$XP $OP $VP $WP" "$(hpid Xvfb) $(hpid openbox) $(hpid x11vnc) $(hpid websockify)"
 check "openbox argv" "--sm-disable --config-file $ROOT/h1/openbox-rc.xml " "$(hflat openbox)"
 check "openbox env: session display, session XDG dirs, no session manager or D-Bus" \
-    "DISPLAY=:99 XAUTHORITY=$ROOT/h1/xauth XDG_CONFIG_DIRS=$ROOT/h1/home/.config XDG_DATA_DIRS=$ROOT/h1/home/.local/share SESSION_MANAGER= DBUS=" \
+    "DISPLAY=:99 XAUTHORITY=$ROOT/h1/xauth XDG_CONFIG_DIRS=$ROOT/h1/home/.config XDG_DATA_DIRS=$ROOT/h1/home/.local/share:/usr/local/share:/usr/share SESSION_MANAGER= DBUS=" \
     "$(cat "$STUB_HDIR/openbox.env.$OP")"
 has "openbox config is an openbox_config" "<openbox_config" "$(cat "$ROOT/h1/openbox-rc.xml")"
 has "openbox config points at the session menu" "<menu><file>$ROOT/h1/openbox-menu.xml</file></menu>" "$(cat "$ROOT/h1/openbox-rc.xml")"

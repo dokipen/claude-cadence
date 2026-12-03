@@ -544,8 +544,9 @@ start_headed_helpers() {
 # dialogs (the file chooser included) are drawn without their Open/Cancel
 # buttons, so a human cannot finish a file pick over noVNC. openbox runs with
 # a per-session config file, which is also its kill-safety marker.
-# Locked down for a VNC user: an empty root menu of its own, XDG dirs that all
-# point into the session (so no system menu.xml or autostart is read), no
+# Locked down for a VNC user: an empty root menu of its own, XDG config dirs
+# that point into the session (menu.xml and autostart are looked up there, so
+# no system one is read; the data dirs keep /usr/share for themes), no
 # session manager or D-Bus. Its built-in bindings are only focus, raise,
 # lower, Alt-Tab and Alt-F4; none opens a menu or runs a program.
 start_wm() {
@@ -563,7 +564,7 @@ start_wm() {
         nohup env -u SESSION_MANAGER -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR \
         "DISPLAY=:$DISPLAY_NUM" "XAUTHORITY=$DIR/xauth" \
         "XDG_CONFIG_DIRS=$DIR/home/.config" "XDG_DATA_HOME=$DIR/home/.local/share" \
-        "XDG_DATA_DIRS=$DIR/home/.local/share" \
+        "XDG_DATA_DIRS=$DIR/home/.local/share:/usr/local/share:/usr/share" \
         "$OPENBOX" --sm-disable --config-file "$DIR/openbox-rc.xml" \
         >> "$DIR/openbox.log" 2>&1 < /dev/null &
     pid=$!
@@ -577,7 +578,7 @@ start_wm() {
         alive "$pid" || fail_start "openbox ($OPENBOX) exited on display :$DISPLAY_NUM. Log tail:
 $(log_tail "$DIR/openbox.log")"
         if [[ -n "$XPROP" ]]; then
-            if DISPLAY=":$DISPLAY_NUM" XAUTHORITY="$DIR/xauth" "$XPROP" -root _NET_SUPPORTING_WM_CHECK 2>/dev/null \
+            if LC_ALL=C DISPLAY=":$DISPLAY_NUM" XAUTHORITY="$DIR/xauth" "$XPROP" -root _NET_SUPPORTING_WM_CHECK 2>/dev/null \
                 | grep -q 'window id'; then ready=1; break; fi
         elif (( i >= 5 )); then
             ready=1; break
