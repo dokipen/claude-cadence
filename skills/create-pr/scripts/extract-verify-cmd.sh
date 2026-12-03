@@ -1,12 +1,20 @@
 #!/bin/bash
-# Print the verification command from a project's CLAUDE.md.
+# Print the verification command from a project's agent config file.
 #
-# Usage: extract-verify-cmd.sh [path/to/CLAUDE.md]   (default: ./CLAUDE.md)
+# Usage: extract-verify-cmd.sh [path/to/CONFIG.md]
+#
+# With no argument, reads the first of ./CLAUDE.md, ./AGENTS.md or
+# ./GEMINI.md that holds a real "## Verification" section (see
+# docs/repo-config.md; the file is chosen by
+# skills/project-ops/scripts/repo-config.sh).
 #
 # Finds the real "## Verification" heading, ignoring any heading that appears
 # inside a fenced code block (``` or ~~~), such as the example in the
 # "Project Integration" section of cadence's own CLAUDE.md. The section ends at
-# the next heading of any level.
+# the next heading of any level (a line of one or more "#" followed by
+# whitespace or nothing). Fences, CR handling, a leading UTF-8 BOM and ASCII-only
+# whitespace follow the shared rules in docs/repo-config.md: a fence closes
+# only on the same character, at least as long, with nothing after it.
 #
 # Within the section:
 #   - If it contains a fenced block, the command is the first non-empty line
@@ -26,8 +34,15 @@
 # command in it. Always exits 0.
 
 set -euo pipefail
+export LC_ALL=C
 
-CLAUDE_MD="${1:-CLAUDE.md}"
+if [ $# -ge 1 ]; then
+  CLAUDE_MD="$1"
+else
+  REPO_CONFIG="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../project-ops/scripts/repo-config.sh"
+  CLAUDE_MD="$(bash "$REPO_CONFIG" file Verification)"
+  [ -n "$CLAUDE_MD" ] || exit 0
+fi
 
 if [ ! -f "$CLAUDE_MD" ]; then
   exit 0
@@ -55,6 +70,8 @@ awk '
   }
   BEGIN { in_code = 0; open_fence = ""; in_verify = 0; in_comment = 0; bare = ""; result = ""; done = 0 }
   {
+    if (NR == 1 && substr($0, 1, 3) == "\357\273\277") $0 = substr($0, 4)
+    gsub(/\r/, "")
     marker = fence_marker($0)
 
     if (in_code) {
@@ -88,7 +105,7 @@ awk '
     }
 
     # Inside the real section, outside any fence. Any heading ends it.
-    if ($0 ~ /^#+[[:space:]]/) { result = bare; done = 1; exit }
+    if ($0 ~ /^#+([[:space:]]|$)/) { result = bare; done = 1; exit }
     line = trim($0)
     if (in_comment) { if (line ~ /-->/) in_comment = 0; next }
     if (bare != "" || line == "") next

@@ -55,7 +55,7 @@ The `Ticket Provider` section is optional. When omitted, the default provider is
 
 The `Remote Test` section is optional. It pins the host the `remote-test` skill uses for each device; without it, the skill picks any online macOS host with the repo's `<repo>-claude` profile.
 
-Agents read the project's `CLAUDE.md` to discover stack-specific commands and the ticket provider.
+Agents read the project's `CLAUDE.md` to discover stack-specific commands and the ticket provider. Repos driven by harnesses that read `AGENTS.md` or `GEMINI.md` (e.g. Antigravity) can put these sections there instead: for each section, the first of `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` holding a real (non-fenced) one wins. See [`docs/repo-config.md`](docs/repo-config.md).
 
 ## Plugin Structure
 

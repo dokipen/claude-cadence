@@ -49,7 +49,7 @@ The caller needs `CADENCE_API_URL` (hub base URL), `$AGENTD_SESSION_ID` (the rem
 
 1. `--host NAME`
 2. `REMOTE_TEST_HOST` env
-3. An optional `## Remote Test` section in the project's `CLAUDE.md`, per device:
+3. An optional `## Remote Test` section in the project's `CLAUDE.md` (or `AGENTS.md`, then `GEMINI.md`, if `CLAUDE.md` has none; see [`docs/repo-config.md`](../../docs/repo-config.md)), per device:
 
 ```markdown
 ## Remote Test
