@@ -179,6 +179,10 @@ def make(tmp_path, mode="refine", **kw):
     kw.setdefault("worked", lambda n: None)  # nor real git/gh for #719
     kw.setdefault("local_work", lambda n, ours: None)  # nor git/ps (#762)
     kw.setdefault("self_login", "me")
+    # Most tests start from an empty baseline and add tickets after the
+    # first tick; they pin the pre-#833 --new-only baseline so tickets set
+    # before that tick stay unlaunched. The default is covered below.
+    kw.setdefault("new_only", True)
     iss, hub, clk, logs = FakeIssues(), FakeHub(), Clock(), []
     peek = FakePeek()
 
@@ -1457,13 +1461,106 @@ def test_baseline_notice_and_include_all(tmp_path):
     iss.set(4, "BACKLOG")
     mk().tick()
     assert any("2 existing BACKLOG tickets NOT launched; restart with "
-               "--include 3,4" in m for m in logs)
+               "--include 3,4 (or without --new-only)" in m for m in logs)
     assert hub.created == []
     mk2, iss2, hub2, clk2, logs2 = make(tmp_path / "b", include_all=True)
     iss2.set(3, "BACKLOG")
     iss2.set(4, "BACKLOG")
     mk2().tick()
     assert len(hub2.created) == 2
+
+
+# ------------------------------------- default baseline: work everything (#833)
+
+def test_default_fresh_refine_queues_every_existing_ticket(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, new_only=False)
+    iss.set(3, "BACKLOG")
+    iss.set(4, "BACKLOG")
+    mk().tick()
+    assert sorted(c[1] for c in hub.created) == ["/refine 3", "/refine 4"]
+    assert any("baseline: 2 existing BACKLOG tickets queued: [3, 4]" in m
+               for m in logs)
+    assert not any("NOT launched" in m for m in logs)
+
+
+def test_default_fresh_lead_respects_cap_blockers_and_worked(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", new_only=False,
+                                   max_sessions=1)
+    iss.set(1, "REFINED", blockers=[{"number": 9, "state": "OPEN"}])
+    iss.set(2, "REFINED", assignee="someone-else")
+    iss.set(3, "REFINED")
+    iss.set(4, "REFINED")
+    wt = mk()
+    wt.tick()
+    assert hub.created == [("PID-lead-3", "/lead 3")]
+    assert wt.s["queue"] == [1, 2, 4]  # blocked / worked / capped wait
+
+
+def test_default_include_all_is_a_noop_alias(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, new_only=False, include_all=True)
+    iss.set(3, "BACKLOG")
+    iss.set(4, "BACKLOG")
+    mk().tick()
+    assert len(hub.created) == 2
+
+
+def test_new_only_with_include_launches_only_listed(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, new_only=True, include=[4])
+    iss.set(3, "BACKLOG")
+    iss.set(4, "BACKLOG")
+    wt = mk()
+    wt.tick()
+    assert hub.created == [("PID-refine-4", "/refine 4")]
+    assert any("1 existing BACKLOG tickets NOT launched; restart with "
+               "--include 3 (or without --new-only)" in m for m in logs)
+    iss.set(5, "BACKLOG")  # new tickets still launch
+    wt.tick()
+    assert ("PID-refine-5", "/refine 5") in hub.created
+    mk().tick()  # restart with --new-only keeps #3 unlaunched
+    assert len(hub.created) == 2
+
+
+def test_default_restart_on_old_baselined_state_dir(tmp_path):
+    # First run under the old default (--new-only): #3..#6 baselined.
+    mk, iss, hub, clk, logs = make(tmp_path, new_only=True, include=[5, 6])
+    for n in (3, 4, 5, 6):
+        iss.set(n, "BACKLOG")
+    old = mk()
+    old.tick()
+    assert sorted(c[1] for c in hub.created) == ["/refine 5", "/refine 6"]
+    old.s["launches"]["6"] = 3  # e.g. blocked by hand at the launch cap
+    sid6 = old.s["tracked"].pop("6")["sid"]
+    hub.sess.pop(sid6, None)
+    old.persist()
+    # Restart on the same state dir with the new default.
+    new = w.Watcher("refine", hub, iss, "mac", "p-claude", "PID",
+                    str(tmp_path), clock=clk, log=logs.append,
+                    peek=mk.peek, merged_pr=lambda n: None,
+                    worked=lambda n: None, local_work=lambda n, o: None,
+                    self_login="me")
+    new.tick()
+    names = [c[0] for c in hub.created]
+    assert sorted(names) == ["PID-refine-3", "PID-refine-4", "PID-refine-5",
+                             "PID-refine-6"]
+    assert names.count("PID-refine-5") == 1  # tracked: not relaunched
+    assert names.count("PID-refine-6") == 1  # at the 3-launch cap
+    assert new.s["launches"]["6"] == 3
+
+
+def test_default_restart_requeue_runs_once_per_process(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, new_only=True)
+    iss.set(3, "BACKLOG")
+    mk().tick()  # old baseline: #3 skipped
+    hub.sess["other"] = {"id": "other", "name": "PID-refine-3",
+                         "state": "running"}
+    wt = w.Watcher("refine", hub, iss, "mac", "p-claude", "PID",
+                   str(tmp_path), clock=clk, log=logs.append, peek=mk.peek,
+                   merged_pr=lambda n: None, worked=lambda n: None,
+                   local_work=lambda n, o: None, self_login="me")
+    for _ in range(3):
+        wt.tick()
+    assert sum("queued #3" == m for m in logs) == 1
+    assert sum("already exists, dropping" in m for m in logs) == 1
 
 
 # ------------------------------------------------- real-shape hub / issues
@@ -5855,7 +5952,7 @@ ACTIONABLE = {
     "approve by hand: %s",
     "#%d HELD (%s): %s",
     "%d existing %s tickets NOT launched; restart with --include %s "
-    "(or --include all)",
+    "(or without --new-only)",
     # permission blocks and the launch hold they cause
     "#%d BLOCKED (permission): %s",
     "#%d unblocked",
@@ -5920,6 +6017,7 @@ ACTIONABLE = {
 INFORMATIONAL = {
     "watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds",
     "baseline (not launched): %s",
+    "baseline: %d existing %s tickets queued: %s",
     "queued #%d",
     "#%d queued: cap of %d sessions reached",
     "#%d queued: %d slot(s) held for orphan relaunch",

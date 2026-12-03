@@ -9,9 +9,12 @@ export type WatcherMode = "lead" | "refine";
 
 export const WATCHER_MODES: readonly WatcherMode[] = ["lead", "refine"];
 
-/** Slash command each watcher session is started with. */
+/**
+ * Slash command each watcher session is started with. Both watchers work
+ * every existing ticket by default (#833), so neither needs `--include all`.
+ */
 export const WATCHER_PROMPTS: Record<WatcherMode, string> = {
-  lead: "/cadence:lead-watch --include all",
+  lead: "/cadence:lead-watch",
   refine: "/cadence:refine-watch",
 };
 

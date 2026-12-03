@@ -130,7 +130,7 @@ describe("WatcherLauncher", () => {
       fireEvent.click(getByTestId("launch-lead-watch"));
     });
     expect(mockCreateSession).toHaveBeenCalledWith("host-a", "aa-claude", `${PID}-lead-watcher`, [
-      "/cadence:lead-watch --include all",
+      "/cadence:lead-watch",
     ]);
     expect(onLaunched).toHaveBeenCalledWith(session, "host-a");
   });
