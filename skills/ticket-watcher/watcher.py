@@ -8,6 +8,7 @@ Also auto-approves Claude *permission* prompts in sessions it launched.
 Python 3 stdlib only (optional `websockets` for `peek`).
 """
 import argparse
+import codecs
 import collections
 import hashlib
 import ipaddress
@@ -104,6 +105,11 @@ _FOOTER = re.compile(
     re.I)
 _AUTO_ON = re.compile(r"auto\s*mode\s*on", re.I)
 _INPUT_LINE = re.compile(r"^[ \t]*[❯>][ \t\xa0]?(.*)$", re.M)
+# agy's placeholder in an empty input box after a mode change or an `-i`
+# turn (#831): `Auto mode: edits & safe commands auto-approved (shift+tab to
+# cycle)`. It is drawn grey, not dim, so drop_ghost keeps it.
+_AGY_MODE_HINT = re.compile(
+    r"[\w-]+(?: [\w-]+)? mode: .*\(shift\+tab to cycle\)", re.I)
 
 
 def idle_input_text(ctx):
@@ -117,7 +123,8 @@ def idle_input_text(ctx):
     if not lines:
         return ""
     txt = lines[-1].strip(" \t\xa0─│")
-    if not txt or txt.startswith('Try "') or re.match(r"\d+\.\s", txt):
+    if not txt or txt.startswith('Try "') or re.match(r"\d+\.\s", txt) \
+            or _AGY_MODE_HINT.fullmatch(txt):
         return ""
     return txt
 
@@ -556,8 +563,11 @@ _JOIN_SPAN = MAX_LINE_LEN
 _LINE_HEAD = 80  # chars of each body line also matched alone (see joins)
 _BOX_EDGE = re.compile(r"^([ \t\xa0]*)[│┃][ \t\xa0]*")
 
-Dialog = collections.namedtuple("Dialog", "text top_found joins too_long",
-                                defaults=(False,))
+# truncated: the dialog itself cut the command short (agy ends a long one
+# with `...`, #831); the caller must hold it like a too-long line.
+Dialog = collections.namedtuple(
+    "Dialog", "text top_found joins too_long truncated",
+    defaults=(False, False))
 
 
 def _indent(line):
@@ -623,6 +633,12 @@ def prompt_dialog(ctx, max_lines=60):
                 extra.append(lines[top].strip(" │┃\t\xa0") + " "
                              + rest[0].strip(" │┃\t\xa0") + cont)
     body = [x.strip(" │┃\t") for x in window if not _HOOK_HINT.match(x)]
+    return _dialog(body, extra, top is not None)
+
+
+def _dialog(body, extra, top_found, truncated=False):
+    """Dialog from the body lines a hold list is matched against (and the
+    `extra` strings: joined wrapped file paths)."""
     body = [x for x in body if x]
     too_long = any(len(x) > MAX_LINE_LEN for x in body + extra)
     body = [x[:MAX_LINE_LEN] for x in body]
@@ -639,7 +655,7 @@ def prompt_dialog(ctx, max_lines=60):
     joins = [a[-_JOIN_SPAN:] + b[:_JOIN_SPAN]
              for a, b in zip(body, body[1:])] + heads + extra
     return Dialog(re.sub(r"\s+", " ", " ".join(body)).strip(),
-                  top is not None, joins, too_long)
+                  top_found, joins, too_long, truncated)
 
 
 def prompt_command(ctx, max_lines=60):
@@ -654,6 +670,129 @@ def held_match(command, patterns, extra=()):
         if p.search(command) or any(p.search(x) for x in extra):
             return p.pattern
     return None
+
+
+# ---------------------------------------------------- Antigravity (agy)
+# agy (Antigravity CLI, captured live from 1.5.23, #831) draws its own TUI:
+#   idle    `>` input line between `────` rules, footer `? for shortcuts
+#           <mode> · <model> · <effort>` (is_idle_box already matches it).
+#           After a mode change or an `-i` turn the `>` line shows a grey
+#           mode hint (_AGY_MODE_HINT), not typed text.
+#   busy    spinner `⣯  Running command... 8s`, footer `esc to cancel ...`.
+#   dialog  `<Header>` / `────` / body / `<Question>?` / `> 1. Yes, ...` /
+#           ... / `↑/↓ Navigate · ...` / `esc to cancel ...`. Headers:
+#           `Command` (body: `Requesting permission for:` + the command,
+#           cut to about 7 lines and ended with `...` when longer),
+#           `Create file` and `Pending edit` (path line, then the diff).
+#           Enter picks the highlighted option (`>`), 1 by default.
+#   question tool: `Question` / `────` / `Question 1/1: ...` / options /
+#           `↑/↓ Navigate · enter Select · esc Skip` / `esc to cancel ...`.
+# agentd never sets waiting_for_input for agy (its last line is the
+# footer, not a prompt), so every agy state comes from the #765 peek.
+AGY, CLAUDE = "agy", "claude"
+_AGY_NAV = re.compile(r"^\s*↑/↓\s*Navigate\b")
+_AGY_FOOTER = re.compile(r"^\s*esc\s*to\s*cancel", re.I)
+_AGY_OPT1 = re.compile(r"^\s*(>)?\s*1\.\s+(\S.*)$")
+_AGY_OPT_SCAN = 40  # lines above the hint searched for option 1
+# agy file dialog header -> the Claude header the file patterns expect.
+_AGY_FILE_HEADERS = {"create file": "Create file", "pending edit": "Edit file",
+                     "edit file": "Edit file", "write file": "Write file",
+                     "overwrite file": "Overwrite file"}
+_AGY_TRUNCATED = re.compile(r"(?:\.\.\.|…)\s*$")
+
+AgyMenu = collections.namedtuple(
+    "AgyMenu", "question option1 selected nav q lines")
+
+
+def harness_of(profile):
+    """The TUI a profile runs: AGY for a profile named `agy` or ending in
+    `-agy` (`claude-cadence-agy`), else CLAUDE (#831)."""
+    p = (profile or "").strip().lower()
+    return AGY if p == "agy" or p.endswith("-agy") else CLAUDE
+
+
+def _screen_lines(ctx):
+    return _clean_tail(ctx or "").replace("\r\n", "\n").replace(
+        "\r", "\n").split("\n")
+
+
+def agy_menu(ctx):
+    """The agy menu (dialog or question) that ends the screen, or None.
+    The last non-blank line must be the `esc to cancel` footer and the one
+    above it the `↑/↓ Navigate` hint, so a stale menu followed by more
+    output never counts. Option 1 is the nearest `1.` line above the hint;
+    the question is the nearest non-blank line above option 1."""
+    lines = _screen_lines(ctx)
+    idx = [i for i, x in enumerate(lines) if x.strip()]
+    if len(idx) < 4 or not _AGY_FOOTER.match(lines[idx[-1]]) \
+            or not _AGY_NAV.match(lines[idx[-2]]):
+        return None
+    nav = idx[-2]
+    for o in range(nav - 1, max(-1, nav - 1 - _AGY_OPT_SCAN), -1):
+        m = _AGY_OPT1.match(lines[o])
+        if m:
+            break
+    else:
+        return None
+    q = next((i for i in range(o - 1, -1, -1) if lines[i].strip()), None)
+    if q is None:
+        return None
+    return AgyMenu(lines[q].strip(), m.group(2).strip(), bool(m.group(1)),
+                   lines[nav].strip(), q, lines)
+
+
+def is_agy_permission(ctx):
+    """An agy approval dialog at the screen's tail: a `...?` question, a
+    highlighted `> 1. Yes...` and no question-tool `Select`/`Skip` hint.
+    Enter then approves option 1."""
+    m = agy_menu(ctx)
+    if m is None or not m.question.endswith("?") or not m.selected:
+        return False
+    if re.match(r"question\s+\d+/\d+", m.question, re.I):
+        return False
+    nav = m.nav.lower()
+    if "select" in nav or "skip" in nav:
+        return False
+    return m.option1.lower().startswith("yes")
+
+
+def agy_prompt_dialog(ctx, max_lines=60):
+    """Dialog for the agy approval dialog at the screen's tail, in the shape
+    prompt_dialog() returns, for the hold list. The top is the nearest line
+    right above a `────` rule within `max_lines` above the question (the
+    header, at column 0). A command dialog yields header, body and question;
+    a file dialog yields its header mapped to Claude's (`Pending edit` ->
+    `Edit file`, so the file patterns apply), the path line and the
+    question, never the diff. A command whose last line ends in `...` was
+    cut short by agy: `truncated` is set and the caller must hold it."""
+    m = agy_menu(ctx)
+    if m is None:
+        return Dialog("", False, [])
+    lines, q = m.lines, m.q
+    top = None
+    for i in range(q - 1, max(0, q - max_lines), -1):
+        h = lines[i - 1]
+        if _RULE.match(lines[i]) and h.strip() and not _RULE.match(h) \
+                and _indent(h) == 0:
+            top = i - 1
+            break
+    if top is None:
+        window = lines[max(0, q - max_lines):q + 1]
+        return _dialog([x.strip() for x in window], [], False)
+    header = lines[top].strip()
+    rest = [x for x in lines[top + 2:q] if x.strip()]
+    file_header = _AGY_FILE_HEADERS.get(header.lower())
+    if file_header:
+        extra = []
+        if len(rest) >= 2:
+            cont = rest[1].strip()
+            if _PATH.match(cont[:MAX_LINE_LEN]):
+                extra.append(file_header + " " + rest[0].strip() + cont)
+        return _dialog([file_header] + [x.strip() for x in rest[:1]]
+                       + [m.question], extra, True)
+    truncated = bool(rest) and bool(_AGY_TRUNCATED.search(rest[-1]))
+    return _dialog([header] + [x.strip() for x in rest] + [m.question], [],
+                   True, truncated)
 
 
 def snippet(ctx, n=160):
@@ -756,6 +895,10 @@ def peek_screen(hub_url, host, sid, seconds=3.0):
     base = base.rsplit("/api/v1", 1)[0]
     url = "%s/ws/terminal/%s/%s" % (base, _q(host), _q(sid))
     out, deadline = [], time.time() + seconds
+    # One decoder across binary frames: the PTY stream is cut at arbitrary
+    # bytes, so a multi-byte char (a `─` of a rule line) can span two
+    # frames; decoding each frame alone turned it into U+FFFD (#831).
+    dec = codecs.getincrementaldecoder("utf-8")("replace")
     with ws.connect(url, subprotocols=["tty"], open_timeout=seconds) as c:
         while time.time() < deadline:
             try:
@@ -765,9 +908,11 @@ def peek_screen(hub_url, host, sid, seconds=3.0):
             except Exception:  # connection closed
                 break
             if isinstance(m, bytes):
-                m = m.decode("utf-8", "replace")
-            if m.startswith("0"):
+                if m[:1] == b"0":
+                    out.append(dec.decode(m[1:]))
+            elif m.startswith("0"):
                 out.append(m[1:])
+    out.append(dec.decode(b"", final=True))
     return "".join(out)
 
 
@@ -1619,6 +1764,10 @@ class Watcher:
                "flags": session_flags(req), "model": req.get("model"),
                "effort": req.get("effort"),
                "labeled": any(k in req for k in SESSION_KEYS)}
+        if req.get("model") and harness_of(tgt["profile"]) == AGY:
+            # Model labels name Claude models; agy takes Gemini ones (#831).
+            return None, ["model labels are not supported for agy profile "
+                          "%s" % tgt["profile"]]
         if "host" in req or "profile" in req:
             try:
                 agents = self._hub_agents()
@@ -2432,8 +2581,13 @@ class Watcher:
             if self._being_worked(n, t):
                 return  # stays queued; re-checked every tick
         args = (host, tgt["profile"], name, "/%s %d" % (self.mode, n))
-        if tgt["flags"]:
-            r = self.hub.create(*args, flags=tgt["flags"])
+        flags = list(tgt["flags"])
+        if harness_of(tgt["profile"]) == AGY:
+            # agy runs a positional prompt and exits; -i runs it and keeps
+            # the TUI (#831). The prompt stays last: `-i /lead N`.
+            flags.append("-i")
+        if flags:
+            r = self.hub.create(*args, flags=flags)
         else:  # unlabeled: the exact pre-#822 call
             r = self.hub.create(*args)
         sid = (r or {}).get("id") or ((r or {}).get("session") or {}).get("id")
@@ -2509,9 +2663,11 @@ class Watcher:
             return ticket_state != "BACKLOG"
         return ticket_state == "CLOSED"
 
-    def _classify(self, sess, ctx, stopped, screen_check=False):
+    def _classify(self, sess, ctx, stopped, screen_check=False, agy=False):
         """screen_check: ctx is a peek of a session the hub reports as
-        working (#765); classify it from the screen instead of the flag."""
+        working (#765); classify it from the screen instead of the flag.
+        agy: the session runs agy (#831), whose menus never set the hub's
+        waiting flag, so a question menu on screen is HUMAN by itself."""
         waiting = bool(sess.get("waiting_for_input"))
         if not waiting and not stopped and not screen_check:
             return WORKING
@@ -2519,7 +2675,10 @@ class Watcher:
             return UNKNOWN if waiting else WORKING
         if is_idle_box(ctx):
             return IDLE
-        if is_permission_dialog(ctx):
+        if agy:
+            if agy_menu(ctx) is not None:
+                return PERMISSION if is_agy_permission(ctx) else HUMAN
+        elif is_permission_dialog(ctx):
             return PERMISSION
         # Only the hub's waiting flag justifies "needs human"; a hub-stopped
         # session showing a spinner is just working.
@@ -2649,27 +2808,32 @@ class Watcher:
             if self._handle_stopped(n, key, tr, now, dead, state):
                 return
 
-        kind = self._classify(sess, ctx, down, screen_check)
-        if kind == PERMISSION and from_peek and not dialog_at_tail(ctx):
+        agy = harness_of(tr.get("profile") or self.profile) == AGY
+        kind = self._classify(sess, ctx, down, screen_check, agy)
+        # agy_menu() only accepts a menu that ends the screen.
+        if kind == PERMISSION and from_peek and not agy \
+                and not dialog_at_tail(ctx):
             kind = HUMAN if waiting else WORKING
         if screen_check:
             # The footer shows under the input box while a turn runs too, and
             # a running turn can print dialog-like text, so act on an idle box
             # or a dialog behind a "working" hub only once the same screen
             # was seen on two peeks in a row (and, for idle, with no live
-            # spinner). Until then, peek it every tick.
-            looks = kind in (IDLE, PERMISSION) and not (
+            # spinner). Until then, peek it every tick. HUMAN comes from a
+            # screen check only for agy menus (#831).
+            looks = kind in (IDLE, PERMISSION, HUMAN) and not (
                 kind == IDLE and "esctointerrupt" in re.sub(
                     r"\s+", "", _clean_tail(ctx)[-600:]).lower())
             if not looks:
                 tr["work_digest"] = None  # two looking peeks in a row
-            if kind in (IDLE, PERMISSION) and not (looks and stalled):
+            if kind in (IDLE, PERMISSION, HUMAN) and not (looks and stalled):
                 kind = WORKING
-            stuck = kind in (IDLE, PERMISSION)
+            stuck = kind in (IDLE, PERMISSION, HUMAN)
             if stuck and not tr.get("work_stuck"):
                 self.log("#%d hub reports working but screen is %s"
                          % (n, "idle" if kind == IDLE else
-                            "a permission dialog"))
+                            "a permission dialog" if kind == PERMISSION else
+                            "a question menu"))
             tr["work_stuck"] = stuck
             tr["work_idle"] = looks
         # A stalled session whose peek failed this tick (cap, error, blank):
@@ -2729,14 +2893,15 @@ class Watcher:
         held = None
         held_why = "sensitive"
         if kind == PERMISSION:
-            dlg = prompt_dialog(ctx)
+            parse = agy_prompt_dialog if agy else prompt_dialog  # #831
+            dlg = parse(ctx)
             if not dlg.top_found and not from_peek:
                 # The hub context is only the screen's last lines; a long
                 # command pushes the dialog top (and its first lines, e.g.
                 # "sudo ...") off it. Read the full screen before deciding.
                 full = screen if screen is not None else self._peek(tr)
                 if full is not None:
-                    fdlg = prompt_dialog(full)
+                    fdlg = parse(full)
                     if fdlg.top_found:
                         dlg = fdlg
             if held_match(dlg.text, self.hold, dlg.joins):
@@ -2745,6 +2910,10 @@ class Watcher:
                 # Fail closed: a line was cut to MAX_LINE_LEN, the rest of
                 # it was never matched.
                 held, held_why = dlg.text, "line too long"
+            elif dlg.truncated:
+                # Fail closed: agy cut the command short with `...`; its
+                # tail (where `rm -rf` could be) was never shown.
+                held, held_why = dlg.text, "command truncated"
             elif not dlg.top_found:
                 # Fail closed: the whole command could not be read.
                 held, held_why = dlg.text, "dialog top not found"

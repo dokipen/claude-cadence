@@ -199,9 +199,10 @@ def make(tmp_path, mode="refine", **kw):
     iss, hub, clk, logs = (FakeIssues(), kw.pop("hub_cls", FakeHub)(),
                            Clock(), [])
     peek = FakePeek()
+    profile = kw.pop("profile", "p-claude")
 
     def mk():
-        return w.Watcher(mode, hub, iss, "mac", "p-claude", "PID",
+        return w.Watcher(mode, hub, iss, "mac", profile, "PID",
                          str(tmp_path), clock=clk, log=logs.append,
                          peek=peek, **kw)
     mk.peek = peek
@@ -7387,3 +7388,307 @@ def test_held_or_manual_ticket_with_existing_session_is_dropped(
     assert 2 not in wt.s["queue"] and hub.create_calls == []
     assert not any(m.startswith("#2 held") or "manual-only" in m
                    for m in logs)
+
+
+# ------------------------------------------- Antigravity (agy) sessions (#831)
+# Screens in testdata/agy/ were peeked live from agy 1.5.23 sessions (email
+# and paths scrubbed): raw ANSI as the hub's terminal websocket sends it.
+
+_AGY_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "testdata", "agy")
+
+
+def _agy(name):
+    with open(os.path.join(_AGY_DIR, name + ".txt"), encoding="utf-8") as f:
+        return f.read()
+
+
+def _agy_clean(name):
+    """The screen as the watcher reads a peek: ghost dropped, ANSI gone."""
+    return w.strip_ansi(w.drop_ghost(_agy(name)))
+
+
+@pytest.mark.parametrize("profile,harness", [
+    ("claude-cadence-agy", w.AGY), ("agy", w.AGY), ("X-AGY", w.AGY),
+    ("claude-cadence-claude", w.CLAUDE), ("agyle", w.CLAUDE),
+    ("p-claude", w.CLAUDE), (None, w.CLAUDE), ("", w.CLAUDE)])
+def test_harness_of(profile, harness):
+    assert w.harness_of(profile) == harness
+
+
+@pytest.mark.parametrize("name,idle,menu,perm", [
+    ("idle", True, False, False),
+    ("mode_hint_idle", True, False, False),
+    ("working", False, False, False),
+    ("command_dialog", False, True, True),
+    ("create_file_dialog", False, True, True),
+    ("edit_file_dialog", False, True, True),
+    ("long_command_dialog", False, True, True),
+    ("question_menu", False, True, False)])
+def test_agy_screen_classification(name, idle, menu, perm):
+    s = _agy_clean(name)
+    assert w.is_idle_box(s) is idle
+    assert (w.agy_menu(s) is not None) is menu
+    assert w.is_agy_permission(s) is perm
+    # Claude's detectors never take an agy dialog for theirs.
+    assert w.is_permission_dialog(s) is False
+
+
+@pytest.mark.parametrize("name", ["idle", "mode_hint_idle"])
+def test_agy_idle_box_has_no_unsent_text(name):
+    s = _agy_clean(name)
+    assert w._has_input_box(s)
+    assert w.idle_input_text(s) == ""
+
+
+def test_agy_mode_hint_is_not_unsent_text():
+    hint = "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"
+    assert hint in _agy_clean("mode_hint_idle")
+    for h in (hint, "Plan mode: research & plan only (shift+tab to cycle)",
+              "Accept-edits mode: file edits auto-approved (shift+tab to "
+              "cycle)"):
+        box = "────\n> %s\n────\n? for shortcuts  auto · M · high" % h
+        assert w.idle_input_text(box) == ""
+    typed = "────\n> please check the mode\n────\n? for shortcuts"
+    assert w.idle_input_text(typed) == "please check the mode"
+
+
+def test_agy_menu_must_end_the_screen():
+    s = _agy_clean("command_dialog")
+    assert w.agy_menu(s) is not None
+    assert w.agy_menu(s + "\n● Ran (rm x)\n\n⣯  Running command... 1s") \
+        is None
+    assert w.is_agy_permission(s + "\nmore output\n") is False
+
+
+def test_agy_permission_needs_option_one_highlighted():
+    s = _agy_clean("command_dialog")
+    moved = s.replace("> 1. Yes, run command", "  1. Yes, run command") \
+        .replace("  4. No, cancel", "> 4. No, cancel")
+    assert w.agy_menu(moved) is not None
+    assert w.is_agy_permission(moved) is False
+
+
+def test_agy_prompt_dialog_command():
+    d = w.agy_prompt_dialog(_agy_clean("command_dialog"))
+    assert d.top_found and not d.truncated and not d.too_long
+    assert d.text == ("Command Requesting permission for: rm -f "
+                      "agy-probe-831.txt && echo removed Run this command?")
+
+
+def test_agy_prompt_dialog_file_headers_map_to_claude():
+    d = w.agy_prompt_dialog(_agy_clean("create_file_dialog"))
+    assert d.text == ("Create file /repo/agy-probe-831.md +1 "
+                      "Allow creation of this file?")
+    d = w.agy_prompt_dialog(_agy_clean("edit_file_dialog"))
+    # `Pending edit` becomes `Edit file`; the diff is left out.
+    assert d.text == ("Edit file /repo/agy-probe-831.md +1 -1 "
+                      "Accept this file edit?")
+    assert "goodbye" not in d.text
+
+
+def test_agy_prompt_dialog_long_command_is_truncated():
+    d = w.agy_prompt_dialog(_agy_clean("long_command_dialog"))
+    assert d.top_found and d.truncated
+    assert d.text.startswith("Command Requesting permission for: echo word00")
+
+
+def test_agy_prompt_dialog_hold_patterns_apply():
+    hold = [re.compile(p) for p in w.DEFAULT_HOLD]
+    cmd = _agy_clean("command_dialog").replace(
+        "rm -f agy-probe-831.txt && echo removed", "sudo rm x")
+    d = w.agy_prompt_dialog(cmd)
+    assert w.held_match(d.text, hold, d.joins)
+    hook = _agy_clean("edit_file_dialog").replace(
+        "/repo/agy-probe-831.md", "/repo/.claude/hooks/pre.sh")
+    d = w.agy_prompt_dialog(hook)
+    assert d.text.startswith("Edit file /repo/.claude/hooks/pre.sh")
+    assert w.held_match(d.text, hold, d.joins)
+    plain = w.agy_prompt_dialog(_agy_clean("edit_file_dialog"))
+    assert w.held_match(plain.text, hold, plain.joins) is None
+
+
+def test_agy_prompt_dialog_top_not_found():
+    s = _agy_clean("command_dialog")
+    no_rule = "\n".join(x for x in s.split("\n")
+                        if not w._RULE.match(x))
+    d = w.agy_prompt_dialog(no_rule)
+    assert not d.top_found
+
+
+def _agy_lead(tmp_path, n=1, **kw):
+    kw.setdefault("profile", "p-agy")
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path, n, **kw)
+    return mk, wt, iss, hub, clk, logs, sid
+
+
+def _two_peeks(wt, clk):
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()  # first sighting: not acted on
+    clk.t += 30
+    wt.tick()  # same screen again: acted on
+
+
+def test_agy_launch_uses_prompt_interactive(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _agy_lead(tmp_path)
+    assert hub.create_calls == [("mac", "p-agy", "PID-lead-1", "/lead 1",
+                                 ["-i"])]
+    assert "launched #1 as PID-lead-1 (%s)" % sid in logs
+
+
+def test_claude_launch_unchanged(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    assert hub.create_calls == [("mac", "p-claude", "PID-lead-1", "/lead 1",
+                                 None)]
+
+
+def test_agy_effort_label_keeps_prompt_last(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, profile="p-agy")
+    iss.set(1, "REFINED", labels=["effort:high"])
+    wt.tick()
+    assert hub.create_calls == [("mac", "p-agy", "PID-lead-1", "/lead 1",
+                                 ["--effort", "high", "-i"])]
+
+
+def test_agy_model_label_held(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, profile="p-agy")
+    iss.set(1, "REFINED", labels=["model:opus"])
+    wt.tick()
+    assert hub.create_calls == []
+    assert ("#1 held: invalid session labels (model labels are not "
+            "supported for agy profile p-agy)") in logs
+    assert 1 in wt.s["queue"]
+
+
+def test_agy_profile_label_launches_with_i(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path,
+                                        allow_profiles=["repo-agy"])
+    hub.agents_list = [{"name": "mac", "online": True,
+                        "profiles": {"p-claude": {}, "repo-agy": {}}}]
+    iss.set(1, "REFINED", labels=["profile:repo-agy"])
+    wt.tick()
+    assert hub.create_calls == [("mac", "repo-agy", "PID-lead-1", "/lead 1",
+                                 ["-i"])]
+    assert wt.s["tracked"]["1"]["profile"] == "repo-agy"
+
+
+@pytest.mark.parametrize("name", ["command_dialog", "create_file_dialog",
+                                  "edit_file_dialog"])
+def test_agy_permission_dialog_approved(tmp_path, name):
+    mk, wt, iss, hub, clk, logs, sid = _agy_lead(tmp_path)
+    mk.peek.screens[sid] = _agy(name)
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    assert hub.sent == []
+    clk.t += 30
+    wt.tick()
+    assert hub.sent == [(sid, "\r")]
+    assert logs.count(
+        "#1 hub reports working but screen is a permission dialog") == 1
+    assert any(m.startswith("#1 approved:") for m in logs)
+
+
+def test_agy_dialog_on_claude_session_not_approved(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _working_lead(tmp_path)
+    mk.peek.screens[sid] = _agy("command_dialog")
+    for _ in range(3):
+        _two_peeks(wt, clk)
+    assert hub.sent == []
+
+
+def test_agy_changing_dialog_not_approved(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _agy_lead(tmp_path)
+    for i in range(6):
+        mk.peek.screens[sid] = "⣯  Running command... %ds\n" % i \
+            + _agy("command_dialog")
+        clk.t += 30
+        wt.tick()
+    assert hub.sent == []
+
+
+def test_agy_truncated_command_held(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _agy_lead(tmp_path)
+    mk.peek.screens[sid] = _agy("long_command_dialog")
+    _two_peeks(wt, clk)
+    assert hub.sent == []
+    assert any(m.startswith("#1 HELD (command truncated): Command "
+                            "Requesting permission for: echo word00")
+               for m in logs)
+    assert wt.s["tracked"]["1"]["human_since"] is not None
+
+
+def test_agy_sensitive_command_held(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _agy_lead(tmp_path)
+    mk.peek.screens[sid] = _agy("command_dialog").replace(
+        "rm -f agy-probe-831.txt && echo removed", "sudo reboot")
+    _two_peeks(wt, clk)
+    assert hub.sent == []
+    assert any(m.startswith("#1 HELD (sensitive): Command Requesting "
+                            "permission for: sudo reboot") for m in logs)
+
+
+def test_agy_question_menu_needs_human(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _agy_lead(tmp_path)
+    mk.peek.screens[sid] = _agy("question_menu")
+    clk.t += w.WORK_PEEK_INTERVAL
+    wt.tick()
+    assert not any("needs human" in m for m in logs)
+    clk.t += 30
+    wt.tick()
+    assert hub.sent == []
+    assert logs.count(
+        "#1 hub reports working but screen is a question menu") == 1
+    human = [m for m in logs if m.startswith("#1 needs human:")]
+    assert len(human) == 1 and "Which color do you prefer?" in human[0]
+    clk.t += 30
+    wt.tick()  # logged once
+    assert len([m for m in logs if m.startswith("#1 needs human:")]) == 1
+    assert wt.s["tracked"]["1"]["human_since"] is not None
+
+
+@pytest.mark.parametrize("name", ["idle", "mode_hint_idle"])
+def test_agy_idle_nudged(tmp_path, name):
+    mk, wt, iss, hub, clk, logs, sid = _agy_lead(tmp_path)
+    mk.peek.screens[sid] = _agy(name)
+    _two_peeks(wt, clk)
+    assert logs.count("#1 hub reports working but screen is idle") == 1
+    assert not any("needs human" in m for m in logs)
+    clk.t += 10 * 60  # the default --nudge-after
+    wt.tick()
+    assert hub.sent == [(sid, w.NUDGE_TEXT), (sid, "\r")]
+
+
+def test_agy_working_screen_left_alone(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _agy_lead(tmp_path)
+    for i in range(6):
+        mk.peek.screens[sid] = _agy("working") + "⣯  Running command... %ds" % i
+        clk.t += w.WORK_PEEK_INTERVAL
+        wt.tick()
+    assert hub.sent == []
+    assert wt.s["tracked"]["1"]["idle_since"] is None
+    assert not any("hub reports working" in m for m in logs)
+
+
+def test_agy_refine_idle_reaped(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, profile="p-agy")
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.tick()
+    iss.set(4, "BACKLOG")
+    wt.tick()
+    sid = wt.s["tracked"]["4"]["sid"]
+    assert hub.create_calls[-1][-1] == ["-i"]
+    mk.peek.screens[sid] = _agy("mode_hint_idle")
+    _two_peeks(wt, clk)
+    clk.t += 6 * 60
+    wt.tick()
+    assert "4" not in wt.s["tracked"]
+    assert sid in hub.deleted
+
+
+def test_peek_screen_decodes_chars_split_across_frames(monkeypatch):
+    rule = "─".encode("utf-8")  # 3 bytes
+    _stub_ws(monkeypatch, [b"0a" + rule[:1], b"0" + rule[1:] + b"b",
+                           b"0" + rule[:2]], [])
+    out = w.peek_screen("http://h/api/v1", "mac", "s1")
+    assert out == "a─b�"  # a cut char at the very end stays a U+FFFD
