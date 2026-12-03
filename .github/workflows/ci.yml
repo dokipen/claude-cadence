@@ -393,12 +393,16 @@ jobs:
         run: bash .github/scripts/check-runs-on.sh .github/workflows/ci.yml
       - name: Test fork-safe runs-on check
         run: bash .github/scripts/tests/test-check-runs-on.sh
+      # Agents must list each issues MCP tool under its plugin name and its
+      # user-server name (#816), reviewers stay read-only (#811), and only
+      # ticket-refiner may create tickets.
+      - name: Check agent tools allowlists
+        run: bash .github/scripts/check-agent-tools.sh agents
+      # Self-test for the agent tools check, on fixture agents.
+      - name: Test agent tools check
+        run: bash .github/scripts/tests/test-check-agent-tools.sh
       # Runs on every PR (no path filter): plugin.json, the bundles and their
       # gitignore rules all decide whether an installed plugin's MCP servers start.
-      # Agents must list each issues MCP tool under its plugin name and its
-      # user-server name, or subagents lose those tools under one of them (#816).
-      - name: Check agents list both issues MCP tool names
-        run: bash .github/scripts/check-agent-mcp-tools.sh agents
       - name: Check plugin MCP servers start from an installed copy
         run: bash .github/scripts/check-plugin-mcp-servers.sh
       - name: Test plugin MCP server check

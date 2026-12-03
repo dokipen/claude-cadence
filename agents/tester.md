@@ -16,7 +16,7 @@ model: sonnet
        (cadence installed as a plugin) and mcp__issues__* (a user-level server
        named "issues"). Names that match no registered tool are ignored, so
        listing only one form leaves the agent with no issues tools under the
-       other registration (#816). .github/scripts/check-agent-mcp-tools.sh enforces this.
+       other registration (#816). .github/scripts/check-agent-tools.sh enforces this.
      - mcp__issues__*: Read ticket context and comment on tickets. Do not create
        tickets: report findings to the lead and recommend fixing them in the
        current PR (the lead decides).
