@@ -263,6 +263,10 @@ Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `proj
 - agentd does not inject `HUB_API_TOKEN` (secrets stay out of session env). If the hub's REST API needs a token, provide it to sessions yourself (Vault secret or agentd's service environment).
 - Build: `cd services/agent-hub-mcp && npm ci && npm run build`.
 
+### Delegated tests
+
+To run one test on another host (iOS Simulator, or an Android device plugged into a Mac) and get the result back through `agent_session_send`, use the `remote-test` skill.
+
 ### Etiquette
 
 - **Look up before sending**: use `agent_session_find` to confirm the target is the right, `running` session.
