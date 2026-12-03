@@ -78,4 +78,4 @@ Rules: only touch sessions this watcher launched; approve only "Do you want to â
 
 Tests: `python3 -m pytest skills/ticket-watcher`.
 
-The `/refine-watch` and `/lead-watch` commands require the invoking agent to arm a `Monitor` on `watcher.log` and react to `needs human`, `HELD`, `AUTH EXPIRED`, `NETWORK DOWN`, `CODE UPDATED`, `CWD GONE` and errors; see the commands.
+The `/refine-watch` and `/lead-watch` commands require the invoking agent to arm a `Monitor` on `watcher.log` and react to `needs human`, `HELD`, `AUTH EXPIRED`, `NETWORK DOWN`, `CODE UPDATED`, `CWD GONE` and errors; see the commands. Every `log`/`log_once` message in `watcher.py` is classified in `test_watcher.py` (`ACTIONABLE` or `INFORMATIONAL`, #814): the tests read the messages with `ast` and fail on an unclassified message, or when an actionable one does not match the awk filter of both commands. When you add or reword a log line, classify it, and for an actionable one extend both filters and add a "React to events" entry.

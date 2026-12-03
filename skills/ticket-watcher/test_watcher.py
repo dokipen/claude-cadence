@@ -5815,3 +5815,318 @@ def test_auth_repeat_with_count_and_restore(tmp_path, monkeypatch):
     before = len(logs)
     wt.tick()
     assert [m for m in logs[before:] if "AUTH EXPIRED" in m] == [w.AUTH_MSG]
+
+
+# ------------------------------------- Monitor filter sync (#814)
+#
+# The refine-watch and lead-watch commands arm a Monitor that tails
+# watcher.log through an awk filter. A log line the filter misses never
+# reaches the monitoring agent. Every log/log_once message in watcher.py is
+# classified below; an actionable one must match both commands' filters, and
+# a new, unclassified message fails the test until someone classifies it.
+# Informational lines may still be shown by either filter (lead-watch keeps
+# `nudged` and `adopted`); the filters differ there on purpose.
+
+import ast  # noqa: E402
+
+_REPO = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
+WATCH_COMMANDS = ("commands/refine-watch/SKILL.md",
+                  "commands/lead-watch/SKILL.md")
+
+
+def _repo_file(rel):
+    """`rel` under the repo; the .gemini mirror keeps commands in skills/."""
+    path = os.path.join(_REPO, rel)
+    if not os.path.exists(path) and rel.startswith("commands/"):
+        path = os.path.join(_REPO, "skills/" + rel[len("commands/"):])
+    return path
+_CONV_RE = re.compile(r"%[-#0 +]*\d*(?:\.\d+)?[sdrgf]")
+
+# Lines a human or the monitoring agent must see (and act on, or pair with
+# one that needs action).
+ACTIONABLE = {
+    # launches, approvals, prompts
+    "launched #%d as %s (%s)",
+    "#%d approved: %s",
+    "#%d needs human: %s",
+    "#%d needs human: unsent text in input box: %s",
+    "#%d needs human: permission prompt in a session that was BLOCKED, "
+    "approve by hand: %s",
+    "#%d HELD (%s): %s",
+    "%d existing %s tickets NOT launched; restart with --include %s "
+    "(or --include all)",
+    # permission blocks and the launch hold they cause
+    "#%d BLOCKED (permission): %s",
+    "#%d unblocked",
+    "#%d done (%s) while BLOCKED, block released",
+    "launches on hold: %d session(s) BLOCKED (permission)",
+    "launches still on hold: BLOCKED (permission) %s",
+    "launches resumed",
+    # finished / stuck sessions
+    "#%d done (%s), deleted %s",
+    "#%d done but session %s stuck (hub %s, not idle), human cleanup needed",
+    "#%d refine finished but ticket still BACKLOG: %s",
+    "nudge text left unsent in #%d input (%r)",
+    "#%d nudge send failed: %r",
+    "#%d: Enter retry failed: %r",
+    # launch failures and give-ups
+    "#%d: launch returned no id: %r",
+    "#%d: session %s has no id, not relaunching",
+    "launch error: %r",
+    "#%d launch error: %r",
+    "#%d: 3 launches used, giving up",
+    "#%d stopped early 3 times, giving up",
+    "#%d already being worked: %s, not launching",
+    "#%d: already-worked check failed (%r), not launching",
+    "own issues login unknown: the assignee check is skipped "
+    "(pass --self-login)",
+    # orphans (lead mode)
+    "orphan #%d (IN_PROGRESS, no session): relaunching",
+    "#%d orphaned but PR #%s is already merged, not relaunching "
+    "(close the ticket)",
+    "orphan scan error: %r",
+    "#%d orphan: merged-PR check failed (%r), not relaunching",
+    "#%d orphan: outside-work check failed (%r), not relaunching",
+    "#%d: deleting dead session %s failed: %r",
+    # peeks / hub
+    "%s: cannot see prompts for sessions with empty prompt_context "
+    "(install `websockets`)",
+    "websockets missing: agentd #704 early-stop relaunch workaround is "
+    "disabled",
+    "%s: peek failed: %r",
+    "#%s service error: %r",
+    # watcher health
+    "tick error: %r",
+    "save error: %r",
+    "self-check error: %r",
+    w.AUTH_MSG,
+    w.NET_RESTORED_MSG,
+    w.CODE_UPDATED_MSG,
+    w.CODE_REMOVED_MSG,
+    w.CWD_GONE_MSG + " (started in %s)",
+    "CODE UPDATED on disk: re-executing %s",
+    "re-exec failed: %r; " + w.CODE_UPDATED_MSG,
+    "<net_down_message>",
+    "<auth_still_message>",
+    "auth restored after %d tick%s",
+    "<_issues_kill_line>",
+    "watcher stopped, state saved",
+    "warning: started from a worktree (%s); start the watcher from the repo "
+    "root so removing the worktree cannot strand it",
+}
+
+# Routine progress; the Monitor may show or drop these.
+INFORMATIONAL = {
+    "watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds",
+    "baseline (not launched): %s",
+    "queued #%d",
+    "#%d queued: cap of %d sessions reached",
+    "#%d queued: %d slot(s) held for orphan relaunch",
+    "#%d waiting on blockers: %s",
+    "#%d: session %s already exists, dropping",
+    "#%d left REFINED, dropping",
+    "%d live untracked session(s) count toward the cap: %s",
+    "adopted untracked live session %s (%s) for #%d",
+    "live session %s: profile %r is not %s, not adopted",
+    "live session %s: #%d is not %s, not adopted",
+    "startup adoption skipped (hub sessions: %r), retrying next tick",
+    "#%d no longer being worked (%s cleared)",
+    "#%d back in auto mode, auto-approve re-enabled",
+    "#%d hub reports working but screen is %s",
+    "#%d hub says %s but screen unavailable/blank; no action",
+    "#%d: session gone, untracking",
+    "#%d: session %s now named %r, untracking without touching",
+    "#%d session %s and screen is dead, deleted and untracked",
+    "#%d %s (unreliable), left alone",
+    "#%d stopped early (agentd #704), relaunching",
+    "#%d deleted %s (idle %d min), not relaunching",
+    "nudged #%d (idle %d min)",
+    "#%d: re-sent Enter for unsent nudge",
+    "orphan relaunch enabled (IN_PROGRESS tickets with no session are "
+    "relaunched after %g min grace; disable with --no-orphans)",
+    "orphan scan skipped (hub sessions: %r)",
+    "orphan scan skipped (hub reports no sessions but %d are tracked)",
+    "orphan candidate #%d",
+    "orphan #%d confirmed (%s for %d min), queued for relaunch",
+    "#%d has session %s (not ours), not relaunching",
+    "#%d has session %s (hub stopped, screen not positively a shell "
+    "prompt), not relaunching",
+    "#%d: cannot peek session %s yet, keeping it as an orphan candidate",
+    "#%d: session %s shows a shell prompt; confirming on the next tick",
+    "#%d: deleted dead session %s (shell prompt on screen twice) before "
+    "orphan relaunch",
+    "#%d looks worked outside a lead session (%s), not relaunching",
+}
+
+# Concrete lines for log messages built by a helper call.
+_CALL_SAMPLES = {
+    "net_down_message": [
+        w.net_down_message(""),
+        w.net_down_message("fetch failed (ECONNREFUSED 10.0.0.1:443)"),
+        w.net_down_message("fetch failed (EHOSTUNREACH 192.168.1.5:443)"),
+        w.net_down_message("fetch failed (ETIMEDOUT 203.0.113.9:443)"),
+    ],
+    "auth_still_message": [w.auth_still_message(3)],
+    "_issues_kill_line": [
+        w._issues_kill_line(["ticket", "list"], False, ""),
+        w._issues_kill_line(["ticket", "list"], True, b"fetch failed"),
+    ],
+}
+
+
+def _module_consts(tree):
+    out = {}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)):
+            try:
+                v = ast.literal_eval(node.value)
+            except ValueError:
+                continue
+            if isinstance(v, str):
+                out[node.targets[0].id] = v
+    return out
+
+
+def _formats(node, consts):
+    """Possible format strings for a log argument expression. Module string
+    constants passed as %-args are inlined; other conversions are kept."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.Name) and node.id in consts:
+        return [consts[node.id].replace("%", "%%")]
+    if isinstance(node, ast.IfExp):
+        return _formats(node.body, consts) + _formats(node.orelse, consts)
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id in _CALL_SAMPLES):
+        return ["<%s>" % node.func.id]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return [a + b for a in _formats(node.left, consts)
+                for b in _formats(node.right, consts)]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        args = (node.right.elts if isinstance(node.right, ast.Tuple)
+                else [node.right])
+        out = []
+        for fmt in _formats(node.left, consts):
+            convs = list(_CONV_RE.finditer(fmt))
+            if len(convs) != len(args):
+                raise AssertionError("cannot read format %r" % fmt)
+            for conv, arg in reversed(list(zip(convs, args))):
+                if isinstance(arg, ast.Name) and arg.id in consts:
+                    fmt = (fmt[:conv.start()] + consts[arg.id]
+                           + fmt[conv.end():])
+            out.append(fmt)
+        return out
+    raise AssertionError("cannot read log message %s" % ast.unparse(node))
+
+
+def _log_messages():
+    """{format: [line numbers]} for every log/log_once call in watcher.py,
+    except the forwarding call inside log_once itself."""
+    with open(_repo_file("skills/ticket-watcher/watcher.py")) as f:
+        tree = ast.parse(f.read())
+    consts = _module_consts(tree)
+    skip = set()
+    for fn in ast.walk(tree):
+        if isinstance(fn, ast.FunctionDef) and fn.name in ("log", "log_once"):
+            skip.update(id(n) for n in ast.walk(fn))
+    msgs = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or id(node) in skip:
+            continue
+        name = (node.func.attr if isinstance(node.func, ast.Attribute)
+                else getattr(node.func, "id", None))
+        if name not in ("log", "log_once"):
+            continue
+        # Only `log(msg)` / `log_once(key, msg)` (on an object, or a bare
+        # `log` callback) with a positional message can be read; fail on
+        # any other shape rather than skip it.
+        want = 1 if name == "log" else 2
+        if node.keywords or len(node.args) != want:
+            raise AssertionError("watcher.py:%d: unreadable log call %s"
+                                 % (node.lineno, ast.unparse(node)))
+        for fmt in _formats(node.args[-1], consts):
+            msgs.setdefault(fmt, []).append(node.lineno)
+    return msgs
+
+
+def _samples(fmt):
+    """Concrete log lines for a format: conversions become neutral text, so
+    only the literal part of the message can match the filter."""
+    m = re.fullmatch(r"<(\w+)>", fmt)
+    if m:
+        return _CALL_SAMPLES[m.group(1)]
+    return [_CONV_RE.sub(lambda c: "1" if c.group()[-1] in "dg" else "x",
+                         fmt)]
+
+
+_AWK_RE = re.compile(r"""watcher\.log" \| awk '/(.+?)/ \{""")
+
+
+def _filter_source(rel):
+    with open(_repo_file(rel)) as f:
+        text = f.read()
+    found = _AWK_RE.findall(text)
+    assert len(found) == 1, "%s: expected one Monitor awk filter" % rel
+    assert re.fullmatch(r"[A-Za-z0-9_ #:-]+(?:\|[A-Za-z0-9_ #:-]+)*",
+                        found[0]), (
+        "%s: keep the filter to plain ASCII words joined by |, so Python re "
+        "and awk ERE read it the same way" % rel)
+    return found[0], text
+
+
+def _monitor_filter(rel):
+    return re.compile(_filter_source(rel)[0])
+
+
+def test_log_messages_all_classified():
+    msgs = _log_messages()
+    assert len(msgs) >= 80  # the extractor still finds the log calls
+    unknown = {f: ln for f, ln in msgs.items()
+               if f not in ACTIONABLE and f not in INFORMATIONAL}
+    assert not unknown, (
+        "new watcher log message(s): add each to ACTIONABLE (and the Monitor "
+        "filter + React to events in %s) or INFORMATIONAL: %r"
+        % (" and ".join(WATCH_COMMANDS), unknown))
+    assert not ACTIONABLE & INFORMATIONAL
+
+
+def test_classified_messages_still_logged():
+    msgs = _log_messages()
+    stale = (ACTIONABLE | INFORMATIONAL) - set(msgs)
+    assert not stale, "classified but no longer logged: %r" % sorted(stale)
+
+
+@pytest.mark.parametrize("rel", WATCH_COMMANDS)
+def test_monitor_filter_shows_actionable_lines(rel):
+    flt = _monitor_filter(rel)
+    missed = [s for fmt in sorted(ACTIONABLE) for s in _samples(fmt)
+              if not flt.search(s)]
+    assert not missed, "%s Monitor filter misses: %r" % (rel, missed)
+
+
+@pytest.mark.parametrize("rel", WATCH_COMMANDS)
+def test_monitor_filter_runs_in_awk(rel):
+    """The same check through the system awk, as the Monitor runs it."""
+    import shutil
+    awk = shutil.which("awk")
+    if not awk:
+        pytest.skip("no awk")
+    flt = _filter_source(rel)[0]
+    lines = [s for fmt in sorted(ACTIONABLE) for s in _samples(fmt)]
+    out = subprocess.run([awk, "/%s/ { print }" % flt],
+                         input="\n".join(lines) + "\n", capture_output=True,
+                         text=True, timeout=30, check=True).stdout
+    assert out.splitlines() == lines
+
+
+@pytest.mark.parametrize("rel", WATCH_COMMANDS)
+def test_monitor_filter_words_documented(rel):
+    """Every filter word appears in the command's text outside the awk line,
+    so each surfaced event has guidance under React to events."""
+    flt, text = _filter_source(rel)
+    body = "\n".join(ln for ln in text.splitlines()
+                     if not _AWK_RE.search(ln))
+    missing = [a for a in flt.split("|") if a not in body]
+    assert not missing, "%s: undocumented filter words: %r" % (rel, missing)
