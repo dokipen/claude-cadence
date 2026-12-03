@@ -44,16 +44,16 @@ function displayUrl(baseUrl: string): string {
   }
 }
 
+// The hub's bearer-auth rejection (tokenAuth in services/agent-hub/internal/rest/middleware.go).
+// Session-token 401s ("missing X-Agent-Session-Token ...") must keep the generic hint.
+const BEARER_AUTH_401 = /missing or invalid authorization header/;
+
 /**
  * Hint for a 401 when no bearer token was sent. The usual cause (#842): the
  * hub requires a REST token that its reverse proxy adds, and AGENT_HUB_URL
  * points at the hub directly (agentd on the hub's own host, with
  * hub.url ws://127.0.0.1:...), so the request skips the proxy.
  */
-// The hub's bearer-auth rejection (tokenAuth in services/agent-hub/internal/rest/middleware.go).
-// Session-token 401s ("missing X-Agent-Session-Token ...") must keep the generic hint.
-const BEARER_AUTH_401 = /missing or invalid authorization header/;
-
 function unauthenticatedWithoutToken(baseUrl: string): string {
   return (
     `unauthenticated — the hub rejected a request to ${displayUrl(baseUrl)} sent without a bearer token ` +
