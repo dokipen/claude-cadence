@@ -17110,6 +17110,17 @@ var STATUS_HINTS = {
 function describeStatus(status) {
   return STATUS_HINTS[status] ?? "request failed";
 }
+function displayUrl(baseUrl) {
+  try {
+    const u = new URL(baseUrl);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return "(unparseable URL)";
+  }
+}
+function unauthenticatedWithoutToken(baseUrl) {
+  return `unauthenticated \u2014 no bearer token was sent (HUB_API_TOKEN is unset) to ${displayUrl(baseUrl)}, and this hub requires one. If the hub's proxy adds the token, point sessions at the proxy: set hub.api_url in this host's agentd config (it becomes AGENT_HUB_URL) and restart agentd. Otherwise provide HUB_API_TOKEN to sessions`;
+}
 function extractError(body) {
   if (!body) return void 0;
   try {
@@ -17153,8 +17164,9 @@ async function hubRequest(req) {
   const text = await res.text();
   if (!res.ok) {
     const hubMsg = extractError(text);
+    const hint = res.status === 401 && !token ? unauthenticatedWithoutToken(baseUrl) : describeStatus(res.status);
     throw new HubError(
-      `agent-hub returned HTTP ${res.status} (${describeStatus(res.status)})` + (hubMsg ? `: ${hubMsg}` : ""),
+      `agent-hub returned HTTP ${res.status} (${hint})` + (hubMsg ? `: ${hubMsg}` : ""),
       res.status
     );
   }

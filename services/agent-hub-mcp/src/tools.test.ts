@@ -304,6 +304,31 @@ describe("error mapping", () => {
     expect(text(result)).toMatch(pattern);
   });
 
+  it("explains a 401 sent without a bearer token (hub reached directly, not via its proxy, #842)", async () => {
+    process.env.AGENT_HUB_URL = "http://user:pw@127.0.0.1:4200/api/v1";
+    fetchMock.mockResolvedValue(
+      new Response("missing or invalid authorization header\n", { status: 401 })
+    );
+    const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    expect(result.isError).toBe(true);
+    const out = text(result);
+    expect(out).toMatch(/HTTP 401/);
+    expect(out).toMatch(/no bearer token was sent/);
+    expect(out).toContain("http://127.0.0.1:4200/api/v1");
+    expect(out).toMatch(/hub\.api_url/);
+    expect(out).toMatch(/missing or invalid authorization header/);
+    expect(out).not.toContain("pw");
+  });
+
+  it("keeps the generic 401 hint when a bearer token was sent", async () => {
+    process.env.HUB_API_TOKEN = "secret-token";
+    fetchMock.mockResolvedValue(new Response("invalid token\n", { status: 401 }));
+    const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    const out = text(result);
+    expect(out).toMatch(/HTTP 401 \(unauthenticated.*HUB_API_TOKEN.*\): invalid token/);
+    expect(out).not.toMatch(/no bearer token was sent/);
+  });
+
   it("refuses to follow redirects", async () => {
     fetchMock.mockResolvedValue(jsonResponse(200, { sessions: [], errors: [] }));
     await callTool("agent_session_find", {});

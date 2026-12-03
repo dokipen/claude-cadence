@@ -34,6 +34,31 @@ function describeStatus(status: number): string {
   return STATUS_HINTS[status] ?? "request failed";
 }
 
+/** The base URL without credentials, query or fragment, safe to show. */
+function displayUrl(baseUrl: string): string {
+  try {
+    const u = new URL(baseUrl);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return "(unparseable URL)";
+  }
+}
+
+/**
+ * Hint for a 401 when no bearer token was sent. The usual cause (#842): the
+ * hub requires a REST token that its reverse proxy adds, and AGENT_HUB_URL
+ * points at the hub directly (agentd on the hub's own host, with
+ * hub.url ws://127.0.0.1:...), so the request skips the proxy.
+ */
+function unauthenticatedWithoutToken(baseUrl: string): string {
+  return (
+    `unauthenticated — no bearer token was sent (HUB_API_TOKEN is unset) to ${displayUrl(baseUrl)}, ` +
+    "and this hub requires one. If the hub's proxy adds the token, point sessions at the proxy: " +
+    "set hub.api_url in this host's agentd config (it becomes AGENT_HUB_URL) and restart agentd. " +
+    "Otherwise provide HUB_API_TOKEN to sessions"
+  );
+}
+
 /** Extract the hub's JSON `error` field, falling back to a trimmed raw body. */
 function extractError(body: string): string | undefined {
   if (!body) return undefined;
@@ -99,9 +124,10 @@ export async function hubRequest(req: HubRequest): Promise<unknown> {
 
   if (!res.ok) {
     const hubMsg = extractError(text);
+    const hint =
+      res.status === 401 && !token ? unauthenticatedWithoutToken(baseUrl) : describeStatus(res.status);
     throw new HubError(
-      `agent-hub returned HTTP ${res.status} (${describeStatus(res.status)})` +
-        (hubMsg ? `: ${hubMsg}` : ""),
+      `agent-hub returned HTTP ${res.status} (${hint})` + (hubMsg ? `: ${hubMsg}` : ""),
       res.status
     );
   }

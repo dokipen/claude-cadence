@@ -452,6 +452,7 @@ Notes:
 - `CADENCE_API_URL` is reserved in request `env` too, because `agent-hub-mcp` falls back to it when `AGENT_HUB_URL` is absent. agentd never sets it; a value in agentd's own environment or a Vault secret still reaches sessions.
 - `HUB_API_TOKEN` is **not** injected. agentd's hub token is an agent credential and stays out of session environments. If your hub requires a token for its REST API, provide `HUB_API_TOKEN` to sessions yourself (e.g. from a Vault secret or agentd's service environment).
 - `hub.api_url`, like `hub.url`, cannot be changed through remote config writes; edit it on the agentd host.
+- **agentd on the hub's own host.** If `hub.url` points at the hub directly (`ws://127.0.0.1:4200/ws/agent`), the derived `AGENT_HUB_URL` (`http://127.0.0.1:4200/api/v1`) skips the reverse proxy too. When the hub runs with `auth.mode: token` and the proxy is what adds the REST token (as `infrastructure/install-caddy-site.sh` does), sessions on that host then get `HTTP 401 missing or invalid authorization header` from `agent_session_find` / `agent_session_send`, while sessions on other hosts work. Set `hub.api_url` to the proxied URL, e.g. `api_url: "https://cadence.example.com/api/v1"`, and restart agentd; sessions started before the restart keep the old value (#842).
 
 ### Session environment: stripped credential variables
 
