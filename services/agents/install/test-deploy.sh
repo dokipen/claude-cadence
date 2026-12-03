@@ -1505,4 +1505,54 @@ check "interrupted preflight: exits promptly" yes "$([[ $(( $(date +%s) - t0 )) 
 check "interrupted preflight: scratch dir removed" "" "$(find "$PRE" -mindepth 1)"
 lacks "interrupted preflight: never detached" "launchctl bootstrap" "$(calls)"
 
+# 22. macOS (#835): sessions that survive the restart on a PTY holder lose
+#     node's Local Network access. A local Darwin deploy that restarted agentd
+#     lists them at the end and says to recreate them.
+bash -c 'exec -a "agentd __pty-holder" sleep 300' & FAKE_H3=$!
+trap 'kill "$FAKE_HOLDER" "${FAKE_AGENTD:-$FAKE_HOLDER}" "${FAKE_H2:-$FAKE_HOLDER}" "$FAKE_H3" 2>/dev/null; chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$TMP/h3.sock"
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [[ "$(ps -o command= -p "$FAKE_H3" 2>/dev/null)" == *"agentd __pty-holder"* ]] && break
+    sleep 0.1
+done
+held_session() { printf '{"id":"held-835","name":"lead-835","state":2,"agent_pid":%s,"holder_socket":"%s","holder_pid":%s}' "$$" "$TMP/h3.sock" "$FAKE_H3" > "$SB/sessions/held.json"; }
+nohold_session() { printf '{"id":"nohold-835","name":"old-835","state":2,"agent_pid":%s}' "$$" > "$SB/sessions/nohold.json"; }
+RUNNING=$'\tstate = running\n\tpid = 4242'
+
+reset; held_session; nohold_session
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_AGENTD_PRINT="$RUNNING" -- --force
+check "lost LAN (darwin, live): exit" 0 "$rc"
+has "lost LAN (darwin, live): warns" "lost node's Local Network access" "$out"
+has "lost LAN (darwin, live): says recreate" "recreate them" "$out"
+has "lost LAN (darwin, live): names the badge" '"lost LAN"' "$out"
+tail_out="${out#*lost node\'s Local Network access}"
+has "lost LAN (darwin, live): lists the held session" "lead-835 (held-835, holder $FAKE_H3, pid $$)" "$tail_out"
+# Negative case: nohold_session is a live session (running agent_pid) with no
+# holder, so its line has no ", holder N" part; it must be absent from the
+# warning block by both id and name.
+lacks "lost LAN (darwin, live): no-holder session id not listed (it died)" "nohold-835" "$tail_out"
+lacks "lost LAN (darwin, live): no-holder session name not listed" "old-835" "$tail_out"
+check "lost LAN (darwin, live): printed after Deploy complete!" yes "$(before "Deploy complete!" "lost node's Local Network access" "$out")"
+
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_AGENTD_PRINT="$RUNNING" -- --force
+check "lost LAN (darwin, none live): exit" 0 "$rc"
+lacks "lost LAN (darwin, none live): no warning" "Local Network access" "$out"
+
+reset; held_session
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 -- --force
+check "lost LAN (darwin, not restarted): exit" 0 "$rc"
+lacks "lost LAN (darwin, not restarted): no warning" "Local Network access" "$out"
+
+reset; held_session
+run AGENTD_DEPLOY_OS=Linux AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_AGENTD_PRINT="$RUNNING" -- --force
+check "lost LAN (linux local): exit" 0 "$rc"
+lacks "lost LAN (linux local): no warning" "Local Network access" "$out"
+
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok STUB_SSH_LIVE="lead-835 (held-835, holder 9, pid 7)" -- --host remote1 --force
+check "lost LAN (remote): exit" 0 "$rc"
+lacks "lost LAN (remote): no warning" "Local Network access" "$out"
+kill "$FAKE_H3" 2>/dev/null || true
+
 if [[ $fails -eq 0 ]]; then echo "all passed"; else echo "$fails failed"; exit 1; fi

@@ -47,7 +47,11 @@ type Manager struct {
 	procIdentity  func(pid int) (ProcIdentity, error) // injectable; nil disables identity/zombie checks
 	// bootID identifies the current boot (read once by NewManager; it cannot
 	// change while agentd runs). Empty when unavailable.
-	bootID     string
+	bootID string
+	// startedAt is when this agentd process created the manager (its start
+	// time, for StaleNetwork). Live sessions created earlier survived a
+	// restart through their pty-holder.
+	startedAt  time.Time
 	noPTYHold  time.Duration // max time a live-PID session may lack a PTY handle; 0 = unlimited
 	noPTYMu    sync.Mutex
 	noPTYSince map[string]time.Time // session ID -> first time seen live without a PTY handle
@@ -185,6 +189,7 @@ func NewManager(store *Store, ptyManager *pty.PTYManager, gitClient *git.Client,
 		vault:       vaultClient,
 		profiles:    profiles,
 		maxSessions: maxSessions,
+		startedAt:   time.Now(),
 	}
 	if ptyManager != nil {
 		m.ptyHasSession = func(id string) bool {

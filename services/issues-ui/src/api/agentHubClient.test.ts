@@ -482,6 +482,18 @@ describe("fetchSession", () => {
     );
   });
 
+  it("parses stale_network (#835) into staleNetwork, defaulting to false when absent", async () => {
+    mockFetch({
+      json: () => Promise.resolve({ session: { ...sessionJson, stale_network: true } }),
+    });
+    const stale = await fetchSession("a", "s");
+    expect(stale.staleNetwork).toBe(true);
+
+    mockFetch({ json: () => Promise.resolve({ session: sessionJson }) });
+    const fresh = await fetchSession("a", "s");
+    expect(fresh.staleNetwork).toBe(false);
+  });
+
   it("throws HubError when the session envelope is missing", async () => {
     mockFetch({ json: () => Promise.resolve(sessionJson) });
     const err = await fetchSession("a", "s").catch((e: unknown) => e);

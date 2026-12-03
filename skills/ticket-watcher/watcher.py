@@ -910,10 +910,18 @@ def _is_private_addr(addr):
     return False
 
 
+# A macOS session that survived an agentd restart on its PTY holder loses
+# node's Local Network access for good (#835).
+STALE_SESSION_HINT = ("If this session was created before the latest agentd "
+                      "restart, recreate it (the hub session list marks it "
+                      "stale_network / \"lost LAN\")")
+
+
 def net_down_message(text):
     """The NETWORK DOWN log line for the latest network error text (#808).
     EHOSTUNREACH to a private address is agentd's macOS Local Network
-    permission (#805), which a restart does not fix; other causes are
+    permission (#805), which a restart does not fix, or a session that
+    outlived an agentd restart (#835, STALE_SESSION_HINT); other causes are
     usually the launching session's dead network proxy (#715)."""
     cause = _net_cause(text or "")
     if not cause:
@@ -923,7 +931,7 @@ def net_down_message(text):
     if code == "EHOSTUNREACH" and addr and _is_private_addr(addr):
         return ("NETWORK DOWN (%s): likely agentd lost macOS Local Network "
                 "permission (see the deploy-agentd skill, #805); restarting "
-                "the watcher will not help" % cause)
+                "the watcher will not help. %s" % (cause, STALE_SESSION_HINT))
     return ("NETWORK DOWN (%s): a restart helps only if the session that "
             "launched the watcher exited or restarted (its network proxy "
             "died): %s" % (cause, NET_RESTART))

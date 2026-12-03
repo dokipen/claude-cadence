@@ -169,6 +169,27 @@ check_live_local() {
     live="$(mark_caller "$live")"
     guard_live_sessions "$FORCE" "localhost" "$live" "$status"
     warn_caller "$live"
+    if [[ "$status" -eq 0 ]]; then LIVE_BEFORE_RESTART="$live"; fi
+}
+
+# Set by check_live_local and deploy_local, read by warn_lost_lan (#835).
+LIVE_BEFORE_RESTART=""
+AGENTD_RESTARTED="false"
+
+# warn_lost_lan — macOS only (#835): a session that survives the agentd
+# restart on its PTY holder (#700) loses node's Local Network access (node
+# gets EHOSTUNREACH to LAN hosts; curl still works), even with stable signing.
+# Only recreating the session fixes it. Sessions without a holder died with
+# the restart and are not listed. Printed last, so it is not scrolled away.
+warn_lost_lan() {
+    [[ "$MODE" == "local" && "$CODESIGN_OS" == "Darwin" && "$AGENTD_RESTARTED" == "true" ]] || return 0
+    local held count
+    held="$(printf '%s\n' "$LIVE_BEFORE_RESTART" | sed 's/  <-- caller: [^()]*$//' |
+        grep -E ', holder [0-9]+, pid [0-9]+\)$' || true)"
+    [[ -n "$held" ]] || return 0
+    count="$(printf '%s\n' "$held" | grep -c .)"
+    warn "$count session(s) were live before this agentd restart and have lost node's Local Network access (node gets EHOSTUNREACH to LAN hosts; curl still works). Granting the permission does not repair them: recreate them. The hub session list and the UI mark them \"lost LAN\" (stale_network):"
+    printf '%s\n' "$held" | sed 's/^/    /' >&2
 }
 
 check_live_remote() {
@@ -1318,6 +1339,7 @@ PLIST
     job="$(launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null || true)"
     if grep -qE '^[[:space:]]*pid = [0-9]+' <<< "$job"; then
         info "agentd is running locally."
+        AGENTD_RESTARTED="true"
     else
         local log_hint="$root_dir/agentd.log"
         if [[ "$ADOPT" == "true" ]]; then
@@ -1336,3 +1358,4 @@ case "$MODE" in
 esac
 
 info "Deploy complete!"
+warn_lost_lan

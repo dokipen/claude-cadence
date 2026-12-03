@@ -28,6 +28,10 @@ function sessionKey(s: AgentSession): string {
 // Set to true to show session state and source for debugging
 const DEBUG_SESSION_STATE = false;
 
+// Shown on sessions agentd flags with stale_network (#835).
+const STALE_NETWORK_TOOLTIP =
+  "Created before the last agentd restart: on macOS this session has lost Local Network access for node (EHOSTUNREACH). Recreate it.";
+
 
 export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessionClick, onKill, isCollapsed, onToggle, children }: SessionListProps) {
   const { optimisticSetDestroying, optimisticResetState } = useSessionsContext();
@@ -121,6 +125,15 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
                         {stripProjectPrefix(as.session.name)}
                         {DEBUG_SESSION_STATE && ` [${as.session.state}][${as.stateSource ?? "?"}]`}
                       </span>
+                      {as.session.staleNetwork && (
+                        <span
+                          className={styles.staleNetworkBadge}
+                          title={STALE_NETWORK_TOOLTIP}
+                          data-testid="stale-network-badge"
+                        >
+                          lost LAN
+                        </span>
+                      )}
                     </>
                   );
                   // Compute a single, mutually exclusive display state.

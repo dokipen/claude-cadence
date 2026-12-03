@@ -10,13 +10,20 @@ tools:
   - grep_search
   - mcp__issues__ticket_get
   - mcp__issues__ticket_list
-  - mcp__issues__ticket_create
   - mcp__issues__ticket_update
   - mcp__issues__ticket_transition
   - mcp__issues__comment_add
   - mcp__issues__label_list
   - mcp__issues__label_add
   - mcp__issues__label_remove
+  - mcp__plugin_cadence_issues-mcp__ticket_get
+  - mcp__plugin_cadence_issues-mcp__ticket_list
+  - mcp__plugin_cadence_issues-mcp__ticket_update
+  - mcp__plugin_cadence_issues-mcp__ticket_transition
+  - mcp__plugin_cadence_issues-mcp__comment_add
+  - mcp__plugin_cadence_issues-mcp__label_list
+  - mcp__plugin_cadence_issues-mcp__label_add
+  - mcp__plugin_cadence_issues-mcp__label_remove
 model: gemini-2.0-flash-exp
 ---
 
@@ -30,8 +37,14 @@ model: gemini-2.0-flash-exp
      - No Edit/Write: This agent is advisory; it identifies issues and provides
        feedback. Fixes are delegated to implementation agents to maintain
        clear separation between review and implementation.
-     - mcp__issues__*: read_file ticket context and create/comment on agent-discovered
-       issues per the /lead workflow's out-of-scope findings convention.
+     - Issues MCP tools are listed under both names: mcp__plugin_cadence_issues-mcp__*
+       (cadence installed as a plugin) and mcp__issues__* (a user-level server
+       named "issues"). Names that match no registered tool are ignored, so
+       listing only one form leaves the agent with no issues tools under the
+       other registration (#816). .github/scripts/check-agent-tools.sh enforces this.
+     - mcp__issues__*: read_file ticket context and comment on tickets. Do not create
+       tickets: report findings to the lead and recommend fixing them in the
+       current PR (the lead decides).
        If a tool call fails, fall back to the equivalent `issues` CLI command.
 -->
 
@@ -139,26 +152,28 @@ Before reviewing, understand the project's stack and conventions:
    - **≤ 8 findings total:** one-line bullet per Suggestion (no detail blocks)
    - **> 8 findings total:** collapse all Suggestions into a single combined bullet (e.g., "Minor suggestions: X, Y, Z")
 
-**Deferred findings:** One-line summary with recommended target and priority. No multi-paragraph justification.
+**Deferred findings (large and unrelated only):** One-line reason and priority. No multi-paragraph justification.
 
 ## Deferred Findings
 
-Not every finding needs to block the current PR. For non-blocking findings (typically Suggestions and some Warnings), recommend a tracking plan:
+**Recommend fixing every finding in the current PR, Suggestions included.** Related work outside the ticket's stated scope (a nearby bug, a cleanup, a missing check) belongs in this PR too; scope creep is fine, and a ticket costs more than the fix.
 
-- **Fix now** — Critical findings, Warnings that are cheap to fix, and **any low-priority finding that is quick to fix based on the code you've already reviewed**. Prefer fixing over deferring when the effort is small — creating a ticket costs more than a simple in-place fix.
-- **Defer** — Findings that are genuinely out of scope or would require significant rework. For each deferred finding:
-  1. Recommend whether it fits an existing issue/phase or needs a new issue
-  2. Reference the current PR: "Discovered in #[PR-NUMBER] review"
-  3. Recommend a priority level (high, medium, or low) — the lead will apply it via the project's ticket provider (native priority field or label, depending on provider)
-  4. Clearly label it as deferred in your review output so the lead can triage
+Recommend deferring only when a finding is **both large and unrelated** to the ticket. For each such finding:
+1. Say why it is large and unrelated
+2. Reference the current PR: "Discovered in #[PR-NUMBER] review"
+3. Recommend a priority level (high, medium, or low)
+4. Label it as deferred in your review output
 
-Deferred findings that result in new issues should default to low priority unless the finding warrants higher.
+Do not create tickets yourself. The lead decides, searches for a duplicate, and files the ticket if one is needed.
 
 Example in review output:
 ```
-**Deferred**:
-- Missing input validation on `parseConfig()` → fits #10 (API hardening phase), medium priority, discovered in #14 review
-- Unused error codes enum → new issue recommended, low priority, discovered in #14 review
+**Fix in this PR**:
+- Missing input validation on `parseConfig()`
+- Unused error codes enum
+
+**Deferred** (large and unrelated):
+- Config loader should move to the shared package used by all services → low priority, discovered in #14 review
 ```
 
 ## Posting Reviews

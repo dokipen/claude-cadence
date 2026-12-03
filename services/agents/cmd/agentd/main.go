@@ -211,6 +211,12 @@ func main() {
 			// non-fatal: continue without restored sessions
 		}
 	}
+	// On macOS, restored live sessions have lost Local Network access for
+	// node (issue #835). StaleNetworkSessions is empty on other platforms.
+	for _, s := range manager.StaleNetworkSessions() {
+		slog.Warn("session predates agentd restart; on macOS it has lost Local Network access for node — recreate it",
+			"id", s.ID, "name", s.Name, "created_at", s.CreatedAt)
+	}
 	// Clean up holders no restored session claims (orphans, stale sockets).
 	manager.SweepHolders()
 
