@@ -1,0 +1,152 @@
+import { useState, useEffect, useCallback } from "react";
+import { createSession } from "../api/agentHubClient";
+import { normalizeRepo } from "../hooks/useAgents";
+import type { Agent, Session } from "../types";
+import type { AgentSession } from "../hooks/useAllSessions";
+import styles from "../styles/agents.module.css";
+
+export type WatcherMode = "lead" | "refine";
+
+export const WATCHER_MODES: readonly WatcherMode[] = ["lead", "refine"];
+
+/** Slash command each watcher session is started with. */
+export const WATCHER_PROMPTS: Record<WatcherMode, string> = {
+  lead: "/cadence:lead-watch --include all",
+  refine: "/cadence:refine-watch",
+};
+
+/** Session name for a project's watcher, e.g. `<projectId>-lead-watcher`. */
+export function watcherSessionName(projectId: string, mode: WatcherMode): string {
+  return `${projectId}-${mode}-watcher`;
+}
+
+/**
+ * The profile to launch a watcher with on the given agent: the first (by key)
+ * non-shell profile bound to the project's repo, or undefined if none.
+ */
+export function watcherProfileKey(agent: Agent, repoUrl: string): string | undefined {
+  const target = normalizeRepo(repoUrl);
+  return Object.entries(agent.profiles)
+    .filter(([, p]) => p.type !== "shell" && !!p.repo && normalizeRepo(p.repo) === target)
+    .map(([key]) => key)
+    .sort()[0];
+}
+
+/** The live (creating/running) watcher session for the mode, if any. */
+function findRunningWatcher(
+  sessions: AgentSession[],
+  projectId: string,
+  mode: WatcherMode,
+): AgentSession | undefined {
+  const name = watcherSessionName(projectId, mode);
+  return sessions.find(
+    (s) => s.session.name === name && (s.session.state === "creating" || s.session.state === "running"),
+  );
+}
+
+interface WatcherLauncherProps {
+  agents: Agent[];
+  /** Unfiltered sessions: a watcher may run on any host. */
+  sessions: AgentSession[];
+  projectId?: string;
+  repoUrl?: string;
+  onLaunched: (session: Session, agentName: string) => void;
+}
+
+export function WatcherLauncher({ agents, sessions, projectId, repoUrl, onLaunched }: WatcherLauncherProps) {
+  const [selectedHost, setSelectedHost] = useState("");
+  const [launching, setLaunching] = useState<WatcherMode | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedHost("");
+    setError(null);
+  }, [projectId]);
+
+  const onlineAgents = agents.filter((a) => a.status === "online");
+  // A host that went offline or disappeared counts as unselected.
+  const selectedAgent = selectedHost ? onlineAgents.find((a) => a.name === selectedHost) : undefined;
+  const profileKey = selectedAgent && repoUrl ? watcherProfileKey(selectedAgent, repoUrl) : undefined;
+
+  const handleLaunch = useCallback(
+    async (mode: WatcherMode) => {
+      if (!projectId || !selectedAgent || !profileKey) return;
+      const host = selectedAgent.name;
+      setLaunching(mode);
+      setError(null);
+      try {
+        const session = await createSession(host, profileKey, watcherSessionName(projectId, mode), [
+          WATCHER_PROMPTS[mode],
+        ]);
+        onLaunched(session, host);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to launch watcher");
+      } finally {
+        setLaunching(null);
+      }
+    },
+    [projectId, selectedAgent, profileKey, onLaunched],
+  );
+
+  if (!projectId || !repoUrl) return null;
+
+  return (
+    <div className={styles.watcherSection} data-testid="watcher-launcher">
+      <h3 className={styles.sidebarTitle}>Watchers</h3>
+      <div className={styles.watcherBody}>
+        <label className={styles.profileLabel} htmlFor="watcher-host-select">
+          Host
+        </label>
+        <select
+          id="watcher-host-select"
+          className={`${styles.select} ${styles.watcherSelect}`}
+          value={selectedAgent ? selectedHost : ""}
+          onChange={(e) => setSelectedHost(e.target.value)}
+          autoComplete="off"
+          data-testid="watcher-host-select"
+        >
+          <option value="">— select host —</option>
+          {onlineAgents.map((a) => (
+            <option key={a.name} value={a.name}>
+              {a.name}
+            </option>
+          ))}
+        </select>
+        {selectedAgent && !profileKey && (
+          <p className={styles.watcherHint} data-testid="watcher-profile-hint">
+            No profile for this project on {selectedAgent.name}
+          </p>
+        )}
+        {WATCHER_MODES.map((mode) => {
+          const running = findRunningWatcher(sessions, projectId, mode);
+          const isLaunching = launching === mode;
+          const label = running
+            ? `${mode}-watch running on ${running.agentName}`
+            : isLaunching
+              ? "Launching…"
+              : `Launch ${mode}-watch`;
+          return (
+            <button
+              key={mode}
+              type="button"
+              className={`${styles.launchButton} ${styles.watcherButton}`}
+              disabled={!profileKey || !!running || launching !== null}
+              onClick={() => void handleLaunch(mode)}
+              data-testid={`launch-${mode}-watch`}
+              title={label}
+            >
+              {label}
+            </button>
+          );
+        })}
+        <div aria-live="polite">
+          {error && (
+            <p className={styles.launcherError} data-testid="watcher-error" role="alert">
+              {error}
+            </p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

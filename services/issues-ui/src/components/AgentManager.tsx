@@ -5,6 +5,7 @@ import { useAgents, normalizeRepo } from "../hooks/useAgents";
 import { SessionList, sessionKey } from "./SessionList";
 import { TilingLayout, MIN_COLUMNS, MAX_COLUMNS } from "./TilingLayout";
 import { AgentLaunchForm } from "./AgentLaunchForm";
+import { WatcherLauncher } from "./WatcherLauncher";
 import { ComponentVersions } from "./ComponentVersions";
 import { MobileSessionView } from "./MobileSessionView";
 import { useSessionsContext } from "../hooks/SessionsContext";
@@ -385,7 +386,15 @@ export function AgentManager({ sessions, sessionsLoaded, selectedProject }: Agen
           onKill={handleTerminated}
           isCollapsed={isCollapsed}
           onToggle={toggleSidebar}
-        />
+        >
+          <WatcherLauncher
+            agents={agents}
+            sessions={sessions}
+            projectId={selectedProject?.id}
+            repoUrl={selectedProject?.repository}
+            onLaunched={handleLaunched}
+          />
+        </SessionList>
         {!isMobile && (
           <div className={styles.tilingContainer}>
             <div className={styles.columnControls} role="group" aria-label="Column controls">

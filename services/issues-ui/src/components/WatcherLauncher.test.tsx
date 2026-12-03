@@ -1,0 +1,227 @@
+// @vitest-environment jsdom
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { render, fireEvent, cleanup, act } from "@testing-library/react";
+import { create } from "@bufbuild/protobuf";
+import { AgentSchema, AgentProfileSchema, SessionSchema } from "../gen/hub/v1/hub_pb";
+import { WatcherLauncher, watcherSessionName, WATCHER_PROMPTS } from "./WatcherLauncher";
+import { createSession } from "../api/agentHubClient";
+import type { Agent, AgentStatus, Session } from "../types";
+import type { AgentSession } from "../hooks/useAllSessions";
+
+vi.mock("../styles/agents.module.css", () => ({ default: {} }));
+
+vi.mock("../api/agentHubClient", () => ({
+  createSession: vi.fn(),
+}));
+
+const mockCreateSession = vi.mocked(createSession);
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+const PID = "cmabcdefghijklmnopqrstuvw";
+const REPO = "https://github.com/example/repo";
+
+const profile = (repo: string, type = "claude") =>
+  create(AgentProfileSchema, { description: "", repo, type });
+
+const makeAgent = (
+  name: string,
+  status: AgentStatus = "online",
+  profiles: Record<string, ReturnType<typeof profile>> = { "zz-claude": profile(REPO), "aa-claude": profile(`${REPO}.git`) },
+): Agent =>
+  create(AgentSchema, {
+    name,
+    profiles,
+    status,
+    lastSeen: "2024-01-01T00:00:00Z",
+  }) as unknown as Agent;
+
+const makeSession = (id: string, name: string, state: string, agentName = "host-b"): AgentSession => ({
+  agentName,
+  session: create(SessionSchema, {
+    id,
+    name,
+    agentProfile: "default",
+    state,
+    createdAt: "2024-01-01T00:00:00Z",
+    repoUrl: REPO,
+  }),
+});
+
+function renderLauncher(overrides: Partial<React.ComponentProps<typeof WatcherLauncher>> = {}) {
+  const onLaunched = vi.fn();
+  const utils = render(
+    <WatcherLauncher
+      agents={[makeAgent("host-a"), makeAgent("host-off", "offline")]}
+      sessions={[]}
+      projectId={PID}
+      repoUrl={REPO}
+      onLaunched={onLaunched}
+      {...overrides}
+    />,
+  );
+  return { ...utils, onLaunched };
+}
+
+const buttons = (getByTestId: (id: string) => HTMLElement) => ({
+  lead: getByTestId("launch-lead-watch") as HTMLButtonElement,
+  refine: getByTestId("launch-refine-watch") as HTMLButtonElement,
+});
+
+describe("watcherSessionName", () => {
+  it("builds per-project watcher names", () => {
+    expect(watcherSessionName(PID, "lead")).toBe(`${PID}-lead-watcher`);
+    expect(watcherSessionName(PID, "refine")).toBe(`${PID}-refine-watcher`);
+  });
+});
+
+describe("WatcherLauncher", () => {
+  it("lists online agents only, with a placeholder", () => {
+    const { getByTestId, getByLabelText } = renderLauncher();
+    const select = getByTestId("watcher-host-select") as HTMLSelectElement;
+    expect(getByLabelText("Host")).toBe(select);
+    const values = Array.from(select.options).map((o) => o.value);
+    expect(values).toEqual(["", "host-a"]);
+    expect(select.options[0].textContent).toBe("— select host —");
+  });
+
+  it("renders nothing without a project or repo", () => {
+    const { queryByTestId, rerender } = renderLauncher({ projectId: undefined });
+    expect(queryByTestId("watcher-launcher")).toBeNull();
+    rerender(<WatcherLauncher agents={[makeAgent("host-a")]} sessions={[]} projectId={PID} onLaunched={vi.fn()} />);
+    expect(queryByTestId("watcher-launcher")).toBeNull();
+  });
+
+  it("disables buttons until a host is selected", () => {
+    const { getByTestId, queryByTestId } = renderLauncher();
+    let b = buttons(getByTestId);
+    expect(b.lead.disabled).toBe(true);
+    expect(b.refine.disabled).toBe(true);
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });
+    b = buttons(getByTestId);
+    expect(b.lead.disabled).toBe(false);
+    expect(b.refine.disabled).toBe(false);
+    expect(queryByTestId("watcher-profile-hint")).toBeNull();
+  });
+
+  it("shows a hint and keeps buttons disabled when the host has no matching profile", () => {
+    const agent = makeAgent("host-c", "online", {
+      shell: profile(REPO, "shell"),
+      other: profile("https://github.com/example/other"),
+      norepo: profile(""),
+    });
+    const { getByTestId } = renderLauncher({ agents: [agent] });
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-c" } });
+    expect(getByTestId("watcher-profile-hint").textContent).toContain("host-c");
+    const b = buttons(getByTestId);
+    expect(b.lead.disabled).toBe(true);
+    expect(b.refine.disabled).toBe(true);
+  });
+
+  it("launches lead-watch with the first matching profile by key", async () => {
+    const session = create(SessionSchema, { id: "s1", name: `${PID}-lead-watcher`, state: "creating" }) as Session;
+    mockCreateSession.mockResolvedValueOnce(session);
+    const { getByTestId, onLaunched } = renderLauncher();
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });
+    await act(async () => {
+      fireEvent.click(getByTestId("launch-lead-watch"));
+    });
+    expect(mockCreateSession).toHaveBeenCalledWith("host-a", "aa-claude", `${PID}-lead-watcher`, [
+      "/cadence:lead-watch --include all",
+    ]);
+    expect(onLaunched).toHaveBeenCalledWith(session, "host-a");
+  });
+
+  it("launches refine-watch", async () => {
+    const session = create(SessionSchema, { id: "s2", name: `${PID}-refine-watcher`, state: "creating" }) as Session;
+    mockCreateSession.mockResolvedValueOnce(session);
+    const { getByTestId, onLaunched } = renderLauncher();
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });
+    await act(async () => {
+      fireEvent.click(getByTestId("launch-refine-watch"));
+    });
+    expect(mockCreateSession).toHaveBeenCalledWith("host-a", "aa-claude", `${PID}-refine-watcher`, [
+      WATCHER_PROMPTS.refine,
+    ]);
+    expect(WATCHER_PROMPTS.refine).toBe("/cadence:refine-watch");
+    expect(onLaunched).toHaveBeenCalledWith(session, "host-a");
+  });
+
+  it("shows Launching… while the request is pending", async () => {
+    let resolve: (s: Session) => void = () => {};
+    mockCreateSession.mockReturnValueOnce(new Promise<Session>((r) => { resolve = r; }));
+    const { getByTestId } = renderLauncher();
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });
+    act(() => {
+      fireEvent.click(getByTestId("launch-lead-watch"));
+    });
+    const b = buttons(getByTestId);
+    expect(b.lead.textContent).toBe("Launching…");
+    expect(b.lead.disabled).toBe(true);
+    await act(async () => {
+      resolve(create(SessionSchema, { id: "s3" }) as Session);
+    });
+    expect(buttons(getByTestId).lead.textContent).toBe("Launch lead-watch");
+  });
+
+  it("disables a mode whose watcher is running or creating on any host", () => {
+    const { getByTestId } = renderLauncher({
+      sessions: [
+        makeSession("w1", `${PID}-lead-watcher`, "running", "host-b"),
+        makeSession("w2", `${PID}-refine-watcher`, "creating", "host-z"),
+      ],
+    });
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });
+    const b = buttons(getByTestId);
+    expect(b.lead.disabled).toBe(true);
+    expect(b.lead.textContent).toContain("host-b");
+    expect(b.refine.disabled).toBe(true);
+    expect(b.refine.textContent).toContain("host-z");
+  });
+
+  it("ignores stopped/error watchers and other projects' watchers", () => {
+    const { getByTestId } = renderLauncher({
+      sessions: [
+        makeSession("w1", `${PID}-lead-watcher`, "stopped"),
+        makeSession("w2", `${PID}-refine-watcher`, "error"),
+        makeSession("w3", "cmzzzzzzzzzzzzzzzzzzzzzzz-lead-watcher", "running"),
+      ],
+    });
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });
+    const b = buttons(getByTestId);
+    expect(b.lead.disabled).toBe(false);
+    expect(b.lead.textContent).toBe("Launch lead-watch");
+    expect(b.refine.disabled).toBe(false);
+  });
+
+  it("shows launch errors inline and does not call onLaunched", async () => {
+    mockCreateSession.mockRejectedValueOnce(new Error("hub unreachable"));
+    const { getByTestId, onLaunched } = renderLauncher();
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });
+    await act(async () => {
+      fireEvent.click(getByTestId("launch-lead-watch"));
+    });
+    expect(getByTestId("watcher-error").textContent).toBe("hub unreachable");
+    expect(onLaunched).not.toHaveBeenCalled();
+  });
+
+  it("treats a selected host that goes offline as unselected", () => {
+    const { getByTestId, rerender } = renderLauncher();
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });
+    expect(buttons(getByTestId).lead.disabled).toBe(false);
+    rerender(
+      <WatcherLauncher
+        agents={[makeAgent("host-a", "offline")]}
+        sessions={[]}
+        projectId={PID}
+        repoUrl={REPO}
+        onLaunched={vi.fn()}
+      />,
+    );
+    expect((getByTestId("watcher-host-select") as HTMLSelectElement).value).toBe("");
+    expect(buttons(getByTestId).lead.disabled).toBe(true);
+  });
+});

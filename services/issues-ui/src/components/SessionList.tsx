@@ -17,6 +17,8 @@ interface SessionListProps {
   onKill?: (key: string) => void;
   isCollapsed: boolean;
   onToggle: () => void;
+  /** Extra sidebar content (e.g. the watcher launcher), rendered under the header. */
+  children?: React.ReactNode;
 }
 
 function sessionKey(s: AgentSession): string {
@@ -27,7 +29,7 @@ function sessionKey(s: AgentSession): string {
 const DEBUG_SESSION_STATE = false;
 
 
-export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessionClick, onKill, isCollapsed, onToggle }: SessionListProps) {
+export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessionClick, onKill, isCollapsed, onToggle, children }: SessionListProps) {
   const { optimisticSetDestroying, optimisticResetState } = useSessionsContext();
 
   const handleKill = async (e: React.MouseEvent, agentName: string, sessionId: string, originalState: string) => {
@@ -70,6 +72,7 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
           <div className={styles.sidebarHeaderContainer}>
             <h3 className={styles.sidebarTitle}>Agents</h3>
           </div>
+          {children}
           {agents.length === 0 && (
             <p className={styles.sidebarEmpty}>No agents registered.</p>
           )}
