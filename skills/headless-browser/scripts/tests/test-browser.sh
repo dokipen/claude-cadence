@@ -210,13 +210,20 @@ cat > "$HSTUBS/openbox" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "$STUB_HDIR/openbox.$$"
 echo "$$" >> "$STUB_HDIR/openbox.pids"
-printf 'DISPLAY=%s XAUTHORITY=%s\n' "${DISPLAY:-}" "${XAUTHORITY:-}" > "$STUB_HDIR/openbox.env.$$"
+printf 'DISPLAY=%s XAUTHORITY=%s XDG_CONFIG_DIRS=%s XDG_DATA_DIRS=%s SESSION_MANAGER=%s DBUS=%s\n' "${DISPLAY:-}" "${XAUTHORITY:-}" \
+    "${XDG_CONFIG_DIRS:-}" "${XDG_DATA_DIRS:-}" "${SESSION_MANAGER:-}" "${DBUS_SESSION_BUS_ADDRESS:-}" > "$STUB_HDIR/openbox.env.$$"
 if [[ -n "${STUB_WM_FAIL:-}" ]]; then echo "openbox: cannot open display" >&2; exit 1; fi
 mkdir -p "$STUB_LISTEN"
 [[ -z "${STUB_WM_TCP:-}" ]] || echo "0.0.0.0:$STUB_WM_TCP" > "$STUB_LISTEN/$$"
 sleep 300 & child=$!
 trap 'kill $child 2>/dev/null; rm -f "$STUB_LISTEN/$$"; exit 0' TERM INT
 wait $child
+EOF
+#   STUB_XPROP_NONE=1           the root window names no WM
+cat > "$HSTUBS/xprop" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${STUB_XPROP_NONE:-}" ]]; then echo "_NET_SUPPORTING_WM_CHECK:  not found."; exit 0; fi
+echo "_NET_SUPPORTING_WM_CHECK(WINDOW): window id # 0x200001"
 EOF
 chmod +x "$HSTUBS"/*
 mkdir -p "$TMP/novnc" "$TMP/novnc-empty"
@@ -235,7 +242,7 @@ export HB_STATE_ROOT="$ROOT" HB_CHROMIUM="$STUBS/chromium" HB_START_TIMEOUT=5 HB
 export HB_FORCE_SS_CHECK=1
 export STUB_ARGV="$TMP/argv" STUB_LAUNCHES="$TMP/launches"
 export STUB_HDIR="$TMP/hd" STUB_LISTEN="$TMP/listen" HB_X11_DIR="$TMP/x11" HB_X_LOCK_DIR="$TMP/xlock"
-export HB_XVFB="$HSTUBS/Xvfb" HB_XAUTH="$HSTUBS/xauth" HB_OPENBOX="$HSTUBS/openbox" HB_X11VNC="$HSTUBS/x11vnc" HB_WEBSOCKIFY="$HSTUBS/websockify"
+export HB_XVFB="$HSTUBS/Xvfb" HB_XAUTH="$HSTUBS/xauth" HB_OPENBOX="$HSTUBS/openbox" HB_XPROP="" HB_X11VNC="$HSTUBS/x11vnc" HB_WEBSOCKIFY="$HSTUBS/websockify"
 export HB_NOVNC_DIR="$TMP/novnc"
 # Abstract X sockets come from this fixture, never the host's /proc/net/unix.
 export HB_PROC_NET_UNIX="$TMP/net_unix"
@@ -752,8 +759,14 @@ check "x11vnc launched once" 1 "$(hcount x11vnc)"
 check "websockify launched once" 1 "$(hcount websockify)"
 check "state pid files match launches" "$XP $OP $VP $WP" "$(hpid Xvfb) $(hpid openbox) $(hpid x11vnc) $(hpid websockify)"
 check "openbox argv" "--sm-disable --config-file $ROOT/h1/openbox-rc.xml " "$(hflat openbox)"
-check "openbox on the session display" "DISPLAY=:99 XAUTHORITY=$ROOT/h1/xauth" "$(cat "$STUB_HDIR/openbox.env.$OP")"
+check "openbox env: session display, session XDG dirs, no session manager or D-Bus" \
+    "DISPLAY=:99 XAUTHORITY=$ROOT/h1/xauth XDG_CONFIG_DIRS=$ROOT/h1/home/.config XDG_DATA_DIRS=$ROOT/h1/home/.local/share SESSION_MANAGER= DBUS=" \
+    "$(cat "$STUB_HDIR/openbox.env.$OP")"
 has "openbox config is an openbox_config" "<openbox_config" "$(cat "$ROOT/h1/openbox-rc.xml")"
+has "openbox config points at the session menu" "<menu><file>$ROOT/h1/openbox-menu.xml</file></menu>" "$(cat "$ROOT/h1/openbox-rc.xml")"
+has "openbox root menu is empty" '<menu id="root-menu" label=""/></openbox_menu>' "$(cat "$ROOT/h1/openbox-menu.xml")"
+check "openbox rc mode 600" 600 "$(mode "$ROOT/h1/openbox-rc.xml")"
+check "openbox menu mode 600" 600 "$(mode "$ROOT/h1/openbox-menu.xml")"
 PW="$(cat "$ROOT/h1/vncpass")"
 check "vncpass is 8 alphanumerics" yes "$(yn re "$PW" '^[A-Za-z0-9]{8}$')"
 check "vncpass mode 600" 600 "$(mode "$ROOT/h1/vncpass")"
@@ -1165,6 +1178,20 @@ check "openbox failure: Xvfb gone" no "$(alive "$(hpid Xvfb)")"
 check "openbox failure: no chromium, x11vnc or websockify" "0 0 0" "$(nlaunch) $(hcount x11vnc) $(hcount websockify)"
 check "openbox failure: no dir" no "$(exists "$ROOT/wmf")"
 check "openbox failure: no X files" "" "$(xfiles)"
+
+hreset
+rc=0; out="$(HB_XPROP="$HSTUBS/xprop" HB_SESSION=wmx HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)" || rc=$?
+check "xprop sees the WM: start ok" 0 "$rc"
+has "xprop sees the WM: headed" "helpers=ok" "$out"
+HB_SESSION=wmx bash "$BROWSER" stop > /dev/null 2>&1
+hreset
+rc=0; out="$(STUB_XPROP_NONE=1 HB_XPROP="$HSTUBS/xprop" HB_SESSION=wmn HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)" || rc=$?
+check "WM never on the root window fails start" 1 "$rc"
+has "WM never ready message" "did not manage display :99 within 5s" "$out"
+wait_for all_gone "$(hpid openbox)" "$(hpid Xvfb)" || true
+check "WM never ready: openbox gone" no "$(alive "$(hpid openbox)")"
+check "WM never ready: Xvfb gone" no "$(alive "$(hpid Xvfb)")"
+check "WM never ready: no dir" no "$(exists "$ROOT/wmn")"
 
 hreset
 rc=0; out="$(STUB_XAUTH_FAIL=1 HB_SESSION=xaf HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)" || rc=$?

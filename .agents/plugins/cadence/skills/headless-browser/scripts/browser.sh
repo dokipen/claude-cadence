@@ -17,7 +17,7 @@
 #      PLAYWRIGHT_BROWSERS_PATH, HB_OWNER_PID, HB_SSH_HOST, HB_LOCAL_PORT,
 #      HB_NO_SANDBOX, HB_START_TIMEOUT, HB_WATCHDOG_INTERVAL.
 # Headed: HB_HEADED (1 headed, 0 headless, unset: reuse whatever runs, else
-#      headless), HB_NOVNC_DIR, HB_XVFB, HB_XAUTH, HB_OPENBOX, HB_X11VNC,
+#      headless), HB_NOVNC_DIR, HB_XVFB, HB_XAUTH, HB_OPENBOX, HB_XPROP, HB_X11VNC,
 #      HB_WEBSOCKIFY.
 # Test-only: HB_FORCE_SS_CHECK=1 runs the ss loopback check on any OS when ss
 #      is on PATH (the tests stub ss on macOS). HB_LOCK_GRACE (default 15) is
@@ -267,10 +267,12 @@ find_tool() {
 # find_headed_tools: Xvfb, xauth, openbox, x11vnc, websockify, the noVNC web dir and
 # ss. Dies, before anything starts, naming every missing piece.
 find_headed_tools() {
-    MISSING="" XVFB="" XAUTH="" OPENBOX="" X11VNC="" WEBSOCKIFY=""
+    MISSING="" XVFB="" XAUTH="" OPENBOX="" XPROP="" X11VNC="" WEBSOCKIFY=""
     find_tool XVFB HB_XVFB Xvfb
     find_tool XAUTH HB_XAUTH xauth
     find_tool OPENBOX HB_OPENBOX openbox
+    # Optional: a stronger openbox readiness check (start_wm).
+    XPROP="${HB_XPROP-$(command -v xprop 2>/dev/null || true)}"
     find_tool X11VNC HB_X11VNC x11vnc
     find_tool WEBSOCKIFY HB_WEBSOCKIFY websockify
     command -v ss >/dev/null 2>&1 || MISSING+=" ss(iproute2)"
@@ -542,24 +544,48 @@ start_headed_helpers() {
 # dialogs (the file chooser included) are drawn without their Open/Cancel
 # buttons, so a human cannot finish a file pick over noVNC. openbox runs with
 # a per-session config file, which is also its kill-safety marker.
+# Locked down for a VNC user: an empty root menu of its own, XDG dirs that all
+# point into the session (so no system menu.xml or autostart is read), no
+# session manager or D-Bus. Its built-in bindings are only focus, raise,
+# lower, Alt-Tab and Alt-F4; none opens a menu or runs a program.
 start_wm() {
-    local pid i
+    local pid i old_umask ready=""
+    old_umask="$(umask)"; umask 077
+    mkdir -p "$DIR/home/.local/share"
     printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
-        '<openbox_config xmlns="http://openbox.org/3.4/rc"></openbox_config>' > "$DIR/openbox-rc.xml"
+        '<openbox_menu xmlns="http://openbox.org/3.4/menu"><menu id="root-menu" label=""/></openbox_menu>' \
+        > "$DIR/openbox-menu.xml"
+    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+        '<openbox_config xmlns="http://openbox.org/3.4/rc">' \
+        "  <menu><file>$DIR/openbox-menu.xml</file></menu>" \
+        '</openbox_config>' > "$DIR/openbox-rc.xml"
     HOME="$DIR/home" XDG_CONFIG_HOME="$DIR/home/.config" XDG_CACHE_HOME="$DIR/home/.cache" \
-        nohup env "DISPLAY=:$DISPLAY_NUM" "XAUTHORITY=$DIR/xauth" \
+        nohup env -u SESSION_MANAGER -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR \
+        "DISPLAY=:$DISPLAY_NUM" "XAUTHORITY=$DIR/xauth" \
+        "XDG_CONFIG_DIRS=$DIR/home/.config" "XDG_DATA_HOME=$DIR/home/.local/share" \
+        "XDG_DATA_DIRS=$DIR/home/.local/share" \
         "$OPENBOX" --sm-disable --config-file "$DIR/openbox-rc.xml" \
         >> "$DIR/openbox.log" 2>&1 < /dev/null &
     pid=$!
     printf '%s\n' "$pid" > "$DIR/openbox.pid"
+    umask "$old_umask"
     wait_ours "$pid" "$DIR/openbox-rc.xml"
-    # openbox has no readiness signal; one that survives half a second has
-    # connected to the display and claimed it.
-    for ((i = 0; i < 5; i++)); do
+    # Ready once the root window names a WM (_NET_SUPPORTING_WM_CHECK, via
+    # xprop when installed), or, without xprop, once openbox has survived
+    # half a second on the display.
+    for ((i = 0; i < 50; i++)); do
         alive "$pid" || fail_start "openbox ($OPENBOX) exited on display :$DISPLAY_NUM. Log tail:
 $(log_tail "$DIR/openbox.log")"
+        if [[ -n "$XPROP" ]]; then
+            if DISPLAY=":$DISPLAY_NUM" XAUTHORITY="$DIR/xauth" "$XPROP" -root _NET_SUPPORTING_WM_CHECK 2>/dev/null \
+                | grep -q 'window id'; then ready=1; break; fi
+        elif (( i >= 5 )); then
+            ready=1; break
+        fi
         sleep 0.1
     done
+    [[ -n "$ready" ]] || fail_start "openbox ($OPENBOX) did not manage display :$DISPLAY_NUM within 5s. Log tail:
+$(log_tail "$DIR/openbox.log")"
 }
 
 # refresh_lock: touch the start lock between slow phases, so a waiter sees a
