@@ -566,7 +566,7 @@ cmd_start() {
     if [[ -n "$headed" ]]; then
         start_xvfb "$timeout"
         # No window manager: the window is placed at 0,0 and sized to the screen.
-        args+=(--ozone-platform=x11 --window-position=0,0 --window-size=1280,800)
+        args+=(--ozone-platform=x11 --window-position=0,0 "--window-size=1280,800")
         xenv+=("DISPLAY=:$DISPLAY_NUM" "XAUTHORITY=$DIR/xauth")
     else
         args+=(--headless=new)

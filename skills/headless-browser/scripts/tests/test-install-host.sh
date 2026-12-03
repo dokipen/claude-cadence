@@ -104,10 +104,9 @@ for c in bash env dirname sed grep cat; do
     ln -sf "$(command -v "$c")" "$REALBIN/$c"
 done
 run_noapt() {
-    local envargs=("$@")
     : > "$CALLS"
     rc=0
-    out="$(env -u SUDO_USER "${envargs[@]+"${envargs[@]}"}" PATH="$NOAPT:$REALBIN" "$BASH" "$INSTALL" 2>&1)" || rc=$?
+    out="$(env -u SUDO_USER PATH="$NOAPT:$REALBIN" "$BASH" "$INSTALL" 2>&1)" || rc=$?
 }
 
 # 1. macOS: nothing to do.
