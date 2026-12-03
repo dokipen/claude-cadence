@@ -123,7 +123,7 @@ if command -v apt-get >/dev/null 2>&1; then
 else
     echo "apt-get not found. For headed mode (HB_HEADED=1), install with your package manager: Xvfb, xauth, x11vnc, noVNC (vnc.html) and websockify (Debian names: ${HEADED_PACKAGES[*]})."
     if command -v pacman >/dev/null 2>&1; then
-        echo "  Arch: pacman -S xorg-server-xvfb xorg-xauth x11vnc; novnc and python-websockify are AUR packages."
+        echo "  Arch: pacman -Syu xorg-server-xvfb xorg-xauth x11vnc (extra), then the AUR package novnc (it pulls in the AUR websockify)."
         echo "  Without the AUR: pipx install websockify (then HB_WEBSOCKIFY=<path> if it is not on agentd's PATH) and"
         echo "  git clone https://github.com/novnc/noVNC <dir> (then HB_NOVNC_DIR=<dir>)."
     fi
