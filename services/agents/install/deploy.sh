@@ -778,8 +778,14 @@ else
     build_binary build
     # Sign before deploy_local stops the running agentd, so a stuck keychain
     # prompt or a signing error never leaves agentd stopped.
+    # Compare against the binary this deploy replaces: an adopted install.sh
+    # install lives at its plist's path, not under $BIN_DIR.
     if [[ "$CODESIGN_OS" == "Darwin" ]]; then
-        sign_binary "$SERVICE_DIR/agentd" "$BIN_DIR/agentd"
+        if [[ "$ADOPT" == "true" ]]; then
+            sign_binary "$SERVICE_DIR/agentd" "$ADOPT_BIN"
+        else
+            sign_binary "$SERVICE_DIR/agentd" "$BIN_DIR/agentd"
+        fi
     fi
 fi
 

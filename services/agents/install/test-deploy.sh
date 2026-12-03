@@ -1219,6 +1219,28 @@ reset
 run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_IDENTITIES="$IDS" -- --force --host remote1
 lacks "remote: no codesign" "codesign" "$(calls)"
 
+# 21a. An adopted install.sh install (#810) is signed too, before its job is
+#      booted out, and the identity check reads the adopted binary (not a
+#      decoy left at AGENTD_BIN_DIR).
+reset; adopt_setup
+signed_as "$UL/agentd" "$DEVREQ"
+signed_as "$SB/bin/agentd" 'cdhash H"decoy"'
+run AGENTD_DEPLOY_OS=Darwin STUB_IDENTITIES="$IDS" -- --force
+c="$(calls)"
+check "adopt signed: exit" 0 "$rc"
+has "adopt signed: signs the build with Developer ID" "codesign --force --sign $DEVID --identifier com.cadence.agentd --timestamp=none $SVC/agentd" "$c"
+check "adopt signed: signs before bootout" yes "$(before "codesign --force" "launchctl bootout" "$c")"
+has "adopt signed: reads the adopted binary's requirement" "codesign -d -r - $UL/agentd" "$c"
+lacks "adopt signed: never reads AGENTD_BIN_DIR's binary" "codesign -d -r - $SB/bin/agentd" "$c"
+lacks "adopt same identity: no warning" "code identity changed" "$out"
+check "adopt signed: binary replaced" "fake" "$(cat "$UL/agentd")"
+reset; adopt_setup
+signed_as "$UL/agentd" 'cdhash H"oldbuild"'
+signed_as "$SB/bin/agentd" "$DEVREQ"
+run AGENTD_DEPLOY_OS=Darwin STUB_IDENTITIES="$IDS" -- --force
+check "adopt changed identity: exit" 0 "$rc"
+has "adopt changed identity: Local Network warning" "Privacy & Security > Local Network" "$out"
+
 # --detach: preflight in the caller signs a scratch copy, never the build.
 # A private TMPDIR keeps the scratch copies (and the stub's .req sidecars) here.
 PRE="$TMP/preflight"; mkdir -p "$PRE"
