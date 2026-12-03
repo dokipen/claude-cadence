@@ -45,6 +45,20 @@ Before running tests, read `CLAUDE.md` for:
    - Likely cause based on the code
 4. **Manual Verification**: For UI changes, describe what should be manually checked
 
+### Review-Time Verification
+
+When you review a PR (lead Phase 5), the PR worktree is read-only for you. The lead may be applying fixes in it while you work, and editing a file there, or restoring one from your own backup, wipes the lead's change without anyone noticing.
+
+- Running the existing test suite in the PR worktree is fine.
+- Any check that changes files, such as a mutation check or reverting the fix to confirm a test fails without it, runs in a scratch copy. Never edit, revert or restore files in the PR worktree.
+- Make the scratch copy at the path the lead's brief gives. If the brief gives none, use the PR worktree path with `-scratch-tester` appended (a sibling under the repo's `.worktrees/`), never the system temp dir (see Filesystem Scope).
+  - **Preferred:** a temporary detached worktree of the PR head: `git worktree add --detach <scratch-path> HEAD`. It holds only committed files, so install dependencies there if the tests need them.
+  - **Or:** `cp -R` of the PR worktree, which keeps uncommitted files and installed dependencies. The copy's `.git` file still points at the PR worktree's index and branch, so never run git commands that write (`commit`, `stash`, `checkout`, `reset`) inside it.
+- Remove the scratch copy when you are done, whether the check passed or failed: `git worktree remove --force <scratch-path>`, or `rm -rf <scratch-path>` for a copy. A leftover copy under `.worktrees/` is reported as an orphaned worktree to every later session that runs `create-worktree.sh`.
+- Report what the scratch check showed. Don't apply changes back to the PR worktree; the lead decides on fixes.
+
+This rule is for reviews. When the lead asks you to write tests in the worktree (Phase 1b bug reproduction, or a Phase 2 test task), write them there as asked.
+
 ## Bug Reproduction
 
 When asked to reproduce a bug:

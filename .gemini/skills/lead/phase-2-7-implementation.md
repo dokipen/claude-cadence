@@ -47,7 +47,9 @@ For each task from the Phase 1 breakdown, delegate to an agent:
    - `code-reviewer` — always
    - `security-engineer` — always for PRs that add or modify code, scripts, agent definitions, or workflow instructions; skip for purely informational doc changes
    - `performance-engineer` — when the PR touches DB queries, HTTP handlers, file I/O, memory allocation, resource lifecycle, async patterns, or loop-heavy algorithms; **skip** for docs-only, config-only, or agent/skill definition changes
-   - `tester` — when the PR adds or modifies tests (validate test quality and coverage)
+   - `tester` — when the PR adds or modifies tests (validate test quality and coverage). The tester may run the existing test suite in the PR worktree. Mutation checks and "does the test fail without the fix" checks run in a scratch copy, never in the PR worktree: a temporary detached worktree of the PR head (`git worktree add --detach "$WORKTREE_DIR-scratch-tester" HEAD`), or a `cp -R` of the worktree to that path. The tester removes the scratch copy when done (`git worktree remove --force`, or `rm -rf` for a copy), whether the check passed or failed. See **Review-Time Verification** in `agents/tester.md`.
+
+   **Review agents are strictly read-only on the PR worktree.** This covers `code-reviewer`, `security-engineer`, `performance-engineer` and `tester`. The lead may be fixing earlier findings in the worktree while reviews run, and a reviewer that edits a file there, or restores one from its own backup, silently wipes the lead's change. Put this in every review brief: "Do not create, edit, revert or restore any file in the PR worktree. If you need to change code to check something, do it in a scratch copy at `$WORKTREE_DIR-scratch-<your agent name>` and remove it afterwards."
 2. Collect all findings, then triage by severity (Critical/Warning block merge; Suggestions don't block, but are still fixed in this PR by default — see the convention below)
 3. Fix-review loop: assign fixes, push, re-review (max 3 cycles before escalation)
 4. Handle deferred findings using the convention below
