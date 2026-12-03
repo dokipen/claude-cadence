@@ -45,7 +45,10 @@
 # repo clone this runs in (<root>/repos/<owner>/<repo>). The lock parent
 # must be owned by the current user and not writable by group or others;
 # every command fails (exit 1) otherwise. acquire creates it with mode 700.
-# The script must run from a file (not bash -s or stdin): acquire and renew
+# Only the lock dir itself is checked: its parent directories must not be
+# group- or world-writable either (someone who can write one could swap
+# the lock dir out). The script must run from a file named by a path with
+# a "/" (e.g. ./device-lock.sh, not bash -s or stdin): acquire and renew
 # start the keepalive from it.
 #
 # The lock is an atomic mkdir of the lock dir, holding an "owner" file with
@@ -437,6 +440,12 @@ take_failed() {
   TAKE_FAILS=$((TAKE_FAILS + 1))
   if [ "$TAKE_FAILS" -ge 10 ] ||
      { [ "$TAKE_FAILS" -ge 2 ] && [ "$(date +%s)" -ge "$deadline" ]; }; then
+    # A failed final write can leave a lock we hold (owner file without
+    # kpid=); release it rather than hold it to the end of the lease while
+    # reporting failure. Same checks as release; errors are ignored.
+    if read_owner "$LOCK" && [ "$O_ID" = "$OWNER" ]; then
+      ( cmd_release ) >/dev/null 2>&1 || true  # FORCE is 0 in acquire
+    fi
     die "cannot take lock $LOCK: creating or writing it failed $TAKE_FAILS times (disk full or lock dir not writable?)"
   fi
   sleep "$POLL"
@@ -444,8 +453,8 @@ take_failed() {
 
 # Fails unless this script is a file the keepalive can be started from.
 need_self() {
-  [ -f "$SELF" ] ||
-    die "cannot find this script as a file ($SELF); run device-lock.sh from a file, not via bash -s or stdin"
+  [ -n "$SELF" ] && [ -f "$SELF" ] ||
+    die "cannot find this script as a file (${SELF:-\$0 has no /}); run device-lock.sh by a path with a / (e.g. ./device-lock.sh), not via bash -s or stdin"
 }
 
 cmd_acquire() {
@@ -483,9 +492,14 @@ cmd_acquire() {
       continue
     fi
     if [ ! -d "$LOCK" ]; then
-      # mkdir failed but there is no lock: it was just released, or the
-      # lock dir is not writable. Retry, but not in a tight loop.
-      take_failed
+      # mkdir failed but there is no lock: it was just released (churn:
+      # retry after $POLL, uncounted, the deadline is checked when the lock
+      # is seen held), or the lock dir is not writable (a real failure).
+      if [ -w "$LOCK_PARENT" ]; then
+        sleep "$POLL"
+      else
+        take_failed
+      fi
       continue
     fi
     now=$(date +%s)
@@ -620,7 +634,12 @@ if [ "$CMD" = _keepalive ]; then
 fi
 
 # This script's absolute path, for starting the keepalive from any cwd.
-SELF="$(CDPATH="" cd -- "$(dirname -- "$0")" >/dev/null && pwd)/${0##*/}"
+# Empty when $0 has no "/" (bash -s or stdin give "bash"; never resolved
+# against $PWD), so need_self fails: run the script by a path with a "/".
+case "$0" in
+  */*) SELF="$(CDPATH="" cd -- "${0%/*}/" >/dev/null && pwd)/${0##*/}" ;;
+  *) SELF="" ;;
+esac
 
 LOCK_PARENT=$(lock_parent)
 # Guard the rm -rf of lock dirs against a dangerous lock parent.

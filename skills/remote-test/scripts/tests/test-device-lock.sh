@@ -915,6 +915,15 @@ run acquire --owner alice
 OUT=$(cd "$ROOT" && bash -s renew --owner alice < "$SCRIPT" 2>"$ROOT/err")
 RC=$?; ERR=$(cat "$ROOT/err"); track
 expect_rc "renew via bash -s refused" 1
+# a file named "bash" in the cwd is never taken for the script
+mkdir -p "$ROOT/cwd"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$ROOT/cwd/bash"
+run release --owner alice
+OUT=$(cd "$ROOT/cwd" && bash -s acquire --owner alice < "$SCRIPT" 2>"$ROOT/err")
+RC=$?; ERR=$(cat "$ROOT/err"); track
+expect_rc "bash -s with a file named bash in the cwd: refused" 1
+expect_contains "bash -s with ./bash: message" "$ERR" "has no /"
+check "bash -s with ./bash: no lock" "lock created" [ ! -e "$LOCK" ]
 OUT=$(cd "$ROOT" && bash -s status < "$SCRIPT" 2>"$ROOT/err")
 RC=$?; ERR=$(cat "$ROOT/err")
 expect_rc "status via bash -s still works" 0
@@ -939,6 +948,27 @@ if [ "$(id -u)" != 0 ]; then
 else
   ok "read-only lock parent: skipped as root"
 fi
+
+# --- a failed final kpid write does not leave our lock held -------------------
+# An mv stub fails moving any owner temp file that has a kpid= line.
+KPMV_BIN="$ROOT/kpmvbin"
+mkdir -p "$KPMV_BIN"
+cat > "$KPMV_BIN/mv" <<'STUB'
+#!/usr/bin/env bash
+PATH="${PATH#*:}"
+for a; do
+  case "$a" in */owner.tmp.*) grep -q '^kpid=' "$a" 2>/dev/null && exit 1 ;; esac
+done
+exec mv "$@"
+STUB
+chmod +x "$KPMV_BIN/mv"
+reset
+PATH="$KPMV_BIN:$PATH" run acquire --owner alice
+expect_rc "final kpid write fails: acquire fails" 1
+expect_contains "final kpid write fails: message" "$ERR" "creating or writing it failed"
+check "final kpid write fails: our lock released" "lock left: $(cat "$LOCK/owner" 2>/dev/null | tr '\n' ' ')" [ ! -e "$LOCK" ]
+leftover=$(find "$REMOTE_TEST_LOCK_DIR" -maxdepth 1 -name 'android-device*' | wc -l | tr -d ' ')
+check "final kpid write fails: nothing left behind" "$leftover left" [ "$leftover" = 0 ]
 
 # --- an orphan keepalive (its kpid never written) exits ------------------------
 reset
