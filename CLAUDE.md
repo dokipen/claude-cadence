@@ -36,10 +36,10 @@ Consuming projects provide their own `CLAUDE.md` with:
 
 ```markdown
 ## Verification
-<your verify command here, e.g.: flutter analyze && flutter test>
+mise run verify
 
 ## Build
-<your build command here, if needed>
+mise run build:<platform>   # if needed, e.g. mise run build:ios
 
 ## Ticket Provider
 provider: github          # or "issues-api"
@@ -50,6 +50,19 @@ project_id: <project-name-or-id> # required for issues-api (accepts name or CUID
 ios_host: <agentd host name>      # optional: host for iOS Simulator tests
 android_host: <agentd host name>  # optional: Mac with the Android device attached
 ```
+
+**Verification and Build: one mise task each (recommended).** Put a single [mise](https://mise.jdx.dev) task in each section, `mise run verify` and `mise run build:<platform>`, rather than a long command line. The task installs and uses the tools pinned in the repo's `mise.toml` and `mise.lock`, so an agent session and CI run exactly the same thing and cannot drift apart. A free-form command (e.g. `flutter analyze && flutter test`) is still supported; nothing parses these sections differently. For mobile projects, use the task names from the mobile-pipeline task contract (`dokipen/mobile-pipeline`, `docs/task-contract.md`):
+
+```markdown
+## Verification
+mise run verify
+
+## Build
+mise run build:ios
+mise run build:android
+```
+
+`verify` is static analysis plus unit tests with no simulator or device; a repo defines only the `build:<platform>` tasks (`ios`, `android`, `macos`, `web`) for platforms it ships. The `## Verification` command is read by `create-pr` pre-flight, which runs the first command it finds.
 
 The `Ticket Provider` section is optional. When omitted, the default provider is `github` (GitHub Issues via `gh` CLI), maintaining full backward compatibility.
 

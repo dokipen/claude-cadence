@@ -90,7 +90,30 @@ Run `claude plugin update cadence@claude-cadence` to update, then restart Claude
 
 ## Project Integration
 
-Claude Cadence agents read your project's `CLAUDE.md` to discover stack-specific commands. Add a `## Verification` section:
+Claude Cadence agents read your project's `CLAUDE.md` to discover stack-specific commands. Add a `## Verification` section, and a `## Build` section if the project has a build step.
+
+**Recommended: one [mise](https://mise.jdx.dev) task per section.** The task installs and uses the tools pinned in the repo (`mise.toml`, `mise.lock`), so an agent and CI run exactly the same thing instead of drifting apart:
+
+```markdown
+## Verification
+mise run verify
+
+## Build
+mise run build:<platform>
+```
+
+For a mobile project, use the task names from the mobile-pipeline task contract (`dokipen/mobile-pipeline`, `docs/task-contract.md`). `verify` runs static analysis and unit tests with no simulator or device; define a `build:<platform>` task (`ios`, `android`, `macos`, `web`) only for the platforms you ship:
+
+```markdown
+## Verification
+mise run verify
+
+## Build
+mise run build:ios
+mise run build:android
+```
+
+**A free-form command still works.** If you don't use mise, put the command line in the section directly:
 
 ```markdown
 ## Verification
