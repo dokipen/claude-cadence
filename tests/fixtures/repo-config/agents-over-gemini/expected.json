@@ -1,0 +1,23 @@
+{
+  "description": "No CLAUDE.md: AGENTS.md beats GEMINI.md.",
+  "ticket_provider": {
+    "file": "AGENTS.md",
+    "provider": "issues-api",
+    "project_id": "from-agents",
+    "api_url": "http://localhost:4002"
+  },
+  "verification": {
+    "file": "AGENTS.md",
+    "command": "make agents"
+  },
+  "remote_test": {
+    "file": "GEMINI.md",
+    "ios_host": "gemini-ios",
+    "android_host": null
+  },
+  "issues_mcp": {
+    "source": "claude-md",
+    "file": "AGENTS.md",
+    "url": "http://localhost:4002/graphql"
+  }
+}

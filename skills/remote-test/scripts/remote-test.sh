@@ -18,11 +18,12 @@
 #           {"host","session_id","session_name","sha","branch","profile","device"}
 #         --dry-run prints the same JSON plus "prompt" and makes no POST/DELETE.
 #         Host: --host, else $REMOTE_TEST_HOST, else android_host:/ios_host:
-#         (by --device) in a "## Remote Test" section of the repo's CLAUDE.md,
+#         (by --device) in a "## Remote Test" section of the repo's CLAUDE.md
+#         (else AGENTS.md, else GEMINI.md; see docs/repo-config.md),
 #         else the first online agent (by name) with matching --os (default
 #         darwin) that has the profile (default <repo>-claude).
 #         Session name: <prefix>-test-<N>-<slug>. Prefix: --prefix, else the
-#         issues project id (CLAUDE.md "## Ticket Provider" project_id, looked
+#         issues project id ("## Ticket Provider" project_id, same files, looked
 #         up by name or id in `issues project list --json`), else the repo name.
 # status  Prints the session JSON, or {"state":"gone"} if the hub says 404.
 # wait    Polls status (default every 30s, up to 1800s) until the session is
@@ -170,23 +171,22 @@ repo_name() {
     printf '%s' "$name"
 }
 
-# claude_md_key SECTION KEY: value of "KEY: value" in "## SECTION" of CLAUDE.md.
-claude_md_key() {
-    local f
-    f="$(repo_top)/CLAUDE.md"
-    [[ -f "$f" ]] || return 0
-    awk -v sec="## $1" -v key="$2:" '
-        { gsub(/\r/, "") }
-        /^```/                 { in_fence = !in_fence; next }
-        in_fence               { next }
-        /^## /                 { in_section = ($0 ~ "^" sec "[[:space:]]*$"); next }
-        in_section && $1 == key { print $2; exit }
-    ' "$f"
+REPO_CONFIG="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../project-ops/scripts/repo-config.sh"
+
+# config_key SECTION KEY: value of "KEY: value" in "## SECTION" of the first of
+# CLAUDE.md, AGENTS.md, GEMINI.md at the repo top that has a real one.
+config_key() {
+    bash "$REPO_CONFIG" get "$1" "$2" "$(repo_top)"
+}
+
+# config_file SECTION: which of those files supplied SECTION (for messages).
+config_file() {
+    bash "$REPO_CONFIG" file "$1" "$(repo_top)"
 }
 
 resolve_prefix() {
     local project projects id
-    project="$(claude_md_key "Ticket Provider" project_id)"
+    project="$(config_key "Ticket Provider" project_id)"
     if [[ -n "$project" ]] && command -v issues >/dev/null 2>&1; then
         projects="$(issues project list --json 2>/dev/null </dev/null | awk 'f || /^[[:space:]]*\[/ {f=1; print}' || true)"
         id="$(printf '%s' "$projects" | jq -r --arg p "$project" \
@@ -354,8 +354,8 @@ cmd_start() {
     if [[ -z "$host" && -n "$DEVICE" ]]; then
         local key="ios_host"
         [[ "$DEVICE" == "android-device" ]] && key="android_host"
-        host="$(claude_md_key "Remote Test" "$key")"
-        [[ -n "$host" ]] && note "host $host from $key in CLAUDE.md"
+        host="$(config_key "Remote Test" "$key")"
+        [[ -n "$host" ]] && note "host $host from $key in $(config_file "Remote Test")"
     fi
     if [[ -n "$host" ]]; then
         valid_part "$host" || usage_err "invalid host name: '$host' (must match ^[A-Za-z0-9._-]+\$, not . or ..)"

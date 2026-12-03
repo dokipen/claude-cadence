@@ -1,0 +1,18 @@
+{
+  "description": "Real but prose-only Verification and Remote Test headings in CLAUDE.md still win: AGENTS.md is not read for them.",
+  "ticket_provider": null,
+  "verification": {
+    "file": "CLAUDE.md",
+    "command": null
+  },
+  "remote_test": {
+    "file": "CLAUDE.md",
+    "ios_host": null,
+    "android_host": null
+  },
+  "issues_mcp": {
+    "source": "default",
+    "file": null,
+    "url": "http://localhost:4000/graphql"
+  }
+}

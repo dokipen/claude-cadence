@@ -1,0 +1,16 @@
+{
+  "description": "AGENTS.md names a non-loopback api_url: issues-mcp must fail closed and name AGENTS.md.",
+  "ticket_provider": {
+    "file": "AGENTS.md",
+    "provider": "issues-api",
+    "project_id": "agents-proj",
+    "api_url": "https://issues.example.com"
+  },
+  "verification": null,
+  "remote_test": null,
+  "issues_mcp": {
+    "source": "claude-md-untrusted",
+    "file": "AGENTS.md",
+    "url": "https://issues.example.com/graphql"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "description": "GEMINI.md names a LAN api_url: untrusted, naming GEMINI.md. The thin CLAUDE.md without the section does not change that.",
+  "ticket_provider": {
+    "file": "GEMINI.md",
+    "provider": null,
+    "project_id": "gem-proj",
+    "api_url": "http://192.168.1.5:4000"
+  },
+  "verification": {
+    "file": "CLAUDE.md",
+    "command": "make test"
+  },
+  "remote_test": null,
+  "issues_mcp": {
+    "source": "claude-md-untrusted",
+    "file": "GEMINI.md",
+    "url": "http://192.168.1.5:4000/graphql"
+  }
+}

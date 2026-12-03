@@ -1,0 +1,19 @@
+{
+  "description": "Only GEMINI.md exists.",
+  "ticket_provider": {
+    "file": "GEMINI.md",
+    "provider": "issues-api",
+    "project_id": "gem-proj",
+    "api_url": "http://[::1]:4100/"
+  },
+  "verification": {
+    "file": "GEMINI.md",
+    "command": "pytest ."
+  },
+  "remote_test": null,
+  "issues_mcp": {
+    "source": "claude-md",
+    "file": "GEMINI.md",
+    "url": "http://[::1]:4100/graphql"
+  }
+}

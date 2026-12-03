@@ -1,0 +1,19 @@
+{
+  "description": "A UTF-8 byte order mark before the first heading is ignored.",
+  "ticket_provider": {
+    "file": "CLAUDE.md",
+    "provider": "issues-api",
+    "project_id": "bom-proj",
+    "api_url": "http://localhost:4000"
+  },
+  "verification": {
+    "file": "CLAUDE.md",
+    "command": "make bom"
+  },
+  "remote_test": null,
+  "issues_mcp": {
+    "source": "claude-md",
+    "file": "CLAUDE.md",
+    "url": "http://localhost:4000/graphql"
+  }
+}

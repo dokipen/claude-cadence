@@ -57,6 +57,8 @@ jobs:
               - '.github/workflows/ci.yml'
             issues-mcp:
               - 'services/issues-mcp/**'
+              # config.test.ts runs the shared config-parser fixtures (#827).
+              - 'tests/fixtures/repo-config/**'
               - '.github/workflows/ci.yml'
             agent-hub-mcp:
               - 'services/agent-hub-mcp/**'
