@@ -781,6 +781,36 @@ describe("SessionOutputTooltip", () => {
         expect(xtermEl.style.transform).toBe("scale(0.5)");
       });
 
+      it("re-renders and re-scales at the PTY size when the size frame arrives after the preview has rendered (no open window, #843)", async () => {
+        // No registry entry: nothing for this session is open in this tab.
+        await hoverAndOpen();
+        const content = document.querySelector('[data-testid="session-output-content"]')!;
+        const xtermEl = content.querySelector<HTMLElement>(".xterm")!;
+        const screen = content.querySelector(".xterm-screen")!;
+        sizeEl(content, { clientWidth: 300, clientHeight: 400 });
+        // First render at xterm's default 80x24, before any size frame.
+        sizeEl(screen, { offsetWidth: 600, offsetHeight: 300 });
+        await flushFrames();
+        expect(xtermInstances[0].cols).toBe(80);
+        expect(xtermEl.style.width).toBe("600px");
+        expect(xtermEl.style.transform).toBe("scale(0.5)");
+        // The server's size frame arrives late: the preview takes the PTY size.
+        await message('3{"columns":200,"rows":50}');
+        expect(xtermInstances[0].resize).toHaveBeenLastCalledWith(200, 50);
+        expect(xtermInstances[0].cols).toBe(200);
+        expect(xtermInstances[0].rows).toBe(50);
+        // The screen re-renders at 200x50 and the scale follows it, not the
+        // stale 80x24 measurement.
+        sizeEl(screen, { offsetWidth: 1500, offsetHeight: 800 });
+        await flushFrames();
+        // min(300/1500, 400/800, 1) = 0.2
+        expect(xtermEl.style.width).toBe("1500px");
+        expect(xtermEl.style.height).toBe("800px");
+        expect(xtermEl.style.transform).toBe("scale(0.2)");
+        // Still read-only: never a resize frame, never anything sent.
+        expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
+      });
+
       it("skips scaling while the screen has no size yet", async () => {
         await hoverAndOpen();
         const content = document.querySelector('[data-testid="session-output-content"]')!;
