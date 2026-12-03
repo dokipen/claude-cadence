@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Self-test for check-plugin-mcp-servers.sh: it must pass on the real plugin
 # manifest and fail, for the right reason, on manifests carrying the #802 bugs
-# (literal $PATH, cwd-relative paths, a bundle that is not tracked) and on
-# servers that start but misbehave.
+# (literal $PATH, cwd-relative paths, a bundle that is not tracked), on
+# servers that start but misbehave, and on an issues-mcp that ignores the
+# session's CLAUDE.md api_url (#813).
 #
 # Usage: bash .github/scripts/tests/test-check-plugin-mcp-servers.sh   (from repo root)
 
@@ -32,10 +33,14 @@ trap 'rm -rf "$WORK"' EXIT
 pass=0
 fail=0
 
-# A one-file MCP server stub. $1 picks how it misbehaves after initialize.
+# A one-file MCP server stub. Its first arg picks how it misbehaves after
+# initialize. It answers tools/call with a tool error; in mode claude-md it
+# first POSTs to <api_url>/graphql from ./CLAUDE.md, as issues-mcp should,
+# and in mode claude-md-root it POSTs to <api_url>/ instead.
 write_stub() {
   cat >"$1" <<'EOF'
 const mode = process.argv[2];
+const fs = require("node:fs");
 let buf = "";
 const reply = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
 process.stdin.on("data", (d) => {
@@ -51,6 +56,13 @@ process.stdin.on("data", (d) => {
     } else if (msg.method === "tools/list") {
       if (mode === "tools-error") reply({ id: msg.id, error: { code: -32603, message: "boom" } });
       else reply({ id: msg.id, result: { tools: mode === "no-tools" ? [] : [{ name: "t", inputSchema: { type: "object" } }] } });
+    } else if (msg.method === "tools/call") {
+      if (mode === "hang-on-call") continue;
+      const done = () => reply({ id: msg.id, result: { content: [{ type: "text", text: "stub" }], isError: true } });
+      const suffix = { "claude-md": "/graphql", "claude-md-root": "/" }[mode];
+      const url = suffix && /^api_url:\s*(\S+)/m.exec(fs.readFileSync("CLAUDE.md", "utf8"))?.[1];
+      if (url) fetch(`${url}${suffix}`, { method: "POST", body: "{}" }).then(done, done);
+      else done();
     }
   }
 });
@@ -83,12 +95,19 @@ stub_only() {
   printf '.mcpServers = {stub: {command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/stub/server.js", "%s"]}}' "$1"
 }
 
+# jq filter: replace every server with one stub server named $1 in mode $2.
+stub_as() {
+  # shellcheck disable=SC2016 # ${CLAUDE_PLUGIN_ROOT} is for the check, not this shell
+  printf '.mcpServers = {"%s": {command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/stub/server.js", "%s"]}}' "$1" "$2"
+}
+
 expect() {
-  # $4: text the failure output must contain, so a case cannot pass by failing
-  # for an unrelated reason.
+  # $4: text the output must contain. For a failure, so a case cannot pass by
+  # failing for an unrelated reason; for a pass, so a check that matters (the
+  # URL probe) cannot silently drop out.
   local want="$1" name="$2" dir="$3" reason="${4:-}" got=0
   bash "$CHECK" "$dir" >"$WORK/out" 2>&1 || got=$?
-  if { [[ "$want" == pass ]] && [[ $got -eq 0 ]]; } ||
+  if { [[ "$want" == pass ]] && [[ $got -eq 0 ]] && grep -qF -- "$reason" "$WORK/out"; } ||
      { [[ "$want" == fail ]] && [[ $got -eq 1 ]] && grep -qF -- "$reason" "$WORK/out"; }; then
     echo "PASS: $name"
     pass=$((pass + 1))
@@ -99,8 +118,22 @@ expect() {
   fi
 }
 
+# The real manifest must run the issues-mcp URL probe: if the issues-mcp key
+# is renamed, the probe would otherwise drop out without failing anything.
+PROBE_PASSED='issues-mcp completed the MCP handshake and listed tools (URL probe passed)'
 make_repo "$WORK/real" '.'
-expect pass "real plugin.json starts every server" "$WORK/real"
+expect pass "real plugin.json starts every server" "$WORK/real" "$PROBE_PASSED"
+
+# An ISSUES_API_URL leaked from the caller must not reach the server (the
+# check passes servers only PATH and HOME), so the probe still drives the
+# CLAUDE.md URL. Port 1 refuses connections, so a leak would fail the probe.
+ISSUES_API_URL=http://127.0.0.1:1 expect pass "a leaked ISSUES_API_URL cannot rescue or break the probe" "$WORK/real" "$PROBE_PASSED"
+
+# The check gives servers its own scratch HOME: an issues-cli config in the
+# caller's HOME (a temp dir here, never a real home) must not leak in.
+mkdir -p "$WORK/caller-home/.issues-cli"
+printf '{"apiUrl": "http://127.0.0.1:1"}\n' >"$WORK/caller-home/.issues-cli/config.json"
+HOME="$WORK/caller-home" expect pass "an issues-cli config in the caller's HOME does not leak in" "$WORK/real" "$PROBE_PASSED"
 
 # shellcheck disable=SC2016 # jq filters and messages, not shell expansions
 {
@@ -147,6 +180,22 @@ expect fail "a crash after initialize fails" "$WORK/crash" 'exited (code 3'
 
 make_repo "$WORK/hang" "$(stub_only hang)"
 CHECK_PLUGIN_MCP_TIMEOUT_MS=1000 expect fail "a server that never answers times out" "$WORK/hang" 'response within 1000 ms'
+
+# The issues-mcp URL probe is keyed by name: the same stub fails as
+# issues-mcp when it never contacts the CLAUDE.md api_url, and passes when it
+# does.
+make_repo "$WORK/issues-ignores-claude-md" "$(stub_as issues-mcp ok)"
+expect fail "an issues-mcp that ignores the CLAUDE.md api_url fails" "$WORK/issues-ignores-claude-md" 'issues-mcp did not reach the CLAUDE.md api_url'
+
+make_repo "$WORK/issues-reads-claude-md" "$(stub_as issues-mcp claude-md)"
+expect pass "an issues-mcp that uses the CLAUDE.md api_url passes" "$WORK/issues-reads-claude-md"
+
+# Only requests to <api_url>/graphql count as reaching the API.
+make_repo "$WORK/issues-posts-to-root" "$(stub_as issues-mcp claude-md-root)"
+expect fail "an issues-mcp that POSTs to the api_url root, not /graphql, fails" "$WORK/issues-posts-to-root" 'issues-mcp did not reach the CLAUDE.md api_url'
+
+make_repo "$WORK/issues-hangs-on-call" "$(stub_as issues-mcp hang-on-call)"
+CHECK_PLUGIN_MCP_TIMEOUT_MS=1000 expect fail "an issues-mcp that never answers tools/call times out" "$WORK/issues-hangs-on-call" 'no tools/call response within 1000 ms'
 
 echo
 echo "$pass passed, $fail failed"

@@ -14,7 +14,7 @@ vi.mock("graphql-request", () => {
 });
 
 vi.mock("../config.js", () => ({
-  getApiUrl: () => "http://localhost:4000/graphql",
+  resolveApiUrl: () => ({ url: "http://localhost:4000/graphql", source: "default" }),
   getAuthToken: () => "test-token",
   getDefaultProjectId: () => "proj-default",
   getDefaultProjectName: () => undefined,
@@ -247,6 +247,28 @@ describe("ticketTransition", () => {
     expect(text).toContain("does not exist in");
     expect(text).toContain("BACKLOG");
     expect(text).toContain("IN_PROGRESS");
+  });
+
+  // #812 review: the augmentation still works on the structured message of a real ClientError.
+  it("augments a ClientError's enum error without passing on the request dump", async () => {
+    const response = {
+      status: 400,
+      errors: [{
+        message: `Variable "$to" got invalid value "WONTFIX"; Value "WONTFIX" does not exist in "TicketState" enum.`,
+        extensions: { code: "BAD_USER_INPUT" },
+      }],
+    };
+    const request = { query: "mutation TransitionTicket($id: ID!, $to: TicketState!)", variables: { id: "cuid1", to: "WONTFIX" } };
+    mockRequest.mockRejectedValue(
+      Object.assign(new Error(`${response.errors[0].message}: ${JSON.stringify({ response, request })}`), { response, request }),
+    );
+
+    const result = await ticketTransition({ id: "cuid1", to: "BACKLOG" });
+
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toMatch(/^Error: HTTP 400: Variable "\$to" got invalid value "WONTFIX"; .* \(BAD_USER_INPUT\) Valid states: BACKLOG/);
+    expect(text).not.toContain("mutation TransitionTicket");
+    expect(text).not.toContain('"variables"');
   });
 });
 

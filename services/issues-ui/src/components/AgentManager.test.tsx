@@ -10,14 +10,16 @@ import { makeSessionStorageMock } from '../test-utils/makeSessionStorageMock';
 // ---------------------------------------------------------------------------
 // Hoisted mutable state
 // ---------------------------------------------------------------------------
-const { mockOptimisticAddSession, mockIsMobile, mockDeleteSession } = vi.hoisted(() => ({
+const { mockOptimisticAddSession, mockIsMobile, mockDeleteSession, mockCreateSession } = vi.hoisted(() => ({
   mockOptimisticAddSession: vi.fn(),
   mockIsMobile: { value: false },
   mockDeleteSession: vi.fn().mockResolvedValue(undefined),
+  mockCreateSession: vi.fn(),
 }));
 
 vi.mock("../api/agentHubClient", () => ({
   deleteSession: mockDeleteSession,
+  createSession: mockCreateSession,
 }));
 
 // Mock CSS modules
@@ -116,6 +118,7 @@ vi.mock("./MobileSessionView", () => ({
 
 import { MemoryRouter } from "react-router";
 import { AgentManager } from "./AgentManager";
+import { useAgents } from "../hooks/useAgents";
 
 afterEach(() => {
   capturedOnMinimize = undefined;
@@ -1043,5 +1046,62 @@ describe("AgentManager — column controls (#703)", () => {
     expect(capturedColumns).toBe(2);
     rerender(ui("p1"));
     expect(capturedColumns).toBe(3);
+  });
+});
+
+describe("AgentManager — watcher launcher", () => {
+  const repo = "https://github.com/owner/repo";
+  const projectA = { id: "proj-a", name: "Project A", repository: repo };
+  const projectB = { id: "proj-b", name: "Project B", repository: repo };
+
+  beforeEach(() => {
+    vi.mocked(useAgents).mockReturnValue({
+      agents: [
+        {
+          name: "test-agent",
+          profiles: { claude: { description: "", repo, type: "claude" } },
+          status: "online",
+          lastSeen: "2024-01-01T00:00:00Z",
+        },
+      ],
+      loading: false,
+    } as unknown as ReturnType<typeof useAgents>);
+  });
+
+  afterEach(() => {
+    vi.mocked(useAgents).mockReset();
+    vi.mocked(useAgents).mockImplementation(() => ({
+      agents: [{ name: "test-agent", profiles: {}, status: "online", lastSeen: "2024-01-01T00:00:00Z" }],
+      loading: false,
+    }) as unknown as ReturnType<typeof useAgents>);
+    mockCreateSession.mockReset();
+  });
+
+  const ui = (project: typeof projectA) => (
+    <MemoryRouter><AgentManager sessions={[]} sessionsLoaded={true} selectedProject={project} /></MemoryRouter>
+  );
+
+  it("resets the watcher host selection when the project changes", () => {
+    const { getByTestId, rerender } = render(ui(projectA));
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "test-agent" } });
+    expect((getByTestId("watcher-host-select") as HTMLSelectElement).value).toBe("test-agent");
+    rerender(ui(projectB));
+    expect((getByTestId("watcher-host-select") as HTMLSelectElement).value).toBe("");
+  });
+
+  it("launches a watcher for the selected project and opens its window", async () => {
+    const session = { id: "watch-1", name: "proj-a-lead-watcher" } as unknown as Session;
+    mockCreateSession.mockResolvedValueOnce(session);
+    const { getByTestId } = render(ui(projectA));
+    expect(getByTestId("watcher-launcher")).toBeTruthy();
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "test-agent" } });
+    await act(async () => {
+      fireEvent.click(getByTestId("launch-lead-watch"));
+    });
+    expect(mockCreateSession).toHaveBeenCalledWith("test-agent", "claude", "proj-a-lead-watcher", [
+      "/cadence:lead-watch --include all",
+    ]);
+    expect(mockOptimisticAddSession).toHaveBeenCalledWith(session, "test-agent");
+    expect(capturedWindows.some((w) => w.key === "test-agent:watch-1")).toBe(true);
   });
 });

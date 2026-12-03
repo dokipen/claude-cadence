@@ -699,4 +699,25 @@ describe("SessionList", () => {
     });
     expect(onKill).not.toHaveBeenCalled();
   });
+
+  it("renders children (slot content) inside the sidebar content", () => {
+    const { getByTestId } = render(
+      <SessionList {...defaultProps}>
+        <div data-testid="slot-content">slot</div>
+      </SessionList>,
+    );
+    const slot = getByTestId("slot-content");
+    expect(slot.closest("[aria-hidden]")?.getAttribute("aria-hidden")).toBe("false");
+  });
+
+  it("slot content sits inside the inert content when collapsed", () => {
+    const { getByTestId } = render(
+      <SessionList {...defaultProps} isCollapsed={true}>
+        <div data-testid="slot-content">slot</div>
+      </SessionList>,
+    );
+    const container = getByTestId("slot-content").closest("[aria-hidden]");
+    expect(container?.getAttribute("aria-hidden")).toBe("true");
+    expect(container?.hasAttribute("inert")).toBe(true);
+  });
 });

@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -42,6 +43,38 @@ def test_empty_not_permission():
 
 
 # ------------------------------------------------------------- fakes
+
+@pytest.fixture(autouse=True)
+def _block_real_issues_cli(tmp_path_factory, monkeypatch):
+    """No test may reach the real `issues` CLI (prod credentials). Tests
+    that install their own fake prepend their dir, so theirs wins. Should
+    one still reach a real CLI, it finds no token, no config (HOME) and
+    an API URL where nothing listens."""
+    d = tmp_path_factory.mktemp("noissues")
+    f = d / "issues"
+    f.write_text("#!/bin/sh\n"
+                 "echo 'real issues CLI blocked in tests' >&2\n"
+                 "exit 97\n")
+    f.chmod(0o755)
+    monkeypatch.setenv("PATH", "%s:%s" % (d, os.environ["PATH"]))
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    monkeypatch.setenv("ISSUES_API_URL", "http://127.0.0.1:9")
+    monkeypatch.delenv("ISSUES_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("ISSUES_REFRESH_TOKEN", raising=False)
+
+
+def test_block_real_issues_cli_fixture():
+    exe = shutil.which("issues")
+    assert exe and os.path.basename(os.path.dirname(exe)).startswith(
+        "noissues")
+    r = subprocess.run(["issues", "project", "list", "--json"],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 97 and "blocked" in r.stderr
+    assert os.environ["ISSUES_API_URL"] == "http://127.0.0.1:9"
+    assert "ISSUES_AUTH_TOKEN" not in os.environ
+    assert "ISSUES_REFRESH_TOKEN" not in os.environ
+    assert os.path.basename(os.environ["HOME"]).startswith("home")
+
 
 class FakeIssues:
     def __init__(self):
@@ -1479,6 +1512,32 @@ def _cp(stdout, rc=0, stderr=""):
     return subprocess.CompletedProcess([], rc, stdout, stderr)
 
 
+def _stub_issues(monkeypatch, run):
+    """issues_json spawns the CLI with Popen: route it through
+    run(cmd, **kw) -> CompletedProcess."""
+    class P:
+        def __init__(self, cmd, **kw):
+            self._cp = run(cmd, **kw)
+            self.returncode = None
+
+        def communicate(self, input=None, timeout=None):
+            self.returncode = self._cp.returncode
+            return self._cp.stdout, self._cp.stderr
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+    monkeypatch.setattr(w.subprocess, "Popen", P)
+
+
 def test_issues_pagination_and_spinner_prefix(monkeypatch):
     pages = []
 
@@ -1493,24 +1552,24 @@ def test_issues_pagination_and_spinner_prefix(monkeypatch):
             d = {"edges": [node(1)], "pageInfo": {"hasNextPage": True,
                                                  "endCursor": "c1"}}
         return _cp("⠋ Loading...\n" + json.dumps(d))
-    monkeypatch.setattr(w.subprocess, "run", fake_run)
+    _stub_issues(monkeypatch, fake_run)
     out = w.Issues("proj").list_state("BACKLOG")
     assert [t["number"] for t in out] == [1, 2]
     assert pages[1][pages[1].index("--after") + 1] == "c1"
 
 
 def test_issues_auth_and_errors(monkeypatch):
-    monkeypatch.setattr(w.subprocess, "run",
-                        lambda *a, **k: _cp("", 1, "Authentication required"))
+    _stub_issues(monkeypatch,
+                 lambda *a, **k: _cp("", 1, "Authentication required"))
     with pytest.raises(w.AuthExpired):
         w.issues_json(["project", "list", "--json"], opener="[")
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp("", 2, "bad"))
+    _stub_issues(monkeypatch, lambda *a, **k: _cp("", 2, "bad"))
     with pytest.raises(w.IssuesError):
         w.issues_json(["x"])
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp("⠋ spin\n"))
+    _stub_issues(monkeypatch, lambda *a, **k: _cp("⠋ spin\n"))
     with pytest.raises(w.IssuesError):
         w.issues_json(["x"])
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp("[oops"))
+    _stub_issues(monkeypatch, lambda *a, **k: _cp("[oops"))
     with pytest.raises(w.IssuesError):
         w.issues_json(["x"], opener="[")
 
@@ -1521,11 +1580,11 @@ def test_issues_auth_phrase_in_successful_stdout_is_not_auth_error(
     phrase = "Authentication" + " required"
     t = {"number": 766, "state": "REFINED", "blockedBy": [],
          "description": "CLI printed:\nError: %s\n%s" % (phrase, phrase)}
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+    _stub_issues(monkeypatch, lambda *a, **k: _cp(
         "⠋ Loading...\n" + json.dumps(t)))
     assert w.Issues("p").get(766)["state"] == "REFINED"
     # Exit 0 never means expired auth, even with the line on stderr.
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+    _stub_issues(monkeypatch, lambda *a, **k: _cp(
         json.dumps(t), 0, "Error: %s\n" % phrase))
     assert w.Issues("p").get(766)["state"] == "REFINED"
 
@@ -1535,15 +1594,15 @@ def test_issues_auth_error_needs_failure_and_stderr_line(monkeypatch):
     # Real CLI failure: exit 1, error line on stderr (maybe coloured).
     for err in ("Error: %s\nYour session has expired.\n" % phrase,
                 "\x1b[31mError: %s\x1b[39m\n" % phrase):
-        monkeypatch.setattr(w.subprocess, "run",
-                            lambda *a, **k: _cp("", 1, err))
+        _stub_issues(monkeypatch,
+                     lambda *a, **k: _cp("", 1, err))
         with pytest.raises(w.AuthExpired):
             w.Issues("p").get(1)
     # Phrase only on stdout, or mid-line on stderr: a plain failure.
     for out, err in (("Error: %s" % phrase, "boom"),
                      ("", "Error: ticket says '%s'" % phrase)):
-        monkeypatch.setattr(w.subprocess, "run",
-                            lambda *a, **k: _cp(out, 1, err))
+        _stub_issues(monkeypatch,
+                     lambda *a, **k: _cp(out, 1, err))
         with pytest.raises(w.IssuesError):
             w.Issues("p").get(1)
 
@@ -1551,12 +1610,12 @@ def test_issues_auth_error_needs_failure_and_stderr_line(monkeypatch):
 def test_failed_call_stdout_cannot_look_like_network_error(monkeypatch):
     # #769: stdout (ticket text) is kept out of the error that
     # is_network_error scans; stderr still classifies.
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+    _stub_issues(monkeypatch, lambda *a, **k: _cp(
         "ticket says: fetch failed, ECONNREFUSED", 1, "Error: boom"))
     with pytest.raises(w.IssuesError) as ei:
         w.Issues("p").get(1)
     assert not w.is_network_error(ei.value)
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+    _stub_issues(monkeypatch, lambda *a, **k: _cp(
         "", 1, "Error: fetch failed"))
     with pytest.raises(w.IssuesError) as ei:
         w.Issues("p").get(1)
@@ -1564,7 +1623,7 @@ def test_failed_call_stdout_cannot_look_like_network_error(monkeypatch):
 
 
 def test_project_list_parses_from_first_bracket(monkeypatch):
-    monkeypatch.setattr(w.subprocess, "run", lambda *a, **k: _cp(
+    _stub_issues(monkeypatch, lambda *a, **k: _cp(
         '⠙ {loading}\n[{"id": "c1", "name": "p"}]'))
     assert w.issues_json(["project", "list", "--json"], opener="[") == \
         [{"id": "c1", "name": "p"}]
@@ -5280,3 +5339,794 @@ def test_adopted_dead_session_not_taken_for_early_stop(tmp_path):
     wt.tick()
     assert hub.created == []
     assert not any("stopped early" in m for m in logs)
+
+
+# ------------------------------------- #812: slow CLI kill, auth recovery
+
+STILL_FMT = ('AUTH EXPIRED (still, %d ticks): run "gh auth token | '
+             'issues auth login --pat -"')
+
+
+_FAKE_ISSUES = """\
+#!{python}
+import os, signal, subprocess, sys, time
+def on_term(*_):
+    open({term!r}, "w").close()
+    if not {ignore_term!r}:
+        os._exit(143)
+signal.signal(signal.SIGTERM, on_term)
+sys.stderr.write({stderr!r})
+sys.stderr.flush()
+if {child!r}:
+    c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                         start_new_session={child!r} == "escape")
+    open({child_file!r}, "w").write(str(c.pid))
+open({ready!r}, "w").close()
+while True:
+    time.sleep(0.05)
+"""
+
+
+def _fake_issues(tmp_path, monkeypatch, stderr_text="", ignore_term=False,
+                 child=None, after_ready=None):
+    """Put a slow fake `issues` on PATH. On SIGTERM it touches `term` and
+    exits 143 (unless ignore_term). It writes stderr, optionally starts a
+    child holding the pipes (child="group": in its process group;
+    "escape": its own session; pid in `child`), touches `ready`, then
+    hangs. Popen returns only once `ready` exists, so a slow interpreter
+    start cannot race the 1 s timeout; then `after_ready()` runs. Returns
+    the list of Popen objects started."""
+    script = tmp_path / "issues"
+    script.write_text(_FAKE_ISSUES.format(
+        python=sys.executable, term=str(tmp_path / "term"),
+        ignore_term=ignore_term, stderr=stderr_text, child=child,
+        child_file=str(tmp_path / "child"), ready=str(tmp_path / "ready")))
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", "%s:%s" % (tmp_path, os.environ["PATH"]))
+    monkeypatch.setattr(w, "ISSUES_TIMEOUT", 1.0)
+    monkeypatch.setattr(w, "ISSUES_TERM_GRACE", 1.0)
+    monkeypatch.setattr(w, "ISSUES_REAP_WAIT", 1.0)
+    started, real = [], subprocess.Popen
+
+    class ReadyPopen(real):
+        def __init__(self, cmd, *a, **k):
+            super().__init__(cmd, *a, **k)
+            if list(cmd[:1]) != ["issues"]:
+                return
+            started.append(self)
+            deadline = time.time() + 30
+            while not (tmp_path / "ready").exists():
+                assert self.poll() is None, "fake issues died early"
+                assert time.time() < deadline, "fake issues never ready"
+                time.sleep(0.01)
+            if after_ready:
+                after_ready()
+    monkeypatch.setattr(w.subprocess, "Popen", ReadyPopen)
+    return started
+
+
+def _gone(pid, within=10):
+    """True once `pid` no longer exists (reaped by init)."""
+    deadline = time.time() + within
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_issues_timeout_constants():
+    assert w.ISSUES_TIMEOUT == 60
+    assert w.ISSUES_TERM_GRACE == 15
+    assert w.ISSUES_REAP_WAIT == 3
+    assert w.AUTH_REPEAT_TICKS == 20
+
+
+def test_issues_json_sigterm_enough_logs_without_sigkill(
+        tmp_path, monkeypatch):
+    started = _fake_issues(tmp_path, monkeypatch, "token refresh started\n")
+    lines = []
+    with pytest.raises(w.IssuesError) as ei:
+        w.issues_json(["ticket", "list", "--json"], log=lines.append)
+    assert "timed out after %s seconds" % w.ISSUES_TIMEOUT in str(ei.value)
+    assert w.is_network_error(ei.value)
+    assert len(lines) == 1
+    line = lines[0]
+    assert line.startswith("issues ticket list killed")
+    assert "SIGTERM" in line
+    assert "SIGKILL" not in line
+    assert "refreshing the auth token" in line
+    assert line.endswith("; stderr: token refresh started")
+    assert "\n" not in line
+    p, = started
+    assert (tmp_path / "term").exists() and p.returncode == 143
+    assert p.stdout.closed and p.stderr.closed
+
+
+def test_issues_json_sigkill_when_sigterm_ignored(tmp_path, monkeypatch):
+    started = _fake_issues(tmp_path, monkeypatch, ignore_term=True)
+    lines = []
+    t0 = time.time()
+    with pytest.raises(w.IssuesError) as ei:
+        w.issues_json(["ticket", "get", "5"], log=lines.append)
+    assert time.time() - t0 < 10
+    assert "timed out after" in str(ei.value)
+    assert len(lines) == 1
+    line = lines[0]
+    assert line.startswith("issues ticket get killed")
+    assert "SIGTERM" in line and "SIGKILL" in line
+    assert "refreshing the auth token" in line
+    assert "; stderr:" not in line  # nothing on stderr
+    assert "\n" not in line
+    p, = started
+    assert (tmp_path / "term").exists()  # SIGTERM came first
+    assert p.returncode == -signal.SIGKILL
+    assert p.stdout.closed and p.stderr.closed
+
+
+def test_issues_json_kill_line_sanitises_stderr(tmp_path, monkeypatch):
+    noisy = ("first\r\n\x1b[31mred\x1b[0m\tx\x07\n" + "z" * 500
+             + "\x1b[1;31mRED\x1b[0m TAILEND\n")
+    _fake_issues(tmp_path, monkeypatch, noisy)
+    lines = []
+    with pytest.raises(w.IssuesError):
+        w.issues_json(["ticket", "list"], log=lines.append)
+    line = lines[0]
+    assert "\n" not in line and "\r" not in line
+    assert not any(ord(c) < 32 or ord(c) == 127 for c in line)
+    assert "[31m" not in line and "[1;31m" not in line and "[0m" not in line
+    tail = line.split("; stderr: ", 1)[1]
+    assert 0 < len(tail) <= 200
+    assert tail.endswith("RED TAILEND")  # the coloured text survives
+    assert "first" not in tail
+
+
+def test_issues_json_timeout_without_log_still_raises(tmp_path, monkeypatch):
+    _fake_issues(tmp_path, monkeypatch)
+    with pytest.raises(w.IssuesError) as ei:
+        w.issues_json(["ticket", "list"])
+    assert "timed out after" in str(ei.value)
+
+
+def _slow_popen(calls, timeouts=2):
+    """A fake Popen whose first `timeouts` communicate() calls time out."""
+    class P:
+        pid = 4242
+        returncode = None
+        stdout = stderr = None
+
+        def __init__(self, cmd, **kw):
+            calls.append(("popen", kw))
+            self.n = 0
+
+        def communicate(self, input=None, timeout=None):
+            self.n += 1
+            calls.append(("communicate", timeout))
+            if self.n <= timeouts:
+                raise subprocess.TimeoutExpired("issues", timeout, output="",
+                                                stderr="boom")
+            return ("", "boom")
+
+        def wait(self, timeout=None):
+            calls.append(("wait", timeout))
+            return -9
+
+        def send_signal(self, sig):
+            calls.append(("send_signal", sig))
+    return P
+
+
+def test_issues_json_popen_signals_group_term_then_kill(monkeypatch):
+    calls = []
+    monkeypatch.setattr(w.subprocess, "Popen", _slow_popen(calls))
+    monkeypatch.setattr(w.os, "killpg",
+                        lambda pid, sig: calls.append(("killpg", pid, sig)))
+    lines = []
+    with pytest.raises(w.IssuesError) as ei:
+        w.issues_json(["ticket", "list"], log=lines.append)
+    assert "timed out after %s seconds" % w.ISSUES_TIMEOUT in str(ei.value)
+    kw = calls[0][1]
+    assert kw["start_new_session"] is True
+    assert kw["stdin"] == subprocess.DEVNULL
+    assert [c for c in calls if c[0] == "killpg"] == [
+        ("killpg", 4242, signal.SIGTERM), ("killpg", 4242, signal.SIGKILL)]
+    assert [c[1] for c in calls if c[0] == "communicate"] == [
+        w.ISSUES_TIMEOUT, w.ISSUES_TERM_GRACE, w.ISSUES_REAP_WAIT]
+    assert calls[-1] == ("wait", None)  # always reaped
+    assert "SIGKILL" in lines[0] and lines[0].endswith("; stderr: boom")
+
+
+@pytest.mark.parametrize("err", [ProcessLookupError, PermissionError])
+def test_issues_json_group_signal_falls_back_to_the_cli(monkeypatch, err):
+    # Group gone (ESRCH), or macOS EPERM when only the exited CLI is left.
+    calls = []
+    monkeypatch.setattr(w.subprocess, "Popen", _slow_popen(calls, 1))
+
+    def fail(pid, sig):
+        calls.append(("killpg", pid, sig))
+        raise err()
+    monkeypatch.setattr(w.os, "killpg", fail)
+    lines = []
+    with pytest.raises(w.IssuesError):
+        w.issues_json(["ticket", "get", "1"], log=lines.append)
+    assert [c for c in calls if c[0] in ("killpg", "send_signal")] == [
+        ("killpg", 4242, signal.SIGTERM), ("send_signal", signal.SIGTERM)]
+    assert len(lines) == 1 and "SIGKILL" not in lines[0]
+
+
+def test_signal_group_skips_a_reaped_cli(monkeypatch):
+    calls = []
+    monkeypatch.setattr(w.os, "killpg", lambda *a: calls.append(a))
+
+    class P:
+        pid, returncode = 4242, 0
+    w._signal_group(P(), signal.SIGKILL)
+    assert calls == []
+
+
+def test_issues_json_kill_reaches_the_clis_children(tmp_path, monkeypatch):
+    # A child of the CLI holds the pipes; SIGTERM to the whole group ends
+    # it too, so the call does not sit out the grace (#812 review).
+    started = _fake_issues(tmp_path, monkeypatch, "x\n", child="group")
+    monkeypatch.setattr(w, "ISSUES_TERM_GRACE", 10.0)
+    lines = []
+    t0 = time.time()
+    with pytest.raises(w.IssuesError):
+        w.issues_json(["ticket", "list"], log=lines.append)
+    assert time.time() - t0 < w.ISSUES_TIMEOUT + 5
+    assert "SIGKILL" not in lines[0]
+    assert started[0].returncode == 143
+    assert _gone(int((tmp_path / "child").read_text()))
+
+
+def test_issues_json_reap_is_bounded_when_pipes_stay_open(
+        tmp_path, monkeypatch):
+    # A process outside the group keeps the pipes open: after SIGKILL the
+    # call waits ISSUES_REAP_WAIT at most, then closes the pipes unread.
+    started = _fake_issues(tmp_path, monkeypatch, "x\n", child="escape")
+    try:
+        t0 = time.time()
+        with pytest.raises(w.IssuesError):
+            w.issues_json(["ticket", "list"])
+        took = time.time() - t0
+    finally:
+        os.kill(int((tmp_path / "child").read_text()), signal.SIGKILL)
+    assert took < (w.ISSUES_TIMEOUT + w.ISSUES_TERM_GRACE
+                   + w.ISSUES_REAP_WAIT + 5)
+    p, = started
+    assert p.returncode == 143  # the CLI itself exited on SIGTERM
+    assert p.stdout.closed and p.stderr.closed
+
+
+@pytest.mark.parametrize("ignore_term,code", [
+    (False, 143), (True, -signal.SIGKILL)])
+def test_issues_json_watcher_stop_stops_the_call_gently(
+        tmp_path, monkeypatch, ignore_term, code):
+    # The watcher's SIGTERM/SIGINT raise SystemExit mid-call: the CLI gets
+    # SIGTERM and the grace like a slow call, never a bare SIGKILL.
+    def stop(*_):
+        raise SystemExit(143)
+    old = signal.signal(signal.SIGALRM, stop)
+    try:
+        started = _fake_issues(
+            tmp_path, monkeypatch, "saving\n", ignore_term=ignore_term,
+            after_ready=lambda: signal.setitimer(signal.ITIMER_REAL, 0.2))
+        monkeypatch.setattr(w, "ISSUES_TIMEOUT", 30)
+        lines = []
+        with pytest.raises(SystemExit):
+            w.issues_json(["ticket", "list"], log=lines.append)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+    p, = started
+    assert (tmp_path / "term").exists()  # SIGTERM came first
+    assert p.returncode == code
+    assert p.stdout.closed and p.stderr.closed
+    assert lines == []  # a stop is not a slow call
+
+
+# Zero-width, bidi and tag characters; tests write them as \U escapes only.
+_INVISIBLE_RE = re.compile(
+    r"[\U0000200b-\U0000200f\U0000202a-\U0000202e\U00002060-\U00002069"
+    r"\U0000feff\U000e0000-\U000e007f]")
+
+
+def test_sources_carry_no_invisible_characters():
+    # Trojan Source (#812 review): such characters must not hide in code.
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ("watcher.py", "test_watcher.py"):
+        with open(os.path.join(here, name), encoding="utf-8") as f:
+            for i, line in enumerate(f, 1):
+                assert not _INVISIBLE_RE.search(line), "%s:%d" % (name, i)
+
+
+def test_log_tail_drops_c1_and_bidi_characters():
+    t = w._log_tail(
+        "a\x9b31mb\x85c \U0000202eevil\U0000202c \U00002066x\U00002069 "
+        "\U0000200ey\U0000200f \U0000202a\U0000202b\U0000202dz\U00002067"
+        "\U00002068", 200)
+    assert t == "a31mb c evil x y z"
+
+
+def test_log_tail_drops_zero_width_and_tag_characters():
+    t = w._log_tail(
+        "z\U0000200bw\U0000200cs\U0000200dj\U00002060o\U0000feffb "
+        "t\U000e0000\U000e0001\U000e0041\U000e007fag", 200)
+    assert t == "zwsjob tag"
+    assert not _INVISIBLE_RE.search(t)
+
+
+def test_log_tail_redacts_github_tokens():
+    t = w._log_tail("ghp_abc123 gho_X ghu_y9 ghs_Z_z ghr_w "
+                    "github_pat_11AB_cd x=ghp_tail ghx_kept", 200)
+    assert t == ("<redacted> <redacted> <redacted> <redacted> <redacted> "
+                 "<redacted> x=<redacted> ghx_kept")
+
+
+def test_log_tail_redacts_tokens():
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl_-x"
+    t = w._log_tail("refresh failed for %s; Authorization: Bearer "
+                    "abc.DEF-123/+= done, bearer xyz" % jwt, 200)
+    assert "eyJ" not in t and "c2lnbmF0dXJl" not in t
+    assert "abc.DEF" not in t and "xyz" not in t
+    assert t == ("refresh failed for <redacted>; Authorization: Bearer "
+                 "<redacted> done, bearer <redacted>")
+
+
+@pytest.mark.parametrize("text,want", [
+    ("AUTH EXPIRED: run x", "auth-expired: run x"),
+    ("Error: auth  expired", "Error: auth-expired"),
+    ("Auth\nExpired", "auth-expired"),
+    ("NETWORK DOWN (EHOSTUNREACH 10.0.0.1:443)",
+     "network-down (EHOSTUNREACH 10.0.0.1:443)"),
+    ("network down", "network-down"),
+    # A bare uppercase AUTH: the Monitor filter matches it anywhere.
+    ("AUTH failed", "auth failed"),
+    ("bad OAUTH state", "bad Oauth state"),
+    ("network restored, auth restored", "network restored, auth restored"),
+])
+def test_log_tail_defuses_monitor_events(text, want):
+    assert w._log_tail(text, 200) == want
+
+
+def test_kill_line_cannot_fake_events_or_leak_tokens():
+    line = w._issues_kill_line(
+        ["ticket", "list"], False,
+        "AUTH EXPIRED\nNETWORK DOWN\nBearer s3cret\nAUTH ghp_t0ken\n")
+    assert "AUTH" not in line and "NETWORK DOWN" not in line
+    assert "s3cret" not in line and "t0ken" not in line
+    assert line.endswith("; stderr: auth-expired network-down "
+                         "Bearer <redacted> auth <redacted>")
+
+
+def test_issues_wrapper_stores_and_passes_log(tmp_path, monkeypatch):
+    _fake_issues(tmp_path, monkeypatch, "oops\n")
+    assert w.Issues("p").log is None
+    lines = []
+    iss = w.Issues("p", log=lines.append)
+    assert iss.log == lines.append
+    with pytest.raises(w.IssuesError):
+        iss.list_state("REFINED")
+    assert len(lines) == 1 and lines[0].startswith("issues ")
+    assert " killed" in lines[0]
+
+
+def test_watcher_wires_its_log_into_issues(tmp_path, monkeypatch):
+    _fake_issues(tmp_path, monkeypatch, "oops\n")
+    logs = []
+    iss = w.Issues("p")
+    w.Watcher("refine", FakeHub(), iss, "mac", "p-claude", "PID",
+              str(tmp_path), clock=Clock(), log=logs.append,
+              peek=FakePeek(), merged_pr=lambda n: None,
+              worked=lambda n: None, local_work=lambda n, ours: None,
+              self_login="me")
+    assert iss.log is not None
+    with pytest.raises(w.IssuesError):
+        iss.get(7)
+    assert sum(" killed" in m and "SIGTERM" in m for m in logs) == 1
+
+
+def test_watcher_keeps_issues_log_when_already_set(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    mine = []
+    iss.log = mine.append
+    mk()
+    assert iss.log == mine.append
+
+
+def test_auth_restored_logged_once_after_clean_tick(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    iss.auth = True
+    for _ in range(3):
+        wt.tick()
+    iss.auth = False
+    wt.tick()
+    restored = [m for m in logs if m.startswith("auth restored")]
+    assert len(restored) == 1
+    assert restored[0].startswith("auth restored after 3 tick")
+    wt.tick()
+    assert len([m for m in logs if m.startswith("auth restored")]) == 1
+
+
+def test_clean_tick_without_auth_expiry_logs_no_restore(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.tick()
+    wt.tick()
+    assert not any(m.startswith("auth restored") for m in logs)
+
+
+def test_auth_not_restored_by_failed_tick(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    iss.auth = True
+    wt.tick()
+    wt.tick()
+    iss.auth = False
+    orig = iss.list_state
+
+    def boom(state):
+        raise w.IssuesError("issues ticket list failed: boom")
+    iss.list_state = boom
+    wt.tick()  # network/other error: neither restores nor counts
+    assert not any(m.startswith("auth restored") for m in logs)
+    iss.list_state = orig
+    wt.tick()
+    restored = [m for m in logs if m.startswith("auth restored")]
+    assert len(restored) == 1
+    assert restored[0].startswith("auth restored after 2 tick")
+
+
+def test_auth_hit_on_one_ticket_blocks_restore(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    iss.set(1, "IN_PROGRESS")
+    wt = mk()
+    iss.auth_get = True
+    wt.tick()
+    wt.tick()  # still expired
+    assert not any(m.startswith("auth restored") for m in logs)
+
+
+def test_auth_repeat_with_count_and_restore(tmp_path, monkeypatch):
+    monkeypatch.setattr(w, "AUTH_REPEAT_TICKS", 3)
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    iss.auth = True
+    seen = []
+    for _ in range(7):
+        before = len(logs)
+        wt.tick()
+        seen.append([m for m in logs[before:] if "AUTH EXPIRED" in m])
+    assert seen[0] == [w.AUTH_MSG]
+    assert seen[1] == [] and seen[3] == [] and seen[4] == []
+    assert seen[2] == [STILL_FMT % 3]
+    assert seen[5] == [STILL_FMT % 6]
+    assert seen[6] == []
+    assert all(m.startswith("AUTH EXPIRED")
+               for m in logs if "AUTH EXPIRED" in m)
+    iss.auth = False
+    wt.tick()
+    assert any(m.startswith("auth restored after 7 tick") for m in logs)
+    # counter reset: a new outage starts with AUTH_MSG again
+    iss.auth = True
+    before = len(logs)
+    wt.tick()
+    assert [m for m in logs[before:] if "AUTH EXPIRED" in m] == [w.AUTH_MSG]
+
+
+# ------------------------------------- Monitor filter sync (#814)
+#
+# The refine-watch and lead-watch commands arm a Monitor that tails
+# watcher.log through an awk filter. A log line the filter misses never
+# reaches the monitoring agent. Every log/log_once message in watcher.py is
+# classified below; an actionable one must match both commands' filters, and
+# a new, unclassified message fails the test until someone classifies it.
+# Informational lines may still be shown by either filter (lead-watch keeps
+# `nudged` and `adopted`); the filters differ there on purpose.
+
+import ast  # noqa: E402
+
+_REPO = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
+WATCH_COMMANDS = ("commands/refine-watch/SKILL.md",
+                  "commands/lead-watch/SKILL.md")
+
+
+def _repo_file(rel):
+    """`rel` under the repo; the .gemini mirror keeps commands in skills/."""
+    path = os.path.join(_REPO, rel)
+    if not os.path.exists(path) and rel.startswith("commands/"):
+        path = os.path.join(_REPO, "skills/" + rel[len("commands/"):])
+    return path
+_CONV_RE = re.compile(r"%[-#0 +]*\d*(?:\.\d+)?[sdrgf]")
+
+# Lines a human or the monitoring agent must see (and act on, or pair with
+# one that needs action).
+ACTIONABLE = {
+    # launches, approvals, prompts
+    "launched #%d as %s (%s)",
+    "#%d approved: %s",
+    "#%d needs human: %s",
+    "#%d needs human: unsent text in input box: %s",
+    "#%d needs human: permission prompt in a session that was BLOCKED, "
+    "approve by hand: %s",
+    "#%d HELD (%s): %s",
+    "%d existing %s tickets NOT launched; restart with --include %s "
+    "(or --include all)",
+    # permission blocks and the launch hold they cause
+    "#%d BLOCKED (permission): %s",
+    "#%d unblocked",
+    "#%d done (%s) while BLOCKED, block released",
+    "launches on hold: %d session(s) BLOCKED (permission)",
+    "launches still on hold: BLOCKED (permission) %s",
+    "launches resumed",
+    # finished / stuck sessions
+    "#%d done (%s), deleted %s",
+    "#%d done but session %s stuck (hub %s, not idle), human cleanup needed",
+    "#%d refine finished but ticket still BACKLOG: %s",
+    "nudge text left unsent in #%d input (%r)",
+    "#%d nudge send failed: %r",
+    "#%d: Enter retry failed: %r",
+    # launch failures and give-ups
+    "#%d: launch returned no id: %r",
+    "#%d: session %s has no id, not relaunching",
+    "launch error: %r",
+    "#%d launch error: %r",
+    "#%d: 3 launches used, giving up",
+    "#%d stopped early 3 times, giving up",
+    "#%d already being worked: %s, not launching",
+    "#%d: already-worked check failed (%r), not launching",
+    "own issues login unknown: the assignee check is skipped "
+    "(pass --self-login)",
+    # orphans (lead mode)
+    "orphan #%d (IN_PROGRESS, no session): relaunching",
+    "#%d orphaned but PR #%s is already merged, not relaunching "
+    "(close the ticket)",
+    "orphan scan error: %r",
+    "#%d orphan: merged-PR check failed (%r), not relaunching",
+    "#%d orphan: outside-work check failed (%r), not relaunching",
+    "#%d: deleting dead session %s failed: %r",
+    # peeks / hub
+    "%s: cannot see prompts for sessions with empty prompt_context "
+    "(install `websockets`)",
+    "websockets missing: agentd #704 early-stop relaunch workaround is "
+    "disabled",
+    "%s: peek failed: %r",
+    "#%s service error: %r",
+    # watcher health
+    "tick error: %r",
+    "save error: %r",
+    "self-check error: %r",
+    w.AUTH_MSG,
+    w.NET_RESTORED_MSG,
+    w.CODE_UPDATED_MSG,
+    w.CODE_REMOVED_MSG,
+    w.CWD_GONE_MSG + " (started in %s)",
+    "CODE UPDATED on disk: re-executing %s",
+    "re-exec failed: %r; " + w.CODE_UPDATED_MSG,
+    "<net_down_message>",
+    "<auth_still_message>",
+    "auth restored after %d tick%s",
+    "<_issues_kill_line>",
+    "watcher stopped, state saved",
+    "warning: started from a worktree (%s); start the watcher from the repo "
+    "root so removing the worktree cannot strand it",
+}
+
+# Routine progress; the Monitor may show or drop these.
+INFORMATIONAL = {
+    "watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds",
+    "baseline (not launched): %s",
+    "queued #%d",
+    "#%d queued: cap of %d sessions reached",
+    "#%d queued: %d slot(s) held for orphan relaunch",
+    "#%d waiting on blockers: %s",
+    "#%d: session %s already exists, dropping",
+    "#%d left REFINED, dropping",
+    "%d live untracked session(s) count toward the cap: %s",
+    "adopted untracked live session %s (%s) for #%d",
+    "live session %s: profile %r is not %s, not adopted",
+    "live session %s: #%d is not %s, not adopted",
+    "startup adoption skipped (hub sessions: %r), retrying next tick",
+    "#%d no longer being worked (%s cleared)",
+    "#%d back in auto mode, auto-approve re-enabled",
+    "#%d hub reports working but screen is %s",
+    "#%d hub says %s but screen unavailable/blank; no action",
+    "#%d: session gone, untracking",
+    "#%d: session %s now named %r, untracking without touching",
+    "#%d session %s and screen is dead, deleted and untracked",
+    "#%d %s (unreliable), left alone",
+    "#%d stopped early (agentd #704), relaunching",
+    "#%d deleted %s (idle %d min), not relaunching",
+    "nudged #%d (idle %d min)",
+    "#%d: re-sent Enter for unsent nudge",
+    "orphan relaunch enabled (IN_PROGRESS tickets with no session are "
+    "relaunched after %g min grace; disable with --no-orphans)",
+    "orphan scan skipped (hub sessions: %r)",
+    "orphan scan skipped (hub reports no sessions but %d are tracked)",
+    "orphan candidate #%d",
+    "orphan #%d confirmed (%s for %d min), queued for relaunch",
+    "#%d has session %s (not ours), not relaunching",
+    "#%d has session %s (hub stopped, screen not positively a shell "
+    "prompt), not relaunching",
+    "#%d: cannot peek session %s yet, keeping it as an orphan candidate",
+    "#%d: session %s shows a shell prompt; confirming on the next tick",
+    "#%d: deleted dead session %s (shell prompt on screen twice) before "
+    "orphan relaunch",
+    "#%d looks worked outside a lead session (%s), not relaunching",
+}
+
+# Concrete lines for log messages built by a helper call.
+_CALL_SAMPLES = {
+    "net_down_message": [
+        w.net_down_message(""),
+        w.net_down_message("fetch failed (ECONNREFUSED 10.0.0.1:443)"),
+        w.net_down_message("fetch failed (EHOSTUNREACH 192.168.1.5:443)"),
+        w.net_down_message("fetch failed (ETIMEDOUT 203.0.113.9:443)"),
+    ],
+    "auth_still_message": [w.auth_still_message(3)],
+    "_issues_kill_line": [
+        w._issues_kill_line(["ticket", "list"], False, ""),
+        w._issues_kill_line(["ticket", "list"], True, b"fetch failed"),
+    ],
+}
+
+
+def _module_consts(tree):
+    out = {}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)):
+            try:
+                v = ast.literal_eval(node.value)
+            except ValueError:
+                continue
+            if isinstance(v, str):
+                out[node.targets[0].id] = v
+    return out
+
+
+def _formats(node, consts):
+    """Possible format strings for a log argument expression. Module string
+    constants passed as %-args are inlined; other conversions are kept."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.Name) and node.id in consts:
+        return [consts[node.id].replace("%", "%%")]
+    if isinstance(node, ast.IfExp):
+        return _formats(node.body, consts) + _formats(node.orelse, consts)
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id in _CALL_SAMPLES):
+        return ["<%s>" % node.func.id]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return [a + b for a in _formats(node.left, consts)
+                for b in _formats(node.right, consts)]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        args = (node.right.elts if isinstance(node.right, ast.Tuple)
+                else [node.right])
+        out = []
+        for fmt in _formats(node.left, consts):
+            convs = list(_CONV_RE.finditer(fmt))
+            if len(convs) != len(args):
+                raise AssertionError("cannot read format %r" % fmt)
+            for conv, arg in reversed(list(zip(convs, args))):
+                if isinstance(arg, ast.Name) and arg.id in consts:
+                    fmt = (fmt[:conv.start()] + consts[arg.id]
+                           + fmt[conv.end():])
+            out.append(fmt)
+        return out
+    raise AssertionError("cannot read log message %s" % ast.unparse(node))
+
+
+def _log_messages():
+    """{format: [line numbers]} for every log/log_once call in watcher.py,
+    except the forwarding call inside log_once itself."""
+    with open(_repo_file("skills/ticket-watcher/watcher.py")) as f:
+        tree = ast.parse(f.read())
+    consts = _module_consts(tree)
+    skip = set()
+    for fn in ast.walk(tree):
+        if isinstance(fn, ast.FunctionDef) and fn.name in ("log", "log_once"):
+            skip.update(id(n) for n in ast.walk(fn))
+    msgs = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or id(node) in skip:
+            continue
+        name = (node.func.attr if isinstance(node.func, ast.Attribute)
+                else getattr(node.func, "id", None))
+        if name not in ("log", "log_once"):
+            continue
+        # Only `log(msg)` / `log_once(key, msg)` (on an object, or a bare
+        # `log` callback) with a positional message can be read; fail on
+        # any other shape rather than skip it.
+        want = 1 if name == "log" else 2
+        if node.keywords or len(node.args) != want:
+            raise AssertionError("watcher.py:%d: unreadable log call %s"
+                                 % (node.lineno, ast.unparse(node)))
+        for fmt in _formats(node.args[-1], consts):
+            msgs.setdefault(fmt, []).append(node.lineno)
+    return msgs
+
+
+def _samples(fmt):
+    """Concrete log lines for a format: conversions become neutral text, so
+    only the literal part of the message can match the filter."""
+    m = re.fullmatch(r"<(\w+)>", fmt)
+    if m:
+        return _CALL_SAMPLES[m.group(1)]
+    return [_CONV_RE.sub(lambda c: "1" if c.group()[-1] in "dg" else "x",
+                         fmt)]
+
+
+_AWK_RE = re.compile(r"""watcher\.log" \| awk '/(.+?)/ \{""")
+
+
+def _filter_source(rel):
+    with open(_repo_file(rel)) as f:
+        text = f.read()
+    found = _AWK_RE.findall(text)
+    assert len(found) == 1, "%s: expected one Monitor awk filter" % rel
+    assert re.fullmatch(r"[A-Za-z0-9_ #:-]+(?:\|[A-Za-z0-9_ #:-]+)*",
+                        found[0]), (
+        "%s: keep the filter to plain ASCII words joined by |, so Python re "
+        "and awk ERE read it the same way" % rel)
+    return found[0], text
+
+
+def _monitor_filter(rel):
+    return re.compile(_filter_source(rel)[0])
+
+
+def test_log_messages_all_classified():
+    msgs = _log_messages()
+    assert len(msgs) >= 80  # the extractor still finds the log calls
+    unknown = {f: ln for f, ln in msgs.items()
+               if f not in ACTIONABLE and f not in INFORMATIONAL}
+    assert not unknown, (
+        "new watcher log message(s): add each to ACTIONABLE (and the Monitor "
+        "filter + React to events in %s) or INFORMATIONAL: %r"
+        % (" and ".join(WATCH_COMMANDS), unknown))
+    assert not ACTIONABLE & INFORMATIONAL
+
+
+def test_classified_messages_still_logged():
+    msgs = _log_messages()
+    stale = (ACTIONABLE | INFORMATIONAL) - set(msgs)
+    assert not stale, "classified but no longer logged: %r" % sorted(stale)
+
+
+@pytest.mark.parametrize("rel", WATCH_COMMANDS)
+def test_monitor_filter_shows_actionable_lines(rel):
+    flt = _monitor_filter(rel)
+    missed = [s for fmt in sorted(ACTIONABLE) for s in _samples(fmt)
+              if not flt.search(s)]
+    assert not missed, "%s Monitor filter misses: %r" % (rel, missed)
+
+
+@pytest.mark.parametrize("rel", WATCH_COMMANDS)
+def test_monitor_filter_runs_in_awk(rel):
+    """The same check through the system awk, as the Monitor runs it."""
+    import shutil
+    awk = shutil.which("awk")
+    if not awk:
+        pytest.skip("no awk")
+    flt = _filter_source(rel)[0]
+    lines = [s for fmt in sorted(ACTIONABLE) for s in _samples(fmt)]
+    out = subprocess.run([awk, "/%s/ { print }" % flt],
+                         input="\n".join(lines) + "\n", capture_output=True,
+                         text=True, timeout=30, check=True).stdout
+    assert out.splitlines() == lines
+
+
+@pytest.mark.parametrize("rel", WATCH_COMMANDS)
+def test_monitor_filter_words_documented(rel):
+    """Every filter word appears in the command's text outside the awk line,
+    so each surfaced event has guidance under React to events."""
+    flt, text = _filter_source(rel)
+    body = "\n".join(ln for ln in text.splitlines()
+                     if not _AWK_RE.search(ln))
+    missing = [a for a in flt.split("|") if a not in body]
+    assert not missing, "%s: undocumented filter words: %r" % (rel, missing)

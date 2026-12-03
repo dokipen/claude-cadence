@@ -44,6 +44,11 @@
   .logoText {
     display: none;
   }
+
+  /* The display name pushes "Sign out" past the viewport on phones. */
+  .userInfo {
+    display: none;
+  }
 }
 
 .navLink {
@@ -77,6 +82,7 @@
   border-radius: 4px;
   padding: 0.3rem 0.6rem;
   font-size: 0.8rem;
+  white-space: nowrap;
   cursor: pointer;
   font-family: inherit;
 }
