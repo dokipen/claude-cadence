@@ -1,10 +1,15 @@
-name: Deploy Issues UI
+name: Deploy Issues UI + agent-hub
 
+# The UI and agent-hub deploy together from the same commit, so the UI never
+# runs against a hub of a different build (#809). The hub deploys first; the
+# UI symlink swap runs only if the hub deployed.
 on:
   push:
     branches: [main]
     paths:
       - 'services/issues-ui/**'
+      - 'services/agent-hub/**'
+      - 'services/shared/**'
   workflow_dispatch:
 
 concurrency:
@@ -65,8 +70,110 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Release directory:** \`${{ steps.build.outputs.release_dir }}\`" >> "$GITHUB_STEP_SUMMARY"
 
-  deploy:
+  deploy-hub:
+    # Builds agent-hub on the runner (on the hub host), stages it in the
+    # spool's runner-owned inbox and requests a deploy. The root
+    # agent-hub-autodeploy.path unit installs it, restarts the hub, checks
+    # /api/v1/version and rolls back if unhealthy; this job waits for the
+    # root-written status. One-time host setup:
+    # services/agent-hub/install/install-autodeploy.sh. See
+    # services/agent-hub/docs/DEPLOY.md. A hub restart drops every agentd's
+    # hub connection for a few seconds; sessions keep running.
+    #
+    # Production hub builds come from main only: a dispatch from another
+    # branch skips this job, and with it the UI deploy.
     needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 15
+    env:
+      SPOOL: /srv/agent-hub
+      INBOX: /srv/agent-hub/inbox
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          clean: true
+
+      # Self-hosted runners share one user: keep Go caches per job (#752).
+      - name: Use per-job Go caches
+        run: |
+          {
+            echo "GOCACHE=$RUNNER_TEMP/go-build"
+            echo "GOMODCACHE=$RUNNER_TEMP/go-mod"
+            echo "GOFLAGS=-modcacherw"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: services/agent-hub/go.mod
+          cache-dependency-path: services/agent-hub/go.sum
+
+      - name: Check autodeploy is installed
+        run: |
+          if [ ! -d "$INBOX/releases" ] || [ ! -w "$INBOX/releases" ]; then
+            echo "::error::$INBOX/releases is missing or not writable: run services/agent-hub/install/install-autodeploy.sh once on the hub host."
+            exit 1
+          fi
+
+      - name: Build agent-hub
+        working-directory: services/agent-hub
+        # An explicit VERSION (short sha, never -dirty) is what
+        # agent-hub-autodeploy checks the release against.
+        run: make --no-print-directory build-linux VERSION="${GITHUB_SHA:0:12}"
+
+      - name: Stage release and request deploy
+        run: |
+          rel="$INBOX/releases/$GITHUB_SHA"
+          rm -rf "$rel"
+          mkdir -p "$rel"
+          chmod 755 "$rel"
+          install -m 755 services/agent-hub/agent-hub-linux "$rel/agent-hub"
+          # The token (run id + attempt) is unique to this request, re-runs
+          # included: the root script writes this request's result to
+          # $SPOOL/results/<sha>-<token>, which no other request touches.
+          printf '%s %s-%s' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$INBOX/.request.tmp"
+          mv -f "$INBOX/.request.tmp" "$INBOX/request"
+
+      - name: Wait for the hub to deploy
+        run: |
+          result="$SPOOL/results/$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          deadline=$((SECONDS + 600))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            if [ -f "$result" ]; then
+              case "$(cat "$result")" in
+                *'"state":"ok"'*)
+                  echo "==> agent-hub deployed: $(cat "$result")"
+                  exit 0 ;;
+                *'"state":"failed"'*|*'"state":"rolled-back"'*)
+                  echo "::error::agent-hub deploy did not succeed: $(cat "$result")"
+                  echo "Details on the hub host: journalctl -u agent-hub-autodeploy"
+                  exit 1 ;;
+              esac
+            fi
+            sleep 3
+          done
+          echo "::error::Timed out waiting for agent-hub-autodeploy (is agent-hub-autodeploy.path active?). This request: $(cat "$result" 2>/dev/null || echo none). Latest status: $(cat "$SPOOL/status" 2>/dev/null || echo none)"
+          exit 1
+
+      - name: Prune old releases
+        if: always()
+        run: |
+          # Keep the 5 newest releases, and always this run's (root may still
+          # be reading it if the wait timed out).
+          ls -1dt "$INBOX/releases"/*/ 2>/dev/null | tail -n +6 \
+            | grep -v "/$GITHUB_SHA/\$" | xargs -r rm -rf
+
+      - name: Post hub summary
+        if: always()
+        run: |
+          {
+            echo "### agent-hub deploy"
+            echo ""
+            echo "- **Result:** \`$(cat "$SPOOL/results/$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" 2>/dev/null || echo none)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: [build, deploy-hub]
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 5
     steps:
