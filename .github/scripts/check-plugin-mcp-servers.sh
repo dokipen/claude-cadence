@@ -82,18 +82,32 @@ const probes = {
         res.end(JSON.stringify({ data: null, errors: [{ message: "stub" }] }));
       });
     });
-    await new Promise((r) => stub.listen(0, "127.0.0.1", r));
-    const { port } = stub.address();
-    fs.writeFileSync(
-      path.join(process.cwd(), "CLAUDE.md"),
-      `## Ticket Provider\nprovider: issues-api\napi_url: http://127.0.0.1:${port}\n`,
-    );
+    const close = () => {
+      stub.close();
+      stub.closeAllConnections?.();
+    };
+    // Close the stub if setup fails after it starts listening; once setup
+    // returns, handshake() owns close().
+    try {
+      await new Promise((resolve, reject) => {
+        stub.once("error", reject);
+        stub.listen(0, "127.0.0.1", resolve);
+      });
+      const { port } = stub.address();
+      fs.writeFileSync(
+        path.join(process.cwd(), "CLAUDE.md"),
+        `## Ticket Provider\nprovider: issues-api\napi_url: http://127.0.0.1:${port}\n`,
+      );
+    } catch (e) {
+      close();
+      throw e;
+    }
     return {
       env: { ISSUES_AUTH_TOKEN: "probe-token" },
       call: { name: "ticket_get", arguments: { id: "probe" } },
       hit: () => hits > 0,
       problem: "issues-mcp did not reach the CLAUDE.md api_url (fell back to the localhost default?)",
-      close: () => stub.close(),
+      close,
     };
   },
 };
@@ -125,8 +139,21 @@ function expand(value, where, problems) {
 }
 
 async function handshake(name, cfg) {
-  const probe = probes[name] ? await probes[name]() : null;
-  const result = await new Promise((resolve) => {
+  let probe = null;
+  try {
+    probe = probes[name] ? await probes[name]() : null;
+    return await run(name, cfg, probe);
+  } catch (e) {
+    // A throw in probe setup or the handshake fails this server only.
+    return { name, ok: false, problems: [`check error: ${e?.stack ?? e}`] };
+  } finally {
+    // The stub HTTP server always closes, whatever happened above.
+    probe?.close();
+  }
+}
+
+function run(name, cfg, probe) {
+  return new Promise((resolve) => {
     const problems = [];
     const command = expand(cfg.command ?? "", `${name}.command`, problems);
     const args = (cfg.args ?? []).map((a, i) => expand(a, `${name}.args[${i}]`, problems));
@@ -195,8 +222,6 @@ async function handshake(name, cfg) {
       params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "check-plugin-mcp-servers", version: "0" } },
     });
   });
-  probe?.close();
-  return result;
 }
 
 (async () => {

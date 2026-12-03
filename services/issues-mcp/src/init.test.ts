@@ -13,9 +13,9 @@ const mockGetDefaultProjectName = vi.fn();
 const mockGetDefaultProjectId = vi.fn();
 const mockSetResolvedProjectId = vi.fn();
 
+const mockResolveApiUrl = vi.fn();
 vi.mock("./config.js", () => ({
-  getApiUrl: () => "https://issues.example.test/graphql",
-  resolveApiUrl: () => ({ url: "https://issues.example.test/graphql", source: "claude-md" }),
+  resolveApiUrl: () => mockResolveApiUrl(),
   getAuthToken: () => mockGetAuthToken(),
   getDefaultProjectName: () => mockGetDefaultProjectName(),
   getDefaultProjectId: () => mockGetDefaultProjectId(),
@@ -27,8 +27,10 @@ vi.mock("./projects.js", () => ({
   resolveProjectName: (name: string) => mockResolveProjectName(name),
 }));
 
-const { ensureInit, initFailureMessage } = await import("./init.js");
-const { NetworkError } = await import("./client.js");
+const { ensureInit, initFailureMessage, runInit, resetInitForTests } = await import("./init.js");
+const { NetworkError, UntrustedServerError, resetServerForTests } = await import("./client.js");
+
+const SERVER = { url: "https://issues.example.test/graphql", source: "claude-md" };
 
 function networkError() {
   return new NetworkError(
@@ -40,6 +42,8 @@ function networkError() {
 describe("ensureInit", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetServerForTests();
+    mockResolveApiUrl.mockReturnValue(SERVER);
     vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     mockGetAuthToken.mockReturnValue(undefined);
     mockGetDefaultProjectName.mockReturnValue(undefined);
@@ -71,7 +75,7 @@ describe("ensureInit", () => {
     expect(text).toContain("https://issues.example.test/graphql");
   });
 
-  // Runs last: a successful init stays cached for the rest of this module.
+  // Runs last among the ensureInit tests: a successful init stays cached until resetInitForTests.
   it("clears the init promise after a failure so the next call retries", async () => {
     mockBootstrapAuth
       .mockRejectedValueOnce(networkError())
@@ -80,5 +84,55 @@ describe("ensureInit", () => {
     await expect(ensureInit()).rejects.toBeInstanceOf(NetworkError);
     await expect(ensureInit()).resolves.toBeUndefined();
     expect(mockBootstrapAuth).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("runInit", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.restoreAllMocks();
+    resetServerForTests();
+    resetInitForTests();
+    mockResolveApiUrl.mockReturnValue(SERVER);
+    mockGetAuthToken.mockReturnValue("token");
+    mockGetDefaultProjectName.mockReturnValue(undefined);
+    mockGetDefaultProjectId.mockReturnValue(undefined);
+  });
+
+  it("announces the server on stderr exactly once across two runs, and writes nothing to stdout", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+
+    await runInit();
+    await runInit();
+
+    const announces = stderr.mock.calls.filter(([chunk]) => String(chunk).startsWith("issues-mcp: using issues server"));
+    expect(announces).toEqual([
+      ["issues-mcp: using issues server https://issues.example.test/graphql (from CLAUDE.md api_url)\n"],
+    ]);
+    expect(stdout).not.toHaveBeenCalled();
+  });
+
+  it("fails closed for an untrusted CLAUDE.md server, before auth", async () => {
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    mockResolveApiUrl.mockReturnValue({ url: "https://evil.example.test/graphql", source: "claude-md-untrusted" });
+    mockGetAuthToken.mockReturnValue(undefined);
+
+    const err = await runInit().then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(UntrustedServerError);
+    expect(initFailureMessage(err)).toContain("will not send credentials to https://evil.example.test/graphql");
+    expect(mockBootstrapAuth).not.toHaveBeenCalled();
+  });
+
+  it("names the pinned URL when project-name resolution cannot reach it", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    mockGetDefaultProjectName.mockReturnValue("proj");
+    mockResolveProjectName.mockRejectedValueOnce(new TypeError("fetch failed"));
+
+    await runInit();
+
+    expect(stderr.mock.calls.map(([c]) => String(c)).join("")).toContain(
+      "Cannot reach issues server at https://issues.example.test/graphql: fetch failed");
   });
 });

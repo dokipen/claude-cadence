@@ -1,7 +1,11 @@
-import { bootstrapAuth, describeServer, toNetworkError } from "./client.js";
 import {
-  getApiUrl,
-  resolveApiUrl,
+  bootstrapAuth,
+  describeServer,
+  getServer,
+  toNetworkError,
+  UntrustedServerError,
+} from "./client.js";
+import {
   getAuthToken,
   getDefaultProjectId,
   getDefaultProjectName,
@@ -21,8 +25,19 @@ import { resolveProjectName } from "./projects.js";
 let initPromise: Promise<void> | null = null;
 let serverAnnounced = false;
 
+/** Test-only: forget the announce line and any cached init promise. */
+export function resetInitForTests(): void {
+  initPromise = null;
+  serverAnnounced = false;
+}
+
 export async function runInit(): Promise<void> {
-  const { url, source } = resolveApiUrl();
+  // Pinned once per process (see getServer).
+  const { url, source } = getServer();
+  if (source === "claude-md-untrusted") {
+    // Fail closed before any request or credential is sent.
+    throw new UntrustedServerError(url);
+  }
   if (!serverAnnounced) {
     serverAnnounced = true;
     // stderr only: stdout carries the MCP protocol.
@@ -51,7 +66,7 @@ export async function runInit(): Promise<void> {
       setResolvedProjectId(resolvedId);
       process.stderr.write(`Resolved project "${projectName}" => ${resolvedId}\n`);
     } catch (error) {
-      const err = toNetworkError(error, getApiUrl()) ?? error;
+      const err = toNetworkError(error, url) ?? error;
       process.stderr.write(
         `Warning: Could not resolve project name "${projectName}": ${err instanceof Error ? err.message : String(err)}\n` +
         `Warning: Project-scoped tools will fail until ISSUES_PROJECT_ID or a resolvable ISSUES_PROJECT_NAME is set.\n`

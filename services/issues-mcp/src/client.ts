@@ -1,9 +1,9 @@
 import { GraphQLClient } from "graphql-request";
 import { gql } from "graphql-request";
 import {
-  getApiUrl,
   resolveApiUrl,
   type ApiUrlSource,
+  type ResolvedApiUrl,
   getAuthToken,
   getRefreshToken,
   getGhPat,
@@ -187,6 +187,24 @@ export function redactUrl(url: string): string {
   return url.replace(/^((?:(?:[a-z][a-z0-9+.-]*:)?\/\/)?)[^/?#]*@/i, "$1");
 }
 
+/**
+ * The URL for messages: scheme, host[:port] and path only. Userinfo, query
+ * string and fragment are dropped so no credential or token reaches a message.
+ * A value that does not parse falls back to redactUrl with `?`/`#` parts cut.
+ */
+export function displayUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    // Only http(s) has a reliable host; `user:pw@host` parses as scheme "user:".
+    if ((u.protocol === "http:" || u.protocol === "https:") && u.host !== "") {
+      return `${u.protocol}//${u.host}${u.pathname}`;
+    }
+  } catch {
+    // Fall through to the textual redaction below.
+  }
+  return redactUrl(url).replace(/[?#].*$/s, "");
+}
+
 /** Human-readable name of where the API URL came from, for messages. */
 export function describeApiUrlSource(source: ApiUrlSource): string {
   switch (source) {
@@ -195,6 +213,7 @@ export function describeApiUrlSource(source: ApiUrlSource): string {
     case "cli-config":
       return "~/.issues-cli/config.json apiUrl";
     case "claude-md":
+    case "claude-md-untrusted":
       return "CLAUDE.md api_url";
     case "default":
       return "built-in default";
@@ -202,37 +221,35 @@ export function describeApiUrlSource(source: ApiUrlSource): string {
 }
 
 /**
- * Describes the issues server for messages: the redacted URL plus where it came
- * from, e.g. `https://x/graphql (from CLAUDE.md api_url)`. The source is
- * omitted if it cannot be determined or no longer matches `url`.
+ * Describes the issues server for messages: the display URL plus where it
+ * came from, e.g. `https://x/graphql (from CLAUDE.md api_url)`.
  */
-export function describeServer(url: string, source?: ApiUrlSource): string {
-  let resolvedSource = source;
-  if (resolvedSource === undefined) {
-    try {
-      const resolved = resolveApiUrl();
-      if (resolved.url === url) resolvedSource = resolved.source;
-    } catch {
-      // Source lookup is best-effort; the URL alone is still useful.
-    }
-  }
-  return `${redactUrl(url)}${resolvedSource ? ` (from ${describeApiUrlSource(resolvedSource)})` : ""}`;
+export function describeServer(url: string, source: ApiUrlSource): string {
+  return `${displayUrl(url)} (from ${describeApiUrlSource(source)})`;
 }
 
+/** HTTP statuses that mean "retry or authenticate", not "wrong server". */
+const NOT_WRONG_SERVER_4XX = new Set([401, 403, 408, 429]);
+
 /**
- * If `error` is an HTTP failure whose body is not a GraphQL response (no
- * `errors` array: a 404, an HTML page, a 5xx), returns an Error saying the
- * server at `url` is not an issues API; otherwise returns null.
+ * If `error` is an HTTP failure that says the URL is not an issues GraphQL
+ * endpoint, returns an Error naming the server; otherwise null. That is a 3xx,
+ * or a 4xx other than 401, 403, 408 and 429, whose body has no GraphQL
+ * `errors` array (a 404 or an HTML page). A 5xx returns null: it may be a
+ * transient failure of the right server.
  */
-export function toNotIssuesApiError(error: unknown, url: string): Error | null {
+export function toNotIssuesApiError(error: unknown, url: string, source: ApiUrlSource): Error | null {
   if (typeof error !== "object" || error === null) return null;
   const response = (error as { response?: { status?: unknown; errors?: unknown } }).response;
   if (typeof response !== "object" || response === null) return null;
   if (Array.isArray(response.errors)) return null;
   const status = response.status;
-  if (typeof status !== "number" || (status >= 200 && status < 300)) return null;
+  if (typeof status !== "number") return null;
+  const redirect = status >= 300 && status < 400;
+  const clientError = status >= 400 && status < 500 && !NOT_WRONG_SERVER_4XX.has(status);
+  if (!redirect && !clientError) return null;
   return new Error(
-    `Issues server at ${describeServer(url)} did not answer as an issues API (HTTP ${status}). ` +
+    `Issues server at ${describeServer(url, source)} did not answer as an issues API (HTTP ${status}). ` +
     "Check ISSUES_API_URL, ~/.issues-cli/config.json apiUrl, or the CLAUDE.md Ticket Provider api_url.",
     { cause: error },
   );
@@ -241,7 +258,7 @@ export function toNotIssuesApiError(error: unknown, url: string): Error | null {
 /**
  * If `error` is a transport-level failure (no GraphQL response, and either a
  * coded cause or undici's bare "fetch failed"), returns a NetworkError
- * describing it; otherwise returns null. Credentials in `url` are redacted.
+ * describing it; otherwise returns null. `url` is shown via displayUrl.
  */
 export function toNetworkError(error: unknown, url: string): NetworkError | null {
   if (error instanceof NetworkError) return error;
@@ -251,22 +268,60 @@ export function toNetworkError(error: unknown, url: string): NetworkError | null
   const detail = describeNetworkError(error);
   if (!detail && message !== "fetch failed") return null;
   return new NetworkError(
-    `Cannot reach issues server at ${redactUrl(url)}: ${message}${detail ? ` (${detail})` : ""}`,
+    `Cannot reach issues server at ${displayUrl(url)}: ${message}${detail ? ` (${detail})` : ""}`,
     { cause: error },
   );
 }
 
 /**
+ * Raised instead of sending anything to a CLAUDE.md `api_url` that failed the
+ * trust gate (see resolveApiUrl).
+ */
+export class UntrustedServerError extends Error {
+  constructor(url: string) {
+    super(
+      `issues-mcp will not send credentials to ${displayUrl(url)} (from CLAUDE.md api_url): ` +
+      "it is not a loopback address and not your saved issues CLI server. " +
+      "To use it, set apiUrl in ~/.issues-cli/config.json or set ISSUES_API_URL.",
+    );
+    this.name = "UntrustedServerError";
+  }
+}
+
+// The server, resolved once per process on first use, so cached tokens are
+// never sent to a URL that changed mid-session.
+let pinnedServer: ResolvedApiUrl | undefined;
+
+/** The issues server this process uses: resolved on first call, then reused. */
+export function getServer(): ResolvedApiUrl {
+  if (!pinnedServer) pinnedServer = resolveApiUrl();
+  return pinnedServer;
+}
+
+/** Test-only: forget the pinned server so the next getServer() resolves again. */
+export function resetServerForTests(): void {
+  pinnedServer = undefined;
+}
+
+/** The pinned server, or throws UntrustedServerError if it failed the trust gate. */
+export function getTrustedServer(): ResolvedApiUrl {
+  const server = getServer();
+  if (server.source === "claude-md-untrusted") throw new UntrustedServerError(server.url);
+  return server;
+}
+
+/**
  * Exchanges a GitHub PAT for API tokens and stores them in memory.
  * Returns the new auth token on success, null if no PAT is available or the exchange fails.
- * Throws NetworkError if the server cannot be reached.
+ * Throws NetworkError if the server cannot be reached, and an Error naming the
+ * server if it did not answer as an issues API.
  */
-async function exchangeGhPat(url: string): Promise<string | null> {
+async function exchangeGhPat(server: ResolvedApiUrl): Promise<string | null> {
   const ghPat = getGhPat();
   if (!ghPat) return null;
 
   try {
-    const unauthClient = createRawClient(url);
+    const unauthClient = createRawClient(server.url);
     const result = await unauthClient.request<{ authenticateWithGitHubPAT: { token: string; refreshToken: string } }>(
       AUTHENTICATE_WITH_PAT,
       { token: ghPat }
@@ -276,9 +331,9 @@ async function exchangeGhPat(url: string): Promise<string | null> {
     setResolvedRefreshToken(result.authenticateWithGitHubPAT.refreshToken);
     return newToken;
   } catch (error) {
-    const networkError = toNetworkError(error, url);
+    const networkError = toNetworkError(error, server.url);
     if (networkError) throw networkError;
-    const notIssuesApi = toNotIssuesApiError(error, url);
+    const notIssuesApi = toNotIssuesApiError(error, server.url, server.source);
     if (notIssuesApi) throw notIssuesApi;
     if (process.env.DEBUG) {
       process.stderr.write(`Auth refresh failed: ${error instanceof Error ? error.message : String(error)}\n`);
@@ -287,12 +342,17 @@ async function exchangeGhPat(url: string): Promise<string | null> {
   }
 }
 
-async function tryAuth(url: string): Promise<string | null> {
+async function tryAuth(server: ResolvedApiUrl): Promise<string | null> {
+  // A refresh that says "not an issues API" is held, not thrown: the PAT
+  // exchange still gets a chance, and the held error is thrown only if it
+  // also yields no token.
+  let refreshNotIssuesApi: Error | null = null;
+
   // Try refresh token first
   const refreshToken = getRefreshToken();
   if (refreshToken) {
     try {
-      const client = createRawClient(url);
+      const client = createRawClient(server.url);
       const result = await client.request<{ refreshToken: { token: string; refreshToken: string } }>(
         REFRESH_TOKEN_MUTATION,
         { refreshToken }
@@ -304,10 +364,9 @@ async function tryAuth(url: string): Promise<string | null> {
     } catch (error) {
       // An unreachable server will not be reachable for the PAT exchange either;
       // surface the network failure instead of a misleading auth error.
-      const networkError = toNetworkError(error, url);
+      const networkError = toNetworkError(error, server.url);
       if (networkError) throw networkError;
-      const notIssuesApi = toNotIssuesApiError(error, url);
-      if (notIssuesApi) throw notIssuesApi;
+      refreshNotIssuesApi = toNotIssuesApiError(error, server.url, server.source);
       if (process.env.DEBUG) {
         process.stderr.write(`Auth refresh failed: ${error instanceof Error ? error.message : String(error)}\n`);
       }
@@ -316,25 +375,28 @@ async function tryAuth(url: string): Promise<string | null> {
   }
 
   // Fall back to gh auth token via PAT exchange
-  return exchangeGhPat(url);
+  const newToken = await exchangeGhPat(server);
+  if (newToken === null && refreshNotIssuesApi) throw refreshNotIssuesApi;
+  return newToken;
 }
 
 /**
  * Bootstraps authentication at startup if no token is available.
  * Tries gh auth token -> PAT exchange and stores the resulting tokens.
  * Returns true on success, false if no PAT is available or auth fails.
+ * Throws UntrustedServerError (before anything is sent) for an untrusted server.
  */
 export async function bootstrapAuth(): Promise<boolean> {
+  const server = getTrustedServer();
   if (getAuthToken()) return true;
 
-  const url = getApiUrl();
-  const newToken = await exchangeGhPat(url);
+  const newToken = await exchangeGhPat(server);
   return newToken !== null;
 }
 
-function reauthFailedError(url: string): Error {
+function reauthFailedError(server: ResolvedApiUrl): Error {
   return new Error(
-    `Authentication failed against issues server ${describeServer(url)}: token expired and automatic re-authentication failed. ` +
+    `Authentication failed against issues server ${describeServer(server.url, server.source)}: token expired and automatic re-authentication failed. ` +
     "Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token."
   );
 }
@@ -345,7 +407,17 @@ function reauthFailedError(url: string): Error {
  * or gh auth token exchange.
  */
 export function getClient(): GraphQLClient {
-  const url = getApiUrl();
+  const server = getServer();
+  if (server.source === "claude-md-untrusted") {
+    // Fail closed: no token in the headers, and every request rejects unsent.
+    const refused = createRawClient(server.url);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (refused as any).request = async () => {
+      throw new UntrustedServerError(server.url);
+    };
+    return refused;
+  }
+  const url = server.url;
   const token = getAuthToken();
   const client = createRawClient(url, token);
 
@@ -379,12 +451,12 @@ export function getClient(): GraphQLClient {
         }
 
         if (authRetried) {
-          throw reauthFailedError(url);
+          throw reauthFailedError(server);
         }
         authRetried = true;
-        const newToken = await tryAuth(url);
+        const newToken = await tryAuth(server);
         if (!newToken) {
-          throw reauthFailedError(url);
+          throw reauthFailedError(server);
         }
 
         // Switch to refreshed-token client and retry (stays in the loop for 429 protection)

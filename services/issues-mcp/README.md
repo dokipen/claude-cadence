@@ -44,16 +44,28 @@ If both `ISSUES_PROJECT_NAME` and `ISSUES_PROJECT_ID` are set, the ID takes prec
 
 ### Server URL resolution
 
-The server URL is resolved on every request, from the first of these that is set:
+The server URL is resolved once per process, on first use, from the first of these that is set:
 
-1. `ISSUES_API_URL`, when non-empty. Used verbatim.
-2. `apiUrl` in `~/.issues-cli/config.json` (written by the `issues` CLI login). A missing or malformed file is skipped.
-3. `api_url` in the `## Ticket Provider` section of the project's `CLAUDE.md`, parsed the same way as `skills/ticket-provider/scripts/detect-provider.sh`. Skipped when that section sets a `provider` other than `issues-api`. The project directory is `CLAUDE_PROJECT_DIR` when set, otherwise the server's working directory.
+1. `ISSUES_API_URL`, when non-empty. Used verbatim: not trimmed, normalized or trust-checked.
+2. `apiUrl` in `~/.issues-cli/config.json`. No `issues` CLI command writes it; edit the file by hand. A missing or malformed file, or an `apiUrl` that is empty or not a string, is skipped.
+3. `api_url` in the `## Ticket Provider` section of the project's `CLAUDE.md`, parsed the same way as `skills/ticket-provider/scripts/detect-provider.sh`. The heading must be exactly `## Ticket Provider`. Skipped when that section sets a `provider` other than `issues-api`. The project directory is `CLAUDE_PROJECT_DIR` when set, otherwise the server's working directory. Subject to the trust gate below.
 4. `http://localhost:4000/graphql`.
 
-For sources 2 and 3, a URL with no path (`https://host` or `https://host/`) gets `/graphql` appended, keeping any query string. The server answers 405 at its root, so a bare host would otherwise fail.
+For sources 2 and 3, the value is trimmed, and a URL with no path (`https://host`, `https://host/` or `https://host///`) gets `/graphql` appended, keeping any query string. The server answers 405 at its root, so a bare host would otherwise fail. A value that does not parse as a URL, or whose scheme is not `http` or `https`, is skipped and the next source is tried.
 
-On the first tool call the server logs the URL it uses and where it came from to stderr, e.g. `issues-mcp: using issues server https://host/graphql (from CLAUDE.md api_url)`. Authentication errors name the same URL and source, and a URL that answers with a non-GraphQL HTTP error (a 404 or an HTML page) is reported as "did not answer as an issues API".
+`~/.claude/cadence.json` is not consulted.
+
+**Pinned per process.** The resolved URL is kept for the life of the MCP server process, so cached tokens are never sent to a URL that changed mid-session. Restart the MCP server (or Claude Code) to pick up a change to any source.
+
+**Trust gate for `CLAUDE.md`.** A `CLAUDE.md` is part of whatever repository you opened, so its `api_url` is used only when its host is loopback: `localhost`, `*.localhost`, `127.0.0.0/8` or `[::1]`. Any other `CLAUDE.md` URL fails closed: issues-mcp sends no request and no credential (no `gh` PAT exchange, no token) and every tool call fails with:
+
+```
+issues-mcp will not send credentials to https://host/graphql (from CLAUDE.md api_url): it is not a loopback address and not your saved issues CLI server. To use it, set apiUrl in ~/.issues-cli/config.json or set ISSUES_API_URL.
+```
+
+It does not fall back to localhost. To trust a remote server, put it in `~/.issues-cli/config.json` as `{"apiUrl": "https://host"}` (that source wins over `CLAUDE.md`), or set `ISSUES_API_URL`.
+
+On the first tool call the server logs the URL it uses and where it came from to stderr, e.g. `issues-mcp: using issues server https://host/graphql (from CLAUDE.md api_url)`. Messages show only the scheme, host, port and path: userinfo, query string and fragment are never printed. Authentication errors name the same URL and source. A URL that answers with a redirect or a 4xx other than 401, 403, 408 or 429, without a GraphQL `errors` body (a 404 or an HTML page), is reported as "did not answer as an issues API". A 5xx is not: it may be a transient failure of the right server.
 
 ## Claude Code Integration
 

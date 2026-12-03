@@ -40,7 +40,12 @@ export function setResolvedRefreshToken(token: string): void {
   _resolvedRefreshToken = token;
 }
 
-export type ApiUrlSource = "env" | "cli-config" | "claude-md" | "default";
+/**
+ * Where the API URL came from. `claude-md-untrusted` is a CLAUDE.md `api_url`
+ * that failed the trust gate (not loopback): the client must refuse to send
+ * any request or credential to it.
+ */
+export type ApiUrlSource = "env" | "cli-config" | "claude-md" | "claude-md-untrusted" | "default";
 
 export interface ResolvedApiUrl {
   url: string;
@@ -56,21 +61,38 @@ function readFileOrUndefined(path: string): string | undefined {
 }
 
 /**
- * Appends `/graphql` when the URL has no path (empty or `/`), keeping any query
- * string. A value that does not parse as a URL is returned unchanged.
+ * Normalizes a file-sourced URL: trims it, and gives a URL whose path is empty
+ * or only slashes the path `/graphql`, keeping any query string. Returns
+ * undefined (so the caller falls through to the next source) for a value that
+ * does not parse as a URL or whose scheme is not http or https.
  */
-function normalizeConfiguredUrl(raw: string): string {
+export function normalizeConfiguredUrl(raw: string): string | undefined {
   let parsed: URL;
   try {
-    parsed = new URL(raw);
+    parsed = new URL(raw.trim());
   } catch {
-    return raw;
+    return undefined;
   }
-  if (parsed.pathname !== "" && parsed.pathname !== "/") return raw;
-  const queryAt = raw.search(/[?#]/);
-  const base = (queryAt === -1 ? raw : raw.slice(0, queryAt)).replace(/\/+$/, "");
-  const rest = queryAt === -1 ? "" : raw.slice(queryAt);
-  return `${base}/graphql${rest}`;
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+  if (/^\/*$/.test(parsed.pathname)) parsed.pathname = "/graphql";
+  return parsed.href;
+}
+
+/**
+ * True when `url` points at this machine: `localhost`, `*.localhost`,
+ * 127.0.0.0/8 or `[::1]`. Expects a URL that already parses.
+ */
+export function isLoopbackUrl(url: string): boolean {
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (host === "[::1]") return true;
+  // WHATWG URL parsing canonicalizes IPv4 (e.g. 127.1 -> 127.0.0.1).
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
 }
 
 /** `apiUrl` from `<home>/.issues-cli/config.json`, if set; missing or malformed files are skipped. */
@@ -128,12 +150,17 @@ function readClaudeMdApiUrl(cwd: string): string | undefined {
 }
 
 /**
- * Resolves the issues API URL. Read fresh on every call, in order:
+ * Resolves the issues API URL. Pure: reads fresh on every call (the client
+ * pins the result once per process). In order:
  *   1. ISSUES_API_URL (verbatim)
  *   2. `<home>/.issues-cli/config.json` `apiUrl`
  *   3. `<cwd>/CLAUDE.md` `## Ticket Provider` `api_url` (provider must be issues-api if set)
  *   4. http://localhost:4000/graphql
- * Sources 2 and 3 get `/graphql` appended when they have no path.
+ * Sources 2 and 3 are normalized (see normalizeConfiguredUrl); a value that
+ * does not parse or is not http/https is skipped. A CLAUDE.md URL whose host
+ * is not loopback is returned as `claude-md-untrusted` and does NOT fall
+ * through to the default: the client fails closed naming it. (Matching the
+ * saved CLI apiUrl is not checked: a valid CLI apiUrl always wins first.)
  * `cwd` defaults to CLAUDE_PROJECT_DIR when set, else process.cwd().
  */
 export function resolveApiUrl(opts: { cwd?: string; home?: string } = {}): ResolvedApiUrl {
@@ -144,12 +171,16 @@ export function resolveApiUrl(opts: { cwd?: string; home?: string } = {}): Resol
 
   const home = opts.home ?? homedir();
   const cliUrl = readCliConfigApiUrl(home);
-  if (cliUrl) return { url: normalizeConfiguredUrl(cliUrl), source: "cli-config" };
+  const cliNormalized = cliUrl === undefined ? undefined : normalizeConfiguredUrl(cliUrl);
+  if (cliNormalized) return { url: cliNormalized, source: "cli-config" };
 
   const projectDir = process.env.CLAUDE_PROJECT_DIR;
   const cwd = opts.cwd ?? (projectDir && projectDir.trim() !== "" ? projectDir : process.cwd());
   const mdUrl = readClaudeMdApiUrl(cwd);
-  if (mdUrl) return { url: normalizeConfiguredUrl(mdUrl), source: "claude-md" };
+  const mdNormalized = mdUrl === undefined ? undefined : normalizeConfiguredUrl(mdUrl);
+  if (mdNormalized) {
+    return { url: mdNormalized, source: isLoopbackUrl(mdNormalized) ? "claude-md" : "claude-md-untrusted" };
+  }
 
   return { url: DEFAULT_API_URL, source: "default" };
 }

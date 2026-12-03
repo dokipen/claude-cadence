@@ -34882,15 +34882,24 @@ function readFileOrUndefined(path) {
 function normalizeConfiguredUrl(raw) {
   let parsed;
   try {
-    parsed = new URL(raw);
+    parsed = new URL(raw.trim());
   } catch {
-    return raw;
+    return void 0;
   }
-  if (parsed.pathname !== "" && parsed.pathname !== "/") return raw;
-  const queryAt = raw.search(/[?#]/);
-  const base = (queryAt === -1 ? raw : raw.slice(0, queryAt)).replace(/\/+$/, "");
-  const rest = queryAt === -1 ? "" : raw.slice(queryAt);
-  return `${base}/graphql${rest}`;
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return void 0;
+  if (/^\/*$/.test(parsed.pathname)) parsed.pathname = "/graphql";
+  return parsed.href;
+}
+function isLoopbackUrl(url) {
+  let host;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (host === "[::1]") return true;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
 }
 function readCliConfigApiUrl(home) {
   const text = readFileOrUndefined(join(home, ".issues-cli", "config.json"));
@@ -34942,15 +34951,16 @@ function resolveApiUrl(opts = {}) {
   }
   const home = opts.home ?? homedir();
   const cliUrl = readCliConfigApiUrl(home);
-  if (cliUrl) return { url: normalizeConfiguredUrl(cliUrl), source: "cli-config" };
+  const cliNormalized = cliUrl === void 0 ? void 0 : normalizeConfiguredUrl(cliUrl);
+  if (cliNormalized) return { url: cliNormalized, source: "cli-config" };
   const projectDir = process.env.CLAUDE_PROJECT_DIR;
   const cwd = opts.cwd ?? (projectDir && projectDir.trim() !== "" ? projectDir : process.cwd());
   const mdUrl = readClaudeMdApiUrl(cwd);
-  if (mdUrl) return { url: normalizeConfiguredUrl(mdUrl), source: "claude-md" };
+  const mdNormalized = mdUrl === void 0 ? void 0 : normalizeConfiguredUrl(mdUrl);
+  if (mdNormalized) {
+    return { url: mdNormalized, source: isLoopbackUrl(mdNormalized) ? "claude-md" : "claude-md-untrusted" };
+  }
   return { url: DEFAULT_API_URL, source: "default" };
-}
-function getApiUrl() {
-  return resolveApiUrl().url;
 }
 function getAuthToken() {
   if (_resolvedToken) return _resolvedToken;
@@ -35086,6 +35096,16 @@ function describeNetworkError(err5) {
 function redactUrl(url) {
   return url.replace(/^((?:(?:[a-z][a-z0-9+.-]*:)?\/\/)?)[^/?#]*@/i, "$1");
 }
+function displayUrl(url) {
+  try {
+    const u = new URL(url);
+    if ((u.protocol === "http:" || u.protocol === "https:") && u.host !== "") {
+      return `${u.protocol}//${u.host}${u.pathname}`;
+    }
+  } catch {
+  }
+  return redactUrl(url).replace(/[?#].*$/s, "");
+}
 function describeApiUrlSource(source) {
   switch (source) {
     case "env":
@@ -35093,31 +35113,28 @@ function describeApiUrlSource(source) {
     case "cli-config":
       return "~/.issues-cli/config.json apiUrl";
     case "claude-md":
+    case "claude-md-untrusted":
       return "CLAUDE.md api_url";
     case "default":
       return "built-in default";
   }
 }
 function describeServer(url, source) {
-  let resolvedSource = source;
-  if (resolvedSource === void 0) {
-    try {
-      const resolved = resolveApiUrl();
-      if (resolved.url === url) resolvedSource = resolved.source;
-    } catch {
-    }
-  }
-  return `${redactUrl(url)}${resolvedSource ? ` (from ${describeApiUrlSource(resolvedSource)})` : ""}`;
+  return `${displayUrl(url)} (from ${describeApiUrlSource(source)})`;
 }
-function toNotIssuesApiError(error2, url) {
+var NOT_WRONG_SERVER_4XX = /* @__PURE__ */ new Set([401, 403, 408, 429]);
+function toNotIssuesApiError(error2, url, source) {
   if (typeof error2 !== "object" || error2 === null) return null;
   const response = error2.response;
   if (typeof response !== "object" || response === null) return null;
   if (Array.isArray(response.errors)) return null;
   const status = response.status;
-  if (typeof status !== "number" || status >= 200 && status < 300) return null;
+  if (typeof status !== "number") return null;
+  const redirect = status >= 300 && status < 400;
+  const clientError = status >= 400 && status < 500 && !NOT_WRONG_SERVER_4XX.has(status);
+  if (!redirect && !clientError) return null;
   return new Error(
-    `Issues server at ${describeServer(url)} did not answer as an issues API (HTTP ${status}). Check ISSUES_API_URL, ~/.issues-cli/config.json apiUrl, or the CLAUDE.md Ticket Provider api_url.`,
+    `Issues server at ${describeServer(url, source)} did not answer as an issues API (HTTP ${status}). Check ISSUES_API_URL, ~/.issues-cli/config.json apiUrl, or the CLAUDE.md Ticket Provider api_url.`,
     { cause: error2 }
   );
 }
@@ -35129,15 +35146,33 @@ function toNetworkError(error2, url) {
   const detail = describeNetworkError(error2);
   if (!detail && message !== "fetch failed") return null;
   return new NetworkError(
-    `Cannot reach issues server at ${redactUrl(url)}: ${message}${detail ? ` (${detail})` : ""}`,
+    `Cannot reach issues server at ${displayUrl(url)}: ${message}${detail ? ` (${detail})` : ""}`,
     { cause: error2 }
   );
 }
-async function exchangeGhPat(url) {
+var UntrustedServerError = class extends Error {
+  constructor(url) {
+    super(
+      `issues-mcp will not send credentials to ${displayUrl(url)} (from CLAUDE.md api_url): it is not a loopback address and not your saved issues CLI server. To use it, set apiUrl in ~/.issues-cli/config.json or set ISSUES_API_URL.`
+    );
+    this.name = "UntrustedServerError";
+  }
+};
+var pinnedServer;
+function getServer() {
+  if (!pinnedServer) pinnedServer = resolveApiUrl();
+  return pinnedServer;
+}
+function getTrustedServer() {
+  const server2 = getServer();
+  if (server2.source === "claude-md-untrusted") throw new UntrustedServerError(server2.url);
+  return server2;
+}
+async function exchangeGhPat(server2) {
   const ghPat = getGhPat();
   if (!ghPat) return null;
   try {
-    const unauthClient = createRawClient(url);
+    const unauthClient = createRawClient(server2.url);
     const result = await unauthClient.request(
       AUTHENTICATE_WITH_PAT,
       { token: ghPat }
@@ -35147,9 +35182,9 @@ async function exchangeGhPat(url) {
     setResolvedRefreshToken(result.authenticateWithGitHubPAT.refreshToken);
     return newToken;
   } catch (error2) {
-    const networkError = toNetworkError(error2, url);
+    const networkError = toNetworkError(error2, server2.url);
     if (networkError) throw networkError;
-    const notIssuesApi = toNotIssuesApiError(error2, url);
+    const notIssuesApi = toNotIssuesApiError(error2, server2.url, server2.source);
     if (notIssuesApi) throw notIssuesApi;
     if (process.env.DEBUG) {
       process.stderr.write(`Auth refresh failed: ${error2 instanceof Error ? error2.message : String(error2)}
@@ -35158,45 +35193,55 @@ async function exchangeGhPat(url) {
     return null;
   }
 }
-async function tryAuth(url) {
+async function tryAuth(server2) {
+  let refreshNotIssuesApi = null;
   const refreshToken = getRefreshToken();
   if (refreshToken) {
     try {
-      const client = createRawClient(url);
+      const client = createRawClient(server2.url);
       const result = await client.request(
         REFRESH_TOKEN_MUTATION,
         { refreshToken }
       );
-      const newToken = result.refreshToken.token;
-      setResolvedAuthToken(newToken);
+      const newToken2 = result.refreshToken.token;
+      setResolvedAuthToken(newToken2);
       setResolvedRefreshToken(result.refreshToken.refreshToken);
-      return newToken;
+      return newToken2;
     } catch (error2) {
-      const networkError = toNetworkError(error2, url);
+      const networkError = toNetworkError(error2, server2.url);
       if (networkError) throw networkError;
-      const notIssuesApi = toNotIssuesApiError(error2, url);
-      if (notIssuesApi) throw notIssuesApi;
+      refreshNotIssuesApi = toNotIssuesApiError(error2, server2.url, server2.source);
       if (process.env.DEBUG) {
         process.stderr.write(`Auth refresh failed: ${error2 instanceof Error ? error2.message : String(error2)}
 `);
       }
     }
   }
-  return exchangeGhPat(url);
+  const newToken = await exchangeGhPat(server2);
+  if (newToken === null && refreshNotIssuesApi) throw refreshNotIssuesApi;
+  return newToken;
 }
 async function bootstrapAuth() {
+  const server2 = getTrustedServer();
   if (getAuthToken()) return true;
-  const url = getApiUrl();
-  const newToken = await exchangeGhPat(url);
+  const newToken = await exchangeGhPat(server2);
   return newToken !== null;
 }
-function reauthFailedError(url) {
+function reauthFailedError(server2) {
   return new Error(
-    `Authentication failed against issues server ${describeServer(url)}: token expired and automatic re-authentication failed. Run \`gh auth login\` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token.`
+    `Authentication failed against issues server ${describeServer(server2.url, server2.source)}: token expired and automatic re-authentication failed. Run \`gh auth login\` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token.`
   );
 }
 function getClient() {
-  const url = getApiUrl();
+  const server2 = getServer();
+  if (server2.source === "claude-md-untrusted") {
+    const refused = createRawClient(server2.url);
+    refused.request = async () => {
+      throw new UntrustedServerError(server2.url);
+    };
+    return refused;
+  }
+  const url = server2.url;
   const token = getAuthToken();
   const client = createRawClient(url, token);
   const originalRequest = client.request.bind(client);
@@ -35225,12 +35270,12 @@ function getClient() {
           throw toNetworkError(error2, url) ?? error2;
         }
         if (authRetried) {
-          throw reauthFailedError(url);
+          throw reauthFailedError(server2);
         }
         authRetried = true;
-        const newToken = await tryAuth(url);
+        const newToken = await tryAuth(server2);
         if (!newToken) {
-          throw reauthFailedError(url);
+          throw reauthFailedError(server2);
         }
         const retryClient = createRawClient(url, newToken);
         currentRequest = retryClient.request.bind(retryClient);
@@ -35267,7 +35312,10 @@ async function resolveProjectName(name) {
 var initPromise = null;
 var serverAnnounced = false;
 async function runInit() {
-  const { url, source } = resolveApiUrl();
+  const { url, source } = getServer();
+  if (source === "claude-md-untrusted") {
+    throw new UntrustedServerError(url);
+  }
   if (!serverAnnounced) {
     serverAnnounced = true;
     process.stderr.write(`issues-mcp: using issues server ${describeServer(url, source)}
@@ -35294,7 +35342,7 @@ async function runInit() {
       process.stderr.write(`Resolved project "${projectName}" => ${resolvedId}
 `);
     } catch (error2) {
-      const err5 = toNetworkError(error2, getApiUrl()) ?? error2;
+      const err5 = toNetworkError(error2, url) ?? error2;
       process.stderr.write(
         `Warning: Could not resolve project name "${projectName}": ${err5 instanceof Error ? err5.message : String(err5)}
 Warning: Project-scoped tools will fail until ISSUES_PROJECT_ID or a resolvable ISSUES_PROJECT_NAME is set.
