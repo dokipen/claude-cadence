@@ -148,11 +148,11 @@ expect fail "reviewer lists Write(*)" "$d" "lists Write(*)"
 
 d="$WORK/tester-bare-server"
 agent "$d" tester "Read, mcp__issues"
-expect fail "tester lists bare mcp__issues" "$d" "lists mcp__issues, which grants ticket_create"
+expect fail "tester lists bare mcp__issues" "$d" "lists mcp__issues, which can grant ticket_create"
 
 d="$WORK/tester-wildcard"
 agent "$d" tester "Read, ${U}*, ${P}*"
-expect fail "tester lists mcp__issues__*" "$d" "which grants ticket_create"
+expect fail "tester lists mcp__issues__*" "$d" "which can grant ticket_create"
 
 d="$WORK/bom"
 mkdir -p "$d"
@@ -171,6 +171,53 @@ expect fail "quoted name code-reviewer in other file lists Edit" "$d" "code-revi
 d="$WORK/subdir"
 agent "$d/nested/deeper" tester "Read, ${U}ticket_get"
 expect fail "agent in a subdirectory with a one-sided name" "$d" "nested/deeper/tester.md: lists ${U}ticket_get but not ${P}ticket_get"
+
+NAME_MSG="unsupported name: value"
+
+d="$WORK/name-comment"
+raw "$d" x.md '---\nname: code-reviewer # r\ntools: Read, Write\n---\n'
+expect fail "name: with a trailing comment" "$d" "$NAME_MSG"
+
+d="$WORK/name-quoted-comment"
+raw "$d" x.md "---\nname: 'code-reviewer' # r\ntools: Read, Write\n---\n"
+expect fail "quoted name: with a trailing comment" "$d" "$NAME_MSG"
+
+d="$WORK/name-folded"
+raw "$d" x.md '---\nname: >-\n  code-reviewer\ntools: Read, Write\n---\n'
+expect fail "name: as a folded block scalar" "$d" "$NAME_MSG"
+
+d="$WORK/name-flow"
+raw "$d" x.md '---\nname: [code-reviewer]\ntools: Read, Write\n---\n'
+expect fail "name: as a flow list" "$d" "$NAME_MSG"
+
+d="$WORK/name-empty-indented"
+raw "$d" x.md '---\nname:\n  code-reviewer\ntools: Read, Write\n---\n'
+expect fail "empty name: followed by an indented line" "$d" "$NAME_MSG"
+
+d="$WORK/tester-mid-glob"
+agent "$d" tester "Read, ${U}ticket_*, ${P}ticket_*"
+expect fail "tester lists ticket_* in both name forms" "$d" "lists ${U}ticket_*, which can grant ticket_create"
+
+d="$WORK/upper-ext"
+mkdir -p "$d"
+printf -- '---\nname: tester\ntools: Read, %sticket_get\n---\n' "$U" >"$d/x.MD"
+expect fail "x.MD with a one-sided name" "$d" "x.MD: lists ${U}ticket_get but not ${P}ticket_get"
+
+d="$WORK/upper-reviewer"
+raw "$d" CODE-REVIEWER.MD '---\ndescription: no name\ntools: Read, Edit\n---\n'
+expect fail "CODE-REVIEWER.MD lists Edit" "$d" "is a read-only review agent but lists Edit"
+
+d="$WORK/reviewer-no-frontmatter"
+raw "$d" code-reviewer.md 'Just a body.\n'
+expect fail "code-reviewer.md with no frontmatter" "$d" "read-only review agent file has no frontmatter"
+
+d="$WORK/reviewer-dots-close"
+raw "$d" security-engineer.md '---\nname: security-engineer\ntools: Read, Edit\n...\n'
+expect fail "reviewer frontmatter closed with ..." "$d" "read-only review agent file has no frontmatter"
+
+d="$WORK/reviewer-bare-cr"
+raw "$d" performance-engineer.md '---\rname: performance-engineer\rtools: Read, Edit\r---\r'
+expect fail "reviewer file with bare-CR line endings" "$d" "read-only review agent file has no frontmatter"
 
 echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check the `tools:` allowlists in agent frontmatter (every *.md under the
-# agents dir, recursively).
+# agents dir, recursively; the extension is matched case-insensitively).
 #
 # Checks (each violation is printed to stderr and the script exits 1):
 #   1. Every issues MCP tool is listed under both of its names. The issues MCP
@@ -18,20 +18,27 @@
 #      performance-engineer) stay read-only (#811): no Edit, Write or
 #      NotebookEdit, no Edit(...)/Write(...)/NotebookEdit(...) patterns, and
 #      no "*". They must have a tools: line, since without one they would
-#      inherit every tool. An agent is matched by its frontmatter name: or
-#      its filename.
+#      inherit every tool, and a file named after one of them must have
+#      frontmatter this script can parse. An agent is matched by its
+#      frontmatter name: or its filename (case-insensitively).
 #   3. Only ticket-refiner may create tickets: no other agent may list
 #      ticket_create in either name form, a bare server entry (mcp__issues,
-#      mcp__plugin_cadence_issues-mcp), an entry ending in __*, or "*".
+#      mcp__plugin_cadence_issues-mcp), or any entry containing "*" (a
+#      wildcard such as mcp__issues__* or mcp__issues__ticket_* could match
+#      ticket_create).
 #   4. The frontmatter must be parseable by this script, so the checks above
 #      cannot be bypassed: tools: must use the single-line comma form
 #      (tools: A, B, C). An empty value (block list), a value starting with
 #      [ or a quote (flow list, quoted scalar), a # (comment), a duplicate
 #      tools: or name: key, or a quoted/indented/oddly spaced key all fail.
+#      name: must be a plain single-line scalar: a value containing #, one
+#      starting with [ > | { & * ! (flow, block scalar, anchor, alias, tag),
+#      or an empty value followed by an indented line all fail.
 #
 # Warnings (printed to stderr, not failures):
-#   - a file with no frontmatter, or a non-reviewer agent with no tools:
-#     line. Such an agent inherits every tool, which may be intended.
+#   - a non-reviewer file with no frontmatter (or frontmatter that is not
+#     closed by a --- line), or a non-reviewer agent with no tools: line.
+#     Such an agent inherits every tool, which may be intended.
 #
 # Parsing: plain bash and awk, no YAML library. A leading UTF-8 BOM and CRLF
 # line endings are stripped; --- delimiters may have trailing whitespace;
@@ -60,7 +67,13 @@ problem() {
 }
 
 while IFS= read -r -d '' file; do
-  stem=$(basename "$file" .md)
+  stem=$(basename "$file")
+  stem="${stem%.*}"
+  stem_lc=$(printf '%s' "$stem" | tr '[:upper:]' '[:lower:]')
+  stem_read_only=0
+  case "$READ_ONLY_AGENTS" in
+    *" $stem_lc "*) stem_read_only=1 ;;
+  esac
 
   # The frontmatter: the lines between a leading --- and the next ---.
   # awk exits 3 when the file has no (closed) frontmatter.
@@ -73,7 +86,11 @@ while IFS= read -r -d '' file; do
     END { if (!closed) exit 3 }
   ' "$file") || fm_status=$?
   if [ "$fm_status" -ne 0 ]; then
-    echo "WARNING: $file: no frontmatter; skipped" >&2
+    if [ "$stem_read_only" -eq 1 ]; then
+      problem "$file: read-only review agent file has no frontmatter this script can parse (it must start with --- and close with ---)"
+    else
+      echo "WARNING: $file: no frontmatter; skipped" >&2
+    fi
     continue
   fi
 
@@ -97,11 +114,28 @@ while IFS= read -r -d '' file; do
   if [[ "$name" == \"*\" ]] || [[ "$name" == \'*\' ]]; then
     name="${name:1:${#name}-2}"
   fi
+  if [ "$name_count" -eq 1 ]; then
+    name_bad=0
+    case "$name" in
+      *"#"* | "["* | ">"* | "|"* | "{"* | "&"* | "*"* | "!"*) name_bad=1 ;;
+      "")
+        # An empty value followed by an indented line is a multi-line value.
+        next_line=$(awk '/^name:/ { getline nl; print nl; exit }' <<< "$frontmatter")
+        case "$next_line" in
+          [[:space:]]*) name_bad=1 ;;
+        esac
+        ;;
+    esac
+    if [ "$name_bad" -eq 1 ]; then
+      problem "$file: unsupported name: value; only a plain single-line name (name: my-agent), optionally quoted, without comments, is supported"
+      continue
+    fi
+  fi
   agent="${name:-$stem}"
 
   read_only=0
   case "$READ_ONLY_AGENTS" in
-    *" $agent "* | *" $stem "*) read_only=1 ;;
+    *" $agent "* | *" $stem_lc "*) read_only=1 ;;
   esac
 
   if [ "$tools_count" -gt 1 ]; then
@@ -146,8 +180,8 @@ while IFS= read -r -d '' file; do
 
     if [ "$agent" != "$TICKET_CREATE_AGENT" ]; then
       case "$tool" in
-        "*" | mcp__issues | mcp__plugin_cadence_issues-mcp | *"__*")
-          problem "$file: lists $tool, which grants ticket_create; only $TICKET_CREATE_AGENT may create tickets"
+        *"*"* | mcp__issues | mcp__plugin_cadence_issues-mcp)
+          problem "$file: lists $tool, which can grant ticket_create; only $TICKET_CREATE_AGENT may list wildcards or whole issues servers"
           ;;
       esac
     fi
@@ -166,7 +200,7 @@ while IFS= read -r -d '' file; do
       problem "$file: lists $tool but not $twin"
     fi
   done <<< "$tools"
-done < <(find "$AGENTS_DIR" -type f -name '*.md' -print0 | sort -z)
+done < <(find "$AGENTS_DIR" -type f -iname '*.md' -print0 | sort -z)
 
 if [ "$status" -eq 0 ]; then
   echo "OK: $checked agent tools: line(s) checked; issues MCP tools listed under both names, reviewers read-only, ticket_create only on $TICKET_CREATE_AGENT."
