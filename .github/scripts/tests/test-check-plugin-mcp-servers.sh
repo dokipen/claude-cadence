@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Self-test for check-plugin-mcp-servers.sh: it must pass on the real plugin
 # manifest and fail, for the right reason, on manifests carrying the #802 bugs
-# (literal $PATH, cwd-relative paths, a bundle that is not tracked) and on
-# servers that start but misbehave.
+# (literal $PATH, cwd-relative paths, a bundle that is not tracked), on
+# servers that start but misbehave, and on an issues-mcp that ignores the
+# session's CLAUDE.md api_url (#813).
 #
 # Usage: bash .github/scripts/tests/test-check-plugin-mcp-servers.sh   (from repo root)
 
@@ -32,10 +33,13 @@ trap 'rm -rf "$WORK"' EXIT
 pass=0
 fail=0
 
-# A one-file MCP server stub. $1 picks how it misbehaves after initialize.
+# A one-file MCP server stub. Its first arg picks how it misbehaves after
+# initialize. It answers tools/call with a tool error; in mode claude-md it
+# first POSTs to <api_url>/graphql from ./CLAUDE.md, as issues-mcp should.
 write_stub() {
   cat >"$1" <<'EOF'
 const mode = process.argv[2];
+const fs = require("node:fs");
 let buf = "";
 const reply = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
 process.stdin.on("data", (d) => {
@@ -51,6 +55,12 @@ process.stdin.on("data", (d) => {
     } else if (msg.method === "tools/list") {
       if (mode === "tools-error") reply({ id: msg.id, error: { code: -32603, message: "boom" } });
       else reply({ id: msg.id, result: { tools: mode === "no-tools" ? [] : [{ name: "t", inputSchema: { type: "object" } }] } });
+    } else if (msg.method === "tools/call") {
+      if (mode === "hang-on-call") continue;
+      const done = () => reply({ id: msg.id, result: { content: [{ type: "text", text: "stub" }], isError: true } });
+      const url = mode === "claude-md" && /^api_url:\s*(\S+)/m.exec(fs.readFileSync("CLAUDE.md", "utf8"))?.[1];
+      if (url) fetch(`${url}/graphql`, { method: "POST", body: "{}" }).then(done, done);
+      else done();
     }
   }
 });
@@ -81,6 +91,12 @@ make_repo() {
 stub_only() {
   # shellcheck disable=SC2016 # ${CLAUDE_PLUGIN_ROOT} is for the check, not this shell
   printf '.mcpServers = {stub: {command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/stub/server.js", "%s"]}}' "$1"
+}
+
+# jq filter: replace every server with one stub server named $1 in mode $2.
+stub_as() {
+  # shellcheck disable=SC2016 # ${CLAUDE_PLUGIN_ROOT} is for the check, not this shell
+  printf '.mcpServers = {"%s": {command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/stub/server.js", "%s"]}}' "$1" "$2"
 }
 
 expect() {
@@ -147,6 +163,18 @@ expect fail "a crash after initialize fails" "$WORK/crash" 'exited (code 3'
 
 make_repo "$WORK/hang" "$(stub_only hang)"
 CHECK_PLUGIN_MCP_TIMEOUT_MS=1000 expect fail "a server that never answers times out" "$WORK/hang" 'response within 1000 ms'
+
+# The issues-mcp URL probe is keyed by name: the same stub fails as
+# issues-mcp when it never contacts the CLAUDE.md api_url, and passes when it
+# does.
+make_repo "$WORK/issues-ignores-claude-md" "$(stub_as issues-mcp ok)"
+expect fail "an issues-mcp that ignores the CLAUDE.md api_url fails" "$WORK/issues-ignores-claude-md" 'issues-mcp did not reach the CLAUDE.md api_url'
+
+make_repo "$WORK/issues-reads-claude-md" "$(stub_as issues-mcp claude-md)"
+expect pass "an issues-mcp that uses the CLAUDE.md api_url passes" "$WORK/issues-reads-claude-md"
+
+make_repo "$WORK/issues-hangs-on-call" "$(stub_as issues-mcp hang-on-call)"
+CHECK_PLUGIN_MCP_TIMEOUT_MS=1000 expect fail "an issues-mcp that never answers tools/call times out" "$WORK/issues-hangs-on-call" 'no tools/call response within 1000 ms'
 
 echo
 echo "$pass passed, $fail failed"

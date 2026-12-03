@@ -12,6 +12,8 @@ user-invokable: false
 
 This skill documents how to interact with the issues microservice using MCP tools (`mcp__issues__*`). Use this skill only when the project's `CLAUDE.md` configures `provider: issues-api`.
 
+**Server URL.** The MCP server resolves the issues server URL itself, so no env setup is needed. It uses the first that is set: `ISSUES_API_URL`, then `apiUrl` in `~/.issues-cli/config.json`, then `api_url` in the `CLAUDE.md` `## Ticket Provider` section (read from `CLAUDE_PROJECT_DIR`, or the working directory), then `http://localhost:4000/graphql`. A file-sourced URL with no path gets `/graphql` appended. Errors name the URL and its source; "did not answer as an issues API" means the URL points at something other than the issues GraphQL endpoint.
+
 **MCP tools are required.** If `mcp__issues__*` tools are not available in your tool list, surface an error — do not attempt to fall back to the `issues` CLI.
 
 ---

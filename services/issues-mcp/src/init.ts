@@ -1,6 +1,7 @@
-import { bootstrapAuth, toNetworkError } from "./client.js";
+import { bootstrapAuth, describeServer, toNetworkError } from "./client.js";
 import {
   getApiUrl,
+  resolveApiUrl,
   getAuthToken,
   getDefaultProjectId,
   getDefaultProjectName,
@@ -18,13 +19,24 @@ import { resolveProjectName } from "./projects.js";
 // mcp__issues__* tools to be absent from ~50% of sessions.
 
 let initPromise: Promise<void> | null = null;
+let serverAnnounced = false;
 
 export async function runInit(): Promise<void> {
+  const { url, source } = resolveApiUrl();
+  if (!serverAnnounced) {
+    serverAnnounced = true;
+    // stderr only: stdout carries the MCP protocol.
+    process.stderr.write(`issues-mcp: using issues server ${describeServer(url, source)}\n`);
+  }
+
   if (!getAuthToken()) {
     process.stderr.write("ISSUES_AUTH_TOKEN not set, attempting auto-authentication via gh auth token...\n");
     const ok = await bootstrapAuth();
     if (!ok) {
-      throw new Error("Authentication failed. Set ISSUES_AUTH_TOKEN or ensure `gh auth token` returns a valid token.");
+      throw new Error(
+        `Authentication failed against issues server ${describeServer(url, source)}. ` +
+        "Set ISSUES_AUTH_TOKEN or ensure `gh auth token` returns a valid token.",
+      );
     }
     process.stderr.write("Auto-authentication successful.\n");
   }

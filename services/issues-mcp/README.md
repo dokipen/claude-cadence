@@ -31,16 +31,29 @@ Run the tests with `npm test` and the type check with `npm run typecheck`.
 
 ## Configuration
 
-All configuration is via environment variables passed through `.mcp.json`.
+Configuration comes from environment variables passed through `.mcp.json`. The server URL can also come from files, so the Claude Cadence plugin needs no env setup.
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `ISSUES_AUTH_TOKEN` | no | — | Bearer token for authenticating with the issues API. If omitted, auto-obtained via `gh auth token` |
-| `ISSUES_API_URL` | no | `http://localhost:4000/graphql` | GraphQL API endpoint |
+| `ISSUES_API_URL` | no | resolved, see below | GraphQL API endpoint. Overrides every other source |
 | `ISSUES_PROJECT_ID` | no | — | Default project CUID; used when tools are called without an explicit `projectId` |
 | `ISSUES_PROJECT_NAME` | no | — | Default project name; resolved to a CUID at startup (alternative to `ISSUES_PROJECT_ID`) |
 
 If both `ISSUES_PROJECT_NAME` and `ISSUES_PROJECT_ID` are set, the ID takes precedence and the name is ignored.
+
+### Server URL resolution
+
+The server URL is resolved on every request, from the first of these that is set:
+
+1. `ISSUES_API_URL`, when non-empty. Used verbatim.
+2. `apiUrl` in `~/.issues-cli/config.json` (written by the `issues` CLI login). A missing or malformed file is skipped.
+3. `api_url` in the `## Ticket Provider` section of the project's `CLAUDE.md`, parsed the same way as `skills/ticket-provider/scripts/detect-provider.sh`. Skipped when that section sets a `provider` other than `issues-api`. The project directory is `CLAUDE_PROJECT_DIR` when set, otherwise the server's working directory.
+4. `http://localhost:4000/graphql`.
+
+For sources 2 and 3, a URL with no path (`https://host` or `https://host/`) gets `/graphql` appended, keeping any query string. The server answers 405 at its root, so a bare host would otherwise fail.
+
+On the first tool call the server logs the URL it uses and where it came from to stderr, e.g. `issues-mcp: using issues server https://host/graphql (from CLAUDE.md api_url)`. Authentication errors name the same URL and source, and a URL that answers with a non-GraphQL HTTP error (a 404 or an HTML page) is reported as "did not answer as an issues API".
 
 ## Claude Code Integration
 
@@ -61,7 +74,7 @@ Add the server to your project's `.mcp.json`:
 }
 ```
 
-Replace `/path/to/services/issues-mcp` with the absolute path on your machine.
+Replace `/path/to/services/issues-mcp` with the absolute path on your machine. `ISSUES_API_URL` is optional: leave it out to use `~/.issues-cli/config.json` or the `CLAUDE.md` `api_url` (see [Server URL resolution](#server-url-resolution)).
 
 ## Available Tools
 

@@ -2,6 +2,8 @@ import { GraphQLClient } from "graphql-request";
 import { gql } from "graphql-request";
 import {
   getApiUrl,
+  resolveApiUrl,
+  type ApiUrlSource,
   getAuthToken,
   getRefreshToken,
   getGhPat,
@@ -185,6 +187,57 @@ export function redactUrl(url: string): string {
   return url.replace(/^((?:(?:[a-z][a-z0-9+.-]*:)?\/\/)?)[^/?#]*@/i, "$1");
 }
 
+/** Human-readable name of where the API URL came from, for messages. */
+export function describeApiUrlSource(source: ApiUrlSource): string {
+  switch (source) {
+    case "env":
+      return "ISSUES_API_URL";
+    case "cli-config":
+      return "~/.issues-cli/config.json apiUrl";
+    case "claude-md":
+      return "CLAUDE.md api_url";
+    case "default":
+      return "built-in default";
+  }
+}
+
+/**
+ * Describes the issues server for messages: the redacted URL plus where it came
+ * from, e.g. `https://x/graphql (from CLAUDE.md api_url)`. The source is
+ * omitted if it cannot be determined or no longer matches `url`.
+ */
+export function describeServer(url: string, source?: ApiUrlSource): string {
+  let resolvedSource = source;
+  if (resolvedSource === undefined) {
+    try {
+      const resolved = resolveApiUrl();
+      if (resolved.url === url) resolvedSource = resolved.source;
+    } catch {
+      // Source lookup is best-effort; the URL alone is still useful.
+    }
+  }
+  return `${redactUrl(url)}${resolvedSource ? ` (from ${describeApiUrlSource(resolvedSource)})` : ""}`;
+}
+
+/**
+ * If `error` is an HTTP failure whose body is not a GraphQL response (no
+ * `errors` array: a 404, an HTML page, a 5xx), returns an Error saying the
+ * server at `url` is not an issues API; otherwise returns null.
+ */
+export function toNotIssuesApiError(error: unknown, url: string): Error | null {
+  if (typeof error !== "object" || error === null) return null;
+  const response = (error as { response?: { status?: unknown; errors?: unknown } }).response;
+  if (typeof response !== "object" || response === null) return null;
+  if (Array.isArray(response.errors)) return null;
+  const status = response.status;
+  if (typeof status !== "number" || (status >= 200 && status < 300)) return null;
+  return new Error(
+    `Issues server at ${describeServer(url)} did not answer as an issues API (HTTP ${status}). ` +
+    "Check ISSUES_API_URL, ~/.issues-cli/config.json apiUrl, or the CLAUDE.md Ticket Provider api_url.",
+    { cause: error },
+  );
+}
+
 /**
  * If `error` is a transport-level failure (no GraphQL response, and either a
  * coded cause or undici's bare "fetch failed"), returns a NetworkError
@@ -225,6 +278,8 @@ async function exchangeGhPat(url: string): Promise<string | null> {
   } catch (error) {
     const networkError = toNetworkError(error, url);
     if (networkError) throw networkError;
+    const notIssuesApi = toNotIssuesApiError(error, url);
+    if (notIssuesApi) throw notIssuesApi;
     if (process.env.DEBUG) {
       process.stderr.write(`Auth refresh failed: ${error instanceof Error ? error.message : String(error)}\n`);
     }
@@ -251,6 +306,8 @@ async function tryAuth(url: string): Promise<string | null> {
       // surface the network failure instead of a misleading auth error.
       const networkError = toNetworkError(error, url);
       if (networkError) throw networkError;
+      const notIssuesApi = toNotIssuesApiError(error, url);
+      if (notIssuesApi) throw notIssuesApi;
       if (process.env.DEBUG) {
         process.stderr.write(`Auth refresh failed: ${error instanceof Error ? error.message : String(error)}\n`);
       }
@@ -273,6 +330,13 @@ export async function bootstrapAuth(): Promise<boolean> {
   const url = getApiUrl();
   const newToken = await exchangeGhPat(url);
   return newToken !== null;
+}
+
+function reauthFailedError(url: string): Error {
+  return new Error(
+    `Authentication failed against issues server ${describeServer(url)}: token expired and automatic re-authentication failed. ` +
+    "Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token."
+  );
 }
 
 /**
@@ -315,18 +379,12 @@ export function getClient(): GraphQLClient {
         }
 
         if (authRetried) {
-          throw new Error(
-            "Authentication failed: token expired and automatic re-authentication failed. " +
-            "Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token."
-          );
+          throw reauthFailedError(url);
         }
         authRetried = true;
         const newToken = await tryAuth(url);
         if (!newToken) {
-          throw new Error(
-            "Authentication failed: token expired and automatic re-authentication failed. " +
-            "Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token."
-          );
+          throw reauthFailedError(url);
         }
 
         // Switch to refreshed-token client and retry (stays in the loop for 429 protection)
