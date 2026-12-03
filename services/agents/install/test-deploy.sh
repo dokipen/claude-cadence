@@ -134,6 +134,7 @@ EOF
 cat > "$STUBS/rm" <<'EOF'
 #!/usr/bin/env bash
 # Only a staged binary can fail to be removed; everything else is the real rm.
+# STUB_RM_FAIL fires only when the LAST argument matches */.agentd.new.*.
 if [[ -n "${STUB_RM_FAIL:-}" && "${*: -1}" == */.agentd.new.* ]]; then echo "rm $*" >> "$CALLS"; exit 1; fi
 exec /bin/rm "$@"
 EOF
@@ -988,7 +989,7 @@ fi
 
 # 20n. Failure after the stop puts the job back; failure while staging stops nothing.
 reset; adopt_setup
-run STUB_MV_FAIL=1 -- --force
+run STUB_MV_FAIL=1 STUB_AGENTD_PRINT=$'\tstate = running\n\tpid = 4242' -- --force
 c="$(calls)"
 check "mv fails after bootout: exit" 1 "$rc"
 has "mv fails after bootout: error" "Failed to install $UL/agentd" "$out"
@@ -1019,6 +1020,18 @@ lacks "mv fails, nothing was running: no restore warning" "bootstrapping" "$out"
 lacks "mv fails, nothing was running: no 'restarted' claim" "agentd was restarted" "$out"
 lacks "mv fails, nothing was running: no not-running alarm" "AGENTD IS NOT RUNNING" "$out"
 check "mv fails, nothing was running: staged file removed" "" "$(find "$UL" -name '.agentd.new.*')"
+# 5b2. only a stale process matched (pgrep succeeds, the label is not loaded):
+#      it is stopped, but there is no loaded job to put back.
+reset; adopt_setup
+run STUB_MV_FAIL=1 -- --force
+c="$(calls)"
+check "mv fails, stale process only: exit" 1 "$rc"
+has "mv fails, stale process only: stale process killed" "pkill -f" "$c"
+has "mv fails, stale process only: bootout ran" "launchctl bootout gui/$(id -u)/com.cadence.agentd-test" "$c"
+lacks "mv fails, stale process only: no bootstrap" "launchctl bootstrap" "$c"
+lacks "mv fails, stale process only: no 'restarted' claim" "agentd was restarted" "$out"
+lacks "mv fails, stale process only: no not-running alarm" "AGENTD IS NOT RUNNING" "$out"
+check "mv fails, stale process only: staged file removed" "" "$(find "$UL" -name '.agentd.new.*')"
 # 5c. bootstrap refused because the job is (still) loaded with a pid.
 reset; adopt_setup
 run STUB_MV_FAIL=1 STUB_AGENTD_BOOTSTRAP_FAIL=1 STUB_AGENTD_PRINT=$'\tstate = running\n\tpid = 4242' -- --force

@@ -904,12 +904,19 @@ deploy_local() {
 
     # Kill stale agentd processes (port conflict prevention)
     info "Checking for stale agentd processes..."
-    if pgrep -f "$stale_pattern" >/dev/null 2>&1 || launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+    local job_loaded="false"
+    if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+        job_loaded="true"
+    fi
+    if [[ "$job_loaded" == "true" ]] || pgrep -f "$stale_pattern" >/dev/null 2>&1; then
         info "Stopping existing agentd processes..."
         launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-        # Only a job this deploy stopped is put back on failure; one that
-        # wasn't loaded stays that way.
-        RESTORE_PLIST="$plist_file"
+        # Only a launchd job this deploy booted out is put back on failure.
+        # A stray agentd that only matched the stale pattern (no job loaded)
+        # is not something to start again, and an unloaded job stays unloaded.
+        if [[ "$job_loaded" == "true" ]]; then
+            RESTORE_PLIST="$plist_file"
+        fi
         sleep 1
         # Kill any remaining agentd processes
         pkill -f "$stale_pattern" 2>/dev/null || true
