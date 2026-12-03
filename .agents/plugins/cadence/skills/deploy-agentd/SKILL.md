@@ -78,6 +78,13 @@ codesign -d -r - ~/bin/agentd
 
 Sessions started before the fix may need restarting. A detached process keeps its responsible agentd, such as a watcher started with `nohup`.
 
+**Stale session (#835):** same signs (node `EHOSTUNREACH`, `curl` and `Python.app` fine), but only in a session created before the latest agentd restart, which survived it on its PTY holder. Stable signing does not prevent it, and granting the permission does not repair it: recreate the session. Spotting one:
+- `deploy.sh` (local macOS) ends with a warning listing the sessions that were live before the restart.
+- agentd logs a warning at startup for each such session.
+- The hub session list sets `stale_network: true` on it; the issues-ui session list shows a "lost LAN" badge.
+
+Linux is unaffected.
+
 Do not route around the block, for example with a local proxy, unless the user asks. It bypasses a macOS privacy control.
 
 ## Related
