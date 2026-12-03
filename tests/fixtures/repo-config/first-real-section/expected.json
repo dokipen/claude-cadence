@@ -6,7 +6,10 @@
     "project_id": "first",
     "api_url": "http://localhost:4010"
   },
-  "verification": null,
+  "verification": {
+    "file": "CLAUDE.md",
+    "command": "make first"
+  },
   "remote_test": null,
   "issues_mcp": {
     "source": "claude-md",

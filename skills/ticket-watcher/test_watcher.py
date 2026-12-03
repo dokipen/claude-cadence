@@ -1665,7 +1665,13 @@ REPO_CONFIG_SECTIONS = {
 
 def _repo_config_cases():
     return sorted(d for d in os.listdir(REPO_CONFIG_FIXTURES)
-                  if os.path.isdir(os.path.join(REPO_CONFIG_FIXTURES, d)))
+                  if os.path.isfile(os.path.join(REPO_CONFIG_FIXTURES, d,
+                                                 "expected.json")))
+
+
+def test_repo_config_fixtures_found():
+    # An empty parametrize list would skip, not fail.
+    assert len(_repo_config_cases()) > 10
 
 
 @pytest.mark.parametrize("case", _repo_config_cases())

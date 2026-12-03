@@ -127,17 +127,25 @@ function readCliConfigApiUrl(home: string): string | undefined {
 }
 
 const FENCE_RE = /^ *(`{3,}|~{3,})/;
-const HEADING_RE = /^#+(\s|$)/;
+// Whitespace is ASCII only (awk's [[:space:]] under LC_ALL=C, less CR/LF), so
+// NBSP and other Unicode spaces are not separators: the shell, Python and
+// TypeScript parsers must split a line identically.
+const HEADING_RE = /^#+([ \t\v\f]|$)/;
+const ONLY_WS_RE = /^[ \t\v\f]*$/;
+const TRAILING_WS_RE = /[ \t\v\f]+$/;
+const LEADING_WS_RE = /^[ \t\v\f]+/;
+const WS_RUN_RE = /[ \t\v\f]+/;
 
 /**
  * Body lines of the first real `## <section>` in `text`, or undefined if there
  * is none. A fence opens on optional spaces then 3+ backticks or tildes, and
  * closes only on the same character, at least as long, with nothing after it;
  * headings inside fences are not real. The section ends at the next heading of
- * any level. CR characters are dropped.
+ * any level. CR characters and a leading UTF-8 BOM are dropped.
  */
 export function configSectionLines(text: string, section: string): string[] | undefined {
   const want = `## ${section}`;
+  if (text.startsWith("\uFEFF")) text = text.slice(1);
   let inCode = false;
   let openFence = "";
   let body: string[] | undefined;
@@ -149,7 +157,7 @@ export function configSectionLines(text: string, section: string): string[] | un
         m &&
         m[1][0] === openFence[0] &&
         m[1].length >= openFence.length &&
-        line.slice(m[0].length).trim() === ""
+        ONLY_WS_RE.test(line.slice(m[0].length))
       ) {
         inCode = false;
         openFence = "";
@@ -162,7 +170,7 @@ export function configSectionLines(text: string, section: string): string[] | un
       continue;
     }
     if (body === undefined) {
-      if (line.trimEnd() === want) body = [];
+      if (line.replace(TRAILING_WS_RE, "") === want) body = [];
       continue;
     }
     if (HEADING_RE.test(line)) break;
@@ -171,12 +179,15 @@ export function configSectionLines(text: string, section: string): string[] | un
   return body;
 }
 
-/** Value of a column-0 `key:` line (its first whitespace token); the first one wins. */
+/**
+ * Value of a column-0 `key:` line (its first whitespace token); the first line
+ * with a non-empty value wins.
+ */
 export function configKey(lines: string[], key: string): string | undefined {
   const prefix = `${key}:`;
   for (const line of lines) {
     if (!line.startsWith(prefix)) continue;
-    const value = line.slice(prefix.length).trim().split(/\s+/)[0];
+    const value = line.slice(prefix.length).replace(LEADING_WS_RE, "").split(WS_RUN_RE)[0];
     if (value) return value;
   }
   return undefined;

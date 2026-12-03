@@ -55,15 +55,14 @@ if [ ! -f "$REPO_CONFIG" ]; then
   exit 1
 fi
 
-CONFIG_FILE=$(bash "$REPO_CONFIG" file "Ticket Provider")
-PROVIDER=""
-PROJECT=""
-API_URL=""
-if [ -n "$CONFIG_FILE" ]; then
-  PROVIDER=$(bash "$REPO_CONFIG" get "Ticket Provider" provider)
-  PROJECT=$(bash "$REPO_CONFIG" get "Ticket Provider" project_id)
-  API_URL=$(bash "$REPO_CONFIG" get "Ticket Provider" api_url)
-fi
+# One pass: the file name, then one line per key (empty when unset).
+_config=$(bash "$REPO_CONFIG" keys "Ticket Provider" . provider project_id api_url)
+{
+  IFS= read -r CONFIG_FILE || true
+  IFS= read -r PROVIDER || true
+  IFS= read -r PROJECT || true
+  IFS= read -r API_URL || true
+} <<< "$_config"
 
 _cadence_cfg="${HOME}/.claude/cadence.json"
 

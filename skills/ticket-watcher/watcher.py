@@ -2521,15 +2521,22 @@ class Watcher:
 # docs/repo-config.md and tests/fixtures/repo-config/ holds the shared cases.
 CONFIG_FILES = ("CLAUDE.md", "AGENTS.md", "GEMINI.md")
 _FENCE_RE = re.compile(r"^ *(`{3,}|~{3,})")
-_HEADING_RE = re.compile(r"^#+(\s|$)")
+# Whitespace is ASCII only (awk's [[:space:]] under LC_ALL=C, less CR/LF,
+# which never reach it), so NBSP and other Unicode spaces are not separators.
+_WS = " \t\v\f"
+_HEADING_RE = re.compile(r"^#+([ \t\v\f]|$)")
+_WS_RUN_RE = re.compile(r"[ \t\v\f]+")
 
 
 def config_section_lines(text, section):
     """Body lines of the first real (non-fenced) "## <section>" in text, or
     None if there is none. A fence opens on optional spaces then 3+ backticks
     or tildes, and closes only on the same character, at least as long, with
-    nothing after it. The section ends at the next heading of any level."""
+    nothing after it. The section ends at the next heading of any level. CRs
+    and a leading UTF-8 BOM are ignored."""
     want = "## " + section
+    if text.startswith("\ufeff"):
+        text = text[1:]
     in_code, open_fence, body = False, "", None
     for raw in text.split("\n"):
         line = raw.replace("\r", "")
@@ -2537,14 +2544,14 @@ def config_section_lines(text, section):
         if in_code:
             if (m and m.group(1)[0] == open_fence[0]
                     and len(m.group(1)) >= len(open_fence)
-                    and not line[m.end():].strip()):
+                    and not line[m.end():].strip(_WS)):
                 in_code, open_fence = False, ""
             continue
         if m:
             in_code, open_fence = True, m.group(1)
             continue
         if body is None:
-            if line.rstrip() == want:
+            if line.rstrip(_WS) == want:
                 body = []
             continue
         if _HEADING_RE.match(line):
@@ -2554,13 +2561,14 @@ def config_section_lines(text, section):
 
 
 def config_key(lines, key):
-    """Value of a column-0 "key:" line (its first token); first one wins."""
+    """Value of a column-0 "key:" line (its first token); the first line with
+    a non-empty value wins."""
     prefix = key + ":"
     for line in lines:
         if line.startswith(prefix):
-            parts = line[len(prefix):].split()
-            if parts:
-                return parts[0]
+            value = _WS_RUN_RE.split(line[len(prefix):].strip(_WS))[0]
+            if value:
+                return value
     return None
 
 
@@ -2569,8 +2577,10 @@ def read_repo_config_section(section, directory="."):
     GEMINI.md in directory holding a real "## <section>", else (None, None)."""
     for name in CONFIG_FILES:
         try:
+            # newline="": keep a lone CR in the line (then dropped), as awk
+            # and the TypeScript port do, instead of splitting on it.
             with open(os.path.join(directory, name), encoding="utf-8",
-                      errors="replace") as f:
+                      errors="replace", newline="") as f:
                 text = f.read()
         except OSError:
             continue

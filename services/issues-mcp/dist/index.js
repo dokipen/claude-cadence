@@ -34917,9 +34917,14 @@ function readCliConfigApiUrl(home) {
   return void 0;
 }
 var FENCE_RE = /^ *(`{3,}|~{3,})/;
-var HEADING_RE = /^#+(\s|$)/;
+var HEADING_RE = /^#+([ \t\v\f]|$)/;
+var ONLY_WS_RE = /^[ \t\v\f]*$/;
+var TRAILING_WS_RE = /[ \t\v\f]+$/;
+var LEADING_WS_RE = /^[ \t\v\f]+/;
+var WS_RUN_RE = /[ \t\v\f]+/;
 function configSectionLines(text, section) {
   const want = `## ${section}`;
+  if (text.startsWith("\uFEFF")) text = text.slice(1);
   let inCode = false;
   let openFence = "";
   let body;
@@ -34927,7 +34932,7 @@ function configSectionLines(text, section) {
     const line = rawLine.replace(/\r/g, "");
     const m = FENCE_RE.exec(line);
     if (inCode) {
-      if (m && m[1][0] === openFence[0] && m[1].length >= openFence.length && line.slice(m[0].length).trim() === "") {
+      if (m && m[1][0] === openFence[0] && m[1].length >= openFence.length && ONLY_WS_RE.test(line.slice(m[0].length))) {
         inCode = false;
         openFence = "";
       }
@@ -34939,7 +34944,7 @@ function configSectionLines(text, section) {
       continue;
     }
     if (body === void 0) {
-      if (line.trimEnd() === want) body = [];
+      if (line.replace(TRAILING_WS_RE, "") === want) body = [];
       continue;
     }
     if (HEADING_RE.test(line)) break;
@@ -34951,7 +34956,7 @@ function configKey(lines, key) {
   const prefix = `${key}:`;
   for (const line of lines) {
     if (!line.startsWith(prefix)) continue;
-    const value = line.slice(prefix.length).trim().split(/\s+/)[0];
+    const value = line.slice(prefix.length).replace(LEADING_WS_RE, "").split(WS_RUN_RE)[0];
     if (value) return value;
   }
   return void 0;

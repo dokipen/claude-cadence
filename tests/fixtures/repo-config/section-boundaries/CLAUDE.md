@@ -13,3 +13,7 @@ project_id: under-subheading
 ios_host:mac-tight
 # Top
 android_host: after-h1
+
+## Verification
+#
+make after-bare-heading

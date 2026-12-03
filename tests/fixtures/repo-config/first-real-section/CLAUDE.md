@@ -12,3 +12,9 @@ api_url: http://localhost:4010
 provider: github
 api_url: http://localhost:4020
 project_id: second
+
+## Verification
+make first
+
+## Verification
+make second

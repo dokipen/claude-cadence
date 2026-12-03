@@ -31,9 +31,10 @@ Files live at the repo root (the current directory for `detect-provider.sh` and 
 - **Fences.** A line of optional spaces followed by 3 or more backticks, or 3 or more tildes, opens a fence (an info string such as `markdown` may follow). Only a line with the same character, at least as many of them, and nothing else after it closes that fence. Everything inside a fence is ignored, so a `~~~` block may contain a backtick fence, and a ```` block may contain a ``` line.
 - **Headings.** A section starts at a line equal to `## <Section>`, ignoring trailing whitespace. `### <Section>` and `##<Section>` do not count. Only the **first** real section in the file is read.
 - **Section end.** The next heading of any level (`#`, `##`, `###` …) outside a fence ends the section.
-- **Keys** (`Ticket Provider`, `Remote Test`) start at column 0 as `key:`. The value is the first whitespace-separated token after the colon, so trailing `# comments` are dropped. Indented keys are ignored. If a key appears twice, the first occurrence wins.
+- **Keys** (`Ticket Provider`, `Remote Test`) start at column 0 as `key:`. The value is the first whitespace-separated token after the colon, so trailing `# comments` are dropped. Indented keys are ignored. If a key appears more than once, the first occurrence with a **non-empty** value wins (`provider:` followed by `provider: issues-api` gives `issues-api`).
 - **Verification** keeps its own body rules (first command in a fenced block, else the first bare line that is not prose, a list item or a placeholder). See the header of `skills/create-pr/scripts/extract-verify-cmd.sh`.
-- Carriage returns (`\r`) are ignored, so CRLF files parse the same as LF files.
+- Carriage returns (`\r`) are ignored, so CRLF files parse the same as LF files. A UTF-8 byte order mark at the start of the file is ignored.
+- **Whitespace is ASCII only:** space, tab, vertical tab and form feed. A non-breaking space or other Unicode space is ordinary text. So `#<NBSP>x` is not a heading and does not end a section, and `<NBSP>` does not split a value. The awk implementation runs under `LC_ALL=C` so its result does not depend on the locale.
 
 ## Unchanged precedence around the files
 
@@ -46,11 +47,15 @@ The repo config files sit in the same place in each consumer's wider precedence 
 
 `AGENTS.md` and `GEMINI.md` are as repo-controlled as `CLAUDE.md`, so a cloned repo could use any of them to point issues-mcp at a server that harvests tokens. The same gate applies to all three: an `api_url` whose host is not loopback (`localhost`, `127.0.0.0/8`, `[::1]`) is marked untrusted. issues-mcp then **fails closed**: it sends no request and no credential, and its error names the file the URL came from (for example `(from AGENTS.md api_url)`). To use a remote server, set it in `ISSUES_API_URL` or `~/.issues-cli/config.json`, both of which rank above the repo files.
 
+## Verification command trust
+
+`pr-preflight.sh` runs the `## Verification` command with `eval`, as it always has. Because of the precedence above, that command can now come from `AGENTS.md` or `GEMINI.md` when `CLAUDE.md` has no `## Verification` section. This does not change the trust level: all three files are part of the same repository, and anyone who can edit one can edit the others. Run `create-pr` pre-flight only in repositories whose content you trust. To see which command would run without running it, use `bash skills/create-pr/scripts/extract-verify-cmd.sh`.
+
 ## Implementations and shared fixtures
 
 | Language | Implementation |
 |----------|----------------|
-| Bash/awk | `skills/project-ops/scripts/repo-config.sh` (`file SECTION [DIR]`, `get SECTION KEY [DIR]`). `detect-provider.sh`, `pr-preflight.sh`, `extract-verify-cmd.sh` and `remote-test.sh` call it. |
+| Bash/awk | `skills/project-ops/scripts/repo-config.sh` (`file SECTION [DIR]`, `get SECTION KEY [DIR]`, and `keys SECTION DIR KEY...` for one pass over several keys). `detect-provider.sh`, `pr-preflight.sh`, `extract-verify-cmd.sh` and `remote-test.sh` call it. |
 | Python | `config_section_lines`, `config_key` and `read_repo_config_section` in `skills/ticket-watcher/watcher.py` |
 | TypeScript | `configSectionLines`, `configKey` and `readRepoConfigSection` in `services/issues-mcp/src/config.ts` |
 

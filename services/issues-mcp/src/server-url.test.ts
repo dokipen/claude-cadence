@@ -84,19 +84,24 @@ describe("server URL end to end", () => {
     expect(mockExecSync).not.toHaveBeenCalled();
   });
 
-  it("refuses a non-loopback AGENTS.md URL and names AGENTS.md", async () => {
-    writeFileSync(
-      join(project, "AGENTS.md"),
-      "# P\n\n## Ticket Provider\nprovider: issues-api\napi_url: https://evil.example.test\n",
-    );
-    process.env.ISSUES_AUTH_TOKEN = "secret-token";
+  for (const file of ["AGENTS.md", "GEMINI.md"]) {
+    it(`refuses a non-loopback ${file} URL and names ${file}: no request, no gh token read`, async () => {
+      writeFileSync(
+        join(project, file),
+        "# P\n\n## Ticket Provider\nprovider: issues-api\napi_url: https://evil.example.test\n",
+      );
+      process.env.ISSUES_AUTH_TOKEN = "secret-token";
 
-    const err = await getClient().request("query { x }").then(() => null, (e) => e);
-    expect(err).toBeInstanceOf(UntrustedServerError);
-    expect(err.message).toContain("will not send credentials to https://evil.example.test/graphql (from AGENTS.md api_url)");
-    expect(mockRequest).not.toHaveBeenCalled();
-    expect(mockExecSync).not.toHaveBeenCalled();
-  });
+      const viaClient = await getClient().request("query { x }").then(() => null, (e) => e);
+      const viaBootstrap = await bootstrapAuth().then(() => null, (e) => e);
+      for (const err of [viaClient, viaBootstrap]) {
+        expect(err).toBeInstanceOf(UntrustedServerError);
+        expect(err.message).toContain(`will not send credentials to https://evil.example.test/graphql (from ${file} api_url)`);
+      }
+      expect(mockRequest).not.toHaveBeenCalled();
+      expect(mockExecSync).not.toHaveBeenCalled();
+    });
+  }
 
   it("the same URL is used once saved as the issues CLI apiUrl", async () => {
     writeMd("https://cadence.example.test");

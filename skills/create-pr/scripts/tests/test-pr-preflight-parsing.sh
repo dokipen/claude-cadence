@@ -572,7 +572,10 @@ FIXTURES="$SCRIPT_DIR/../../../../tests/fixtures/repo-config"
 if [[ ! -d "$FIXTURES" ]]; then
     fail "shared fixtures not found at $FIXTURES"
 else
+    n_cases=0
     for case_dir in "$FIXTURES"/*/; do
+        [[ -f "$case_dir/expected.json" ]] || continue
+        n_cases=$((n_cases+1))
         case_dir="${case_dir%/}"
         name="$(basename "$case_dir")"
         expected="$case_dir/expected.json"
@@ -591,6 +594,7 @@ else
             fail "fixture $name: command — expected '$want_cmd', got '$got_cmd'"
         fi
     done
+    if [[ $n_cases -gt 10 ]]; then ok "fixtures: ran $n_cases cases"; else fail "fixtures: only $n_cases cases found"; fi
 fi
 
 # ---------------------------------------------------------------------------

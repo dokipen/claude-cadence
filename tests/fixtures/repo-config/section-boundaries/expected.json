@@ -6,7 +6,10 @@
     "project_id": null,
     "api_url": "http://localhost:4000"
   },
-  "verification": null,
+  "verification": {
+    "file": "CLAUDE.md",
+    "command": null
+  },
   "remote_test": {
     "file": "CLAUDE.md",
     "ios_host": "mac-tight",

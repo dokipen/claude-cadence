@@ -301,14 +301,20 @@ check "AGENTS.md android_host: note names AGENTS.md" grep -q "android_host in AG
 
 # --- shared fixtures (tests/fixtures/repo-config/<case>/expected.json
 # .remote_test): the device's host comes from the file the shared precedence
-# picks; with none, the auto-picked host (auto-mac) is used.
+# picks; with none, the auto-picked host (auto-mac) is used. The session name
+# prefix is the Ticket Provider project_id's id (via the stubbed
+# `issues project list`), else the repo name (widgets).
 FIXTURES="$SCRIPT_DIR/../../../../tests/fixtures/repo-config"
 if [[ ! -d "$FIXTURES" ]]; then
   fail "shared fixtures not found at $FIXTURES"
 else
+  n_cases=0
   for case_dir in "$FIXTURES"/*/; do
+    [[ -f "$case_dir/expected.json" ]] || continue
+    n_cases=$((n_cases + 1))
     case_dir="${case_dir%/}"
     fx="$(basename "$case_dir")"
+    want_project="$(jq -r '.ticket_provider.project_id // ""' "$case_dir/expected.json")"
     for dev in ios-simulator android-device; do
       key=ios_host
       [[ "$dev" == android-device ]] && key=android_host
@@ -321,11 +327,18 @@ else
       set_agents "$(agent auto-mac darwin online)" "$(agent "$want" darwin online)"
       echo '{"sessions":[]}' > "$STUB_DIR/r/GET__agents_auto-mac_sessions"
       echo '{"sessions":[]}' > "$STUB_DIR/r/GET__agents_${want}_sessions"
+      want_prefix=widgets
+      if [[ -n "$want_project" ]]; then
+        jq -n --arg n "$want_project" '[{"id":"pid","name":$n}]' > "$STUB_DIR/projects.json"
+        want_prefix=pid
+      fi
       run_rt "${START[@]}" --device "$dev" --dry-run
       expect_rc "fixture $fx $dev" 0
       check "fixture $fx $dev: host $want" test "$(out_field .host)" = "$want"
+      check "fixture $fx $dev: prefix $want_prefix" test "$(out_field .session_name)" = "$want_prefix-test-42-sim-check"
     done
   done
+  if [[ $n_cases -gt 10 ]]; then ok "fixtures: ran $n_cases cases"; else fail "fixtures: only $n_cases cases found"; fi
 fi
 
 # --- no matching host
