@@ -1211,6 +1211,32 @@ check "hung codesign still deploys" 0 "$rc"
 has "hang explained (keychain dialog)" "keychain access dialog" "$out"
 has "hang falls back to ad-hoc" "codesign --force --sign - --identifier" "$(calls)"
 
+# AGENTD_CODESIGN_TIMEOUT with a leading zero is decimal, not octal ("08" is
+# not a valid octal number and used to abort the deploy).
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 AGENTD_CODESIGN_TIMEOUT=08 STUB_IDENTITIES="$IDS" -- --force
+check "timeout 08: deploy exit" 0 "$rc"
+has "timeout 08: signs with the identity" "codesign --force --sign $APPDEV --identifier com.cadence.agentd" "$(calls)"
+lacks "timeout 08: no ad-hoc fallback" "codesign --force --sign - " "$(calls)"
+has "timeout 08: deploy completes" "Deploy complete!" "$out"
+# Honoured as 8 s: a codesign that takes 5 s is not timed out.
+reset
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 AGENTD_CODESIGN_TIMEOUT=08 STUB_IDENTITIES="$IDS" STUB_CODESIGN_HANG=1 -- --force
+check "timeout 08, 5 s codesign: deploy exit" 0 "$rc"
+lacks "timeout 08, 5 s codesign: not timed out" "did not finish within" "$out"
+lacks "timeout 08, 5 s codesign: no ad-hoc fallback" "codesign --force --sign - " "$(calls)"
+
+# An explicit identity's printed label has control characters dropped; codesign
+# still gets the identity byte for byte.
+reset
+ESCID=$'My\eCert'
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 AGENTD_CODESIGN_IDENTITY="$ESCID" -- --force
+check "ESC identity: deploy exit" 0 "$rc"
+has "ESC identity: passed to codesign as is" "codesign --force --sign $ESCID --identifier com.cadence.agentd" "$(calls)"
+has "ESC identity: label printed without ESC" "with identity MyCert..." "$out"
+# (only the signing line: the stub's requirement echoes the identity raw)
+lacks "ESC identity: raw identity not in the signing line" "$ESCID" "$(printf '%s\n' "$out" | grep -F 'Signing agentd')"
+
 # Nothing signable or verifiable: refuse before stopping agentd.
 reset
 run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_ADHOC_FAIL=1 -- --force

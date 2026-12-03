@@ -475,7 +475,8 @@ pick_codesign_identity() {
     SIGN_IDENTITY_LABEL=""
     if [[ -n "${AGENTD_CODESIGN_IDENTITY:-}" ]]; then
         SIGN_IDENTITY="$AGENTD_CODESIGN_IDENTITY"
-        SIGN_IDENTITY_LABEL="$AGENTD_CODESIGN_IDENTITY"
+        # Printed, so control characters are dropped; codesign gets it as is.
+        SIGN_IDENTITY_LABEL="$(printf '%s' "$AGENTD_CODESIGN_IDENTITY" | tr -d '[:cntrl:]')"
         return 0
     fi
     local list kind line name
@@ -525,15 +526,16 @@ adhoc_requested_notice() {
     warn "Ad-hoc signing requested (AGENTD_CODESIGN_IDENTITY=-): agentd's code identity changes with every build, so macOS resets its Local Network permission on every deploy (sessions then get 'no route to host' / EHOSTUNREACH to LAN hosts until it is enabled again)."
 }
 
-# stop_pid PID: SIGTERM, up to ~2 s to exit, then SIGKILL; reaps PID.
+# stop_pid PID: SIGTERM, up to ~2 s to exit, then SIGKILL; reaps PID. Signals
+# are sent only while PID is still alive, so an exited child gets neither.
 stop_pid() {
     local pid="$1"
-    if kill -TERM "$pid" 2>/dev/null; then
+    if kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null; then
         for _ in 1 2 3 4 5 6 7 8 9 10; do
             kill -0 "$pid" 2>/dev/null || break
             sleep 0.2
         done
-        kill -KILL "$pid" 2>/dev/null || true
+        if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
     fi
     wait "$pid" 2>/dev/null || true
 }
@@ -568,9 +570,11 @@ run_with_timeout() {
         sleep 0.2
         ticks=$((ticks + 1))
     done
-    if [[ $rc -eq 0 ]]; then wait "$pid" || rc=$?; fi
+    # Restore before the final wait: once PID is reaped, a late INT/TERM must
+    # not call stop_pid on it.
     restore_trap INT "$prev_int"
     restore_trap TERM "$prev_term"
+    if [[ $rc -eq 0 ]]; then wait "$pid" || rc=$?; fi
     return "$rc"
 }
 
@@ -578,6 +582,7 @@ run_with_timeout() {
 codesign_with() {
     local secs="${AGENTD_CODESIGN_TIMEOUT:-60}"
     [[ "$secs" =~ ^[0-9]+$ ]] || error "AGENTD_CODESIGN_TIMEOUT must be a whole number of seconds (got '$secs')."
+    secs=$((10#$secs))  # decimal: a leading zero ("08") is not octal
     run_with_timeout "$secs" \
         codesign --force --sign "$1" --identifier "$CODESIGN_ID" --timestamp=none "$2"
 }
