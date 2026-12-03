@@ -814,8 +814,14 @@ def agy_prompt_dialog(ctx, max_lines=60):
     for i in range(lo, q):
         fh = _AGY_FILE_HEADERS.get(lines[i].strip().lower())
         if fh and is_top(i):
-            nxt = next((x.strip() for x in lines[i + 2:q] if x.strip()), "")
-            paths.append(fh + " " + nxt)
+            nxt = [x.strip() for x in lines[i + 2:q] if x.strip()][:2]
+            if nxt:
+                paths.append(fh + " " + nxt[0][:MAX_LINE_LEN])
+            if len(nxt) == 2 and _AGY_PATH_LINE.match(nxt[1][:MAX_LINE_LEN]):
+                # a wrapped path (`.claude/ho` + `oks/pre.sh  +3`): both the
+                # no-space and the space join
+                a, b = nxt[0][:MAX_LINE_LEN], nxt[1][:MAX_LINE_LEN]
+                paths += [fh + " " + a + b, fh + " " + a + " " + b]
     header = lines[top].strip()
     rest = [x for x in lines[top + 2:q] if x.strip()]
     file_header = _AGY_FILE_HEADERS.get(header.lower())
@@ -826,7 +832,7 @@ def agy_prompt_dialog(ctx, max_lines=60):
         extra = []
         if len(rest) >= 2:
             cont = rest[1].strip()
-            if _PATH.match(cont[:MAX_LINE_LEN]):
+            if _AGY_PATH_LINE.match(cont[:MAX_LINE_LEN]):  # `x.yml  +3`
                 extra.append(file_header + " " + rest[0].strip() + cont)
         return _dialog([file_header] + [x.strip() for x in rest[:1]]
                        + [m.question], extra + paths, True)

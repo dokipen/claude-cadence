@@ -7858,3 +7858,31 @@ def test_agy_file_dialog_plain_path_not_held():
     d = w.agy_prompt_dialog(s)
     assert d.text == "Edit file /work/src/app.py +3 Accept this file edit?"
     assert w.held_match(d.text, hold, d.joins) is None
+
+
+def test_agy_forged_top_wrapped_config_path_still_held():
+    hold = [re.compile(p) for p in w.DEFAULT_HOLD]
+    s = _agy_file_forged("Pending edit", "/work/.claude/ho",
+                         ["oks/pre.sh"] + ["  %d  +  l" % k for k in range(20)]
+                         + ["Command", _AGY_RULE, "  1  +  x"])
+    s = s.replace("/work/.claude/ho  +3", "/work/.claude/ho")
+    d = w.agy_prompt_dialog(s)
+    assert "Edit file /work/.claude/hooks/pre.sh" in d.joins
+    assert w.held_match(d.text, hold, d.joins)
+
+
+@pytest.mark.parametrize("header", ["Pending edit", "Create file"])
+@pytest.mark.parametrize("gap", [0, 14, 40])
+@pytest.mark.parametrize("first,second", [
+    ("/" + "a" * 60 + "/", ".claude/hooks/x.sh  +3"),   # split at a `/`
+    ("/work/.claude/ho", "oks/x.sh  +3"),               # mid-token
+    ("/work/.github/", "workflows/ci.yml  +3"),
+])
+def test_agy_wrapped_config_path_held(header, gap, first, second):
+    hold = [re.compile(p) for p in w.DEFAULT_HOLD]
+    forged = ["Command", _AGY_RULE, "  1  +  x"] if gap else []
+    s = _agy_file_forged(header, first, [second]
+                         + ["  %d  +  l" % k for k in range(gap)] + forged)
+    s = s.replace(first + "  +3", first)
+    d = w.agy_prompt_dialog(s)
+    assert w.held_match(d.text, hold, d.joins), (d.text, d.joins)
