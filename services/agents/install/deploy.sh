@@ -624,7 +624,8 @@ elif [[ -n "${AGENTD_DEPLOY_HUB_TOKEN:-}" ]]; then
     HUB_AGENT_TOKEN="$AGENTD_DEPLOY_HUB_TOKEN"
 else
     info "Reading HUB_AGENT_TOKEN from $HUB_HOST..."
-    HUB_AGENT_TOKEN="$(ssh -- "$HUB_HOST" "set -o pipefail; grep '^HUB_AGENT_TOKEN=' /etc/agent-hub/env | cut -d= -f2-")" || \
+    # The hub's env file is mode 0600 and may be owned by root (#809): read it with sudo.
+    HUB_AGENT_TOKEN="$(ssh -- "$HUB_HOST" "set -o pipefail; sudo -n grep '^HUB_AGENT_TOKEN=' /etc/agent-hub/env | cut -d= -f2-")" || \
         error "SSH to $HUB_HOST failed or env file not found. Deploy agent-hub first."
     if [[ -z "$HUB_AGENT_TOKEN" ]]; then
         error "Could not read HUB_AGENT_TOKEN from $HUB_HOST:/etc/agent-hub/env. Deploy agent-hub first."

@@ -80,6 +80,10 @@ fi
 cat > /dev/null
 # the live-session probe arrives on stdin as "bash -s"
 if [[ "$*" == *"bash -s"* ]]; then printf '%s' "${STUB_SSH_LIVE:-}"; fi
+# The hub's env file is 0600 root (#809): only a sudo read gets the token.
+if [[ "${*: -1}" == *"sudo -n grep '^HUB_AGENT_TOKEN=' /etc/agent-hub/env"* ]]; then
+    echo "tok-from-hub"
+fi
 exit 0
 EOF
 cat > "$STUBS/sudo" <<'EOF'
@@ -437,6 +441,14 @@ reset
 run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1
 check "remote deploy from another host allowed" 0 "$rc"
 has "remote deploy completes" "Deploy complete!" "$out"
+
+# 16b. Remote, no token handed in: read from the hub host's 0600 env file
+#      with sudo (#809).
+reset
+run -- --host remote1 --force
+check "remote deploy reading hub token exit" 0 "$rc"
+has "hub token read with sudo -n" "sudo -n grep '^HUB_AGENT_TOKEN=' /etc/agent-hub/env" "$(calls)"
+has "remote deploy with hub-read token completes" "Deploy complete!" "$out"
 
 # 17. Remote: KillMode=process drop-in written and daemon-reloaded BEFORE the
 #     stop (#701), so the stop already uses it.
