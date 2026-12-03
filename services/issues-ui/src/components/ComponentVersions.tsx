@@ -1,5 +1,5 @@
 import { useHubVersion } from "../hooks/useHubVersion";
-import { compareToUi, shortVersion, uiBuildSha } from "../utils/buildVersion";
+import { compareToUi, isBehindUi, shortVersion, uiBuild, type VersionComparison } from "../utils/buildVersion";
 import type { Agent } from "../types";
 import styles from "../styles/component-versions.module.css";
 
@@ -7,28 +7,43 @@ interface ComponentVersionsProps {
   agents: Agent[];
   /**
    * "full" always shows the UI and agent-hub versions; "warnings" renders only
-   * when a component is too old or differs from the UI build.
+   * when a component is too old or behind the UI build.
    */
   mode?: "full" | "warnings";
 }
 
-/** Shows deployed component versions and flags any that differ from the UI build. */
+/** How a component that is behind the UI build is described in a warning. */
+function behindPhrase(c: VersionComparison): string {
+  return c === "older" ? "is older than" : "differs from";
+}
+
+/**
+ * Shows deployed component versions and flags any that are behind the UI build.
+ * A component newer than the UI build is not flagged (#809): the UI redeploys
+ * only when its own files change, so a newer hub or agentd is normal.
+ */
 export function ComponentVersions({ agents, mode = "full" }: ComponentVersionsProps) {
   const hub = useHubVersion();
-  const uiSha = uiBuildSha();
+  const ui = uiBuild();
+  const uiShort = shortVersion(ui.sha);
 
-  const hubDiffers = hub.status === "ok" && compareToUi(hub.version, uiSha) === "differs";
-  const staleAgents = agents.filter((a) => compareToUi(a.version, uiSha) === "differs");
+  const hubComparison = hub.status === "ok" ? compareToUi(hub.version, hub.commitTime, ui) : "unknown";
+  const hubBehind = isBehindUi(hubComparison);
+  const behindAgents = agents
+    .map((a) => ({ agent: a, comparison: compareToUi(a.version, a.commitTime, ui) }))
+    .filter(({ comparison }) => isBehindUi(comparison));
 
   const warnings: string[] = [];
   if (hub.status === "too-old") {
     warnings.push("agent-hub is too old to report its version — redeploy agent-hub.");
-  } else if (hubDiffers) {
-    warnings.push(`agent-hub ${shortVersion(hub.version)} differs from the UI build ${shortVersion(uiSha)} — redeploy agent-hub if UI features fail.`);
+  } else if (hub.status === "ok" && hubBehind) {
+    warnings.push(`agent-hub ${shortVersion(hub.version)} ${behindPhrase(hubComparison)} the UI build ${uiShort} — redeploy agent-hub if UI features fail.`);
   }
-  if (staleAgents.length > 0) {
-    const names = staleAgents.map((a) => `${a.name} (${shortVersion(a.version)})`).join(", ");
-    warnings.push(`agentd build differs from the UI build ${shortVersion(uiSha)}: ${names} — redeploy agentd if UI features fail.`);
+  for (const c of ["older", "differs"] as const) {
+    const group = behindAgents.filter(({ comparison }) => comparison === c);
+    if (group.length === 0) continue;
+    const names = group.map(({ agent }) => `${agent.name} (${shortVersion(agent.version)})`).join(", ");
+    warnings.push(`agentd build ${behindPhrase(c)} the UI build ${uiShort}: ${names} — redeploy agentd if UI features fail.`);
   }
 
   if (mode === "warnings" && warnings.length === 0) return null;
@@ -53,11 +68,11 @@ export function ComponentVersions({ agents, mode = "full" }: ComponentVersionsPr
       {mode === "full" && (
         <p className={styles.line}>
           <span>
-            UI <code data-testid="version-ui">{shortVersion(uiSha)}</code>
+            UI <code data-testid="version-ui">{uiShort}</code>
           </span>
           <span>
             agent-hub{" "}
-            <code data-testid="version-hub" className={hubDiffers || hub.status === "too-old" ? styles.stale : undefined}>
+            <code data-testid="version-hub" className={hubBehind || hub.status === "too-old" ? styles.stale : undefined}>
               {hubLabel}
             </code>
           </span>

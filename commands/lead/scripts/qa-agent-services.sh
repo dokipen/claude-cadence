@@ -130,8 +130,13 @@ hub() { # curl args...; authenticated against the QA hub
 
 build() {
     echo "Building agentd and agent-hub from $WORKTREE_DIR ..."
-    (cd "$WORKTREE_DIR/services/agents" && go build -o "$QA/bin/agentd" ./cmd/agentd)
-    (cd "$WORKTREE_DIR/services/agent-hub" && go build -o "$QA/bin/agent-hub" ./cmd/agent-hub)
+    # Stamp version and commit time like the Makefiles do, so the pair reports
+    # real build versions to the UI's version check (#809).
+    local version commit_time hub_pkg="github.com/dokipen/claude-cadence/services/agents/internal/hub"
+    version="$(git -C "$WORKTREE_DIR" describe --tags --always --dirty 2>/dev/null || echo dev)"
+    commit_time="$(git -C "$WORKTREE_DIR" log -1 --format=%cI 2>/dev/null || true)"
+    (cd "$WORKTREE_DIR/services/agents" && go build -ldflags "-X $hub_pkg.Version=$version -X $hub_pkg.CommitTime=$commit_time" -o "$QA/bin/agentd" ./cmd/agentd)
+    (cd "$WORKTREE_DIR/services/agent-hub" && go build -ldflags "-X main.Version=$version -X main.CommitTime=$commit_time" -o "$QA/bin/agent-hub" ./cmd/agent-hub)
 }
 
 stop_processes() {

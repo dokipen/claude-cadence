@@ -21,18 +21,73 @@ export function extractSha(version: string | null | undefined): string | null {
   return HEX_SHA.test(v) ? v.toLowerCase() : null;
 }
 
-export type VersionComparison = "match" | "differs" | "unknown";
+/**
+ * The issues-ui build's commit time (RFC 3339) injected at build time, or ""
+ * for builds that were not stamped.
+ */
+export function uiBuildCommitTime(): string {
+  return typeof __BUILD_COMMIT_TIME__ !== "undefined" ? __BUILD_COMMIT_TIME__ : "";
+}
+
+/** A build to compare against: its SHA-bearing version and commit time. */
+export interface BuildStamp {
+  sha: string;
+  commitTime?: string | null;
+}
+
+export function uiBuild(): BuildStamp {
+  return { sha: uiBuildSha(), commitTime: uiBuildCommitTime() };
+}
 
 /**
- * Compare a component's build version against the UI's build SHA. Abbreviated
- * SHAs match by prefix. "unknown" when either side carries no SHA, so local
- * "dev" builds are never flagged.
+ * - match: same commit as the UI build.
+ * - older: a different commit, committed before the UI build's commit, or one
+ *   that reports no commit time while the UI build has one (it predates
+ *   commit-time stamping, #809). Trade-off: a newer build stamped with a sha
+ *   but no commit time (e.g. a hand-run `go build -ldflags -X ...Version=`)
+ *   is also called older. Such a warning is a false alarm that a stamped
+ *   rebuild clears; the alternative would hide every pre-#809 component.
+ * - newer: a different commit, committed after the UI build's. Normal when
+ *   components deploy independently: the UI only redeploys when its own files
+ *   change.
+ * - differs: a different commit whose age cannot be told apart (the UI build
+ *   has no commit time, or both times are equal).
+ * - unknown: either side carries no SHA (e.g. local "dev" builds).
  */
-export function compareToUi(componentVersion: string | null | undefined, uiSha: string = uiBuildSha()): VersionComparison {
+export type VersionComparison = "match" | "older" | "newer" | "differs" | "unknown";
+
+function parseTime(t: string | null | undefined): number | null {
+  if (!t) return null;
+  const ms = Date.parse(t);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * Compare a component's build against the UI's build. Abbreviated SHAs match
+ * by prefix; differing SHAs are ordered by commit time.
+ */
+export function compareToUi(
+  componentVersion: string | null | undefined,
+  componentCommitTime?: string | null,
+  ui: BuildStamp = uiBuild(),
+): VersionComparison {
   const a = extractSha(componentVersion);
-  const b = extractSha(uiSha);
+  const b = extractSha(ui.sha);
   if (!a || !b) return "unknown";
-  return a.startsWith(b) || b.startsWith(a) ? "match" : "differs";
+  if (a.startsWith(b) || b.startsWith(a)) return "match";
+  const uiTime = parseTime(ui.commitTime);
+  if (uiTime === null) return "differs";
+  const componentTime = parseTime(componentCommitTime);
+  if (componentTime === null || componentTime < uiTime) return "older";
+  return componentTime > uiTime ? "newer" : "differs";
+}
+
+/**
+ * Whether a comparison is worth a redeploy warning: the component is behind
+ * the UI build, or may be. A newer component is not.
+ */
+export function isBehindUi(c: VersionComparison): boolean {
+  return c === "older" || c === "differs";
 }
 
 const MAX_DISPLAY_LEN = 32;

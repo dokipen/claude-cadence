@@ -188,21 +188,27 @@ func handleGetAgent(h *hub.Hub) http.HandlerFunc {
 		meta := agent.Meta()
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
-			"name":      agent.Name,
-			"profiles":  profiles,
-			"status":    agent.Status(),
-			"last_seen": agent.LastSeen(),
-			"version":   meta.Version,
-			"hostname":  meta.Hostname,
-			"os":        meta.OS,
-			"arch":      meta.Arch,
+			"name":        agent.Name,
+			"profiles":    profiles,
+			"status":      agent.Status(),
+			"last_seen":   agent.LastSeen(),
+			"version":     meta.Version,
+			"commit_time": meta.CommitTime,
+			"hostname":    meta.Hostname,
+			"os":          meta.OS,
+			"arch":        meta.Arch,
 		})
 	}
 }
 
-// handleVersion reports the agent-hub build version (set via ldflags).
-func handleVersion(version string) http.HandlerFunc {
-	body, _ := json.Marshal(map[string]string{"version": version})
+// handleVersion reports the agent-hub build version and commit time (both set
+// via ldflags). commit_time is omitted when the build did not stamp a valid one.
+func handleVersion(version, commitTime string) http.HandlerFunc {
+	resp := map[string]string{"version": version}
+	if ct := hub.NormalizeCommitTime(commitTime); ct != "" {
+		resp["commit_time"] = ct
+	}
+	body, _ := json.Marshal(resp)
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -233,6 +239,7 @@ func handleGetAgentConfig(h *hub.Hub) http.HandlerFunc {
 			"status":        agent.Status(),
 			"last_seen":     agent.LastSeen(),
 			"version":       rep.Meta.Version,
+			"commit_time":   rep.Meta.CommitTime,
 			"hostname":      rep.Meta.Hostname,
 			"os":            rep.Meta.OS,
 			"arch":          rep.Meta.Arch,

@@ -3,7 +3,7 @@ import { fetchHubVersion, HubError } from "../api/agentHubClient";
 
 export type HubVersionState =
   | { status: "loading" }
-  | { status: "ok"; version: string }
+  | { status: "ok"; version: string; commitTime: string }
   /** The running agent-hub predates GET /api/v1/version. */
   | { status: "too-old" }
   | { status: "error"; message: string };
@@ -15,8 +15,8 @@ export function useHubVersion(): HubVersionState {
   useEffect(() => {
     let cancelled = false;
     fetchHubVersion()
-      .then((version) => {
-        if (!cancelled) setState({ status: "ok", version });
+      .then(({ version, commitTime }) => {
+        if (!cancelled) setState({ status: "ok", version, commitTime });
       })
       .catch((err: unknown) => {
         if (cancelled) return;

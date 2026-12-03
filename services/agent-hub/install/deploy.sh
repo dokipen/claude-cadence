@@ -97,10 +97,16 @@ fi
 info "Ensuring auth tokens exist..."
 ssh "$HOST" bash <<'REMOTE_SCRIPT'
 set -euo pipefail
+# The env file holds the hub tokens: never let it exist readable by others,
+# not even between tee and chmod.
+umask 077
 ENV_FILE="/etc/agent-hub/env"
 
 if [[ -f "$ENV_FILE" ]]; then
     echo "Existing env file found — reusing tokens."
+    # Older installs left it world-readable (#809). systemd reads
+    # EnvironmentFile as root, so 0600 never locks the service out.
+    sudo chmod 600 "$ENV_FILE"
 else
     echo "Generating new auth tokens..."
     HUB_API_TOKEN="$(openssl rand -hex 32)"

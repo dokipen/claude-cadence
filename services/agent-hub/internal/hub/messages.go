@@ -35,7 +35,10 @@ type RegisterParams struct {
 	// Optional agent metadata and effective config report (issue #706).
 	// Config is raw agentd-reported JSON: it is redacted before storage and
 	// must never be logged.
-	Version    string          `json:"version,omitempty"`
+	Version string `json:"version,omitempty"`
+	// CommitTime is the RFC 3339 commit time of the agentd build (#809).
+	// The hub keeps it only if it parses (NormalizeCommitTime).
+	CommitTime string          `json:"commit_time,omitempty"`
 	Hostname   string          `json:"hostname,omitempty"`
 	OS         string          `json:"os,omitempty"`
 	Arch       string          `json:"arch,omitempty"`

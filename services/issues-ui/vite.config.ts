@@ -18,6 +18,9 @@ export default defineConfig({
   plugins: [react()],
   define: {
     __BUILD_SHA__: JSON.stringify(process.env.BUILD_SHA ?? 'dev'),
+    // RFC 3339 commit time of BUILD_SHA, so the UI can tell an older
+    // agent-hub/agentd build from a newer one (#809).
+    __BUILD_COMMIT_TIME__: JSON.stringify(process.env.BUILD_COMMIT_TIME ?? ''),
     __VERSION_POLL_INTERVAL_MS__: JSON.stringify(versionPollIntervalMs),
   },
   test: {

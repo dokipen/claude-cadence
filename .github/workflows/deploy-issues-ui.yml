@@ -45,7 +45,9 @@ jobs:
         env:
           VITE_GITHUB_CLIENT_ID: ${{ secrets.OAUTH_CLIENT_ID }}
           BUILD_SHA: ${{ github.sha }}
-        run: npm run build
+        # Commit time of BUILD_SHA: the UI warns only about components older
+        # than its own build (#809).
+        run: BUILD_COMMIT_TIME="$(git log -1 --format=%cI)" npm run build
 
       - name: Create release directory
         id: build

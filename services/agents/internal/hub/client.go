@@ -30,6 +30,12 @@ import (
 // time with -ldflags "-X github.com/dokipen/claude-cadence/services/agents/internal/hub.Version=...".
 var Version = "dev"
 
+// CommitTime is the RFC 3339 commit time of the agentd build, reported to the
+// hub so the UI can tell an older agentd from a newer one (#809). Override at
+// build time with -ldflags "-X .../internal/hub.CommitTime=...". Empty for
+// unstamped builds.
+var CommitTime = ""
+
 // terminalRelayChannelBufSize is the buffer size for per-session relay input channels.
 // 256 entries absorbs larger PTY output bursts (e.g. cat of a large file) without
 // dropping frames or blocking the hub read loop.
@@ -330,6 +336,7 @@ func (c *Client) register(ctx context.Context, conn *websocket.Conn) error {
 			MaxPorts:         c.ttyd.MaxPorts,
 		},
 		Version:    Version,
+		CommitTime: CommitTime,
 		OS:         runtime.GOOS,
 		Arch:       runtime.GOARCH,
 		ConfigPath: c.configPath,
@@ -825,6 +832,7 @@ type registerParams struct {
 
 	// Optional agent metadata and redacted effective config (issue #706).
 	Version    string          `json:"version,omitempty"`
+	CommitTime string          `json:"commit_time,omitempty"`
 	Hostname   string          `json:"hostname,omitempty"`
 	OS         string          `json:"os,omitempty"`
 	Arch       string          `json:"arch,omitempty"`
