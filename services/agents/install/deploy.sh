@@ -7,8 +7,9 @@ set -euo pipefail
 # Usage: bash install/deploy.sh --name <agent-name> [--host <ssh-host>] [--hub-url <ws-url>]
 #   --name       Agent name for hub registration (e.g., bootsy, mac)
 #   --host       SSH hostname for remote deploy. Omit for local macOS install.
-#   --hub-url    Hub WebSocket URL (default: ws://127.0.0.1:4200/ws/agent for local,
-#                wss://cadence.whatisbackdoor.com/ws/agent for remote)
+#   --hub-url    Hub WebSocket URL (default: wss://cadence.whatisbackdoor.com/ws/agent
+#                for local, ws://127.0.0.1:4200/ws/agent for remote: the hub runs
+#                on the remote host itself)
 #   --hub-env    Path to agent-hub env file to read HUB_AGENT_TOKEN from.
 #                For remote: reads from --hub-host:/etc/agent-hub/env
 #   --hub-host   SSH host where agent-hub runs, for reading tokens (default: bootsy)
@@ -31,11 +32,26 @@ set -euo pipefail
 #                it (env -i, sudo, ssh localhost) bypasses the refusal, leaving
 #                just the live-session check (which --force overrides).
 #
+# Upgrading an install.sh install (local, #810): when <plist dir>/<label>.plist
+# runs "<path>/agentd --config <config>" (the shape agentd.plist.tmpl renders)
+# instead of deploy.sh's "/bin/bash <config dir>/start.sh", the deploy upgrades
+# that install in place: it replaces the binary at the plist's path (temp file
+# + rename), keeps the plist, config, root_dir (WorkingDirectory), hub url and
+# HUB_AGENT_TOKEN (the plist's EnvironmentVariables) as they are, and restarts
+# the existing launchd job. --hub-url, --hub-host and any handed-over token are
+# not used (no ssh); to rotate the token, edit the plist as install.sh says.
+# When the binary's dir is not writable (install.sh's /usr/local/bin is
+# root-owned) it uses `sudo -n`, prompts for sudo on a terminal, or, with no
+# terminal (e.g. --detach), stops before changing anything and prints the
+# commands to run by hand. A plist of any other shape is refused untouched.
+#
 # Sandbox overrides (testing only; defaults target the real install). Set all
 # five or none: a partial set is refused so a test deploy can never stop or
 # overwrite the installed agentd. The stale-process kill always matches only
 # an agentd whose command line starts with "<agentd> --config <config file>";
-# with them set, <agentd> must also be "<bin dir>/agentd".
+# with them set, <agentd> must also be "<bin dir>/agentd". When a sandbox plist
+# has the install.sh shape, its binary and config paths must both start with
+# "$(dirname AGENTD_PLIST_DIR)/" (the sandbox dir), else the deploy is refused.
 #   AGENTD_LABEL            launchd label of agentd (default com.cadence.agentd)
 #   AGENTD_BIN_DIR          binary dir (default ~/bin)
 #   AGENTD_CONFIG_DIR       config dir (default ~/.config/agentd)
@@ -166,6 +182,41 @@ validate_yaml_string() {
     fi
 }
 
+# plist_get FILE KEYPATH — print the scalar at KEYPATH in plist FILE.
+# KEYPATH is dot-separated; integer components index arrays (plutil's keypath
+# syntax, e.g. ProgramArguments.0). A missing key prints nothing and returns
+# nonzero. Scalars only: for a dict/array plutil prints its keys/count while
+# the fallback fails, and no caller asks for one. plutil ships with macOS; the python3
+# plistlib fallback (-I: ignore the environment and cwd) covers hosts without it.
+plist_get() {
+    local file="$1" keypath="$2" out
+    if command -v plutil >/dev/null 2>&1; then
+        out="$(plutil -extract "$keypath" raw -o - "$file" 2>/dev/null)" || return 1
+    else
+        out="$(python3 -I -c '
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    v = plistlib.load(f)
+for k in sys.argv[2].split("."):
+    v = v[int(k)] if isinstance(v, list) else v[k]
+if isinstance(v, (dict, list)):
+    sys.exit(1)
+print(("true" if v else "false") if isinstance(v, bool) else v)
+' "$file" "$keypath" 2>/dev/null)" || return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+# needs_root_error BIN — BIN's dir is not writable (e.g. root-owned) and sudo can't
+# be used here (no cached credentials and no terminal to prompt on). Stops
+# before anything is changed and says exactly what to run instead.
+needs_root_error() {
+    local bin="$1" svc new
+    svc="$(printf '%q' "$SERVICE_DIR")"
+    new="$(printf '%q' "$bin.new")"
+    error "Replacing $bin needs root ($(dirname "$bin") is not writable) and sudo cannot prompt here (no terminal); nothing was changed. Run deploy.sh from a terminal instead, or by hand: make -C $svc build && sudo cp $svc/agentd $new && sudo chmod 755 $new && sudo mv -f $new $(printf '%q' "$bin") && launchctl kickstart -k gui/$(id -u)/$LABEL"
+}
+
 # --- Argument parsing ---
 
 while [[ $# -gt 0 ]]; do
@@ -241,6 +292,59 @@ DROPIN_DIR="/etc/systemd/system/agentd.service.d"
 KILLMODE_DROPIN="# Managed by deploy.sh (#701): stop/restart signal only agentd, not session children.
 [Service]
 KillMode=process"
+
+# --- Local: upgrade an install.sh install in place (#810; see header) ---
+# Decided before --detach so the caller's live-session check reads the adopted
+# config, and before the token read so an adopted install needs no ssh.
+ADOPT="false"
+ADOPT_BIN=""
+ADOPT_CONFIG=""
+ADOPT_ROOT=""
+PLIST="$PLIST_DIR/$LABEL.plist"
+if [[ "$MODE" == "local" && -f "$PLIST" ]]; then
+    plist_args=()
+    while [[ ${#plist_args[@]} -lt 16 ]] && arg="$(plist_get "$PLIST" "ProgramArguments.${#plist_args[@]}")"; do
+        plist_args+=("$arg")
+    done
+    if [[ "${plist_args[0]:-}" == "/bin/bash" ]]; then
+        :   # deploy.sh's own plist (start.sh): the regular local deploy below
+    elif [[ ${#plist_args[@]} -eq 3 && "${plist_args[0]}" == */agentd &&
+            "${plist_args[1]}" == "--config" && -n "${plist_args[2]}" ]]; then
+        ADOPT="true"
+        ADOPT_BIN="${plist_args[0]}"
+        ADOPT_CONFIG="${plist_args[2]}"
+        ADOPT_ROOT="$(plist_get "$PLIST" WorkingDirectory)" || ADOPT_ROOT=""
+    else
+        error "Unrecognized launchd plist $PLIST (ProgramArguments: ${plist_args[*]:-<none>}). Refusing to overwrite it; expected deploy.sh's '/bin/bash <start.sh>' or install.sh's '<dir>/agentd --config <config>'. Move it aside (launchctl bootout gui/$(id -u)/$LABEL first) to let deploy.sh install its own."
+    fi
+fi
+if [[ "$ADOPT" == "true" ]]; then
+    for v in ADOPT_BIN ADOPT_CONFIG; do
+        # These reach mktemp/mv/pkill patterns: plain absolute paths only.
+        if [[ "${!v}" != /* || "${!v}" == *$'\n'* || "${!v}" == *$'\r'* ||
+                "${!v}" == */../* || "${!v}" == */.. ]]; then
+            error "Launchd plist $PLIST has an unusable path '${!v}' in ProgramArguments; expected an absolute path without '..' or newlines."
+        fi
+    done
+    # A test plist must never make deploy.sh adopt the real install: in sandbox
+    # mode the plist's binary and config must live under the sandbox dir (the
+    # parent of AGENTD_PLIST_DIR), or a stray /usr/local/bin/agentd in a test
+    # plist would replace and restart the installed agentd.
+    if [[ "$SANDBOX" == "true" ]]; then
+        sandbox_root="$(dirname "$AGENTD_PLIST_DIR")/"
+        for v in ADOPT_BIN ADOPT_CONFIG; do
+            if [[ "${!v}" != "$sandbox_root"* ]]; then
+                error "Sandbox deploy: $PLIST points at ${!v}, outside the sandbox ($sandbox_root). Refusing to adopt it."
+            fi
+        done
+    fi
+    info "Found an install.sh install ($PLIST): upgrading $ADOPT_BIN in place."
+    # The token lives in the plist's EnvironmentVariables and stays there.
+    if [[ -n "${AGENTD_DEPLOY_HUB_TOKEN:-}" ]]; then
+        warn "AGENTD_DEPLOY_HUB_TOKEN ignored: this install keeps HUB_AGENT_TOKEN in $PLIST (EnvironmentVariables). To rotate it, edit the plist and restart agentd, as install.sh says."
+        unset AGENTD_DEPLOY_HUB_TOKEN
+    fi
+fi
 
 # ===========================================================================
 # Detached deploy (--detach)
@@ -386,7 +490,21 @@ detach_deploy() {
 if [[ "$DETACH" == "true" ]]; then
     # Fail fast in the caller instead of inside the detached log.
     case "$MODE" in
-        local)  check_live_local "$CONFIG_DIR/config.yaml" ;;
+        local)
+            if [[ "$ADOPT" == "true" ]]; then
+                check_live_local "$ADOPT_CONFIG"
+                detach_bin="$ADOPT_BIN"
+            else
+                check_live_local "$CONFIG_DIR/config.yaml"
+                detach_bin="$BIN_DIR/agentd"
+            fi
+            # The detached child has no terminal to prompt for sudo on. A bin
+            # dir that doesn't exist yet is created by the (unprivileged) deploy.
+            if [[ -d "$(dirname "$detach_bin")" && ! -w "$(dirname "$detach_bin")" ]] &&
+                ! sudo -n true 2>/dev/null; then
+                needs_root_error "$detach_bin"
+            fi
+            ;;
         remote) check_live_remote "$REMOTE_CONFIG" ;;
     esac
     detach_deploy
@@ -398,7 +516,15 @@ info "Deploying agentd '$NAME' ($MODE)..."
 # --- Read HUB_AGENT_TOKEN from hub's env file ---
 
 HUB_AGENT_TOKEN=""
-if [[ -n "${AGENTD_DEPLOY_HUB_TOKEN_FILE:-}" ]]; then
+if [[ "$ADOPT" == "true" ]]; then
+    # The install keeps its token in the plist; consume (delete) a handed-over
+    # file anyway so it never lingers on disk. AGENTD_DEPLOY_HUB_TOKEN was
+    # already warned about and unset above.
+    if [[ -n "${AGENTD_DEPLOY_HUB_TOKEN_FILE:-}" ]]; then
+        rm -f "$AGENTD_DEPLOY_HUB_TOKEN_FILE"
+        warn "Hub token handed over by --detach ignored: this install keeps HUB_AGENT_TOKEN in $PLIST (EnvironmentVariables)."
+    fi
+elif [[ -n "${AGENTD_DEPLOY_HUB_TOKEN_FILE:-}" ]]; then
     info "Using hub token handed over by --detach."
     HUB_AGENT_TOKEN="$(cat "$AGENTD_DEPLOY_HUB_TOKEN_FILE" 2>/dev/null)" || true
     rm -f "$AGENTD_DEPLOY_HUB_TOKEN_FILE"
@@ -414,7 +540,7 @@ else
         error "Could not read HUB_AGENT_TOKEN from $HUB_HOST:/etc/agent-hub/env. Deploy agent-hub first."
     fi
 fi
-validate_token "$HUB_AGENT_TOKEN"
+if [[ "$ADOPT" != "true" ]]; then validate_token "$HUB_AGENT_TOKEN"; fi
 
 # --- Build from the current checkout ---
 # Always rebuild so a stale binary left in the service dir is never shipped
@@ -558,28 +684,55 @@ deploy_local() {
     local start_script="$config_dir/start.sh"
     local root_dir="$ROOT_DIR"
     local plist_dir="$PLIST_DIR"
-    local plist_file="$plist_dir/$LABEL.plist"
+    local plist_file="$PLIST"
+    local bin_path="$bin_dir/agentd"
+    # An adopted install.sh install (see header) keeps its own paths.
+    if [[ "$ADOPT" == "true" ]]; then
+        bin_path="$ADOPT_BIN"
+        bin_dir="$(dirname "$ADOPT_BIN")"
+        config_file="$ADOPT_CONFIG"
+        info "Keeping $plist_file, $config_file and root_dir ${ADOPT_ROOT:-(no WorkingDirectory)} as they are."
+    fi
     # Match only an agentd running on this deploy's config (the port-conflict
     # case): argv0 anchored at the start, config path exact. Session children
     # survive the bootout below (#701), and a bare "agentd --config" would also
     # hit a session's `bash -c` wrapper or a QA/dev agentd a session runs.
+    # An adopted install.sh agentd is matched on its own plist's config path.
     # Not matched (the label bootout above still stops the launchd-managed one):
     # an agentd whose binary path contains a space ([^ ]* cannot cross it, and
     # .* would let the pattern reach into wrapper command lines again), and an
-    # install.sh agentd whose config dir differs from this deploy's.
+    # agentd on any other config file.
     # A sandbox deploy must never kill the real agentd: it also pins the binary.
     local stale_bin='([^ ]*/)?agentd'
     if [[ "$SANDBOX" == "true" ]]; then
-        stale_bin="$(ere_escape "$bin_dir/agentd")"
+        stale_bin="$(ere_escape "$bin_path")"
     fi
     local stale_pattern
     stale_pattern="^$stale_bin --config $(ere_escape "$config_file")( |\$)"
 
-    # Create directories
-    mkdir -p "$bin_dir" "$config_dir" "$root_dir" "$plist_dir"
+    # Create directories (an adopted install already has its own)
+    if [[ "$ADOPT" != "true" ]]; then
+        mkdir -p "$bin_dir" "$config_dir" "$root_dir" "$plist_dir"
+    fi
 
     # Refuse to kill live sessions unless --force
     check_live_local "$config_file"
+
+    # Unwritable binary dir (install.sh's root-owned /usr/local/bin, or a
+    # ~/bin that lost its write bit): settle how to write it now, before
+    # anything is stopped, so a missing sudo never leaves agentd down.
+    local -a sudo_cmd=()
+    if [[ ! -w "$bin_dir" ]]; then
+        if sudo -n true 2>/dev/null; then
+            sudo_cmd=(sudo -n)
+        elif [[ -t 0 ]]; then
+            info "$bin_dir is not writable; sudo is needed to replace $bin_path."
+            sudo -v || error "sudo failed; nothing was changed."
+            sudo_cmd=(sudo)
+        else
+            needs_root_error "$bin_path"
+        fi
+    fi
 
     # Kill stale agentd processes (port conflict prevention)
     info "Checking for stale agentd processes..."
@@ -598,38 +751,51 @@ deploy_local() {
     # running binary invalidates its code signature, so the next exec of
     # that inode is SIGKILLed (OS_REASON_CODESIGNING) and agentd crash-loops.
     # A rename gives the new binary its own inode; running holders keep the
-    # old one.
-    info "Installing binary to $bin_dir/agentd..."
+    # old one. With sudo this mirrors install.sh (mktemp: an unpredictable
+    # name, so a planted symlink can't redirect the root-owned copy).
+    # ${sudo_cmd[@]+...}: an empty array is "unbound" under set -u in bash < 4.4.
+    info "Installing binary to $bin_path..."
     local tmp_bin
-    tmp_bin="$(mktemp "$bin_dir/.agentd.new.XXXXXX")"
-    if ! { cp "$binary" "$tmp_bin" && chmod 755 "$tmp_bin" && mv -f "$tmp_bin" "$bin_dir/agentd"; }; then
-        rm -f "$tmp_bin"
-        error "Failed to install $bin_dir/agentd."
+    tmp_bin="$(${sudo_cmd[@]+"${sudo_cmd[@]}"} mktemp "$bin_dir/.agentd.new.XXXXXX")" || \
+        error "Cannot create a temp file in $bin_dir."
+    if ! { ${sudo_cmd[@]+"${sudo_cmd[@]}"} cp "$binary" "$tmp_bin" &&
+        ${sudo_cmd[@]+"${sudo_cmd[@]}"} chmod 755 "$tmp_bin" &&
+        ${sudo_cmd[@]+"${sudo_cmd[@]}"} mv -f "$tmp_bin" "$bin_path"; }; then
+        ${sudo_cmd[@]+"${sudo_cmd[@]}"} rm -f "$tmp_bin"
+        error "Failed to install $bin_path."
     fi
 
-    # Write env file - preserve existing values, only update HUB_AGENT_TOKEN
-    info "Writing env file..."
-    if [[ -f "$env_file" ]]; then
-        install -m 600 /dev/null "${env_file}.tmp"
-        {
-            grep -v '^HUB_AGENT_TOKEN=' "$env_file" || true
-            printf 'HUB_AGENT_TOKEN=%s\n' "$HUB_AGENT_TOKEN"
-        } >> "${env_file}.tmp"
-        mv "${env_file}.tmp" "$env_file"
-    else
-        install -m 600 /dev/null "$env_file"
-        printf 'HUB_AGENT_TOKEN=%s\n' "$HUB_AGENT_TOKEN" > "$env_file"
-    fi
-
-    # Write config if missing
-    if [[ -f "$config_file" ]]; then
+    if [[ "$ADOPT" == "true" ]]; then
+        # Config edits stay limited to the ttyd deprecation fix; the hub
+        # section is install.sh's (or the operator's) to write.
         strip_ttyd_block "$config_file"
-        # Add hub section if missing
-        if grep -q '^hub:' "$config_file" 2>/dev/null; then
-            info "Hub config already present in $config_file"
+        if ! grep -q '^hub:' "$config_file" 2>/dev/null; then
+            warn "$config_file has no 'hub:' section, so this agentd is not connected to a hub. deploy.sh does not add one to an install.sh install; re-run install.sh or add it by hand (see INSTALL.md section 10)."
+        fi
+    else
+        # Write env file - preserve existing values, only update HUB_AGENT_TOKEN
+        info "Writing env file..."
+        if [[ -f "$env_file" ]]; then
+            install -m 600 /dev/null "${env_file}.tmp"
+            {
+                grep -v '^HUB_AGENT_TOKEN=' "$env_file" || true
+                printf 'HUB_AGENT_TOKEN=%s\n' "$HUB_AGENT_TOKEN"
+            } >> "${env_file}.tmp"
+            mv "${env_file}.tmp" "$env_file"
         else
-            info "Adding hub section to $config_file..."
-            cat >> "$config_file" <<EOF
+            install -m 600 /dev/null "$env_file"
+            printf 'HUB_AGENT_TOKEN=%s\n' "$HUB_AGENT_TOKEN" > "$env_file"
+        fi
+
+        # Write config if missing
+        if [[ -f "$config_file" ]]; then
+            strip_ttyd_block "$config_file"
+            # Add hub section if missing
+            if grep -q '^hub:' "$config_file" 2>/dev/null; then
+                info "Hub config already present in $config_file"
+            else
+                info "Adding hub section to $config_file..."
+                cat >> "$config_file" <<EOF
 
 hub:
   url: "$HUB_URL"
@@ -637,12 +803,12 @@ hub:
   token_env_var: "HUB_AGENT_TOKEN"
   reconnect_interval: "5s"
 EOF
-        fi
-    else
-        info "Installing default config to $config_file..."
-        cp "$SERVICE_DIR/config.example.yaml" "$config_file"
-        # Override defaults for macOS
-        cat >> "$config_file" <<EOF
+            fi
+        else
+            info "Installing default config to $config_file..."
+            cp "$SERVICE_DIR/config.example.yaml" "$config_file"
+            # Override defaults for macOS
+            cat >> "$config_file" <<EOF
 
 # Hub registration
 hub:
@@ -651,23 +817,23 @@ hub:
   token_env_var: "HUB_AGENT_TOKEN"
   reconnect_interval: "5s"
 EOF
-        # Update root_dir to macOS path
-        sed -i '' "s|root_dir: \"/var/lib/agentd\"|root_dir: \"$root_dir\"|" "$config_file"
-    fi
+            # Update root_dir to macOS path
+            sed -i '' "s|root_dir: \"/var/lib/agentd\"|root_dir: \"$root_dir\"|" "$config_file"
+        fi
 
-    # Write start script (launchd doesn't support EnvironmentFile)
-    info "Writing start script..."
-    {
-        printf '#!/bin/bash\nset -a\n'
-        printf 'source %q\n' "$env_file"
-        printf 'set +a\n'
-        printf 'exec %q --config %q\n' "$bin_dir/agentd" "$config_file"
-    } > "$start_script"
-    chmod 755 "$start_script"
+        # Write start script (launchd doesn't support EnvironmentFile)
+        info "Writing start script..."
+        {
+            printf '#!/bin/bash\nset -a\n'
+            printf 'source %q\n' "$env_file"
+            printf 'set +a\n'
+            printf 'exec %q --config %q\n' "$bin_path" "$config_file"
+        } > "$start_script"
+        chmod 755 "$start_script"
 
-    # Write launchd plist
-    info "Installing launchd plist..."
-    cat > "$plist_file" <<PLIST
+        # Write launchd plist
+        info "Installing launchd plist..."
+        cat > "$plist_file" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -704,8 +870,9 @@ EOF
 </dict>
 </plist>
 PLIST
+    fi
 
-    # Load plist
+    # Load plist (an adopted install's own, unchanged)
     info "Loading launchd service..."
     launchctl bootstrap "gui/$(id -u)" "$plist_file"
 
@@ -718,9 +885,13 @@ PLIST
     if grep -qE '^[[:space:]]*pid = [0-9]+' <<< "$job"; then
         info "agentd is running locally."
     else
-        warn "agentd is not running (launchd job has no pid). Check: launchctl print gui/$(id -u)/$LABEL and $root_dir/agentd.log"
+        local log_hint="$root_dir/agentd.log"
+        if [[ "$ADOPT" == "true" ]]; then
+            log_hint="$(plist_get "$plist_file" StandardErrorPath)" || log_hint="the log paths in $plist_file"
+        fi
+        warn "agentd is not running (launchd job has no pid). Check: launchctl print gui/$(id -u)/$LABEL and $log_hint"
     fi
-    info "Installed agentd version: $("$bin_dir/agentd" --version 2>/dev/null || echo unknown)"
+    info "Installed agentd version: $("$bin_path" --version 2>/dev/null || echo unknown)"
 }
 
 # --- Dispatch ---

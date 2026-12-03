@@ -637,6 +637,18 @@ signature, and launchd then kills the new agentd at every start
 systemd logs `Found left-over process … Ignoring.` once per surviving process
 on each start. That is expected.
 
+**Upgrading an `install.sh` install on macOS (#810):** `deploy.sh --name <agent>`
+(no `--host`) detects a plist that `install.sh` rendered (`<dir>/agentd --config
+<config>`) and upgrades that install in place. It replaces the binary at the
+plist's path, restarts the existing launchd job, and leaves the plist, config,
+root_dir, hub URL and `HUB_AGENT_TOKEN` unchanged. It does not use ssh, and
+`--hub-url`, `--hub-host` and any handed-over token are ignored. To rotate the
+token, edit the plist (see "Manual token injection" in section 10). When the
+binary's dir is root-owned (`/usr/local/bin`), it uses cached sudo credentials or
+prompts for sudo on a terminal. Without a terminal (for example with `--detach`),
+it stops before changing anything and prints the commands to run by hand. It
+refuses a plist that has neither shape and leaves it untouched.
+
 **launchd:** the plist needs no change. Holders call `setsid`, and launchd does
 not signal processes outside agentd's process group when it stops the job.
 
@@ -777,7 +789,9 @@ leaves only the live-session check, which `--force` overrides.
 For testing, deploy.sh honors sandbox overrides. Set all five of `AGENTD_LABEL`,
 `AGENTD_BIN_DIR`, `AGENTD_CONFIG_DIR`, `AGENTD_ROOT_DIR` and `AGENTD_PLIST_DIR`,
 or none of them; a partial set is refused. With the overrides set, the
-stale-process kill only matches the sandbox binary. `AGENTD_DEPLOY_LABEL` and
+stale-process kill only matches the sandbox binary. A sandbox plist in the
+`install.sh` shape is adopted only when its binary and config paths are under the
+sandbox dir (the parent of `AGENTD_PLIST_DIR`). `AGENTD_DEPLOY_LABEL` and
 `AGENTD_DEPLOY_LOG_DIR` move the detach job, and `AGENTD_DEPLOY_HUB_TOKEN` skips
 the ssh token read; `--detach` hands that token to the child in a 0600 file,
 never through argv or the environment. See the header of `install/deploy.sh`.
