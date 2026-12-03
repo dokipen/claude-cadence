@@ -297,6 +297,19 @@ a new session.
 - **Never** use `launchctl submit` to background a deploy (or any one-shot job). Submitted jobs are KeepAlive and re-run the command until removed, restarting agentd in a loop.
 - **Never** run a deploy against the installed agentd to "test" something. Use the sandbox overrides documented in `deploy.sh`: all five `AGENTD_*` path and label overrides, a throwaway config with an unreachable hub URL, and `AGENTD_DEPLOY_HUB_TOKEN`. Or run `install/test-deploy.sh`.
 
+## Web Browsing and Human Takeover on Linux Hosts
+
+Linux agentd hosts (e.g. bootsy) have no desktop Chrome and no Claude in Chrome. Sessions get a headless Chromium through the `browser` MCP server (`@playwright/mcp` over CDP). Use its tools: `mcp__browser__browser_navigate`, `browser_click`, `browser_type`, `browser_take_screenshot`, `browser_console_messages`, `browser_network_requests`, and so on. macOS hosts keep using Claude in Chrome (`mcp__claude-in-chrome__*`).
+
+- **Lifecycle**: the MCP wrapper `skills/headless-browser/scripts/mcp-server.sh` starts the session's browser automatically. Manual control: `bash "$CADENCE_ROOT/skills/headless-browser/scripts/browser.sh" start|status|stop|takeover [--reason "..."]|sweep`.
+- **Isolation**: each session gets its own Chromium. CDP binds to `127.0.0.1` on a port Chromium picks. The profile is throwaway, under `/var/lib/agentd/browsers/<session>/`. The browser process dies when the session ends; the directory is removed by the next `browser.sh sweep` (every `start` runs one), or earlier by the watchdog or `browser.sh stop`.
+- **Human takeover**: when a step needs a person (OAuth consent for a test app, a CAPTCHA, a test-account login), run `browser.sh takeover --reason "Click Authorize on the GitHub OAuth page"`. It prints `NEEDS HUMAN: ...` with an `ssh -N -L 127.0.0.1:9333:127.0.0.1:<port> -- <host>` and `chrome://inspect` recipe. Paste that to the user, say exactly what you are waiting for, and stop. When the user says "continue", re-snapshot the page and resume.
+- **Test accounts only**: anything the human types during a takeover is visible to the agent through page snapshots, network logs and browser storage. Use dedicated test accounts, never a personal or production login.
+- **Security**: never bind CDP to `0.0.0.0` and never expose it through the hub. Use throwaway profiles only, never real credentials.
+- **Not yet supported**: popups, file pickers and native dialogs need noVNC (#819).
+
+Host setup (once, by an admin, with sudo) and the profile `--mcp-config` wiring: see the [headless-browser skill](../headless-browser/SKILL.md).
+
 ## Error Codes
 
 JSON-RPC errors returned by the dispatcher use these codes:

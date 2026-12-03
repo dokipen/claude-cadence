@@ -1,0 +1,23 @@
+{
+  "description": "An Antigravity-only repo: AGENTS.md holds every section.",
+  "ticket_provider": {
+    "file": "AGENTS.md",
+    "provider": "issues-api",
+    "project_id": "agents-proj",
+    "api_url": "http://127.0.0.1:4000"
+  },
+  "verification": {
+    "file": "AGENTS.md",
+    "command": "npm test"
+  },
+  "remote_test": {
+    "file": "AGENTS.md",
+    "ios_host": "agy-mac",
+    "android_host": null
+  },
+  "issues_mcp": {
+    "source": "claude-md",
+    "file": "AGENTS.md",
+    "url": "http://127.0.0.1:4000/graphql"
+  }
+}

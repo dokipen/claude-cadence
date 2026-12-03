@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# detect-provider.sh — Extract ticket provider configuration from CLAUDE.md
+# detect-provider.sh — Extract ticket provider configuration from the repo's
+# agent config files
 #
-# Reads the ## Ticket Provider section from CLAUDE.md and outputs the
-# configuration as JSON for programmatic consumption.
+# Reads the ## Ticket Provider section from the first of CLAUDE.md, AGENTS.md
+# or GEMINI.md that holds a real (non-fenced) one, and outputs the
+# configuration as JSON for programmatic consumption. Parsing is shared with
+# the other cadence parsers: see docs/repo-config.md.
 #
 # Configuration precedence (highest to lowest):
 #   1. Per-repo overrides in ~/.claude/cadence.json (.repos["owner/repo"])
-#   2. CLAUDE.md ## Ticket Provider section
+#   2. ## Ticket Provider section (CLAUDE.md, else AGENTS.md, else GEMINI.md)
 #   3. Global defaults in ~/.claude/cadence.json (top-level provider/project_id/api_url)
 #   4. Built-in default: provider=github
 #
-# Global defaults apply when CLAUDE.md has no ## Ticket Provider section.
-# Per-repo overrides always take precedence, even over CLAUDE.md.
+# Global defaults apply when no config file has a ## Ticket Provider section.
+# Per-repo overrides always take precedence, even over the config files.
 # ISSUES_API_URL env var overrides api_url for QA/local testing.
 #
 # ~/.claude/cadence.json format:
@@ -37,37 +40,35 @@
 #   provider — "github" (default) or "issues-api"
 #   project  — project_id value, or "" if not set
 #   api_url  — api_url value, or "" if not set
+#   config_file — file the section came from ("CLAUDE.md", "AGENTS.md",
+#                 "GEMINI.md"), or "" if none has one
 
 set -euo pipefail
 
-# Use an awk state-machine to parse the ## Ticket Provider section, tolerating
-# arbitrary field order, blank lines between fields, and additional fields.
-# Stops collecting at the next ## heading so adjacent sections are not included.
-_parsed=""
-if [ -f CLAUDE.md ]; then
-  _parsed=$(awk '
-    { gsub(/\r/, "") }
-    /^```/                              { in_fence = !in_fence; next }
-    in_fence                            { next }
-    /^## Ticket Provider[[:space:]]*$/  { in_section=1; found=1; next }
-    in_section && /^## /                { in_section=0 }
-    in_section && /^provider:/          { provider=$2 }
-    in_section && /^project_id:/        { project=$2 }
-    in_section && /^api_url:/           { api_url=$2 }
-    END { print provider "\t" project "\t" api_url "\t" found }
-  ' CLAUDE.md)
+# Find the ## Ticket Provider section in CLAUDE.md, AGENTS.md or GEMINI.md
+# (first file holding a real, non-fenced section wins) via the shared parser;
+# see docs/repo-config.md for the rules.
+_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_CONFIG="$_script_dir/../../project-ops/scripts/repo-config.sh"
+if [ ! -f "$REPO_CONFIG" ]; then
+  echo "ERROR: shared config parser not found at $REPO_CONFIG" >&2
+  exit 1
 fi
 
-PROVIDER=$(printf '%s' "$_parsed"    | cut -f1)
-PROJECT=$(printf '%s' "$_parsed"     | cut -f2)
-API_URL=$(printf '%s' "$_parsed"     | cut -f3)
-_has_section=$(printf '%s' "$_parsed" | cut -f4)
+# One pass: the file name, then one line per key (empty when unset).
+_config=$(bash "$REPO_CONFIG" keys "Ticket Provider" . provider project_id api_url)
+{
+  IFS= read -r CONFIG_FILE || true
+  IFS= read -r PROVIDER || true
+  IFS= read -r PROJECT || true
+  IFS= read -r API_URL || true
+} <<< "$_config"
 
 _cadence_cfg="${HOME}/.claude/cadence.json"
 
 # Global fallback from ~/.claude/cadence.json top-level fields.
-# Only applies when CLAUDE.md has no ## Ticket Provider section at all.
-if [ -z "$_has_section" ] && [ -f "$_cadence_cfg" ]; then
+# Only applies when no config file has a ## Ticket Provider section at all.
+if [ -z "$CONFIG_FILE" ] && [ -f "$_cadence_cfg" ]; then
   _global_provider=$(jq -r '.provider // empty' "$_cadence_cfg" 2>/dev/null || true)
   _global_project=$(jq -r '.project_id // empty' "$_cadence_cfg" 2>/dev/null || true)
   _global_api_url=$(jq -r '.api_url // empty' "$_cadence_cfg" 2>/dev/null || true)
@@ -100,4 +101,5 @@ jq -n \
   --arg provider "$PROVIDER" \
   --arg project "${PROJECT:-}" \
   --arg api_url "${API_URL:-}" \
-  '{"provider": $provider, "project": $project, "api_url": $api_url}'
+  --arg config_file "${CONFIG_FILE:-}" \
+  '{"provider": $provider, "project": $project, "api_url": $api_url, "config_file": $config_file}'

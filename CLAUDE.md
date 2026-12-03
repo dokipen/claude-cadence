@@ -20,6 +20,7 @@ An issue-driven, multi-agent development workflow plugin for Claude Code.
 - `project-ops` — Shared worktree management scripts
 - `deploy-agentd` — Deploy agentd safely, with the macOS signing that keeps its Local Network permission
 - `remote-test` — Delegate one test to an agent on another agentd host (iOS Simulator, Android device on a Mac) and wait for the result
+- `headless-browser` — Per-session headless Chromium and Playwright MCP for Linux agentd hosts, with human takeover over an SSH tunnel
 
 ### Agents (6 core specialists)
 - `code-reviewer` — PR reviews, code quality, best practices
@@ -54,7 +55,7 @@ The `Ticket Provider` section is optional. When omitted, the default provider is
 
 The `Remote Test` section is optional. It pins the host the `remote-test` skill uses for each device; without it, the skill picks any online macOS host with the repo's `<repo>-claude` profile.
 
-Agents read the project's `CLAUDE.md` to discover stack-specific commands and the ticket provider.
+Agents read the project's `CLAUDE.md` to discover stack-specific commands and the ticket provider. Repos driven by harnesses that read `AGENTS.md` or `GEMINI.md` (e.g. Antigravity) can put these sections there instead: for each section, the first of `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` holding a real (non-fenced) one wins. See [`docs/repo-config.md`](docs/repo-config.md).
 
 ## Plugin Structure
 

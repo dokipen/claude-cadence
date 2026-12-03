@@ -1,0 +1,23 @@
+{
+  "description": "Each section comes from the first file that has it: Verification from CLAUDE.md, Ticket Provider from AGENTS.md, Remote Test from GEMINI.md.",
+  "ticket_provider": {
+    "file": "AGENTS.md",
+    "provider": "issues-api",
+    "project_id": "agents-proj",
+    "api_url": "http://localhost:4000"
+  },
+  "verification": {
+    "file": "CLAUDE.md",
+    "command": "make verify"
+  },
+  "remote_test": {
+    "file": "GEMINI.md",
+    "ios_host": "gem-ios",
+    "android_host": "gem-android"
+  },
+  "issues_mcp": {
+    "source": "claude-md",
+    "file": "AGENTS.md",
+    "url": "http://localhost:4000/graphql"
+  }
+}

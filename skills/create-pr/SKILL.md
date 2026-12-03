@@ -46,11 +46,11 @@ bash "$CADENCE_ROOT/skills/create-pr/scripts/pr-preflight.sh"
 
 This script:
 1. Verifies you're not on the default branch
-2. Runs the project's verification command (from CLAUDE.md)
+2. Runs the project's verification command (from `CLAUDE.md`, else `AGENTS.md`, else `GEMINI.md`)
 3. Shows uncommitted changes
 4. Checks if a PR already exists
 
-The verification command is parsed by `scripts/extract-verify-cmd.sh` from the `## Verification` section of `CLAUDE.md`, which ends at the next heading of any level. A `## Verification` heading inside a fenced example is ignored. If the section has a fenced code block, the first non-blank line inside it is used. Otherwise the first non-blank bare line is used, skipping HTML comments, `<placeholder>` lines and prose or list lines (starting with `-`, `*`, `+`, `>` or `1.`, or ending in `:` or `.`). So a bare line such as `shellcheck commands/**/*.sh` works, and a prose-only section runs nothing. If no command is found, verification is skipped with a message. To see what will run without running any checks: `bash "$CADENCE_ROOT/skills/create-pr/scripts/extract-verify-cmd.sh" [path/to/CLAUDE.md]`.
+The verification command is parsed by `scripts/extract-verify-cmd.sh` from the `## Verification` section of the first of `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` holding a real (non-fenced) one (see [`docs/repo-config.md`](../../docs/repo-config.md)). The section ends at the next heading of any level. A `## Verification` heading inside a fenced example is ignored. If the section has a fenced code block, the first non-blank line inside it is used. Otherwise the first non-blank bare line is used, skipping HTML comments, `<placeholder>` lines and prose or list lines (starting with `-`, `*`, `+`, `>` or `1.`, or ending in `:` or `.`). So a bare line such as `shellcheck commands/**/*.sh` works, and a prose-only section runs nothing. If no command is found, verification is skipped with a message. To see what will run without running any checks: `bash "$CADENCE_ROOT/skills/create-pr/scripts/extract-verify-cmd.sh" [path/to/CLAUDE.md]` (with no argument it picks the file by that precedence).
 
 ## Commit and Push
 

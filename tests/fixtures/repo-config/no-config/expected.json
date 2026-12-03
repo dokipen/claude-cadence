@@ -1,0 +1,11 @@
+{
+  "description": "No config files at all: every section is absent.",
+  "ticket_provider": null,
+  "verification": null,
+  "remote_test": null,
+  "issues_mcp": {
+    "source": "default",
+    "file": null,
+    "url": "http://localhost:4000/graphql"
+  }
+}

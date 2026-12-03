@@ -1,0 +1,23 @@
+{
+  "description": "CLAUDE.md shows the sections only inside ``` and ~~~ fences, so they are not real and AGENTS.md supplies them.",
+  "ticket_provider": {
+    "file": "AGENTS.md",
+    "provider": "issues-api",
+    "project_id": "real-proj",
+    "api_url": "http://localhost:4000"
+  },
+  "verification": {
+    "file": "AGENTS.md",
+    "command": "make real"
+  },
+  "remote_test": {
+    "file": "AGENTS.md",
+    "ios_host": "real-ios",
+    "android_host": null
+  },
+  "issues_mcp": {
+    "source": "claude-md",
+    "file": "AGENTS.md",
+    "url": "http://localhost:4000/graphql"
+  }
+}

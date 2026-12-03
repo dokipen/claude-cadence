@@ -1,0 +1,23 @@
+{
+  "description": "Cadence's own layout: a fenced example first, the real sections later in the same CLAUDE.md.",
+  "ticket_provider": {
+    "file": "CLAUDE.md",
+    "provider": "issues-api",
+    "project_id": "real-proj",
+    "api_url": "https://cadence.example.com"
+  },
+  "verification": {
+    "file": "CLAUDE.md",
+    "command": "shellcheck scripts/*.sh"
+  },
+  "remote_test": {
+    "file": "CLAUDE.md",
+    "ios_host": "real-ios",
+    "android_host": null
+  },
+  "issues_mcp": {
+    "source": "claude-md-untrusted",
+    "file": "CLAUDE.md",
+    "url": "https://cadence.example.com/graphql"
+  }
+}

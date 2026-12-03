@@ -1,0 +1,23 @@
+{
+  "description": "Headings that only look like the sections (a longer title, no space after ##, wrong case, ### level, trailing NBSP) are not real, so AGENTS.md supplies every section.",
+  "ticket_provider": {
+    "file": "AGENTS.md",
+    "provider": "issues-api",
+    "project_id": "agents-proj",
+    "api_url": "http://localhost:4000"
+  },
+  "verification": {
+    "file": "AGENTS.md",
+    "command": "make agents"
+  },
+  "remote_test": {
+    "file": "AGENTS.md",
+    "ios_host": "agents-ios",
+    "android_host": null
+  },
+  "issues_mcp": {
+    "source": "claude-md",
+    "file": "AGENTS.md",
+    "url": "http://localhost:4000/graphql"
+  }
+}

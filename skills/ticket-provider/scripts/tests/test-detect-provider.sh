@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Tests for the awk state-machine in detect-provider.sh
+# Tests for detect-provider.sh and the shared config parser it uses
+# (skills/project-ops/scripts/repo-config.sh), including the shared fixtures
+# in tests/fixtures/repo-config/ (see docs/repo-config.md).
 # Run from any directory: bash skills/ticket-provider/scripts/tests/test-detect-provider.sh
 
 set -uo pipefail
@@ -31,11 +33,19 @@ if [[ ! -f "$DETECT" ]]; then
     exit 2
 fi
 
+# An empty HOME (no ~/.claude/cadence.json) and no ISSUES_API_URL, so the
+# caller's own config never leaks into results.
+EMPTY_HOME="$(mktemp -d)"
+CLEANUP_DIRS+=("$EMPTY_HOME")
+
+# Run detect-provider.sh in a directory, isolated from the caller's config.
+run_in() {
+    (cd "$1" && env -u ISSUES_API_URL HOME="$EMPTY_HOME" bash "$DETECT")
+}
+
 # Run detect-provider.sh from the directory containing a CLAUDE.md file
 run_script() {
-    local claude_dir
-    claude_dir="$(dirname "$1")"
-    (cd "$claude_dir" && bash "$DETECT")
+    run_in "$(dirname "$1")"
 }
 
 # ---------------------------------------------------------------------------
@@ -226,8 +236,65 @@ echo "--- Test 9: No CLAUDE.md present ---"
 TMPDIR_T9="$(mktemp -d)"
 CLEANUP_DIRS+=("$TMPDIR_T9")
 
-result="$(cd "$TMPDIR_T9" && bash "$DETECT")"
+result="$(run_in "$TMPDIR_T9")"
 assert_eq "Test9: provider"  "github"  "$(echo "$result" | jq -r '.provider')"
+assert_eq "Test9: config_file" ""      "$(echo "$result" | jq -r '.config_file')"
+
+# ---------------------------------------------------------------------------
+# Test 10 — ~/.claude/cadence.json global defaults apply only when no config
+# file (CLAUDE.md, AGENTS.md or GEMINI.md) has a Ticket Provider section
+# ---------------------------------------------------------------------------
+echo "--- Test 10: Global defaults vs AGENTS.md section ---"
+
+TMPDIR_T10="$(mktemp -d)"
+CLEANUP_DIRS+=("$TMPDIR_T10")
+GLOBAL_HOME="$(mktemp -d)"
+CLEANUP_DIRS+=("$GLOBAL_HOME")
+mkdir -p "$GLOBAL_HOME/.claude"
+printf '{"provider":"issues-api","project_id":"global-proj"}\n' > "$GLOBAL_HOME/.claude/cadence.json"
+
+printf '# P\n\n## Ticket Provider\nprovider: github\n' > "$TMPDIR_T10/AGENTS.md"
+result="$(cd "$TMPDIR_T10" && env -u ISSUES_API_URL HOME="$GLOBAL_HOME" bash "$DETECT")"
+assert_eq "Test10: AGENTS.md section beats global default" "github" "$(echo "$result" | jq -r '.provider')"
+assert_eq "Test10: config_file" "AGENTS.md" "$(echo "$result" | jq -r '.config_file')"
+
+rm "$TMPDIR_T10/AGENTS.md"
+result="$(cd "$TMPDIR_T10" && env -u ISSUES_API_URL HOME="$GLOBAL_HOME" bash "$DETECT")"
+assert_eq "Test10: global default with no section" "global-proj" "$(echo "$result" | jq -r '.project')"
+
+# ---------------------------------------------------------------------------
+# Shared fixtures — tests/fixtures/repo-config/<case>/expected.json
+# .ticket_provider (same cases run by every cadence config parser)
+# ---------------------------------------------------------------------------
+echo "--- Shared fixtures (tests/fixtures/repo-config) ---"
+
+FIXTURES="$SCRIPT_DIR/../../../../tests/fixtures/repo-config"
+if [[ ! -d "$FIXTURES" ]]; then
+    fail "shared fixtures not found at $FIXTURES"
+else
+    n_cases=0
+    for case_dir in "$FIXTURES"/*/; do
+        [[ -f "$case_dir/expected.json" ]] || continue
+        n_cases=$((n_cases+1))
+        case_dir="${case_dir%/}"
+        name="$(basename "$case_dir")"
+        expected="$case_dir/expected.json"
+        result="$(run_in "$case_dir")"
+        assert_eq "fixture $name: config_file" \
+            "$(jq -r '.ticket_provider.file // ""' "$expected")" \
+            "$(echo "$result" | jq -r '.config_file')"
+        assert_eq "fixture $name: provider" \
+            "$(jq -r '.ticket_provider.provider // "github"' "$expected")" \
+            "$(echo "$result" | jq -r '.provider')"
+        assert_eq "fixture $name: project" \
+            "$(jq -r '.ticket_provider.project_id // ""' "$expected")" \
+            "$(echo "$result" | jq -r '.project')"
+        assert_eq "fixture $name: api_url" \
+            "$(jq -r '.ticket_provider.api_url // ""' "$expected")" \
+            "$(echo "$result" | jq -r '.api_url')"
+    done
+    if [[ $n_cases -gt 10 ]]; then ok "fixtures: ran $n_cases cases"; else fail "fixtures: only $n_cases cases found"; fi
+fi
 
 # ---------------------------------------------------------------------------
 # Summary

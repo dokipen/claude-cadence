@@ -1,0 +1,16 @@
+{
+  "description": "CLAUDE.md has a real Ticket Provider heading with only prose under it. It still wins: AGENTS.md is not read for that section.",
+  "ticket_provider": {
+    "file": "CLAUDE.md",
+    "provider": null,
+    "project_id": null,
+    "api_url": null
+  },
+  "verification": null,
+  "remote_test": null,
+  "issues_mcp": {
+    "source": "default",
+    "file": null,
+    "url": "http://localhost:4000/graphql"
+  }
+}

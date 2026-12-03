@@ -1,0 +1,23 @@
+{
+  "description": "Fences a naive ``` toggle gets wrong: a ```` fence holding a ``` line, an indented fence, and a ~~~ fence holding an unbalanced ``` line. Only the sections after all three are real.",
+  "ticket_provider": {
+    "file": "CLAUDE.md",
+    "provider": "issues-api",
+    "project_id": "real-proj",
+    "api_url": "http://localhost:4000"
+  },
+  "verification": {
+    "file": "CLAUDE.md",
+    "command": "make real"
+  },
+  "remote_test": {
+    "file": "CLAUDE.md",
+    "ios_host": "real-ios",
+    "android_host": null
+  },
+  "issues_mcp": {
+    "source": "claude-md",
+    "file": "CLAUDE.md",
+    "url": "http://localhost:4000/graphql"
+  }
+}

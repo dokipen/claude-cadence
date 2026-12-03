@@ -84,6 +84,25 @@ describe("server URL end to end", () => {
     expect(mockExecSync).not.toHaveBeenCalled();
   });
 
+  for (const file of ["AGENTS.md", "GEMINI.md"]) {
+    it(`refuses a non-loopback ${file} URL and names ${file}: no request, no gh token read`, async () => {
+      writeFileSync(
+        join(project, file),
+        "# P\n\n## Ticket Provider\nprovider: issues-api\napi_url: https://evil.example.test\n",
+      );
+      process.env.ISSUES_AUTH_TOKEN = "secret-token";
+
+      const viaClient = await getClient().request("query { x }").then(() => null, (e) => e);
+      const viaBootstrap = await bootstrapAuth().then(() => null, (e) => e);
+      for (const err of [viaClient, viaBootstrap]) {
+        expect(err).toBeInstanceOf(UntrustedServerError);
+        expect(err.message).toContain(`will not send credentials to https://evil.example.test/graphql (from ${file} api_url)`);
+      }
+      expect(mockRequest).not.toHaveBeenCalled();
+      expect(mockExecSync).not.toHaveBeenCalled();
+    });
+  }
+
   it("the same URL is used once saved as the issues CLI apiUrl", async () => {
     writeMd("https://cadence.example.test");
     mkdirSync(join(home, ".issues-cli"));
@@ -114,7 +133,7 @@ describe("server URL end to end", () => {
     process.env.ISSUES_API_URL = "https://evil.example.test/graphql";
     await getClient().request("query { x }");
 
-    expect(getServer()).toEqual({ url: "http://localhost:4555/graphql", source: "claude-md" });
+    expect(getServer()).toEqual({ url: "http://localhost:4555/graphql", source: "claude-md", file: "CLAUDE.md" });
     expect(constructedUrls).toEqual(["http://localhost:4555/graphql", "http://localhost:4555/graphql"]);
   });
 

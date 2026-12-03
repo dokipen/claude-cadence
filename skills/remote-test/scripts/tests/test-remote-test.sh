@@ -290,6 +290,57 @@ expect_rc "android_host" 0
 check "android_host: uses pixel-mac" test "$(out_field .host)" = "pixel-mac"
 check "android_host: device in output" test "$(out_field .device)" = "android-device"
 
+# --- AGENTS.md supplies Remote Test when CLAUDE.md has none
+new_case agents-host
+set_agents "$(agent mac-a darwin online)" "$(agent pixel-mac darwin online)"
+printf '# Agents\n\n## Remote Test\nandroid_host: pixel-mac\n' > "$STUB_DIR/repo/AGENTS.md"
+run_rt "${START[@]}" --device android-device
+expect_rc "AGENTS.md android_host" 0
+check "AGENTS.md android_host: uses pixel-mac" test "$(out_field .host)" = "pixel-mac"
+check "AGENTS.md android_host: note names AGENTS.md" grep -q "android_host in AGENTS.md" "$STUB_DIR/err"
+
+# --- shared fixtures (tests/fixtures/repo-config/<case>/expected.json
+# .remote_test): the device's host comes from the file the shared precedence
+# picks; with none, the auto-picked host (auto-mac) is used. The session name
+# prefix is the Ticket Provider project_id's id (via the stubbed
+# `issues project list`), else the repo name (widgets).
+FIXTURES="$SCRIPT_DIR/../../../../tests/fixtures/repo-config"
+if [[ ! -d "$FIXTURES" ]]; then
+  fail "shared fixtures not found at $FIXTURES"
+else
+  n_cases=0
+  for case_dir in "$FIXTURES"/*/; do
+    [[ -f "$case_dir/expected.json" ]] || continue
+    n_cases=$((n_cases + 1))
+    case_dir="${case_dir%/}"
+    fx="$(basename "$case_dir")"
+    want_project="$(jq -r '.ticket_provider.project_id // ""' "$case_dir/expected.json")"
+    for dev in ios-simulator android-device; do
+      key=ios_host
+      [[ "$dev" == android-device ]] && key=android_host
+      want="$(jq -r ".remote_test.$key // \"auto-mac\"" "$case_dir/expected.json")"
+      new_case "fixture-$fx-$dev"
+      rm -f "$STUB_DIR/repo/CLAUDE.md"
+      for f in CLAUDE.md AGENTS.md GEMINI.md; do
+        [[ -f "$case_dir/$f" ]] && cp "$case_dir/$f" "$STUB_DIR/repo/$f"
+      done
+      set_agents "$(agent auto-mac darwin online)" "$(agent "$want" darwin online)"
+      echo '{"sessions":[]}' > "$STUB_DIR/r/GET__agents_auto-mac_sessions"
+      echo '{"sessions":[]}' > "$STUB_DIR/r/GET__agents_${want}_sessions"
+      want_prefix=widgets
+      if [[ -n "$want_project" ]]; then
+        jq -n --arg n "$want_project" '[{"id":"pid","name":$n}]' > "$STUB_DIR/projects.json"
+        want_prefix=pid
+      fi
+      run_rt "${START[@]}" --device "$dev" --dry-run
+      expect_rc "fixture $fx $dev" 0
+      check "fixture $fx $dev: host $want" test "$(out_field .host)" = "$want"
+      check "fixture $fx $dev: prefix $want_prefix" test "$(out_field .session_name)" = "$want_prefix-test-42-sim-check"
+    done
+  done
+  if [[ $n_cases -gt 10 ]]; then ok "fixtures: ran $n_cases cases"; else fail "fixtures: only $n_cases cases found"; fi
+fi
+
 # --- no matching host
 new_case nohost
 set_agents "$(agent linux-1 linux online)" "$(agent mac-a darwin offline)"
