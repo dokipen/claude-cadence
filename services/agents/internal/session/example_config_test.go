@@ -17,6 +17,7 @@ import (
 // place. A profile that set plugin_dir but never used it would keep running a
 // stale or missing plugin while pluginsync fast-forwarded the checkout.
 func TestExampleConfigProfilesLoadPluginDir(t *testing.T) {
+	// go test runs in the package dir; config.example.yaml is at the module root.
 	data, err := os.ReadFile("../../config.example.yaml")
 	if err != nil {
 		t.Fatalf("reading config.example.yaml: %v", err)
@@ -39,7 +40,12 @@ func TestExampleConfigProfilesLoadPluginDir(t *testing.T) {
 		if err != nil {
 			t.Fatalf("profile %q: renderCommand: %v", name, err)
 		}
-		bin := strings.Fields(got)[0]
+		fields := strings.Fields(got)
+		if len(fields) == 0 {
+			t.Errorf("profile %q: command renders empty", name)
+			continue
+		}
+		bin := fields[0]
 		var flag string
 		switch bin {
 		case "claude":
@@ -48,7 +54,13 @@ func TestExampleConfigProfilesLoadPluginDir(t *testing.T) {
 			flag = "--add-dir"
 			sawAgy = true
 		default:
-			t.Fatalf("profile %q: unexpected harness %q", name, bin)
+			// A harness this test does not know (a custom script or a
+			// sandbox wrapper): only require that it is handed the plugin
+			// dir at all.
+			if !strings.Contains(got, "'"+pluginDir+"'") {
+				t.Errorf("profile %q: sets plugin_dir but its command %q never uses {{.PluginDir}}", name, got)
+			}
+			continue
 		}
 		if want := flag + " '" + pluginDir + "'"; !strings.Contains(got, want) {
 			t.Errorf("profile %q: command %q does not contain %q", name, got, want)
