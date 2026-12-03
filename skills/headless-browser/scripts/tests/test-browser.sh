@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests for browser.sh and mcp-server.sh. Chromium is a fake stub that writes
 # DevToolsActivePort and sleeps; the session owner is a `sleep` pid; ss and
-# curl are PATH stubs. Headed mode adds fake Xvfb, xauth, x11vnc and websockify
+# curl are PATH stubs. Headed mode adds fake Xvfb, xauth, openbox, x11vnc and
+# websockify
 # (HB_* overrides) that record argv, keep their arguments in their command line
 # and "listen" through files that the ss stub reports. No real browser, no
 # network, no X server.
@@ -203,6 +204,20 @@ sleep 300 & child=$!
 trap 'kill $child 2>/dev/null; rm -f "$STUB_LISTEN/$$"; exit 0' TERM INT
 wait $child
 EOF
+#   STUB_WM_FAIL=1              exit 1 at once ("cannot open display")
+#   STUB_WM_TCP=PORT            also "listen" on 0.0.0.0:PORT
+cat > "$HSTUBS/openbox" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$STUB_HDIR/openbox.$$"
+echo "$$" >> "$STUB_HDIR/openbox.pids"
+printf 'DISPLAY=%s XAUTHORITY=%s\n' "${DISPLAY:-}" "${XAUTHORITY:-}" > "$STUB_HDIR/openbox.env.$$"
+if [[ -n "${STUB_WM_FAIL:-}" ]]; then echo "openbox: cannot open display" >&2; exit 1; fi
+mkdir -p "$STUB_LISTEN"
+[[ -z "${STUB_WM_TCP:-}" ]] || echo "0.0.0.0:$STUB_WM_TCP" > "$STUB_LISTEN/$$"
+sleep 300 & child=$!
+trap 'kill $child 2>/dev/null; rm -f "$STUB_LISTEN/$$"; exit 0' TERM INT
+wait $child
+EOF
 chmod +x "$HSTUBS"/*
 mkdir -p "$TMP/novnc" "$TMP/novnc-empty"
 : > "$TMP/novnc/vnc.html"
@@ -220,7 +235,7 @@ export HB_STATE_ROOT="$ROOT" HB_CHROMIUM="$STUBS/chromium" HB_START_TIMEOUT=5 HB
 export HB_FORCE_SS_CHECK=1
 export STUB_ARGV="$TMP/argv" STUB_LAUNCHES="$TMP/launches"
 export STUB_HDIR="$TMP/hd" STUB_LISTEN="$TMP/listen" HB_X11_DIR="$TMP/x11" HB_X_LOCK_DIR="$TMP/xlock"
-export HB_XVFB="$HSTUBS/Xvfb" HB_XAUTH="$HSTUBS/xauth" HB_X11VNC="$HSTUBS/x11vnc" HB_WEBSOCKIFY="$HSTUBS/websockify"
+export HB_XVFB="$HSTUBS/Xvfb" HB_XAUTH="$HSTUBS/xauth" HB_OPENBOX="$HSTUBS/openbox" HB_X11VNC="$HSTUBS/x11vnc" HB_WEBSOCKIFY="$HSTUBS/websockify"
 export HB_NOVNC_DIR="$TMP/novnc"
 # Abstract X sockets come from this fixture, never the host's /proc/net/unix.
 export HB_PROC_NET_UNIX="$TMP/net_unix"
@@ -690,15 +705,17 @@ hflat() { tr '\n' ' ' < "$STUB_HDIR/$1.$(hpid "$1")"; } # a helper's argv on one
 cflat() { tr '\n' ' ' < "$STUB_ARGV.$1"; }
 nlaunch() { wc -l < "$STUB_LAUNCHES" | tr -d ' '; }
 all_gone() { local p; for p in "$@"; do gone "$p" || return 1; done; }
-# load4 SESSION: CP XP VP WP WD = chromium, Xvfb, x11vnc, websockify, watchdog pids.
+# load4 SESSION: CP XP OP VP WP WD = chromium, Xvfb, openbox, x11vnc, websockify,
+# watchdog pids.
 load4() {
-    CP="$(cat "$ROOT/$1/pid")"; XP="$(cat "$ROOT/$1/xvfb.pid")"
+    CP="$(cat "$ROOT/$1/pid")"; XP="$(cat "$ROOT/$1/xvfb.pid")"; OP="$(cat "$ROOT/$1/openbox.pid")"
     VP="$(cat "$ROOT/$1/x11vnc.pid")"; WP="$(cat "$ROOT/$1/websockify.pid")"
     WD="$(cat "$ROOT/$1/watchdog.pid" 2>/dev/null || true)"
 }
 four() { # desc yes|no: all four processes alive (yes) or none (no)
     check "$1: chromium" "$2" "$(alive "$CP")"
     check "$1: Xvfb" "$2" "$(alive "$XP")"
+    check "$1: openbox" "$2" "$(alive "$OP")"
     check "$1: x11vnc" "$2" "$(alive "$VP")"
     check "$1: websockify" "$2" "$(alive "$WP")"
 }
@@ -730,9 +747,13 @@ has "headed summary cdp" "cdp=http://127.0.0.1:45678" "$out"
 load4 h1
 four "headed start" yes
 check "Xvfb launched once" 1 "$(hcount Xvfb)"
+check "openbox launched once" 1 "$(hcount openbox)"
 check "x11vnc launched once" 1 "$(hcount x11vnc)"
 check "websockify launched once" 1 "$(hcount websockify)"
-check "state pid files match launches" "$XP $VP $WP" "$(hpid Xvfb) $(hpid x11vnc) $(hpid websockify)"
+check "state pid files match launches" "$XP $OP $VP $WP" "$(hpid Xvfb) $(hpid openbox) $(hpid x11vnc) $(hpid websockify)"
+check "openbox argv" "--sm-disable --config-file $ROOT/h1/openbox-rc.xml " "$(hflat openbox)"
+check "openbox on the session display" "DISPLAY=:99 XAUTHORITY=$ROOT/h1/xauth" "$(cat "$STUB_HDIR/openbox.env.$OP")"
+has "openbox config is an openbox_config" "<openbox_config" "$(cat "$ROOT/h1/openbox-rc.xml")"
 PW="$(cat "$ROOT/h1/vncpass")"
 check "vncpass is 8 alphanumerics" yes "$(yn re "$PW" '^[A-Za-z0-9]{8}$')"
 check "vncpass mode 600" 600 "$(mode "$ROOT/h1/vncpass")"
@@ -741,7 +762,7 @@ check "mode file" headed "$(cat "$ROOT/h1/mode")"
 check "display file" 99 "$(cat "$ROOT/h1/display")"
 check "vnc_port file" 5900 "$(cat "$ROOT/h1/vnc_port")"
 check "ws_port file" 6080 "$(cat "$ROOT/h1/ws_port")"
-for f in xvfb.pid x11vnc.pid websockify.pid xvfb.log x11vnc.log websockify.log; do
+for f in xvfb.pid openbox.pid x11vnc.pid websockify.pid xvfb.log openbox.log x11vnc.log websockify.log; do
     check "headed state file $f" yes "$(exists "$ROOT/h1/$f")"
 done
 check "Xvfb argv" ":99 -screen 0 1280x800x24 -nolisten tcp -auth $ROOT/h1/xauth " "$(hflat Xvfb)"
@@ -828,14 +849,14 @@ sleep 300 & UNREL=$!; PIDS+=("$UNREL")
 echo "$UNREL" > "$ROOT/h1/websockify.pid"
 rc=0; out="$(HB_SESSION=h1 HB_SSH_HOST=bootsy bash "$BROWSER" takeover 2>&1)" || rc=$?
 check "takeover dies when websockify is not ours" 1 "$rc"
-has "takeover helpers-not-running message" "headed-mode helpers (Xvfb, x11vnc, websockify) are not running" "$out"
+has "takeover helpers-not-running message" "headed-mode helpers (Xvfb, openbox, x11vnc, websockify) are not running" "$out"
 has "takeover helpers message: stop then start --headed" "run browser.sh stop, then browser.sh start --headed" "$out"
 lacks "takeover without noVNC prints no recipe" "ssh -N" "$out"
 echo "$WP" > "$ROOT/h1/websockify.pid"
 echo "$UNREL" > "$ROOT/h1/x11vnc.pid"
 rc=0; out="$(HB_SESSION=h1 HB_SSH_HOST=bootsy bash "$BROWSER" takeover 2>&1)" || rc=$?
 check "takeover dies when x11vnc is not ours" 1 "$rc"
-has "takeover x11vnc down message" "helpers (Xvfb, x11vnc, websockify) are not running" "$out"
+has "takeover x11vnc down message" "helpers (Xvfb, openbox, x11vnc, websockify) are not running" "$out"
 lacks "takeover with x11vnc down prints no password" "$PW" "$out"
 rc=0; st="$(HB_SESSION=h1 bash "$BROWSER" status)" || rc=$?
 check "status with helpers down still exits 0" 0 "$rc"
@@ -935,15 +956,16 @@ check "owner death removed the dir" no "$(exists "$ROOT/hw2")"
 check "owner death left no X files" "" "$(xfiles)"
 
 # 14i. Loopback violations kill everything and remove the dir.
-for v in "x11vnc:STUB_VNC_ADDR=0.0.0.0:0.0.0.0:5900" "websockify:STUB_WS_ADDR=0.0.0.0:0.0.0.0:6080" "Xvfb:STUB_XVFB_TCP=6000:0.0.0.0:6000"; do
+for v in "x11vnc:STUB_VNC_ADDR=0.0.0.0:0.0.0.0:5900" "websockify:STUB_WS_ADDR=0.0.0.0:0.0.0.0:6080" "Xvfb:STUB_XVFB_TCP=6000:0.0.0.0:6000" "openbox:STUB_WM_TCP=7000:0.0.0.0:7000"; do
     name="${v%%:*}"; rest="${v#*:}"; assign="${rest%%:*}"; want="${rest#*:}"
     hreset
     rc=0; out="$(env "$assign" HB_SESSION=lb HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)" || rc=$?
     check "$name on a public address fails start" 1 "$rc"
     has "$name violation: message" "not loopback-only (listening on $want)" "$out"
     has "$name violation: killed helpers" "killed the browser and its helpers" "$out"
-    wait_for all_gone "$(hpid Xvfb)" "$(hpid x11vnc)" "$(hpid websockify)" "$(last_launch)" || true
+    wait_for all_gone "$(hpid Xvfb)" "$(hpid openbox)" "$(hpid x11vnc)" "$(hpid websockify)" "$(last_launch)" || true
     check "$name violation: Xvfb gone" no "$(alive "$(hpid Xvfb)")"
+    check "$name violation: openbox gone" no "$(alive "$(hpid openbox)")"
     check "$name violation: x11vnc gone" no "$(alive "$(hpid x11vnc)")"
     check "$name violation: websockify gone" no "$(alive "$(hpid websockify)")"
     check "$name violation: chromium gone" no "$(alive "$(last_launch)")"
@@ -1049,18 +1071,18 @@ ln -s "$STUBS/ss" "$RB/ss"
 for c in bash env stat id mkdir rmdir date ps tr find sleep rm mv touch cat head tail grep awk od sed; do
     ln -sf "$(command -v "$c")" "$RB/$c"
 done
-for c in x11vnc websockify; do
+for c in openbox x11vnc websockify; do
     if PATH="$RB" command -v "$c" > /dev/null 2>&1; then echo "ABORT - $c resolves on the restricted PATH"; exit 1; fi
 done
 check "restricted PATH: ss is the stub" "$RB/ss" "$(PATH="$RB" command -v ss)"
-rc=0; out="$(env -u HB_X11VNC -u HB_WEBSOCKIFY PATH="$RB" HB_SESSION=miss HB_OWNER_PID=$OH "$BASH" "$BROWSER" start --headed 2>&1)" || rc=$?
+rc=0; out="$(env -u HB_OPENBOX -u HB_X11VNC -u HB_WEBSOCKIFY PATH="$RB" HB_SESSION=miss HB_OWNER_PID=$OH "$BASH" "$BROWSER" start --headed 2>&1)" || rc=$?
 check "missing tools fail start" 1 "$rc"
-has "missing tools are all listed" "headed mode needs: x11vnc websockify." "$out"
+has "missing tools are all listed" "headed mode needs: openbox x11vnc websockify." "$out"
 has "missing tools point at install-host.sh" "sudo bash $SCRIPTS/install-host.sh" "$out"
-rc=0; out="$(env -u HB_X11VNC -u HB_WEBSOCKIFY PATH="$RB" HB_HEADED=1 HB_SESSION=miss HB_OWNER_PID=$OH "$BASH" "$BROWSER" start 2>&1)" || rc=$?
+rc=0; out="$(env -u HB_OPENBOX -u HB_X11VNC -u HB_WEBSOCKIFY PATH="$RB" HB_HEADED=1 HB_SESSION=miss HB_OWNER_PID=$OH "$BASH" "$BROWSER" start 2>&1)" || rc=$?
 check "missing tools fail an HB_HEADED=1 start too" 1 "$rc"
-has "HB_HEADED=1: missing tools listed" "headed mode needs: x11vnc websockify." "$out"
-check "missing tools: nothing launched" "0 0 0 0" "$(nlaunch) $(hcount Xvfb) $(hcount x11vnc) $(hcount websockify)"
+has "HB_HEADED=1: missing tools listed" "headed mode needs: openbox x11vnc websockify." "$out"
+check "missing tools: nothing launched" "0 0 0 0 0" "$(nlaunch) $(hcount Xvfb) $(hcount openbox) $(hcount x11vnc) $(hcount websockify)"
 check "missing tools: no dir" no "$(exists "$ROOT/miss")"
 check "missing tools: no xauth call" "" "$(cat "$STUB_HDIR/xauth.calls")"
 # A healthy headed browser is reused even if a tool has vanished since.
@@ -1068,14 +1090,14 @@ hreset
 HB_SESSION=vanish HB_OWNER_PID=$OH bash "$BROWSER" start --headed > /dev/null 2>&1
 CP_VANISH="$(cat "$ROOT/vanish/pid")"
 hreset
-rc=0; out="$(env -u HB_X11VNC -u HB_WEBSOCKIFY PATH="$RB" HB_SESSION=vanish HB_OWNER_PID=$OH "$BASH" "$BROWSER" start --headed 2>&1)" || rc=$?
+rc=0; out="$(env -u HB_OPENBOX -u HB_X11VNC -u HB_WEBSOCKIFY PATH="$RB" HB_SESSION=vanish HB_OWNER_PID=$OH "$BASH" "$BROWSER" start --headed 2>&1)" || rc=$?
 check "tool vanished: headed session still reused" 0 "$rc"
 has "tool vanished: same browser" "pid=$CP_VANISH" "$out"
 check "tool vanished: nothing launched" "0 0" "$(nlaunch) $(hcount Xvfb)"
 HB_SESSION=vanish bash "$BROWSER" stop > /dev/null
 hreset
 # A headless start never needs the headed tools.
-rc=0; out="$(env -u HB_X11VNC -u HB_WEBSOCKIFY -u HB_NOVNC_DIR HB_SESSION=miss HB_OWNER_PID=$OH bash "$BROWSER" start 2>&1)" || rc=$?
+rc=0; out="$(env -u HB_OPENBOX -u HB_X11VNC -u HB_WEBSOCKIFY -u HB_NOVNC_DIR HB_SESSION=miss HB_OWNER_PID=$OH bash "$BROWSER" start 2>&1)" || rc=$?
 check "headless start needs no headed tools" 0 "$rc"
 HB_SESSION=miss bash "$BROWSER" stop > /dev/null
 
@@ -1133,6 +1155,17 @@ for how in exit noport; do
 done
 
 # 14o. start_xvfb failures: xauth fails; Xvfb alive but never ready.
+hreset
+rc=0; out="$(STUB_WM_FAIL=1 HB_SESSION=wmf HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)" || rc=$?
+check "openbox failure fails start" 1 "$rc"
+has "openbox failure message" "openbox ($HSTUBS/openbox) exited on display :99" "$out"
+has "openbox failure log tail" "cannot open display" "$out"
+wait_for all_gone "$(hpid Xvfb)" || true
+check "openbox failure: Xvfb gone" no "$(alive "$(hpid Xvfb)")"
+check "openbox failure: no chromium, x11vnc or websockify" "0 0 0" "$(nlaunch) $(hcount x11vnc) $(hcount websockify)"
+check "openbox failure: no dir" no "$(exists "$ROOT/wmf")"
+check "openbox failure: no X files" "" "$(xfiles)"
+
 hreset
 rc=0; out="$(STUB_XAUTH_FAIL=1 HB_SESSION=xaf HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)" || rc=$?
 check "xauth failure fails start" 1 "$rc"

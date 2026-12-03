@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Per-session headless Chromium for agentd sessions on Linux hosts.
 # CDP listens on 127.0.0.1 only; the profile is throwaway. Headed mode adds
-# Xvfb, x11vnc and websockify (noVNC), all on 127.0.0.1, for human takeover.
+# Xvfb, openbox, x11vnc and websockify (noVNC), all on 127.0.0.1, for human
+# takeover.
 #
 # Usage: browser.sh <start|stop|status|takeover|sweep> [options]
 #   start [--json] [--headed]    launch (or reuse) this session's browser;
@@ -16,7 +17,8 @@
 #      PLAYWRIGHT_BROWSERS_PATH, HB_OWNER_PID, HB_SSH_HOST, HB_LOCAL_PORT,
 #      HB_NO_SANDBOX, HB_START_TIMEOUT, HB_WATCHDOG_INTERVAL.
 # Headed: HB_HEADED (1 headed, 0 headless, unset: reuse whatever runs, else
-#      headless), HB_NOVNC_DIR, HB_XVFB, HB_XAUTH, HB_X11VNC, HB_WEBSOCKIFY.
+#      headless), HB_NOVNC_DIR, HB_XVFB, HB_XAUTH, HB_OPENBOX, HB_X11VNC,
+#      HB_WEBSOCKIFY.
 # Test-only: HB_FORCE_SS_CHECK=1 runs the ss loopback check on any OS when ss
 #      is on PATH (the tests stub ss on macOS). HB_LOCK_GRACE (default 15) is
 #      how many seconds past HB_START_TIMEOUT start waits for the session lock;
@@ -159,7 +161,7 @@ safe_rm() {
 # never killed. Headless dirs have no helper pid files; nothing happens.
 stop_helpers() {
     local d="$1" pair pid
-    for pair in "websockify.pid:$d/websockify.log" "x11vnc.pid:$d/vncpass" "xvfb.pid:$d/xauth"; do
+    for pair in "websockify.pid:$d/websockify.log" "x11vnc.pid:$d/vncpass" "openbox.pid:$d/openbox-rc.xml" "xvfb.pid:$d/xauth"; do
         pid="$(read_file "$d/${pair%%:*}")"
         if [[ -n "$pid" ]] && is_ours "$pid" "${pair#*:}"; then
             term_then_kill "$pid"
@@ -167,11 +169,11 @@ stop_helpers() {
     done
 }
 
-# helpers_ok DIR: Xvfb, x11vnc and websockify of DIR all run (same markers
+# helpers_ok DIR: Xvfb, openbox, x11vnc and websockify of DIR all run (same markers
 # as stop_helpers).
 helpers_ok() {
     local d="$1" pair pid
-    for pair in "xvfb.pid:$d/xauth" "x11vnc.pid:$d/vncpass" "websockify.pid:$d/websockify.log"; do
+    for pair in "xvfb.pid:$d/xauth" "openbox.pid:$d/openbox-rc.xml" "x11vnc.pid:$d/vncpass" "websockify.pid:$d/websockify.log"; do
         pid="$(read_file "$d/${pair%%:*}")"
         if [[ -z "$pid" ]] || ! is_ours "$pid" "${pair#*:}"; then return 1; fi
     done
@@ -262,12 +264,13 @@ find_tool() {
     MISSING+=" $name"
 }
 
-# find_headed_tools: Xvfb, xauth, x11vnc, websockify, the noVNC web dir and
+# find_headed_tools: Xvfb, xauth, openbox, x11vnc, websockify, the noVNC web dir and
 # ss. Dies, before anything starts, naming every missing piece.
 find_headed_tools() {
-    MISSING="" XVFB="" XAUTH="" X11VNC="" WEBSOCKIFY=""
+    MISSING="" XVFB="" XAUTH="" OPENBOX="" X11VNC="" WEBSOCKIFY=""
     find_tool XVFB HB_XVFB Xvfb
     find_tool XAUTH HB_XAUTH xauth
+    find_tool OPENBOX HB_OPENBOX openbox
     find_tool X11VNC HB_X11VNC x11vnc
     find_tool WEBSOCKIFY HB_WEBSOCKIFY websockify
     command -v ss >/dev/null 2>&1 || MISSING+=" ss(iproute2)"
@@ -371,7 +374,7 @@ assert_loopback_only() {
     fi
 }
 
-# --- headed mode (Xvfb + x11vnc + websockify/noVNC) ---
+# --- headed mode (Xvfb + openbox + x11vnc + websockify/noVNC) ---
 
 # rand_alnum N: N random characters from [A-Za-z0-9].
 rand_alnum() {
@@ -535,6 +538,30 @@ start_headed_helpers() {
     umask "$old_umask"
 }
 
+# start_wm: openbox on display DISPLAY_NUM. Without a window manager GTK
+# dialogs (the file chooser included) are drawn without their Open/Cancel
+# buttons, so a human cannot finish a file pick over noVNC. openbox runs with
+# a per-session config file, which is also its kill-safety marker.
+start_wm() {
+    local pid i
+    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+        '<openbox_config xmlns="http://openbox.org/3.4/rc"></openbox_config>' > "$DIR/openbox-rc.xml"
+    HOME="$DIR/home" XDG_CONFIG_HOME="$DIR/home/.config" XDG_CACHE_HOME="$DIR/home/.cache" \
+        nohup env "DISPLAY=:$DISPLAY_NUM" "XAUTHORITY=$DIR/xauth" \
+        "$OPENBOX" --sm-disable --config-file "$DIR/openbox-rc.xml" \
+        >> "$DIR/openbox.log" 2>&1 < /dev/null &
+    pid=$!
+    printf '%s\n' "$pid" > "$DIR/openbox.pid"
+    wait_ours "$pid" "$DIR/openbox-rc.xml"
+    # openbox has no readiness signal; one that survives half a second has
+    # connected to the display and claimed it.
+    for ((i = 0; i < 5; i++)); do
+        alive "$pid" || fail_start "openbox ($OPENBOX) exited on display :$DISPLAY_NUM. Log tail:
+$(log_tail "$DIR/openbox.log")"
+        sleep 0.1
+    done
+}
+
 # refresh_lock: touch the start lock between slow phases, so a waiter sees a
 # start that is making progress and does not steal its lock as stale.
 refresh_lock() { if [[ -n "$LOCK" ]]; then touch "$LOCK" 2>/dev/null || true; fi; }
@@ -617,7 +644,7 @@ cmd_start() {
         fi
         # Still reused: the Playwright MCP is bound to this browser's CDP port.
         if [[ "$have" == headed ]] && ! helpers_ok "$DIR"; then
-            echo "browser.sh: WARNING: headed-mode helpers (Xvfb, x11vnc, websockify) of $SESSION are not all running; takeover will fail. Run browser.sh stop, then browser.sh start --headed." >&2
+            echo "browser.sh: WARNING: headed-mode helpers (Xvfb, openbox, x11vnc, websockify) of $SESSION are not all running; takeover will fail. Run browser.sh stop, then browser.sh start --headed." >&2
         fi
         print_summary "$DIR" "$json"
         return 0
@@ -640,8 +667,9 @@ cmd_start() {
     local args=() xenv=()
     if [[ -n "$headed" ]]; then
         start_xvfb "$timeout"
+        start_wm
         refresh_lock
-        # No window manager: the window is placed at 0,0 and sized to the screen.
+        # The window is placed at 0,0 and sized to the screen.
         args+=(--ozone-platform=x11 "--window-position=0,0" "--window-size=1280,800")
         xenv+=("DISPLAY=:$DISPLAY_NUM" "XAUTHORITY=$DIR/xauth")
     else
@@ -701,9 +729,10 @@ $tail_out$hint"
     if [[ -n "$headed" ]]; then
         start_headed_helpers "$timeout"
         if ! bad="$(assert_loopback_only "$pid:$port" "$(read_file "$DIR/x11vnc.pid"):$VNC_PORT" \
-            "$(read_file "$DIR/websockify.pid"):$WS_PORT" "$(read_file "$DIR/xvfb.pid"):")"; then
+            "$(read_file "$DIR/websockify.pid"):$WS_PORT" "$(read_file "$DIR/xvfb.pid"):" \
+            "$(read_file "$DIR/openbox.pid"):")"; then
             kill_session "$DIR"
-            die "CDP, VNC, websockify or Xvfb listener not loopback-only ($bad); killed the browser and its helpers"
+            die "CDP, VNC, websockify, Xvfb or openbox listener not loopback-only ($bad); killed the browser and its helpers"
         fi
     elif ! bad="$(assert_loopback_only "$pid:$port")"; then
         kill_session "$DIR"
@@ -809,7 +838,7 @@ cmd_takeover() {
         [[ -n "${HB_LOCAL_PORT:-}" ]] || lport=6080
         wport="$(read_file "$DIR/ws_port")"; pw="$(read_file "$DIR/vncpass")"
         if ! [[ "$wport" =~ ^[0-9]+$ && "$pw" =~ ^[A-Za-z0-9]+$ ]] || ! helpers_ok "$DIR"; then
-            die "headed-mode helpers (Xvfb, x11vnc, websockify) are not running for session $SESSION; run browser.sh stop, then browser.sh start --headed"
+            die "headed-mode helpers (Xvfb, openbox, x11vnc, websockify) are not running for session $SESSION; run browser.sh stop, then browser.sh start --headed"
         fi
     fi
     port="$(read_file "$DIR/port")"

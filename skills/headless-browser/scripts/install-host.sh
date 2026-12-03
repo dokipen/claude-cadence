@@ -14,7 +14,7 @@ set -euo pipefail
 PLAYWRIGHT_MCP_VERSION=0.0.86
 DEFAULT_STATE_ROOT=/var/lib/agentd/browsers
 # Headed mode (HB_HEADED=1): Xvfb, xauth, x11vnc, and noVNC served by websockify.
-HEADED_PACKAGES=(xvfb xauth x11vnc novnc websockify)
+HEADED_PACKAGES=(xvfb xauth openbox x11vnc novnc websockify)
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(cd "$HERE/.." && pwd)"
@@ -121,9 +121,9 @@ if command -v apt-get >/dev/null 2>&1; then
         echo "WARNING: apt-get could not install ${HEADED_PACKAGES[*]}; headed mode (HB_HEADED=1) will be unavailable until they are installed. Continuing." >&2
     fi
 else
-    echo "apt-get not found. For headed mode (HB_HEADED=1), install with your package manager: Xvfb, xauth, x11vnc, noVNC (vnc.html) and websockify (Debian names: ${HEADED_PACKAGES[*]})."
+    echo "apt-get not found. For headed mode (HB_HEADED=1), install with your package manager: Xvfb, xauth, openbox, x11vnc, noVNC (vnc.html) and websockify (Debian names: ${HEADED_PACKAGES[*]})."
     if command -v pacman >/dev/null 2>&1; then
-        echo "  Arch: pacman -Syu xorg-server-xvfb xorg-xauth x11vnc (extra), then the AUR package novnc (it pulls in the AUR websockify)."
+        echo "  Arch: pacman -Syu xorg-server-xvfb xorg-xauth openbox x11vnc (extra), then the AUR package novnc (it pulls in the AUR websockify)."
         echo "  Without the AUR: pipx install websockify (then HB_WEBSOCKIFY=<path> if it is not on agentd's PATH) and"
         echo "  git clone https://github.com/novnc/noVNC <dir> (then HB_NOVNC_DIR=<dir>)."
     fi

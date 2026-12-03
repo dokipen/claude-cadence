@@ -28,7 +28,7 @@ It does five things:
 
 - Installs `@playwright/mcp@0.0.86` into `/opt/agentd-browser` with `npm ci --ignore-scripts`, from this skill's committed `package.json` and `package-lock.json`.
 - Installs Chromium and its system libraries into `/opt/ms-playwright` with the lockfile's own `playwright-core` (`install --with-deps chromium`). Nothing is fetched with npx.
-- Installs `xvfb xauth x11vnc novnc websockify` with `apt-get update` and `apt-get install`, for headed mode. If apt-get fails it warns that headed mode is unavailable and carries on; without apt-get it prints the package names to install by hand. It disables and masks the distro's `novnc.service`, if there is one, so nothing else listens on 6080.
+- Installs `xvfb xauth openbox x11vnc novnc websockify` with `apt-get update` and `apt-get install`, for headed mode. If apt-get fails it warns that headed mode is unavailable and carries on; without apt-get it prints the package names to install by hand. It disables and masks the distro's `novnc.service`, if there is one, so nothing else listens on 6080.
 - Creates `/var/lib/agentd/browsers` (mode 0700, owned by the agentd user) with a `.hb-root` marker.
 - Checks paths. Install dirs must be under `/opt/` or `/usr/local/` and not a standard system dir such as `/usr/local/bin`. Existing ones must be root-owned and not group- or other-writable, and after the install nothing in them may be. The state root must be under `/var/lib/` or `/opt/`, and an existing non-empty one must already carry `.hb-root`.
 
@@ -115,7 +115,7 @@ NEEDS HUMAN: attach the test PDF in the upload dialog
 
 ## Cleanup Guarantees
 
-Chromium, and in headed mode Xvfb, x11vnc and websockify, never outlive their session. The state dir can, briefly:
+Chromium, and in headed mode Xvfb, openbox, x11vnc and websockify, never outlive their session. The state dir can, briefly:
 
 1. **agentd reap.** Chromium and the headed helpers run in the agent's process group (no setsid). agentd's Destroy SIGKILLs that group, all of them and the watchdog together. Nothing deletes the session dir on this path.
 2. **Owner watchdog.** A watchdog checks the session leader every 5s. When the leader is gone but the watchdog survives, it kills Chromium and the helpers and deletes the session dir. When Chromium dies on its own, the watchdog stops the helpers and exits; the dir stays until the next `start`, `stop` or sweep.
@@ -140,7 +140,7 @@ Deletion is guarded:
 - Profiles are throwaway: no real user cookies or credentials. Keeping a signed-in profile needs a separate decision and dedicated test accounts.
 - Takeover goes through an SSH tunnel only, and is for dedicated test accounts only.
 - Chromium gets its own `HOME` and XDG dirs under the session dir, and runs with `--disable-crash-reporter`.
-- **Headed mode.** x11vnc (`-localhost -noipv6 -rfbportv6 0`; without `-rfbportv6 0`, libvncserver also binds `[::1]:5900`) and websockify bind 127.0.0.1 only, and Xvfb runs with `-nolisten tcp`. `start` checks all four processes with `ss` and kills everything if any listens elsewhere. Xvfb only accepts clients holding the session's xauth cookie (`<dir>/xauth`, mode 600).
+- **Headed mode.** x11vnc (`-localhost -noipv6 -rfbportv6 0`; without `-rfbportv6 0`, libvncserver also binds `[::1]:5900`) and websockify bind 127.0.0.1 only, and Xvfb runs with `-nolisten tcp`. `start` checks all five processes with `ss` and kills everything if any listens elsewhere. Xvfb only accepts clients holding the session's xauth cookie (`<dir>/xauth`, mode 600).
 - The VNC password (8 random characters, `<dir>/vncpass`, mode 600) is defence in depth only. The human types it into noVNC's prompt; it is never in the URL or browser history. `takeover` prints it, so it reaches the agent transcript and the hub logs; `status` never prints it. CDP on loopback is already unauthenticated, so this falls under the single-tenant accepted risk above. Dedicated test accounts only.
 - `HB_NOVNC_DIR` is served by websockify over the tunnel, so it must be an absolute path, not `/`, with no `..`, and hold `vnc.html`.
 
@@ -151,12 +151,13 @@ The DevTools screencast cannot show popups, file pickers or native dialogs. Head
 - **Enable:** `browser.sh start --headed`, or `HB_HEADED=1` (in the MCP `env` object for the Playwright MCP). `HB_HEADED=0` forces headless.
 - **What runs**, all in the session's process group, all on 127.0.0.1:
   - `Xvfb :N -screen 0 1280x800x24 -nolisten tcp -auth <dir>/xauth`, on the first free display from `:99` (unix socket only, no TCP). A display is taken when its `/tmp/.X<N>-lock` names a live pid or its abstract socket `@/tmp/.X11-unix/X<N>` is in `/proc/net/unix`. A lock naming a dead pid and a leftover socket file are reclaimed. Readiness accepts the abstract socket alone, so a private `/tmp` (no `/tmp/.X11-unix`) works. A display lost to a race is retried on the next.
+  - openbox on that display (`--sm-disable --config-file <dir>/openbox-rc.xml`). Without a window manager, GTK dialogs such as the file chooser are drawn without their Open/Cancel buttons, so a file pick cannot be finished.
   - Chromium without `--headless`, at 0,0 and 1280x800, with `DISPLAY` and `XAUTHORITY` set. CDP as in headless mode.
   - x11vnc on the first free port in 5900-5999, password from `<dir>/vncpass`.
   - websockify serving noVNC on the first free port in 6080-6179, proxying to x11vnc.
-- **State files** in the session dir: `mode`, `display`, `vnc_port`, `ws_port`, `xauth`, `vncpass`, `xvfb.pid`, `x11vnc.pid`, `websockify.pid`, and `xvfb.log`, `x11vnc.log`, `websockify.log`.
+- **State files** in the session dir: `mode`, `display`, `vnc_port`, `ws_port`, `xauth`, `vncpass`, `openbox-rc.xml`, `xvfb.pid`, `openbox.pid`, `x11vnc.pid`, `websockify.pid`, and `xvfb.log`, `openbox.log`, `x11vnc.log`, `websockify.log`.
 - `status` and `start` print `mode`, `display`, `vnc_port`, `ws_port` and `helpers=ok|down` (also in `--json`). `takeover` prints the noVNC steps above and fails while `helpers=down`. A `start` that reuses a headed browser with helpers down warns but still reuses it, since the Playwright MCP is bound to its CDP port.
-- Check by hand: `ss -ltnp` must show the CDP, VNC and websockify ports on `127.0.0.1` only, and nothing for Xvfb.
+- Check by hand: `ss -ltnp` must show the CDP, VNC and websockify ports on `127.0.0.1` only, and nothing for Xvfb or openbox.
 
 ## Troubleshooting
 
@@ -177,12 +178,12 @@ The DevTools screencast cannot show popups, file pickers or native dialogs. Head
 - **Snap Chromium.** On Ubuntu, `chromium` / `chromium-browser` from apt is often a snap shim. Snap confinement cannot use a profile under `/var/lib/agentd`. Use the Playwright build from `install-host.sh`; `browser.sh` searches it first.
 - **"has no .hb-root marker".** The state root is non-empty and was not made by this skill. Point `HB_STATE_ROOT` elsewhere, or re-run `install-host.sh` for the default root.
 - **Sessions of another uid swept as dead.** With `/proc` mounted `hidepid=2`, a process of another uid is hidden from both `/proc` and `ps`, so an owner of another uid looks dead to the watchdog and sweep. bootsy is not affected: the owner is always the agentd user, the same uid as the browser.
-- **"headed mode needs: ...".** Xvfb, xauth, x11vnc, websockify, noVNC (`vnc.html` in `/usr/share/novnc` or `/usr/share/webapps/novnc`) or `ss` is missing. Re-run `install-host.sh`, or set `HB_NOVNC_DIR` / the `HB_XVFB`-style overrides below. `install-host.sh` installs these only with apt. On Arch, run `pacman -Syu xorg-server-xvfb xorg-xauth x11vnc` (all in `extra`), then install the AUR package `novnc` (for example `yay -S novnc`), which pulls in the AUR `websockify` and puts `vnc.html` in `/usr/share/webapps/novnc`. Without the AUR, use `pipx install websockify` (set `HB_WEBSOCKIFY` if it is not on agentd's PATH) and a `git clone` of noVNC (set `HB_NOVNC_DIR`).
-- **Headed: popups open at the top-left, on top of the page.** There is no window manager. Use the noVNC view to handle and close them.
-- **Headed: noVNC does not connect.** Check `x11vnc.log`, `websockify.log` and `xvfb.log` in the session dir. `status` shows `helpers=down` and `takeover` fails if Xvfb, x11vnc or websockify is gone; then `stop` and `start --headed` again.
+- **"headed mode needs: ...".** Xvfb, xauth, openbox, x11vnc, websockify, noVNC (`vnc.html` in `/usr/share/novnc` or `/usr/share/webapps/novnc`) or `ss` is missing. Re-run `install-host.sh`, or set `HB_NOVNC_DIR` / the `HB_XVFB`-style overrides below. `install-host.sh` installs these only with apt. On Arch, run `pacman -Syu xorg-server-xvfb xorg-xauth openbox x11vnc` (all in `extra`), then install the AUR package `novnc` (for example `yay -S novnc`), which pulls in the AUR `websockify` and puts `vnc.html` in `/usr/share/webapps/novnc`. Without the AUR, use `pipx install websockify` (set `HB_WEBSOCKIFY` if it is not on agentd's PATH) and a `git clone` of noVNC (set `HB_NOVNC_DIR`).
+- **Headed: a file chooser has no Open/Cancel buttons.** openbox is not running. Check `openbox.log`; `status` shows `helpers=down`. `stop` and `start --headed` again.
+- **Headed: noVNC does not connect.** Check `x11vnc.log`, `websockify.log` and `xvfb.log` in the session dir. `status` shows `helpers=down` and `takeover` fails if Xvfb, openbox, x11vnc or websockify is gone; then `stop` and `start --headed` again.
 - **Headed start is slower.** Each of the four steps waits up to `HB_START_TIMEOUT`. A concurrent `start` gives up after `HB_START_TIMEOUT`+15s.
 - **Anything else.** Check `/var/lib/agentd/browsers/<session>/chromium.log`.
 
-Other knobs: `HB_CHROMIUM` (explicit binary), `HB_START_TIMEOUT` (default 20s), `HB_WATCHDOG_INTERVAL` (default 5s), `HB_STATE_ROOT`, `HB_OWNER_PID`, `HB_MCP_BIN`, `HB_TOOLS_DIR`, `HB_HEADED`, `HB_NOVNC_DIR` (see Security), and `HB_XVFB`, `HB_XAUTH`, `HB_X11VNC`, `HB_WEBSOCKIFY` (explicit binaries; default: PATH). `HB_FORCE_SS_CHECK`, `HB_LOCK_GRACE`, `HB_X11_DIR`, `HB_X_LOCK_DIR` and `HB_PROC_NET_UNIX` are for tests only.
+Other knobs: `HB_CHROMIUM` (explicit binary), `HB_START_TIMEOUT` (default 20s), `HB_WATCHDOG_INTERVAL` (default 5s), `HB_STATE_ROOT`, `HB_OWNER_PID`, `HB_MCP_BIN`, `HB_TOOLS_DIR`, `HB_HEADED`, `HB_NOVNC_DIR` (see Security), and `HB_XVFB`, `HB_XAUTH`, `HB_OPENBOX`, `HB_X11VNC`, `HB_WEBSOCKIFY` (explicit binaries; default: PATH). `HB_FORCE_SS_CHECK`, `HB_LOCK_GRACE`, `HB_X11_DIR`, `HB_X_LOCK_DIR` and `HB_PROC_NET_UNIX` are for tests only.
 
 <!-- Generated by scripts/sync-agy.py from skills/headless-browser/SKILL.md. Do not edit by hand. -->
