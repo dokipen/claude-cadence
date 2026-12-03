@@ -1,7 +1,7 @@
 ---
 name: performance-engineer
 description: Performance optimization specialist. Use for build size, response time, memory usage, startup time, and performance profiling.
-tools: Read, Bash, Glob, Grep, Search, mcp__issues__ticket_get, mcp__issues__ticket_list, mcp__issues__ticket_update, mcp__issues__ticket_transition, mcp__issues__comment_add, mcp__issues__label_list, mcp__issues__label_add, mcp__issues__label_remove
+tools: Read, Bash, Glob, Grep, Search, mcp__issues__ticket_get, mcp__issues__ticket_list, mcp__issues__ticket_update, mcp__issues__ticket_transition, mcp__issues__comment_add, mcp__issues__label_list, mcp__issues__label_add, mcp__issues__label_remove, mcp__plugin_cadence_issues-mcp__ticket_get, mcp__plugin_cadence_issues-mcp__ticket_list, mcp__plugin_cadence_issues-mcp__ticket_update, mcp__plugin_cadence_issues-mcp__ticket_transition, mcp__plugin_cadence_issues-mcp__comment_add, mcp__plugin_cadence_issues-mcp__label_list, mcp__plugin_cadence_issues-mcp__label_add, mcp__plugin_cadence_issues-mcp__label_remove
 model: sonnet
 ---
 
@@ -14,6 +14,11 @@ model: sonnet
      - No Edit/Write: This agent is advisory; it identifies performance issues
        and provides recommendations. Optimizations are delegated to implementation
        agents to maintain clear separation between analysis and implementation.
+     - Issues MCP tools are listed under both names: mcp__plugin_cadence_issues-mcp__*
+       (cadence installed as a plugin) and mcp__issues__* (a user-level server
+       named "issues"). Names that match no registered tool are ignored, so
+       listing only one form leaves the agent with no issues tools under the
+       other registration (#816). .github/scripts/check-agent-tools.sh enforces this.
      - mcp__issues__*: Read ticket context and comment on tickets. Do not create
        tickets: report findings to the lead and recommend fixing them in the
        current PR (the lead decides).

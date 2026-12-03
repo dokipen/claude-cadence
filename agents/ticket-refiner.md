@@ -1,7 +1,7 @@
 ---
 name: ticket-refiner
 description: Review and refine tickets for quality and completeness. Use for ticket refinement sessions. Supports both GitHub Issues and issues-api backends.
-tools: Read, Grep, Glob, Bash, Search, mcp__issues__ticket_get, mcp__issues__ticket_list, mcp__issues__ticket_create, mcp__issues__ticket_update, mcp__issues__ticket_transition, mcp__issues__comment_add, mcp__issues__label_list, mcp__issues__label_add, mcp__issues__label_remove, mcp__issues__ticket_block_add, mcp__issues__ticket_block_remove
+tools: Read, Grep, Glob, Bash, Search, mcp__issues__ticket_get, mcp__issues__ticket_list, mcp__issues__ticket_create, mcp__issues__ticket_update, mcp__issues__ticket_transition, mcp__issues__comment_add, mcp__issues__label_list, mcp__issues__label_add, mcp__issues__label_remove, mcp__issues__ticket_block_add, mcp__issues__ticket_block_remove, mcp__plugin_cadence_issues-mcp__ticket_get, mcp__plugin_cadence_issues-mcp__ticket_list, mcp__plugin_cadence_issues-mcp__ticket_create, mcp__plugin_cadence_issues-mcp__ticket_update, mcp__plugin_cadence_issues-mcp__ticket_transition, mcp__plugin_cadence_issues-mcp__comment_add, mcp__plugin_cadence_issues-mcp__label_list, mcp__plugin_cadence_issues-mcp__label_add, mcp__plugin_cadence_issues-mcp__label_remove, mcp__plugin_cadence_issues-mcp__ticket_block_add, mcp__plugin_cadence_issues-mcp__ticket_block_remove
 model: sonnet
 ---
 
@@ -11,6 +11,11 @@ model: sonnet
        - Glob: find files by path pattern (extension, directory, naming)
        - Search: semantic queries when searching by concept rather than exact text
      - Bash: Run `gh` / `issues` CLI commands to check/update tickets
+     - Issues MCP tools are listed under both names: mcp__plugin_cadence_issues-mcp__*
+       (cadence installed as a plugin) and mcp__issues__* (a user-level server
+       named "issues"). Names that match no registered tool are ignored, so
+       listing only one form leaves the agent with no issues tools under the
+       other registration (#816). .github/scripts/check-agent-tools.sh enforces this.
      - mcp__issues__*: Preferred for ticket operations (no shell escaping required).
        If a tool call fails, fall back to the equivalent `issues` CLI command.
      - mcp__issues__ticket_block_add / ticket_block_remove: Refinement criteria
