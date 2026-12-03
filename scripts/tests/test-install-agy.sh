@@ -156,7 +156,7 @@ fi
 make_repo "$WORK/fx-missing" "$X_ONLY"
 rm "$WORK/fx-missing/services/x-mcp/dist/index.js"
 INSTALLER_UNDER_TEST="$WORK/fx-missing/scripts/install-agy.sh"
-run_installer 1 "a missing server bundle is refused" "is services/x-mcp/dist/index.js committed?" --stage-only "$WORK/fx-missing-stage"
+run_installer 1 "a missing server bundle is refused" "services/x-mcp/dist/index.js does not exist (is it committed?)" --stage-only "$WORK/fx-missing-stage"
 
 # shellcheck disable=SC2016
 make_repo "$WORK/fx-escape" '.mcpServers = {"y": {command: "node", args: ["${PLUGIN_ROOT}/../../other/y.js"]}}'
@@ -167,6 +167,50 @@ run_installer 1 "a path that leaves the plugin root is refused" "leaves the plug
 make_repo "$WORK/fx-traverse-name" '.mcpServers = {"z": {command: "node", args: ["${PLUGIN_ROOT}/../../../services/../dist/index.js"]}}'
 INSTALLER_UNDER_TEST="$WORK/fx-traverse-name/scripts/install-agy.sh"
 run_installer 1 "a server name of .. is not staged" "leaves the plugin root" --stage-only "$WORK/fx-traverse-stage"
+
+# A symlinked server bundle, or a symlinked dir on the way to it, could pull
+# any readable file into the plugin; it is refused.
+echo secret >"$WORK/outside.js"
+make_repo "$WORK/fx-symlink" "$X_ONLY"
+ln -sf "$WORK/outside.js" "$WORK/fx-symlink/services/x-mcp/dist/index.js"
+git -C "$WORK/fx-symlink" add -A
+INSTALLER_UNDER_TEST="$WORK/fx-symlink/scripts/install-agy.sh"
+run_installer 1 "a symlinked server bundle is refused" "is a symlink; refusing to stage it" --stage-only "$WORK/fx-symlink-stage"
+
+mkdir -p "$WORK/outside-dist"
+echo secret >"$WORK/outside-dist/index.js"
+make_repo "$WORK/fx-symlink-dir" "$X_ONLY"
+rm -rf "$WORK/fx-symlink-dir/services/x-mcp/dist"
+ln -s "$WORK/outside-dist" "$WORK/fx-symlink-dir/services/x-mcp/dist"
+INSTALLER_UNDER_TEST="$WORK/fx-symlink-dir/scripts/install-agy.sh"
+run_installer 1 "a symlinked dir on the way to a bundle is refused" "is a symlink; refusing to stage it" --stage-only "$WORK/fx-symlink-dir-stage"
+
+make_repo "$WORK/fx-untracked-dist" "$X_ONLY"
+git -C "$WORK/fx-untracked-dist" rm -q --cached services/x-mcp/dist/index.js
+INSTALLER_UNDER_TEST="$WORK/fx-untracked-dist/scripts/install-agy.sh"
+run_installer 1 "an untracked server bundle is refused" "is not tracked by git" --stage-only "$WORK/fx-untracked-dist-stage"
+
+# shellcheck disable=SC2016
+make_repo "$WORK/fx-abs" '.mcpServers = {"y": {command: "node", args: ["/opt/y/index.js"]}}'
+INSTALLER_UNDER_TEST="$WORK/fx-abs/scripts/install-agy.sh"
+run_installer 1 "an absolute server path is refused" "is an absolute path outside the plugin" --stage-only "$WORK/fx-abs-stage"
+
+# An in-repo server path in env is staged and rewritten, like an arg.
+make_repo "$WORK/fx-env" "$X_ONLY"' | .mcpServers["x-mcp"].env = {X_PATH: .mcpServers["x-mcp"].args[0]}'
+INSTALLER_UNDER_TEST="$WORK/fx-env/scripts/install-agy.sh"
+run_installer 0 "an in-repo path in env stages" "" --stage-only "$WORK/fx-env-stage"
+# shellcheck disable=SC2016
+if [[ "$(jq -r '.mcpServers["x-mcp"].env.X_PATH' "$WORK/fx-env-stage/mcp_config.json")" == '${PLUGIN_ROOT}/mcp/x-mcp/index.js' ]]; then
+  ok "an in-repo path in env is rewritten"
+else
+  bad "env not rewritten: $(jq -c '.mcpServers["x-mcp"].env' "$WORK/fx-env-stage/mcp_config.json")"
+fi
+
+# Bundle files that git does not track are not staged; say so plainly.
+make_repo "$WORK/fx-untracked-bundle" "$X_ONLY"
+git -C "$WORK/fx-untracked-bundle" rm -q -r --cached .agents
+INSTALLER_UNDER_TEST="$WORK/fx-untracked-bundle/scripts/install-agy.sh"
+run_installer 1 "an untracked bundle dir fails clearly" "was not staged; are the files" --stage-only "$WORK/fx-untracked-bundle-stage"
 
 make_repo "$WORK/fx-empty" '.mcpServers = {}'
 INSTALLER_UNDER_TEST="$WORK/fx-empty/scripts/install-agy.sh"

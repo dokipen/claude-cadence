@@ -24,6 +24,14 @@
 #                                              empty) and stop; agy is not run
 #                                              and ~/.gemini is not touched
 #
+# In a git checkout, only committed files are staged: the tracked bundle
+# files, and server bundles that git tracks. Symlinks are never staged.
+#
+# Install mode hands the stage to `agy plugin install`, which writes
+# ~/.gemini/config/plugins/cadence/. What agy does with an existing install
+# there (replace, refuse, or need a flag) is up to agy; if it refuses, remove
+# the old install with agy first.
+#
 # Requires node (the MCP servers need it anyway), plus agy in install mode.
 
 set -euo pipefail
@@ -96,6 +104,10 @@ stage() {
   fi
 
   (cd "$SRC" && list_bundle_files | tar --null -T - -cf -) | tar -xf - -C "$dest"
+  if [[ ! -f "$dest/plugin.json" || ! -f "$dest/mcp_config.json" ]]; then
+    echo "ERROR: plugin.json or mcp_config.json was not staged; are the files in $SRC tracked by git?" >&2
+    return 1
+  fi
 
   # Rewrite each in-repo server path to a staged copy of its bundle. Anything
   # else that still climbs out of the plugin root would break once agy copies
@@ -103,6 +115,7 @@ stage() {
   node - "$REPO_ROOT" "$dest" <<'EOF'
 const fs = require("node:fs");
 const path = require("node:path");
+const { execFileSync } = require("node:child_process");
 const [repo, stage] = process.argv.slice(2);
 const cfgPath = path.join(stage, "mcp_config.json");
 const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
@@ -114,14 +127,43 @@ if (servers.length === 0) {
 const IN_REPO = /^\$\{PLUGIN_ROOT\}\/\.\.\/\.\.\/\.\.\/services\/([A-Za-z0-9_-][A-Za-z0-9._-]*)\/dist\/index\.js$/;
 const ESCAPES = /(^|[\\/])\.\.([\\/]|$)/;
 const problems = [];
+// In a git checkout, only a committed bundle ships, as with the bundle files.
+let inGit = false;
+try {
+  execFileSync("git", ["-C", repo, "rev-parse", "--is-inside-work-tree"], { stdio: "ignore" });
+  inGit = true;
+} catch {}
+// The bundle must be a regular file with no symlink on the way, so the stage
+// (and the agy install made from it) can never pick up a file from outside
+// the repo.
+const bundleProblem = (name) => {
+  const rel = path.join("services", name, "dist", "index.js");
+  let p = repo;
+  for (const part of rel.split(path.sep)) {
+    p = path.join(p, part);
+    const st = fs.lstatSync(p, { throwIfNoEntry: false });
+    if (!st) return `${rel} does not exist (is it committed?)`;
+    if (st.isSymbolicLink()) return `${rel}: ${p} is a symlink; refusing to stage it`;
+  }
+  if (!fs.statSync(p).isFile()) return `${rel} is not a regular file`;
+  if (inGit) {
+    try {
+      execFileSync("git", ["-C", repo, "ls-files", "--error-unmatch", "--", rel], { stdio: "ignore" });
+    } catch {
+      return `${rel} is not tracked by git (is it committed?)`;
+    }
+  }
+  return undefined;
+};
 const stageValue = (value, where) => {
   if (typeof value !== "string") return value;
   const m = IN_REPO.exec(value);
   if (m) {
     const name = m[1];
     const from = path.join(repo, "services", name, "dist", "index.js");
-    if (!fs.existsSync(from)) {
-      problems.push(`${where}: ${from} does not exist (is services/${name}/dist/index.js committed?)`);
+    const problem = bundleProblem(name);
+    if (problem) {
+      problems.push(`${where}: ${problem}`);
       return value;
     }
     const to = path.join(stage, "mcp", name, "index.js");
@@ -136,8 +178,17 @@ const stageValue = (value, where) => {
 };
 for (const [name, server] of servers) {
   server.command = stageValue(server.command, `${name}.command`);
-  server.args = (server.args ?? []).map((a, i) => stageValue(a, `${name}.args[${i}]`));
-  for (const [k, v] of Object.entries(server.env ?? {})) stageValue(v, `${name}.env.${k}`);
+  server.args = (server.args ?? []).map((a, i) => {
+    // An absolute arg names a file outside the plugin, which the installed
+    // copy does not carry. (command may be absolute: it is the interpreter.)
+    if (typeof a === "string" && a.startsWith("/")) {
+      problems.push(`${name}.args[${i}]: ${JSON.stringify(a)} is an absolute path outside the plugin; use \${PLUGIN_ROOT}/...`);
+    }
+    return stageValue(a, `${name}.args[${i}]`);
+  });
+  if (server.env) {
+    for (const [k, v] of Object.entries(server.env)) server.env[k] = stageValue(v, `${name}.env.${k}`);
+  }
 }
 if (problems.length) {
   for (const p of problems) console.error(`ERROR: ${p}`);

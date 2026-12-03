@@ -26,8 +26,10 @@
 # session configures the server.
 #
 # Usage: bash .github/scripts/check-agy-mcp-servers.sh [repo-dir]
-#   repo-dir defaults to the current git checkout. Tracked files are copied
-#   from its working tree, so staged and modified files are what is tested.
+#   repo-dir defaults to the current git checkout. Only tracked files are
+#   copied, from its working tree: modified tracked files are tested, but a
+#   new file is not until it is `git add`ed (as in CI, where only committed
+#   files exist).
 
 set -euo pipefail
 
@@ -179,7 +181,7 @@ function pathLike(value) {
 
 function inside(child, parent) {
   const rel = path.relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 // agy's expansion as observed: ${PLUGIN_ROOT}. Nothing else is relied on.

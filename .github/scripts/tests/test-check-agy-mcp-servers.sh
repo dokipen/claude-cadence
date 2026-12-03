@@ -199,7 +199,7 @@ expect fail "a config without mcpServers does not pass vacuously" "$WORK/no-serv
 
 make_repo "$WORK/untracked" '.' untracked
 expect fail "untracked server bundles are not shipped" "$WORK/untracked" \
-  'MODULE_NOT_FOUND' 'is services/issues-mcp/dist/index.js committed?'
+  'MODULE_NOT_FOUND' 'services/issues-mcp/dist/index.js does not exist (is it committed?)'
 
 make_repo "$WORK/no-installer" '.' no-installer
 expect fail "an untracked installer fails the staged target" "$WORK/no-installer" \
