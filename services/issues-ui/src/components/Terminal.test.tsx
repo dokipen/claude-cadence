@@ -408,6 +408,23 @@ describe("Terminal", () => {
     expect(getTerminalSize(key)).toBeUndefined();
   });
 
+  it("re-publishes its size after an auto-reconnect (#821)", () => {
+    render(<Terminal agentName="agent-1" sessionId="sess-1" />);
+    const key = terminalSizeKey("agent-1", "sess-1");
+    act(() => { MockWebSocket.instances[0].simulateOpen(); });
+    act(() => { MockWebSocket.instances[0].simulateClose(); });
+    act(() => { vi.advanceTimersByTime(2000); });
+    expect(xtermInstances).toHaveLength(2);
+    expect(getTerminalSize(key)).toEqual({ cols: 80, rows: 24 });
+  });
+
+  it("moves its registry entry when the session changes (#821)", () => {
+    const { rerender } = render(<Terminal agentName="agent-1" sessionId="sess-1" />);
+    rerender(<Terminal agentName="agent-1" sessionId="sess-2" />);
+    expect(getTerminalSize(terminalSizeKey("agent-1", "sess-1"))).toBeUndefined();
+    expect(getTerminalSize(terminalSizeKey("agent-1", "sess-2"))).toEqual({ cols: 80, rows: 24 });
+  });
+
   // 9. Right-click on terminal container must NOT suppress the browser native context menu.
   it("does not suppress the browser native context menu (contextmenu event default NOT prevented)", () => {
     render(<Terminal agentName="agent-1" sessionId="sess-1" />);

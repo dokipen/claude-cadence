@@ -20,7 +20,10 @@ const fitAddonInstances = vi.hoisted(() => [] as Array<{ fit: ReturnType<typeof 
 vi.mock("@xterm/xterm", () => ({
   Terminal: class MockXTerm {
     loadAddon = vi.fn();
-    open = vi.fn();
+    // Mimic the DOM xterm.js v6 creates so scaleToFit has elements to measure.
+    open = vi.fn((el: HTMLElement) => {
+      el.innerHTML = '<div class="xterm"><div class="xterm-screen"></div></div>';
+    });
     dispose = vi.fn();
     write = vi.fn();
     onData = vi.fn();
@@ -511,6 +514,58 @@ describe("SessionOutputTooltip", () => {
         clearTerminalSize(key, owner);
       });
       expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
+    });
+
+    it("adopts a window opened mid-hover without sending another resize", async () => {
+      await hoverAndOpen();
+      // No window yet: today's behavior, one resize.
+      expect(MockWebSocket.instances[0].send).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        setTerminalSize(key, owner, { cols: 132, rows: 40 });
+      });
+      expect(xtermInstances[0].resize).toHaveBeenCalledWith(132, 40);
+      expect(MockWebSocket.instances[0].send).toHaveBeenCalledTimes(1);
+    });
+
+    describe("scaling", () => {
+      const sizeEl = (el: Element, props: Record<string, number>) => {
+        for (const [k, v] of Object.entries(props)) {
+          Object.defineProperty(el, k, { configurable: true, value: v });
+        }
+      };
+
+      beforeEach(() => {
+        vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+          cb(0);
+          return 1;
+        });
+        vi.stubGlobal("cancelAnimationFrame", vi.fn());
+      });
+
+      const hoverAndMeasure = async (screen: { w: number; h: number }) => {
+        await hoverAndOpen();
+        const content = document.querySelector('[data-testid="session-output-content"]')!;
+        sizeEl(content, { clientWidth: 600, clientHeight: 400 });
+        sizeEl(content.querySelector(".xterm-screen")!, { offsetWidth: screen.w, offsetHeight: screen.h });
+        await act(async () => {
+          setTerminalSize(key, owner, { cols: 132, rows: 40 });
+        });
+        return content.querySelector<HTMLElement>(".xterm")!;
+      };
+
+      it("scales a larger window's preview down to fit the tooltip", async () => {
+        const xtermEl = await hoverAndMeasure({ w: 1200, h: 600 });
+        // min(600/1200, 400/600) = 0.5
+        expect(xtermEl.style.transform).toBe("scale(0.5)");
+        expect(xtermEl.style.transformOrigin).toBe("top left");
+        expect(xtermEl.style.width).toBe("1200px");
+        expect(xtermEl.style.height).toBe("600px");
+      });
+
+      it("does not scale up a preview that already fits", async () => {
+        const xtermEl = await hoverAndMeasure({ w: 300, h: 200 });
+        expect(xtermEl.style.transform).toBe("");
+      });
     });
 
     it("keeps fit-and-resize for a session whose window is for another session", async () => {

@@ -34,6 +34,11 @@ function scaleToFit(container: HTMLElement): void {
   const ch = container.clientHeight;
   if (!(sw > 0 && sh > 0 && cw > 0 && ch > 0)) return;
   const scale = Math.min(cw / sw, ch / sh, 1);
+  // Size .xterm (and with it the absolutely positioned viewport and its
+  // background) to the rendered screen, so the scaled box covers exactly the
+  // text instead of keeping the container's unscaled size.
+  xtermEl.style.width = `${sw}px`;
+  xtermEl.style.height = `${sh}px`;
   xtermEl.style.transformOrigin = "top left";
   xtermEl.style.transform = scale < 1 ? `scale(${scale})` : "";
 }
@@ -135,19 +140,33 @@ export function SessionOutputTooltip({ session, children }: SessionOutputTooltip
     const sizeKey = terminalSizeKey(session.agentName, session.sessionId);
     let adoptedWindowSize = false;
     let rafId: number | null = null;
+    const scheduleScale = () => {
+      if (!adoptedWindowSize || typeof requestAnimationFrame !== "function") return;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      // Measure after xterm has re-rendered at the new size.
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        scaleToFit(container);
+      });
+    };
+    // Re-scale when the tooltip box changes (viewport resize) or when the
+    // xterm screen gets its final size after a render.
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(scheduleScale) : null;
+    let observingScreen = false;
     const applyWindowSize = (size: TerminalSize) => {
       adoptedWindowSize = true;
       if (term.cols !== size.cols || term.rows !== size.rows) {
         term.resize(size.cols, size.rows);
       }
-      if (typeof requestAnimationFrame === "function") {
-        if (rafId !== null) cancelAnimationFrame(rafId);
-        // Measure after xterm has re-rendered at the new size.
-        rafId = requestAnimationFrame(() => {
-          rafId = null;
-          scaleToFit(container);
-        });
+      if (observer) {
+        observer.observe(container);
+        const screen = container.querySelector(".xterm-screen");
+        if (screen && !observingScreen) {
+          observer.observe(screen);
+          observingScreen = true;
+        }
       }
+      scheduleScale();
     };
     const initialSize = getTerminalSize(sizeKey);
     if (initialSize) applyWindowSize(initialSize);
@@ -182,6 +201,7 @@ export function SessionOutputTooltip({ session, children }: SessionOutputTooltip
 
     return () => {
       unsubscribe();
+      observer?.disconnect();
       if (rafId !== null) cancelAnimationFrame(rafId);
       // Null handlers before close so stale callbacks don't fire if the socket
       // is still in CONNECTING state when the tooltip hides.
