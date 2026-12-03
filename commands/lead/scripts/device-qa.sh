@@ -4,7 +4,7 @@
 #
 # Usage:
 #   device-qa.sh plan     [--base REF] [--dir DIR]
-#   device-qa.sh patterns [--dir DIR]
+#   device-qa.sh patterns [--base REF] [--dir DIR]
 #   device-qa.sh attach   --pr N --device CAP --file PNG [--device-name TEXT]
 #                         [--note TEXT] [--dry-run]
 #   device-qa.sh --help
@@ -16,7 +16,8 @@
 #   - PATTERN [CAPABILITY] [# comment]
 #
 # PATTERN is an extended regex (ERE) matched against the start of each changed
-# path (a leading ^ is added if missing), optionally wrapped in single
+# path: it is used as ^(PATTERN), so every branch of an alternation is
+# anchored (a leading ^ in PATTERN is allowed). It may be wrapped in single
 # backticks. CAPABILITY is ios-simulator (the default), ios-device or
 # android-device. Lines that are not list items are prose and are ignored; a
 # list item with an unknown capability or other trailing text (not a "#"
@@ -30,11 +31,15 @@
 # plan      Prints one "CAPABILITY PATTERN" line for each configured
 #           (capability, pattern) that matches at least one file changed by
 #           `git diff --name-only REF...HEAD`, de-duplicated, in config order.
-#           No output means no device QA is needed. REF defaults to
-#           origin/HEAD's target if it resolves, else origin/main. DIR
-#           defaults to the top of the current git repo.
+#           No output means no device QA is needed. The config is read from
+#           REF (CLAUDE.md, AGENTS.md and GEMINI.md as committed there), not
+#           from the working tree, so a PR cannot drop or change its own
+#           triggers: a trigger added by the PR takes effect only once it is
+#           on REF, and a config that exists only on HEAD gives no output.
+#           REF defaults to origin/HEAD's target if it resolves, else
+#           origin/main. DIR defaults to the top of the current git repo.
 # patterns  Prints every configured "CAPABILITY PATTERN" line, regardless of
-#           the diff.
+#           the diff: from the working tree, or from REF with --base REF.
 # attach    Stores PNG on the repo's screenshot branch (QA_SCREENSHOT_BRANCH,
 #           default qa-screenshots) on origin as
 #           pr-N/<UTC yyyymmddTHHMMSSZ>-<CAP>-<blob sha[:8]>.png, using git
@@ -47,14 +52,20 @@
 #           push and the comment body.
 #           N: PR number. CAP: one of the capabilities above. PNG: a regular
 #           file with the PNG signature, at most QA_SCREENSHOT_MAX_BYTES
-#           (default 10485760). --device-name: one line, no control
-#           characters, at most 200 characters. --note: may span lines, no
-#           other control characters, at most 4000 characters.
-#           OWNER/REPO comes from `gh repo view` (override with
-#           QA_SCREENSHOT_REPO, e.g. acme/widgets).
+#           (default 10485760), and not a symlink. --device-name: one line,
+#           no control characters or "<", at most 200 characters; backticks
+#           are stripped and it is shown as an inline code span. --note: may
+#           span lines (CRs are stripped), no other control characters, at
+#           most 4000 characters; a zero-width space is put after every "@"
+#           so it mentions no one. QA_SCREENSHOT_BRANCH must match
+#           ^qa-[A-Za-z0-9._-]+$. OWNER/REPO comes from
+#           `gh repo view --json nameWithOwner`. If git has no identity,
+#           commits use cadence-qa <cadence-qa@localhost> (GIT_AUTHOR_* and
+#           GIT_COMMITTER_* still win).
 #
-# Exit codes: 0 ok; 1 error (git or gh failure, bad --base, push still
-# rejected after retries); 2 usage or validation error.
+# Exit codes: 0 ok; 1 error (git or gh failure, --base that does not
+# resolve, push or fetch still failing after 3 attempts); 2 usage or
+# validation error.
 
 set -euo pipefail
 
@@ -77,13 +88,15 @@ is_capability() {
 
 # --- config parsing ----------------------------------------------------------
 
-# device_entries DIR: prints "P<TAB>CAP<TAB>PATTERN" and "W<TAB>message" lines.
+# device_entries DIR [LABEL]: prints "P<TAB>CAP<TAB>PATTERN" and
+# "W<TAB>message" lines for the config files in DIR. LABEL prefixes the file
+# name in warnings (e.g. "origin/main:").
 device_entries() {
-  local dir="$1" file
+  local dir="$1" label="${2:-}" file
   [ -f "$REPO_CONFIG" ] || die "repo-config.sh not found at $REPO_CONFIG"
   file="$(bash "$REPO_CONFIG" file "QA Triggers" "$dir")"
   [ -n "$file" ] || return 0
-  DQ_FILE="$file" DQ_CAPS="$CAPABILITIES" LC_ALL=C awk '
+  DQ_FILE="$label$file" DQ_CAPS="$CAPABILITIES" LC_ALL=C awk '
     function fence_marker(line,   m) {
       if (match(line, /^[ ]*(```+|~~~+)/)) {
         m = substr(line, RSTART, RLENGTH)
@@ -167,21 +180,49 @@ default_dir() {
   git rev-parse --show-toplevel 2>/dev/null || die "not in a git repository (use --dir DIR)"
 }
 
+# check_base DIR REF: exit 1 unless REF names a commit in DIR's repo.
+check_base() {
+  git -C "$1" rev-parse -q --verify "$2^{commit}" >/dev/null 2>&1 \
+    || die "--base '$2' does not resolve to a commit"
+}
+
+# config_at DIR REF OUT: copies the config files committed at REF into OUT.
+config_at() {
+  local dir="$1" ref="$2" out="$3" f
+  for f in CLAUDE.md AGENTS.md GEMINI.md; do
+    if git -C "$dir" cat-file -e "$ref:$f" 2>/dev/null; then
+      git -C "$dir" show "$ref:$f" > "$out/$f" || die "git show $ref:$f failed"
+    fi
+  done
+}
+
 # --- plan / patterns ---------------------------------------------------------
 
 cmd_patterns() {
-  local dir=""
+  local dir="" base=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --dir) need_arg "$@"; dir="$2"; shift 2 ;;
+      --base) need_arg "$@"; base="$2"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
       *) usage_error "patterns: unknown argument: $1" ;;
     esac
   done
+  case "$base" in -*) usage_error "--base: invalid ref: $base" ;; esac
   [ -n "$dir" ] || dir="$(default_dir)"
   [ -d "$dir" ] || usage_error "--dir: not a directory: $dir"
   local entries tag a b
-  entries="$(device_entries "$dir")"
+  if [ -n "$base" ]; then
+    check_base "$dir" "$base"
+    local tmp
+    tmp="$(mktemp -d)"
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmp'" EXIT
+    config_at "$dir" "$base" "$tmp"
+    entries="$(device_entries "$tmp" "$base:")"
+  else
+    entries="$(device_entries "$dir")"
+  fi
   [ -n "$entries" ] || return 0
   while IFS=$'\t' read -r tag a b; do
     case "$tag" in
@@ -201,22 +242,24 @@ cmd_plan() {
       *) usage_error "plan: unknown argument: $1" ;;
     esac
   done
+  case "$base" in -*) usage_error "--base: invalid ref: $base" ;; esac
   [ -n "$dir" ] || dir="$(default_dir)"
   [ -d "$dir" ] || usage_error "--dir: not a directory: $dir"
-  case "$base" in -*) usage_error "--base: invalid ref: $base" ;; esac
   if [ -z "$base" ]; then
     base="$(git -C "$dir" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || true)"
     [ -n "$base" ] || base="origin/main"
   fi
+  check_base "$dir" "$base"
 
-  local entries
-  entries="$(device_entries "$dir")"
-  [ -n "$entries" ] || return 0
-
-  local tmp
+  local tmp entries
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '$tmp'" EXIT
+  mkdir "$tmp/config"
+  config_at "$dir" "$base" "$tmp/config"
+  entries="$(device_entries "$tmp/config" "$base:")"
+  [ -n "$entries" ] || return 0
+
   if ! git -C "$dir" diff --name-only "$base...HEAD" -- > "$tmp/changed" 2> "$tmp/err"; then
     cat "$tmp/err" >&2
     die "git diff against '$base' failed"
@@ -229,7 +272,8 @@ cmd_plan() {
       P) ;;
       *) continue ;;
     esac
-    case "$pat" in ^*) re="$pat" ;; *) re="^$pat" ;; esac
+    # Group the pattern so every branch of an alternation is anchored.
+    re="^(${pat#^})"
     rc=0
     grep -E -q -e "$re" "$tmp/changed" 2>/dev/null || rc=$?
     if [ "$rc" -eq 2 ]; then
@@ -269,6 +313,7 @@ cmd_attach() {
 
   local max="${QA_SCREENSHOT_MAX_BYTES:-10485760}"
   [[ "$max" =~ ^[0-9]+$ ]] || usage_error "QA_SCREENSHOT_MAX_BYTES must be a number"
+  [ ! -L "$file" ] || usage_error "--file: is a symlink: $file"
   [ -e "$file" ] || usage_error "--file: no such file: $file"
   [ -f "$file" ] || usage_error "--file: not a regular file: $file"
   [ -r "$file" ] || usage_error "--file: not readable: $file"
@@ -279,25 +324,34 @@ cmd_attach() {
   [ "$size" -le "$max" ] || usage_error "--file: $size bytes, over the $max byte limit"
 
   case "$device_name" in *[[:cntrl:]]*) usage_error "--device-name: must be one line with no control characters" ;; esac
+  case "$device_name" in *"<"*) usage_error "--device-name: '<' is not allowed" ;; esac
   [ "${#device_name}" -le 200 ] || usage_error "--device-name: longer than 200 characters"
+  device_name="${device_name//\`/}"
   note="${note//$'\r'/}"
   local note_check="${note//$'\n'/}"
   note_check="${note_check//$'\t'/}"
   case "$note_check" in *[[:cntrl:]]*) usage_error "--note: control characters are not allowed" ;; esac
   [ "${#note}" -le 4000 ] || usage_error "--note: longer than 4000 characters"
+  # A zero-width space (U+200B) after every @ keeps the note from mentioning anyone.
+  note="${note//@/@$'\xe2\x80\x8b'}"
 
   local branch="${QA_SCREENSHOT_BRANCH:-qa-screenshots}"
-  [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] || usage_error "QA_SCREENSHOT_BRANCH: invalid branch name: $branch"
-  case "$branch" in -*|*..*|/*|*/|*.lock) usage_error "QA_SCREENSHOT_BRANCH: invalid branch name: $branch" ;; esac
+  [[ "$branch" =~ ^qa-[A-Za-z0-9._-]+$ ]] || usage_error "QA_SCREENSHOT_BRANCH: must match ^qa-[A-Za-z0-9._-]+\$ (got: $branch)"
   git check-ref-format "refs/heads/$branch" || usage_error "QA_SCREENSHOT_BRANCH: invalid branch name: $branch"
 
   git rev-parse --git-dir >/dev/null 2>&1 || die "not in a git repository"
 
-  local repo="${QA_SCREENSHOT_REPO:-}"
-  if [ -z "$repo" ]; then
-    repo="$(gh repo view --json nameWithOwner -q .nameWithOwner)" || die "gh repo view failed (set QA_SCREENSHOT_REPO=OWNER/REPO)"
+  local repo
+  repo="$(gh repo view --json nameWithOwner -q .nameWithOwner)" || die "gh repo view failed"
+  [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "gh repo view gave an invalid OWNER/REPO: $repo"
+
+  # Commit with a fallback identity when git has none.
+  if ! git var GIT_AUTHOR_IDENT >/dev/null 2>&1 || ! git var GIT_COMMITTER_IDENT >/dev/null 2>&1; then
+    export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-cadence-qa}"
+    export GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-cadence-qa@localhost}"
+    export GIT_COMMITTER_NAME="${GIT_COMMITTER_NAME:-cadence-qa}"
+    export GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-cadence-qa@localhost}"
   fi
-  [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || usage_error "invalid OWNER/REPO: $repo"
 
   local tmp
   tmp="$(mktemp -d)"
@@ -311,21 +365,35 @@ cmd_attach() {
   local msg="qa: PR #$pr screenshot ($cap)"
 
   local attempt=0 parent commit tree rc
+  # retry_or_die WHAT: after a failed attempt, warn and go again, or give up
+  # after the third.
+  retry_or_die() {
+    if [ "$attempt" -ge 3 ]; then
+      cat "$tmp/err" >&2 2>/dev/null || true
+      die "$1, still failing after $attempt attempts"
+    fi
+    echo "device-qa: $1, retrying ($attempt/3)" >&2
+  }
   while :; do
     attempt=$((attempt + 1))
-    # Current tip of the branch on origin, if it exists.
+    : > "$tmp/err"
+    # ls-remote only tells whether the branch exists (exit 2: it does not).
     parent=""
     rc=0
-    parent="$(git ls-remote --exit-code origin "refs/heads/$branch" 2> "$tmp/err" | awk 'NR == 1 { print $1 }')" || rc=$?
-    if [ "$rc" -eq 2 ]; then
-      parent=""
-    elif [ "$rc" -ne 0 ]; then
+    git ls-remote --exit-code origin "refs/heads/$branch" > /dev/null 2> "$tmp/err" || rc=$?
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
       cat "$tmp/err" >&2
       die "git ls-remote origin failed"
     fi
-    if [ -n "$parent" ]; then
-      git fetch -q --no-tags origin "refs/heads/$branch" 2> "$tmp/err" || { cat "$tmp/err" >&2; die "git fetch origin $branch failed"; }
-      git cat-file -e "$parent^{commit}" 2>/dev/null || die "fetched $branch but commit $parent is missing"
+    if [ "$rc" -eq 0 ]; then
+      if ! git fetch -q --no-tags origin "refs/heads/$branch" 2> "$tmp/err"; then
+        retry_or_die "git fetch origin $branch failed"
+        continue
+      fi
+      if ! parent="$(git rev-parse -q --verify 'FETCH_HEAD^{commit}' 2> "$tmp/err")"; then
+        retry_or_die "fetched $branch but FETCH_HEAD is not a commit"
+        continue
+      fi
     fi
 
     rm -f "$tmp/index"
@@ -344,11 +412,7 @@ cmd_attach() {
     if git push -q --no-verify origin "$commit:refs/heads/$branch" 2> "$tmp/err"; then
       break
     fi
-    if [ "$attempt" -ge 3 ]; then
-      cat "$tmp/err" >&2
-      die "push to origin $branch still rejected after $attempt attempts"
-    fi
-    echo "device-qa: push to origin $branch rejected, retrying ($attempt/3)" >&2
+    retry_or_die "push to origin $branch rejected"
   done
 
   local url="https://github.com/$repo/blob/$commit/$path?raw=true"
@@ -358,7 +422,7 @@ cmd_attach() {
     echo "### Device QA screenshot"
     echo
     if [ -n "$device_name" ]; then
-      echo "**Device:** $cap — $device_name"
+      echo "**Device:** $cap — \`$device_name\`"
     else
       echo "**Device:** $cap"
     fi
