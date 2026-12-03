@@ -2720,6 +2720,7 @@ def test_network_down_includes_cause_and_local_network_hint(tmp_path):
     "EHOSTUNREACH 192.168.1.1:443",
     "EHOSTUNREACH [fd00::1]:443",
     "EHOSTUNREACH fd00::1:443",  # legacy unbracketed IPv6
+    "EHOSTUNREACH [::ffff:192.168.1.1]:443",  # IPv4-mapped private
 ])
 def test_network_down_private_address_gets_local_network_hint(tmp_path, cause):
     wt, state, logs = _net_watcher_text(tmp_path, _net_err(" (%s)" % cause))
@@ -2738,6 +2739,8 @@ def test_network_down_private_address_gets_local_network_hint(tmp_path, cause):
     "EHOSTUNREACH 127.0.0.1:4000",
     "EHOSTUNREACH [::1]:4000",
     "EHOSTUNREACH [::]:4000",
+    "EHOSTUNREACH [::ffff:127.0.0.1]:443",  # IPv4-mapped loopback
+    "EHOSTUNREACH [::ffff:8.8.8.8]:443",  # IPv4-mapped public
 ])
 def test_network_down_public_address_has_no_local_network_hint(tmp_path, cause):
     wt, state, logs = _net_watcher_text(tmp_path, _net_err(" (%s)" % cause))

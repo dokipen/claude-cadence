@@ -34967,7 +34967,7 @@ var NetworkError = class extends Error {
     this.name = "NetworkError";
   }
 };
-var ERROR_CODE_RE = /^[A-Z][A-Z0-9_]+$/;
+var ERROR_CODE_RE = /^(?:E(?!RR)[A-Z][A-Z0-9_]*|UND_ERR_[A-Z0-9_]+)$/;
 function asFields(value) {
   return typeof value === "object" && value !== null ? value : null;
 }
@@ -35004,7 +35004,7 @@ function describeNetworkError(err5) {
   return formatCoded(code, hasLocation(cause) ? cause : entry);
 }
 function redactUrl(url) {
-  return url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, "$1");
+  return url.replace(/^((?:[a-z][a-z0-9+.-]*:\/\/)?)[^/?#]*@/i, "$1");
 }
 function toNetworkError(error2, url) {
   if (error2 instanceof NetworkError) return error2;

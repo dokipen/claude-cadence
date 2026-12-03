@@ -17,8 +17,9 @@ function str(value: unknown): string | undefined {
   return typeof value === "string" && value !== "" ? value : undefined;
 }
 
-// Node/undici error codes: ECONNREFUSED, EAI_AGAIN, UND_ERR_CONNECT_TIMEOUT...
-const CODE_RE = /^[A-Z][A-Z0-9_]+$/;
+// Socket errno codes (ECONNREFUSED, EAI_AGAIN...) and undici UND_ERR_* codes.
+// Rejects Node ERR_* codes such as ERR_INVALID_URL: those are not network failures.
+const CODE_RE = /^(?:E(?!RR)[A-Z][A-Z0-9_]*|UND_ERR_[A-Z0-9_]+)$/;
 
 function errorCode(f: NetFields | null | undefined): string | undefined {
   const code = str(f?.code);

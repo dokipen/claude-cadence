@@ -282,9 +282,36 @@ describe("redactUrl", () => {
     expect(redactUrl("http://localhost:4000/graphql")).toBe("http://localhost:4000/graphql");
     expect(redactUrl("https://host/path?q=a@b")).toBe("https://host/path?q=a@b");
   });
+
+  it("removes userinfo when there is no scheme", () => {
+    expect(redactUrl("user:pw@host:4000")).toBe("host:4000");
+    expect(redactUrl("user@host")).toBe("host");
+    expect(redactUrl("user:pw@host:4000/graphql")).toBe("host:4000/graphql");
+  });
+
+  it("leaves an @ in the path or query alone", () => {
+    expect(redactUrl("https://host/a@b")).toBe("https://host/a@b");
+    expect(redactUrl("host/a@b")).toBe("host/a@b");
+    expect(redactUrl("host?q=a@b")).toBe("host?q=a@b");
+    expect(redactUrl("https://user:pw@host/a@b")).toBe("https://host/a@b");
+  });
 });
 
 describe("toNetworkError", () => {
+  it("does not treat a URL parse failure (ERR_INVALID_URL) as a network error", () => {
+    const err = new TypeError("Failed to parse URL from user:pw@host:4000",
+      { cause: Object.assign(new TypeError("Invalid URL"), { code: "ERR_INVALID_URL", input: "user:pw@host:4000" }) });
+    expect(describeNetworkError(err)).toBeNull();
+    expect(toNetworkError(err, "user:pw@host:4000")).toBeNull();
+  });
+
+  it("still treats a bare 'fetch failed' as a network error, but only that exact message", () => {
+    expect(toNetworkError(new TypeError("fetch failed"), "http://localhost:4000/graphql"))
+      .toBeInstanceOf(NetworkError);
+    expect(toNetworkError(new TypeError("fetch failed: other"), "http://localhost:4000/graphql")).toBeNull();
+    expect(toNetworkError(new TypeError("Failed to parse URL from x"), "x")).toBeNull();
+  });
+
   it("does not treat an error with a response as a network error, even if it says 'fetch failed'", () => {
     const err = Object.assign(new TypeError("fetch failed"), { response: { status: 502 } });
     expect(toNetworkError(err, "http://localhost:4000/graphql")).toBeNull();
@@ -366,6 +393,21 @@ describe("describeNetworkError", () => {
     expect(describeNetworkError(makeFetchFailed(coded({ code: "E" })))).toBeNull();
     expect(describeNetworkError(makeFetchFailed(coded({ code: "ERR BAD" })))).toBeNull();
     expect(describeNetworkError(makeFetchFailed(coded({ code: 42 })))).toBeNull();
+  });
+
+  it("rejects Node ERR_* codes such as ERR_INVALID_URL, and ERROR", () => {
+    for (const code of ["ERR_INVALID_URL", "ERR_SOCKET_CLOSED", "ERROR"]) {
+      expect(describeNetworkError(makeFetchFailed(coded({ code, address: "1.2.3.4", port: 1 })))).toBeNull();
+    }
+    expect(describeNetworkError(makeFetchFailed(new AggregateError([
+      coded({ code: "ERR_INVALID_URL", address: "1.2.3.4", port: 1 }),
+    ], "")))).toBeNull();
+  });
+
+  it("accepts EHOSTUNREACH, EAI_AGAIN and UND_ERR_* codes", () => {
+    for (const code of ["EHOSTUNREACH", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"]) {
+      expect(describeNetworkError(makeFetchFailed(coded({ code })))).toBe(code);
+    }
   });
 
   it("brackets IPv6 addresses that have a port", () => {

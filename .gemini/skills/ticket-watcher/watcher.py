@@ -816,7 +816,7 @@ def _net_cause(text):
     if causes:
         return _clean_cause(causes[-1])
     codes = _NET_CODE_RE.findall(text)
-    return codes[-1] if codes else None
+    return _clean_cause(codes[-1]) if codes else None
 
 
 def _addr_host_candidates(addr):
@@ -842,6 +842,10 @@ def _is_private_addr(addr):
             ip = ipaddress.ip_address(c)
         except ValueError:
             continue
+        # Judge an IPv4-mapped IPv6 address (::ffff:a.b.c.d) by its IPv4
+        # address: older Pythons call the whole ::ffff:0:0/96 range private.
+        if ip.version == 6 and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
         return ip.is_private and not (ip.is_loopback or ip.is_unspecified)
     return False
 

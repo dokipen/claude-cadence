@@ -110,7 +110,9 @@ interface NetFields {
   cause?: unknown;
 }
 
-const ERROR_CODE_RE = /^[A-Z][A-Z0-9_]+$/;
+// Socket errno codes (ECONNREFUSED, EAI_AGAIN...) and undici UND_ERR_* codes.
+// Rejects Node ERR_* codes such as ERR_INVALID_URL: those are not network failures.
+const ERROR_CODE_RE = /^(?:E(?!RR)[A-Z][A-Z0-9_]*|UND_ERR_[A-Z0-9_]+)$/;
 
 function asFields(value: unknown): NetFields | null {
   return typeof value === "object" && value !== null ? (value as NetFields) : null;
@@ -175,9 +177,12 @@ export function describeNetworkError(err: unknown): string | null {
   return formatCoded(code, hasLocation(cause) ? cause : entry);
 }
 
-/** Removes any `user:pass@` userinfo from a URL so credentials never reach error messages. */
+/**
+ * Removes any `user:pass@` userinfo from a URL (with or without a scheme) so
+ * credentials never reach error messages. An `@` in the path or query is kept.
+ */
 export function redactUrl(url: string): string {
-  return url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, "$1");
+  return url.replace(/^((?:[a-z][a-z0-9+.-]*:\/\/)?)[^/?#]*@/i, "$1");
 }
 
 /**

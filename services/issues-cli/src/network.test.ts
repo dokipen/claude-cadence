@@ -56,6 +56,22 @@ describe("describeNetworkError", () => {
     }
   });
 
+  it("rejects Node ERR_* codes such as ERR_INVALID_URL, and ERROR", () => {
+    for (const code of ["ERR_INVALID_URL", "ERR_SOCKET_CLOSED", "ERROR"]) {
+      expect(describeNetworkError(withCause(netErr({ code, address: "1.2.3.4", port: 1 }))))
+        .toBeNull();
+    }
+    expect(describeNetworkError(withCause(new AggregateError([
+      netErr({ code: "ERR_INVALID_URL", address: "1.2.3.4", port: 1 }),
+    ], "")))).toBeNull();
+  });
+
+  it("accepts EHOSTUNREACH, EAI_AGAIN and UND_ERR_* codes", () => {
+    for (const code of ["EHOSTUNREACH", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"]) {
+      expect(describeNetworkError(withCause(netErr({ code })))).toBe(code);
+    }
+  });
+
   it("uses the first coded entry of an AggregateError", () => {
     const agg = new AggregateError([
       Object.assign(new Error("a"), { code: "ECONNREFUSED", address: "::1", port: 4000 }),
