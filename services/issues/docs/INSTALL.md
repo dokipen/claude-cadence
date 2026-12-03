@@ -75,9 +75,10 @@ npx tsx src/index.ts --help
 | `GITHUB_CLIENT_ID` | GitHub OAuth app client ID | _(empty)_ |
 | `GITHUB_CLIENT_SECRET` | GitHub OAuth app client secret | _(empty)_ |
 | `PORT` | Server listen port | `4000` |
-| `RATE_LIMIT_GENERAL_MAX` | Per-IP general GraphQL requests per window. Behind Caddy all clients share one IP, so this must cover the browser UI plus every agent session | `1000` in `docker-compose.yml` (service default `100`) |
+| `RATE_LIMIT_GENERAL_MAX` | Per-IP general GraphQL requests per window. Without `TRUST_PROXY`, all clients behind Caddy share one IP, so this must cover the browser UI plus every agent session | `1000` in `docker-compose.yml` (service default `100`) |
 | `RATE_LIMIT_AUTH_MAX` | Per-IP auth mutation requests per window (GitHub login, token refresh) | `10` |
 | `RATE_LIMIT_WINDOW_MS` | Rate-limit window in milliseconds | `60000` |
+| `TRUST_PROXY` | Use the first `X-Forwarded-For` entry as the client IP for rate limiting. Enable only behind a reverse proxy that sets the header (e.g. Caddy) | `false` (`true` in `docker-compose.yml`) |
 
 ## npm Scripts
 
@@ -107,6 +108,10 @@ api_url: http://localhost:4000
 A shared Caddyfile in `infrastructure/Caddyfile` provides a single entry point for both the issues and agents services. See the [Caddy setup section](../../../infrastructure/README.md) for full details.
 
 When running behind Caddy, the issues service is available at `/graphql` on the Caddy host instead of directly on port 4000.
+
+`docker-compose.yml` publishes port 4000 on `127.0.0.1` only, so the service is not reachable at `http://<lan-ip>:4000` from other hosts. Agent hosts, CLI and MCP configs, and `ISSUES_API_URL` on other machines must use the Caddy URL (`https://<domain>/graphql`). `http://localhost:4000` still works for processes on the service host itself.
+
+The compose file also sets `TRUST_PROXY=true`, so per-client rate limiting uses the real client IP that Caddy puts in `X-Forwarded-For`. This is safe because only Caddy and host-local processes can reach the loopback-only port, and Caddy replaces any client-supplied `X-Forwarded-For`. If you run the service without Caddy in front, set `TRUST_PROXY=false` in `.env`.
 
 ## Auto-Deploy Strategy
 

@@ -127,7 +127,7 @@ ${vhost} {
 
 	# Issues service — GraphQL API
 	handle /graphql {
-		reverse_proxy localhost:4000
+		reverse_proxy 127.0.0.1:4000
 	}
 
 	# Agent Hub — REST API
