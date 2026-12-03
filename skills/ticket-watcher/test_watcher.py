@@ -6136,19 +6136,25 @@ def test_issues_cli_api_url_env_wins(tmp_path):
     (tmp_path / ".issues-cli").mkdir()
     (tmp_path / ".issues-cli" / "config.json").write_text(
         '{"apiUrl": "https://file/graphql"}')
-    assert w.issues_cli_api_url({"ISSUES_API_URL": " https://env/graphql "},
+    assert w.issues_cli_api_url({"ISSUES_API_URL": "https://env/graphql"},
                                 str(tmp_path)) == "https://env/graphql"
     assert w.issues_cli_api_url({}, str(tmp_path)) == "https://file/graphql"
 
 
 @pytest.mark.parametrize("content", [None, "", "not json", "[]", "{}",
-                                     '{"apiUrl": ""}', '{"apiUrl": 4}'])
+                                     '{"apiUrl": ""}', '{"apiUrl": null}'])
 def test_issues_cli_api_url_missing(tmp_path, content):
     if content is not None:
         (tmp_path / ".issues-cli").mkdir()
         (tmp_path / ".issues-cli" / "config.json").write_text(content)
-    assert w.issues_cli_api_url({"ISSUES_API_URL": "  "},
+    assert w.issues_cli_api_url({"ISSUES_API_URL": ""},
                                 str(tmp_path)) is None
+    assert w.issues_cli_api_url({}, str(tmp_path)) is None
+
+
+def test_issues_cli_api_url_mirrors_cli_truthiness(tmp_path):
+    # The CLI takes any non-empty env value as set, whitespace included.
+    assert w.issues_cli_api_url({"ISSUES_API_URL": " "}, str(tmp_path)) == " "
 
 
 def test_preflight_ok(tmp_path):
@@ -6163,6 +6169,7 @@ def test_preflight_names_every_missing_piece_in_one_line(tmp_path):
     assert msg.startswith("watcher prerequisites missing: ")
     assert "`issues` CLI not found on PATH" in msg and "npm run build" in msg
     assert "ISSUES_API_URL" in msg and "localhost:4000" in msg
+    assert "ISSUES_API_URL=http://localhost:4000" in msg
     assert "CADENCE_API_URL" in msg and "--hub" in msg
 
 
@@ -6173,8 +6180,15 @@ def test_preflight_only_cli_missing(tmp_path):
     assert "ISSUES_API_URL" not in msg and "CADENCE_API_URL" not in msg
 
 
+def test_preflight_hub_flag_alone_satisfies_hub_check(tmp_path):
+    msg = w.preflight("http://h/api/v1", {}, which=lambda n: "/bin/issues",
+                      home=str(tmp_path))
+    assert "CADENCE_API_URL" not in msg and "ISSUES_API_URL" in msg
+
+
 def test_main_exits_on_preflight_before_hub(monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", str(tmp_path))  # no `issues` anywhere
+    monkeypatch.setenv("HOME", str(tmp_path))  # no ~/.issues-cli/config.json
     monkeypatch.delenv("ISSUES_API_URL")
     monkeypatch.delenv("CADENCE_API_URL", raising=False)
 

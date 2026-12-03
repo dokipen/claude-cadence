@@ -2937,19 +2937,20 @@ ISSUES_CLI_FIX = ("build services/issues-cli from current source (npm ci && "
 
 
 def issues_cli_api_url(env=None, home=None):
-    """The issues API URL the `issues` CLI will use, the way it resolves it
-    (ISSUES_API_URL, then apiUrl in ~/.issues-cli/config.json), or None when
-    it would fall back to its http://localhost:4000 default (#815)."""
+    """The issues API URL the `issues` CLI will use, mirroring its getApiUrl
+    (services/issues-cli/src/config.ts): a non-empty ISSUES_API_URL, then a
+    truthy apiUrl in ~/.issues-cli/config.json. None when it would fall back
+    to its http://localhost:4000 default (#815)."""
     env = os.environ if env is None else env
-    if env.get("ISSUES_API_URL", "").strip():
-        return env["ISSUES_API_URL"].strip()
+    if env.get("ISSUES_API_URL"):
+        return env["ISSUES_API_URL"]
     home = home or os.path.expanduser("~")
     try:
         with open(os.path.join(home, ".issues-cli", "config.json")) as f:
             url = json.load(f).get("apiUrl")
     except (OSError, ValueError, AttributeError):
         return None
-    return url.strip() if isinstance(url, str) and url.strip() else None
+    return url or None
 
 
 def preflight(hub_url, env=None, which=shutil.which, home=None):
@@ -2963,7 +2964,8 @@ def preflight(hub_url, env=None, which=shutil.which, home=None):
         missing.append("no issues API URL, so the CLI would use "
                        "http://localhost:4000 (export ISSUES_API_URL=<graphql "
                        "URL, e.g. https://cadence.example.com/graphql> or set "
-                       "apiUrl in ~/.issues-cli/config.json)")
+                       "apiUrl in ~/.issues-cli/config.json; for a local "
+                       "server, export ISSUES_API_URL=http://localhost:4000)")
     if not hub_url:
         missing.append("no agent-hub URL (export CADENCE_API_URL=<hub base "
                        "URL, e.g. https://cadence.example.com> or pass --hub)")
@@ -3057,7 +3059,7 @@ def main(argv=None):
         hub = Hub(hub_url)
     except ValueError as e:
         sys.exit(str(e))
-    profile =args.profile or repo_name() + "-claude"  # exits if no repo
+    profile = args.profile or repo_name() + "-claude"  # exits if no repo
     host = resolve_host(hub, profile, args.host)
     agent = next((a for a in hub.agents() if a["name"] == host), None)
     if not agent or profile not in (agent.get("profiles") or {}):

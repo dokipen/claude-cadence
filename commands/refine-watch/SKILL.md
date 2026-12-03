@@ -16,14 +16,21 @@ Start a detached background watcher for this repo's issues-api cadence project. 
 
 The watcher and every session it launches need the issues tooling on the agentd host. Check these before the first start on a new host:
 
-- **`issues` CLI on PATH, built from current source.** `services/issues-cli/dist` is gitignored and goes stale when `src` changes, so rebuild it after pulls that touch `services/issues-cli` (`npm ci && npm run build` there). Then put it on PATH: `npm link` in `services/issues-cli`, or a shim script `issues` containing `exec node <repo>/services/issues-cli/dist/index.js "$@"` in a directory that comes first on the watcher's PATH.
-- **An issues API URL for the CLI**: `ISSUES_API_URL` (the GraphQL endpoint, e.g. `https://cadence.example.com/graphql`) or `apiUrl` in `~/.issues-cli/config.json`. Without one the CLI talks to `http://localhost:4000`.
+- **`issues` CLI on PATH, built from current source.** `services/issues-cli/dist` is gitignored and goes stale when `src` changes, so rebuild it after pulls that touch `services/issues-cli` (`npm ci && npm run build` there). Then put it on PATH, preferably with `npm link` in `services/issues-cli`. The other option is a shim script `issues` containing `exec node <repo>/services/issues-cli/dist/index.js "$@"`, in a directory that comes first on the watcher's PATH. That directory must be owned by the operator and not group- or world-writable, and it must never be `.` or a worktree: whoever can write it runs code with the CLI's credentials in `~/.issues-cli`. `<repo>` must be the main checkout, never a feature worktree, because worktrees hold unreviewed branch code.
+- **An issues API URL for the CLI**: `ISSUES_API_URL` (the GraphQL endpoint, e.g. `https://cadence.example.com/graphql`) or `apiUrl` in `~/.issues-cli/config.json`. Without either, the CLI talks to `http://localhost:4000`; to use a local server on purpose, set `ISSUES_API_URL=http://localhost:4000`.
 - **`CADENCE_API_URL`** (hub base URL, e.g. `https://cadence.example.com`) in the watcher's environment, or pass `--hub`.
-- **The same in the agentd session env.** A shell profile only reaches interactive login shells, not agentd sessions. The issues MCP server reads `ISSUES_API_URL` (see #813 for its URL resolution); set it for every session in the checkout's gitignored `.claude/settings.local.json` under `env` (`ISSUES_API_URL` and `CADENCE_API_URL`).
+- **The same in the agentd session env.** A shell profile only reaches interactive login shells, not agentd sessions. The issues MCP server reads `ISSUES_API_URL`; #813 (PR #897) adds fallbacks to the CLI's saved server and the CLAUDE.md `api_url`. Set both URLs for every session in the checkout's gitignored `.claude/settings.local.json` under `env`. Put only URLs there, never tokens or URLs with embedded credentials.
 
-The watcher checks the CLI, the issues API URL and the hub URL at startup. If any is missing it exits with one line, `watcher prerequisites missing: …`, naming each missing piece and its fix. It does not poll and fail on every tick.
+The watcher checks the CLI, the issues API URL and the hub URL at startup. If any is missing, it exits with one line, `watcher prerequisites missing: …`, naming each missing piece and its fix, instead of polling and failing on every tick.
 
-**Fallback when the CLI is not installed** on the host (no `npm link`, no shim on PATH): sessions can still use the issues MCP tools (`mcp__issues__*`) for ticket operations, and Bash in a session can get the CLI through a `SessionStart` hook in `.claude/settings.local.json` that appends `issues() { node <repo>/services/issues-cli/dist/index.js "$@"; }` to `$CLAUDE_ENV_FILE`. The watcher itself has no such fallback: it runs `issues` as a subprocess, so it needs the shim or link on its own PATH.
+**Fallback when the CLI is not installed** on the host (no `npm link`, no shim on PATH): sessions can still use the issues MCP tools (`mcp__issues__*`) for ticket operations. Bash in a session can get the CLI from a `SessionStart` hook in `.claude/settings.local.json` that appends a shell function to `$CLAUDE_ENV_FILE`. This setup was verified on an agentd host in #815. Use the main checkout's absolute path as a literal, with no variables:
+
+```json
+{"hooks": {"SessionStart": [{"hooks": [{"type": "command",
+  "command": "echo 'issues() { node /abs/main-checkout/services/issues-cli/dist/index.js \"$@\"; }' >> \"$CLAUDE_ENV_FILE\""}]}]}}
+```
+
+Write access to `settings.local.json` means code execution in every session, so keep it operator-only. The watcher itself has no such fallback: it runs `issues` as a subprocess, so it needs the link or shim on its own PATH.
 
 ## Start
 
