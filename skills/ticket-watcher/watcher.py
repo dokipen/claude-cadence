@@ -706,9 +706,6 @@ _AGY_HEADERS = frozenset(["command"]) | frozenset(_AGY_FILE_HEADERS)
 _AGY_PATH_LINE = re.compile(r"^[\w./@+~-]+(?:\s+\+\d+)?(?:\s+-\d+)?$")
 _AGY_REQUEST = re.compile(r"^\s*Requesting permission for:", re.I)
 _AGY_FORGE_SCAN = 12  # lines above a top searched for a forged one
-# A diff line of a file dialog: `  1  +  hello`, `  12  -  x`.
-_AGY_DIFF_LINE = re.compile(r"^\s+\d+\s")
-_AGY_PATH_MAX = 12  # lines a file dialog's path may wrap onto before held
 
 AgyMenu = collections.namedtuple(
     "AgyMenu", "question option1 selected nav q lines")
@@ -808,41 +805,29 @@ def agy_prompt_dialog(ctx, max_lines=60):
         if not hits:
             break
         outer = min(hits)
-    def path_block(i):
-        """The path of file header i: every non-blank line after its rule
-        up to the first diff line or blank line. The agent picks the path
-        and can pad it (`/./././`) to wrap onto many lines, so no line count
-        is assumed. None when it runs past _AGY_PATH_MAX lines (held)."""
-        block = []
-        for x in lines[i + 2:q]:
-            if not x.strip():
-                if block:
-                    break
-                continue
-            if _AGY_DIFF_LINE.match(x):
-                break
-            block.append(x.strip()[:MAX_LINE_LEN])
-            if len(block) > _AGY_PATH_MAX:
-                return None
-        return block
-
     # A file diff is never cut short, and a long diff line wraps to column 0,
-    # so a forged top can sit any distance below a real file header. Every
-    # file header in the window, whatever the distance, adds `<Header>
-    # <path>` (its path block joined with and without spaces) to the extra
-    # strings the hold list is matched against (#923 review). Stale earlier
-    # frames add only their own paths.
+    # so a forged top can sit any distance below a real file header. The
+    # agent picks the path and can pad it (`/./././`, a ` 1 ` directory) to
+    # wrap onto many lines that look like anything, diff lines included, so
+    # where the path ends cannot be told. Every file header in the window,
+    # whatever the distance, therefore adds `<Header> <line>` for every
+    # line from its rule to the question, and `<Header> <a><b>` /
+    # `<Header> <a> <b>` for every adjacent pair, to the extra strings the
+    # hold list is matched against (#923 review). A config token has no
+    # spaces, so a wrap splits it over at most two lines; per-line strings
+    # keep it near the anchored header however long the padded path is.
+    # The whole dialog fits on the terminal, so the real header is in the
+    # window. Cost (fail closed): a diff that mentions a config path is
+    # held too.
     paths = []
     for i in range(lo, q):
         fh = _AGY_FILE_HEADERS.get(lines[i].strip().lower())
         if fh and is_top(i):
-            block = path_block(i)
-            if block is None:  # fail closed: a path we cannot bound
-                return _dialog([x.strip() for x in lines[lo:q + 1]], [],
-                               False)
-            if block:
-                paths += [fh + " " + "".join(block),
-                          fh + " " + " ".join(block)]
+            block = [x.strip()[:MAX_LINE_LEN] for x in lines[i + 2:q]
+                     if x.strip()]
+            paths += [fh + " " + x for x in block]
+            for a, b in zip(block, block[1:]):
+                paths += [fh + " " + a + b, fh + " " + a + " " + b]
     header = lines[top].strip()
     rest = [x for x in lines[top + 2:q] if x.strip()]
     file_header = _AGY_FILE_HEADERS.get(header.lower())
@@ -850,8 +835,8 @@ def agy_prompt_dialog(ctx, max_lines=60):
     # else is matched in full, diff included (fails closed).
     if outer == top and file_header and "file" in m.question.lower() \
             and rest and _AGY_PATH_LINE.match(rest[0].strip()):
-        return _dialog([file_header] + path_block(top) + [m.question],
-                       paths, True)
+        return _dialog([file_header, rest[0].strip(), m.question], paths,
+                       True)
     if outer != top:
         # Map a file header, so the file patterns (anchored on Claude's
         # header names) still apply to the widened text.

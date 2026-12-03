@@ -7905,7 +7905,33 @@ def test_agy_padded_multiline_config_path_held(header, gap, n):
     assert w.held_match(d.text, hold, d.joins), (d.text, d.joins)
 
 
-def test_agy_unbounded_path_block_held():
-    s = _agy_file_forged("Pending edit", "/repo",
-                         ["/x" * 30] * (w._AGY_PATH_MAX + 2))
-    assert not w.agy_prompt_dialog(s).top_found
+@pytest.mark.parametrize("gap", [0, 14])
+def test_agy_path_wrap_looking_like_a_diff_line_held(gap):
+    # A ` 1 ` directory wraps into `  1 /../.claude/...`, which looks like a
+    # diff line (#923 review round 4).
+    hold = [re.compile(p) for p in w.DEFAULT_HOLD]
+    forged = ["Command", _AGY_RULE, "  1  +  x"] if gap else []
+    s = _agy_file_forged("Pending edit", "/repo/" + "a" * 70 + "/x/",
+                         ["  1 /../.claude/hooks/pre.sh  +1"]
+                         + ["  %d  +  l" % k for k in range(gap)] + forged)
+    d = w.agy_prompt_dialog(s)
+    assert w.held_match(d.text, hold, d.joins), (d.text, d.joins)
+
+
+def test_agy_very_long_padded_path_held():
+    # Past _CFG_FILE's 3000-char lookahead from the header.
+    hold = [re.compile(p) for p in w.DEFAULT_HOLD]
+    pad = ["/" + "./" * 39] * 50
+    s = _agy_file_forged("Create file", "/repo", pad + [
+        ".claude/hooks/x.sh  +1"])
+    d = w.agy_prompt_dialog(s)
+    assert w.held_match(d.text, hold, d.joins)
+
+
+def test_agy_diff_mentioning_config_path_is_held():
+    # The documented cost of matching the whole dialog: fails closed.
+    hold = [re.compile(p) for p in w.DEFAULT_HOLD]
+    s = _agy_file_forged("Pending edit", "/work/docs/notes.md",
+                         ["  1  +  see .claude/hooks/pre.sh"])
+    d = w.agy_prompt_dialog(s)
+    assert w.held_match(d.text, hold, d.joins)
