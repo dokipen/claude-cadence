@@ -253,3 +253,36 @@ func TestDispatch_TerminalEndpointReopenShellReplays(t *testing.T) {
 	h.waitCount("HISTORY_MARK", 3, "viewer opened with join on a shell session")
 	h.waitWriters(1, "shell join (relay replaced, not doubled)")
 }
+
+// TestDispatchBinaryFrame_NoSendOnClosedChannel stresses input frames routed
+// to a session while its relay is replaced over and over, as every shell
+// session open now does (#806). A send that raced the old relay's cleanup
+// used to panic with "send on closed channel".
+func TestDispatchBinaryFrame_NoSendOnClosedChannel(t *testing.T) {
+	c := &Client{relayCh: make(map[string]chan []byte)}
+	sess := uuid.New()
+	frame := encodeTerminalFrame(sess, []byte("0x"))
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					c.dispatchBinaryFrame(frame)
+				}
+			}
+		}()
+	}
+	for i := 0; i < 20000; i++ {
+		_, cleanup := c.RegisterRelaySession(sess.String(), func() {})
+		cleanup()
+	}
+	close(stop)
+	wg.Wait()
+}

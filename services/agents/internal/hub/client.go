@@ -505,9 +505,13 @@ func (c *Client) dispatchBinaryFrame(data []byte) {
 		return
 	}
 	sessID := sessionUUID.String()
+	// The send happens under relayChMu, which RegisterRelaySession's cleanup
+	// also holds when it closes the channel, so a relay being replaced (every
+	// shell-session open does this, #806) can never make this send on a
+	// closed channel. The send is non-blocking, so holding the lock is cheap.
 	c.relayChMu.Lock()
+	defer c.relayChMu.Unlock()
 	ch, ok := c.relayCh[sessID]
-	c.relayChMu.Unlock()
 	if !ok {
 		slog.Debug("relay: no relay channel for session, dropping frame", "session_id", sessID)
 		return
@@ -782,6 +786,9 @@ func (c *Client) RegisterRelaySession(sessionID string, relayCancel context.Canc
 			relayCancel()
 			// Close so the relay loop's `case payload, ok := <-ch` branch
 			// detects teardown via the !ok path instead of blocking forever.
+			// Safe outside the lock: dispatchBinaryFrame sends only while
+			// holding relayChMu and finding ch in the map, and ch has left
+			// the map (or was already replaced) by now.
 			close(ch)
 		})
 	}
