@@ -1,12 +1,12 @@
 ---
 name: headless-browser
-description: Headless Chromium for agent sessions on Linux agentd hosts, driven through the Playwright MCP (mcp__browser__* tools). Use for web QA or any interactive web page from a Linux host, and to hand a browser step (test-account login, CAPTCHA, OAuth consent) to a human over an SSH tunnel. On macOS use Claude in Chrome instead.
+description: Headless Chromium for agent sessions on Linux agentd hosts, driven through the Playwright MCP (mcp__browser__* tools). Use for web QA or any interactive web page from a Linux host, and to hand a browser step (test-account login, CAPTCHA, OAuth consent, file picker in headed mode) to a human over an SSH tunnel. On macOS use Claude in Chrome instead.
 user-invokable: false
 ---
 
 # Headless Browser
 
-Each agentd session on a Linux host gets its own headless Chromium. CDP listens on 127.0.0.1 only. The profile is throwaway. The Playwright MCP drives it over CDP.
+Each agentd session on a Linux host gets its own headless Chromium. CDP listens on 127.0.0.1 only. The profile is throwaway. The Playwright MCP drives it over CDP. An opt-in headed mode runs it on a virtual display instead, so a human can use file pickers, popups and native dialogs through noVNC.
 
 ## Filesystem Scope
 
@@ -25,10 +25,11 @@ An admin runs this once per host. Sessions never run it.
 sudo bash /var/lib/agentd/plugins/claude-cadence/skills/headless-browser/scripts/install-host.sh --user agentd
 ```
 
-It does four things:
+It does five things:
 
 - Installs `@playwright/mcp@0.0.86` into `/opt/agentd-browser` with `npm ci --ignore-scripts`, from this skill's committed `package.json` and `package-lock.json`.
 - Installs Chromium and its system libraries into `/opt/ms-playwright` with the lockfile's own `playwright-core` (`install --with-deps chromium`). Nothing is fetched with npx.
+- Installs `xvfb xauth x11vnc novnc websockify` with apt-get, for headed mode. Without apt-get it prints the package names to install by hand.
 - Creates `/var/lib/agentd/browsers` (mode 0700, owned by the agentd user) with a `.hb-root` marker.
 - Checks paths. Install dirs must be under `/opt/` or `/usr/local/` and not a standard system dir such as `/usr/local/bin`. Existing ones must be root-owned and not group- or other-writable, and after the install nothing in them may be. The state root must be under `/var/lib/` or `/opt/`, and an existing non-empty one must already carry `.hb-root`.
 
@@ -54,7 +55,7 @@ profiles:
       --cwd {{.WorktreePath}} {{.ExtraArgs}}
 ```
 
-Claude Code may not pass its full environment to stdio MCP servers, so the `env` entry hands the session id over explicitly. Put any `HB_*` override in that `env` object too, or host-wide in `/etc/agentd/env`.
+Claude Code may not pass its full environment to stdio MCP servers, so the `env` entry hands the session id over explicitly. Put any `HB_*` override in that `env` object too, or host-wide in `/etc/agentd/env`. For headed mode add `"HB_HEADED":"1"` there: `"env":{"AGENTD_SESSION_ID":"{{.SessionID}}","HB_HEADED":"1"}`.
 
 The server is kept out of `.claude-plugin/plugin.json` on purpose, so macOS hosts and CI never start it.
 
@@ -68,10 +69,12 @@ The MCP server starts the browser when the session starts. You rarely need the s
 
 ```bash
 B=/var/lib/agentd/plugins/claude-cadence/skills/headless-browser/scripts/browser.sh
-bash "$B" status     # session, pid, port, cdp, profile; exit 1 if not running
-bash "$B" start      # idempotent; --json for JSON
-bash "$B" stop       # kill the browser and delete the profile
+bash "$B" status     # session, pid, port, cdp, profile, mode; exit 1 if not running
+bash "$B" start      # idempotent; --json for JSON; --headed for headed mode
+bash "$B" stop       # kill the browser (and headed helpers), delete the profile
 ```
+
+A plain `start` reuses the running browser whatever its mode. `start --headed` (or `HB_HEADED=1`) against a running headless browser, or `HB_HEADED=0` against a headed one, fails: run `stop` first. The Playwright MCP stays bound to the old browser's CDP port, so for MCP use set `HB_HEADED` in the profile's MCP `env` and start a new session.
 
 The session id comes from `AGENTD_SESSION_ID`. State lives in `/var/lib/agentd/browsers/<session>/`. `start` is locked per session, so the MCP wrapper and the agent can both call it safely. A second `start` waits for the first; a lock older than `HB_START_TIMEOUT`+10s is stolen, and `start` gives up after `HB_START_TIMEOUT`+15s.
 
@@ -85,7 +88,7 @@ Use this when a step needs a person: a test-account login, a CAPTCHA, an OAuth c
 2. Paste its output to the user and stop. Start your message with `NEEDS HUMAN:` so the lead watcher's log shows it. Say exactly what you are waiting for.
 3. Wait for "continue". Then take a fresh snapshot of the page before you act. The page has changed.
 
-The output names the real port and host:
+The output names the real port and host. Headless mode:
 
 ```
 NEEDS HUMAN: log in to staging as the QA test user
@@ -98,14 +101,24 @@ NEEDS HUMAN: log in to staging as the QA test user
 
 The page URL shows only scheme and host, capped at 200 characters. Paths, query strings and fragments can carry tokens (OAuth codes, `/reset/<token>`), so they are dropped. Pages that are not http(s), such as `data:` or `javascript:`, show as `(non-http page)`.
 
-`HB_SSH_HOST` overrides the host (letters, digits, `.`, `_`, `@`, `-`). `HB_LOCAL_PORT` overrides 9333 (1024 to 65535).
+Headed mode prints noVNC steps instead:
+
+```
+NEEDS HUMAN: attach the test PDF in the upload dialog
+1. On your Mac: ssh -N -L 127.0.0.1:6080:127.0.0.1:<ws_port> -- bootsy
+2. Open http://localhost:6080/vnc.html?autoconnect=1&resize=scale&password=<pw>
+3. Do the step in the browser window (https://staging.example.com); file pickers, popups and dialogs show there. Then tell the agent "continue"
+4. When done, close the tab and the tunnel (Ctrl-C in the ssh terminal)
+```
+
+`HB_SSH_HOST` overrides the host (letters, digits, `.`, `_`, `@`, `-`). `HB_LOCAL_PORT` overrides the local port, 9333 headless or 6080 headed (1024 to 65535).
 
 ## Cleanup Guarantees
 
-Chromium never outlives its session. Its state dir can, briefly:
+Chromium, and in headed mode Xvfb, x11vnc and websockify, never outlive their session. The state dir can, briefly:
 
-1. **agentd reap.** Chromium runs in the agent's process group (no setsid). agentd's Destroy SIGKILLs that group, Chromium and watchdog together. Nothing deletes the session dir on this path.
-2. **Owner watchdog.** A watchdog checks the session leader every 5s. When the leader is gone but the watchdog survives, it kills Chromium and deletes the session dir.
+1. **agentd reap.** Chromium and the headed helpers run in the agent's process group (no setsid). agentd's Destroy SIGKILLs that group, all of them and the watchdog together. Nothing deletes the session dir on this path.
+2. **Owner watchdog.** A watchdog checks the session leader every 5s. When the leader is gone but the watchdog survives, it kills Chromium and the helpers and deletes the session dir. When Chromium dies on its own, the watchdog stops the helpers and exits; the dir stays until the next `start`, `stop` or sweep.
 3. **stop / sweep.** `browser.sh stop` ends this session's browser and deletes its dir. `browser.sh sweep` removes every session dir whose owner is dead. Every `start` runs a sweep first. Sweep is also safe from cron, but run it as the agentd user, not root: `browser.sh` only touches a state root owned by the calling uid, so a root cron job is refused.
 
 So the process dies at session end. The directory goes at the next sweep, or earlier through the watchdog or `stop`. Until then `chromium.log` and `profile/` can hold page data (cookies, cache, history of the test session).
@@ -115,7 +128,8 @@ Deletion is guarded:
 - `browser.sh` deletes only under a state root that holds the `.hb-root` marker, is owned by the session's uid, and is not group- or other-writable. It refuses a non-empty root without the marker.
 - Sweep also removes start locks older than `HB_START_TIMEOUT`+30s.
 - Sweep skips symlinked session dirs.
-- `stop` and `sweep` kill a pid only if its command line still has this session's exact `--user-data-dir`. A reused pid is never killed.
+- `stop` and `sweep` kill a pid only if its command line still has this session's exact `--user-data-dir`. Headed helpers likewise: Xvfb by its `-auth <dir>/xauth`, x11vnc by its `-passwdfile <dir>/vncpass`, websockify by its `--log-file <dir>/websockify.log`. A reused pid is never killed.
+- A `start` that fails at any step tears down everything it already started.
 
 ## Security
 
@@ -126,10 +140,22 @@ Deletion is guarded:
 - Profiles are throwaway: no real user cookies or credentials. Keeping a signed-in profile needs a separate decision and dedicated test accounts.
 - Takeover goes through an SSH tunnel only, and is for dedicated test accounts only.
 - Chromium gets its own `HOME` and XDG dirs under the session dir, and runs with `--disable-crash-reporter`.
+- **Headed mode.** x11vnc (`-localhost -noipv6`) and websockify bind 127.0.0.1 only, and Xvfb runs with `-nolisten tcp`. `start` checks all four processes with `ss` and kills everything if any listens elsewhere. Xvfb only accepts clients holding the session's xauth cookie (`<dir>/xauth`, mode 600).
+- The VNC password (8 random characters, `<dir>/vncpass`, mode 600) is defence in depth only. It appears in the takeover URL and so in the human's browser history; `status` never prints it. CDP on loopback is already unauthenticated, so the single-tenant accepted risk above is unchanged. Dedicated test accounts only.
 
-## noVNC
+## Headed Mode (noVNC)
 
-Not implemented. The DevTools screencast cannot show popups, file pickers or native dialogs. See follow-up ticket #819.
+The DevTools screencast cannot show popups, file pickers or native dialogs. Headed mode can. It is Linux-only and off by default.
+
+- **Enable:** `browser.sh start --headed`, or `HB_HEADED=1` (in the MCP `env` object for the Playwright MCP). `HB_HEADED=0` forces headless.
+- **What runs**, all in the session's process group, all on 127.0.0.1:
+  - `Xvfb :N -screen 0 1280x800x24 -nolisten tcp -auth <dir>/xauth`, on the first free display from `:99` (unix socket only, no TCP). A display lost to a race is retried on the next.
+  - Chromium without `--headless`, at 0,0 and 1280x800, with `DISPLAY` and `XAUTHORITY` set. CDP as in headless mode.
+  - x11vnc on the first free port in 5900-5999, password from `<dir>/vncpass`.
+  - websockify serving noVNC on the first free port in 6080-6179, proxying to x11vnc.
+- **State files** in the session dir: `mode`, `display`, `vnc_port`, `ws_port`, `xauth`, `vncpass`, `xvfb.pid`, `x11vnc.pid`, `websockify.pid`, and `xvfb.log`, `x11vnc.log`, `websockify.log`.
+- `status` and `start` print `mode`, `display`, `vnc_port` and `ws_port` (also in `--json`). `takeover` prints the noVNC steps above.
+- Check by hand: `ss -ltnp` must show the CDP, VNC and websockify ports on `127.0.0.1` only, and nothing for Xvfb.
 
 ## Troubleshooting
 
@@ -150,6 +176,10 @@ Not implemented. The DevTools screencast cannot show popups, file pickers or nat
 - **Snap Chromium.** On Ubuntu, `chromium` / `chromium-browser` from apt is often a snap shim. Snap confinement cannot use a profile under `/var/lib/agentd`. Use the Playwright build from `install-host.sh`; `browser.sh` searches it first.
 - **"has no .hb-root marker".** The state root is non-empty and was not made by this skill. Point `HB_STATE_ROOT` elsewhere, or re-run `install-host.sh` for the default root.
 - **Sessions of another uid swept as dead.** With `/proc` mounted `hidepid=2`, a process of another uid is hidden from both `/proc` and `ps`, so an owner of another uid looks dead to the watchdog and sweep. bootsy is not affected: the owner is always the agentd user, the same uid as the browser.
+- **"headed mode needs: ...".** Xvfb, xauth, x11vnc, websockify, noVNC (`vnc.html` in `/usr/share/novnc` or `/usr/share/webapps/novnc`) or `ss` is missing. Re-run `install-host.sh`, or set `HB_NOVNC_DIR` / the `HB_XVFB`-style overrides below.
+- **Headed: popups open at the top-left, on top of the page.** There is no window manager. Use the noVNC view to handle and close them.
+- **Headed: noVNC does not connect.** Check `x11vnc.log`, `websockify.log` and `xvfb.log` in the session dir. `takeover` fails if websockify is gone; then `stop` and `start --headed` again.
+- **Headed start is slower.** Each of the four steps waits up to `HB_START_TIMEOUT`. A concurrent `start` gives up after `HB_START_TIMEOUT`+15s.
 - **Anything else.** Check `/var/lib/agentd/browsers/<session>/chromium.log`.
 
-Other knobs: `HB_CHROMIUM` (explicit binary), `HB_START_TIMEOUT` (default 20s), `HB_WATCHDOG_INTERVAL` (default 5s), `HB_STATE_ROOT`, `HB_OWNER_PID`, `HB_MCP_BIN`, `HB_TOOLS_DIR`. `HB_FORCE_SS_CHECK` and `HB_LOCK_GRACE` are for tests only.
+Other knobs: `HB_CHROMIUM` (explicit binary), `HB_START_TIMEOUT` (default 20s), `HB_WATCHDOG_INTERVAL` (default 5s), `HB_STATE_ROOT`, `HB_OWNER_PID`, `HB_MCP_BIN`, `HB_TOOLS_DIR`, `HB_HEADED`, `HB_NOVNC_DIR`, and `HB_XVFB`, `HB_XAUTH`, `HB_X11VNC`, `HB_WEBSOCKIFY` (explicit binaries; default: PATH). `HB_FORCE_SS_CHECK`, `HB_LOCK_GRACE`, `HB_X11_DIR` and `HB_X_LOCK_DIR` are for tests only.

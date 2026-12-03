@@ -13,6 +13,8 @@ set -euo pipefail
 # is fetched with npx.
 PLAYWRIGHT_MCP_VERSION=0.0.86
 DEFAULT_STATE_ROOT=/var/lib/agentd/browsers
+# Headed mode (HB_HEADED=1): Xvfb, xauth, x11vnc, and noVNC served by websockify.
+HEADED_PACKAGES=(xvfb xauth x11vnc novnc websockify)
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(cd "$HERE/.." && pwd)"
@@ -110,6 +112,14 @@ npm ci --ignore-scripts --no-audit --no-fund --prefix "$tools_dir"
 echo "==> Chromium and system libraries (lockfile playwright-core) into $browsers_path"
 PLAYWRIGHT_BROWSERS_PATH="$browsers_path" node "$tools_dir/node_modules/.bin/playwright-core" install --with-deps chromium
 
+# The Chromium step above just ran apt-get update (via --with-deps).
+echo "==> headed-mode packages: ${HEADED_PACKAGES[*]}"
+if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${HEADED_PACKAGES[@]}"
+else
+    echo "apt-get not found. For headed mode (HB_HEADED=1), install with your package manager: ${HEADED_PACKAGES[*]} (Xvfb, xauth, x11vnc, noVNC with vnc.html, websockify)."
+fi
+
 chmod -R a+rX "$browsers_path"
 chmod -R a+rX "$tools_dir"
 # Archive entries can carry group-write bits; strip them before the check.
@@ -133,4 +143,8 @@ Write `command` as a folded block scalar (`command: >-`), not a double-quoted
 YAML string: the JSON's double quotes clash with it. Put any HB_* override in
 that "env" object or in /etc/agentd/env. See "Profile Wiring" in
 skills/headless-browser/SKILL.md for a full YAML example.
+
+Headed mode (Xvfb + noVNC takeover for file pickers, popups and dialogs) is
+off by default. Enable it per profile with "HB_HEADED":"1" in that "env"
+object. See "Headed Mode (noVNC)" in SKILL.md.
 EOF
