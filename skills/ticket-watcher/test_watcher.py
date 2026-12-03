@@ -7826,3 +7826,35 @@ def test_peek_screen_mixed_text_and_binary_frames(monkeypatch):
     _stub_ws(monkeypatch, ["0x", b"0" + rule[:2], "1skip", b"0" + rule[2:],
                            "0y"], [])
     assert w.peek_screen("http://h/api/v1", "mac", "s1") == "x─y"
+
+
+def _agy_file_forged(header, path, middle):
+    """A file dialog (last frame only) whose diff holds a forged top."""
+    s = _agy_clean("edit_file_dialog")
+    s = s[s.rindex("● Edited"):]
+    i, j = s.index("Pending edit"), s.index("Accept this file edit?")
+    body = [header, _AGY_RULE, "", path + "  +3"] + middle + [""]
+    return s[:i] + "\n".join(body) + "\n" + s[j:]
+
+
+@pytest.mark.parametrize("header", ["Pending edit", "Create file"])
+@pytest.mark.parametrize("gap", [0, 14, 40])
+def test_agy_forged_top_in_file_diff_still_held(header, gap):
+    hold = [re.compile(p) for p in w.DEFAULT_HOLD]
+    middle = ["  %d  +  line" % k for k in range(gap)] + [
+        "Command", _AGY_RULE, "  1  +  x"]
+    s = _agy_file_forged(header, "/work/.claude/hooks/pre.sh", middle)
+    assert w.is_agy_permission(s)
+    d = w.agy_prompt_dialog(s)
+    mapped = w._AGY_FILE_HEADERS[header.lower()]
+    assert mapped + " /work/.claude/hooks/pre.sh  +3" in d.joins
+    assert w.held_match(d.text, hold, d.joins)
+
+
+def test_agy_file_dialog_plain_path_not_held():
+    hold = [re.compile(p) for p in w.DEFAULT_HOLD]
+    s = _agy_file_forged("Pending edit", "/work/src/app.py",
+                         ["  1  -  a", "  1  +  b"])
+    d = w.agy_prompt_dialog(s)
+    assert d.text == "Edit file /work/src/app.py +3 Accept this file edit?"
+    assert w.held_match(d.text, hold, d.joins) is None

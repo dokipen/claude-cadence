@@ -805,6 +805,17 @@ def agy_prompt_dialog(ctx, max_lines=60):
         if not hits:
             break
         outer = min(hits)
+    # A file diff is never cut short, and a long diff line wraps to column 0,
+    # so a forged top can sit any distance below a real file header. Every
+    # file header in the window, whatever the distance, adds `<Header>
+    # <path line>` to the extra strings the hold list is matched against
+    # (#923 review). Stale earlier frames add only their own paths.
+    paths = []
+    for i in range(lo, q):
+        fh = _AGY_FILE_HEADERS.get(lines[i].strip().lower())
+        if fh and is_top(i):
+            nxt = next((x.strip() for x in lines[i + 2:q] if x.strip()), "")
+            paths.append(fh + " " + nxt)
     header = lines[top].strip()
     rest = [x for x in lines[top + 2:q] if x.strip()]
     file_header = _AGY_FILE_HEADERS.get(header.lower())
@@ -818,13 +829,16 @@ def agy_prompt_dialog(ctx, max_lines=60):
             if _PATH.match(cont[:MAX_LINE_LEN]):
                 extra.append(file_header + " " + rest[0].strip() + cont)
         return _dialog([file_header] + [x.strip() for x in rest[:1]]
-                       + [m.question], extra, True)
+                       + [m.question], extra + paths, True)
     if outer != top:
+        # Map a file header, so the file patterns (anchored on Claude's
+        # header names) still apply to the widened text.
         header = lines[outer].strip()
-        rest = [x for x in lines[outer + 1:q] if x.strip()]
+        header = _AGY_FILE_HEADERS.get(header.lower(), header)
+        rest = [x for x in lines[outer + 2:q] if x.strip()]
     truncated = bool(rest) and bool(_AGY_TRUNCATED.search(rest[-1]))
-    return _dialog([header] + [x.strip() for x in rest] + [m.question], [],
-                   True, truncated)
+    return _dialog([header] + [x.strip() for x in rest] + [m.question],
+                   paths, True, truncated)
 
 
 def snippet(ctx, n=160):
