@@ -535,6 +535,18 @@ start_headed_helpers() {
     umask "$old_umask"
 }
 
+# write_gtk_settings CONFIGDIR: GTK settings for headed Chromium. With no
+# window manager a dialog's header bar is not drawn, so a file chooser that
+# puts Open/Cancel there has no buttons. gtk-dialogs-use-header=false moves
+# them into the dialog body. CONFIGDIR is the session's own XDG_CONFIG_HOME.
+write_gtk_settings() {
+    local v
+    for v in gtk-3.0 gtk-4.0; do
+        mkdir -p "$1/$v"
+        printf '[Settings]\ngtk-dialogs-use-header=false\n' > "$1/$v/settings.ini"
+    done
+}
+
 # refresh_lock: touch the start lock between slow phases, so a waiter sees a
 # start that is making progress and does not steal its lock as stale.
 refresh_lock() { if [[ -n "$LOCK" ]]; then touch "$LOCK" 2>/dev/null || true; fi; }
@@ -644,6 +656,7 @@ cmd_start() {
         # No window manager: the window is placed at 0,0 and sized to the screen.
         args+=(--ozone-platform=x11 "--window-position=0,0" "--window-size=1280,800")
         xenv+=("DISPLAY=:$DISPLAY_NUM" "XAUTHORITY=$DIR/xauth")
+        write_gtk_settings "$DIR/home/.config"
     else
         args+=(--headless=new)
     fi

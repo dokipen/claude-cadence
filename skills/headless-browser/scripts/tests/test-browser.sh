@@ -251,6 +251,7 @@ lacks "argv no --no-sandbox by default" "--no-sandbox" "$argv"
 env_out="$(cat "$STUB_ARGV.$P1.env")"
 has "HOME is per-session" "HOME=$ROOT/s1/home" "$env_out"
 has "XDG_CONFIG_HOME per-session" "XDG_CONFIG_HOME=$ROOT/s1/home/.config" "$env_out"
+check "headless: no GTK settings written" no "$(exists "$ROOT/s1/home/.config/gtk-3.0/settings.ini")"
 has "XDG_CACHE_HOME per-session" "XDG_CACHE_HOME=$ROOT/s1/home/.cache" "$env_out"
 check "session dir mode 700" 700 "$(mode "$ROOT/s1")"
 check "home dir mode 700" 700 "$(mode "$ROOT/s1/home")"
@@ -745,6 +746,9 @@ for f in xvfb.pid x11vnc.pid websockify.pid xvfb.log x11vnc.log websockify.log; 
     check "headed state file $f" yes "$(exists "$ROOT/h1/$f")"
 done
 check "Xvfb argv" ":99 -screen 0 1280x800x24 -nolisten tcp -auth $ROOT/h1/xauth " "$(hflat Xvfb)"
+for v in gtk-3.0 gtk-4.0; do
+    check "headed $v settings: dialog buttons in the body" "gtk-dialogs-use-header=false" "$(sed -n 2p "$ROOT/h1/home/.config/$v/settings.ini" 2>/dev/null)"
+done
 check "x11vnc argv" "-display :99 -auth $ROOT/h1/xauth -localhost -noipv6 -rfbportv6 0 -rfbport 5900 -passwdfile $ROOT/h1/vncpass -forever -shared -quiet " "$(hflat x11vnc)"
 check "websockify argv" "--web $TMP/novnc --log-file $ROOT/h1/websockify.log 127.0.0.1:6080 127.0.0.1:5900 " "$(hflat websockify)"
 xcall="$(cat "$STUB_HDIR/xauth.calls")"
