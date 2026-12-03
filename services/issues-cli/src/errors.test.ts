@@ -11,10 +11,16 @@ vi.mock("chalk", () => ({
 // Mock client.js isAuthError and is429Error
 const mockIsAuthError = vi.fn();
 const mockIs429Error = vi.fn();
-vi.mock("./client.js", () => ({
-  isAuthError: (...args: unknown[]) => mockIsAuthError(...args),
-  is429Error: (...args: unknown[]) => mockIs429Error(...args),
-}));
+vi.mock("./client.js", async () => {
+  // RefreshFailedError comes from the real module (undefined until #812 adds it),
+  // so only the new tests below fail while it is missing.
+  const actual = await vi.importActual<Record<string, unknown>>("./client.js");
+  return {
+    isAuthError: (...args: unknown[]) => mockIsAuthError(...args),
+    is429Error: (...args: unknown[]) => mockIs429Error(...args),
+    RefreshFailedError: actual.RefreshFailedError,
+  };
+});
 
 const mockExit = vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
 const mockConsoleError = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -114,6 +120,63 @@ describe("handleError", () => {
     expect(mockExit).toHaveBeenCalledWith(1);
   });
 
+  // #812: a failed refresh (network blip, 5xx) is not an expired session, and a
+  // refresh the server rejected should say why.
+  describe("refresh failures (#812)", () => {
+    function output(): string {
+      return mockConsoleError.mock.calls.map(([msg]) => msg).join("\n");
+    }
+
+    it("prints 'Error: refresh failed: <cause>' and no re-login hint for RefreshFailedError", async () => {
+      const { RefreshFailedError } = (await import("./client.js")) as any;
+      // Like the real isAuthError: a RefreshFailedError carries no UNAUTHENTICATED response.
+      mockIsAuthError.mockReturnValue(false);
+      const err = new RefreshFailedError(
+        "refresh failed: fetch failed (ECONNRESET 10.0.0.1:443)",
+        Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } }),
+      );
+
+      handleError(err);
+
+      expect(output()).toContain("Error: refresh failed: fetch failed (ECONNRESET 10.0.0.1:443)");
+      expect(output()).not.toContain("Authentication required");
+      expect(output()).not.toContain("session has expired");
+      expect(mockExit).toHaveBeenCalledWith(1);
+    });
+
+    it("does not repeat the network cause suffix on a RefreshFailedError", async () => {
+      const { RefreshFailedError } = (await import("./client.js")) as any;
+      mockIsAuthError.mockReturnValue(false);
+      handleError(new RefreshFailedError("refresh failed: HTTP 502", new Error("HTTP 502")));
+
+      expect(mockConsoleError).toHaveBeenCalledWith("Error: refresh failed: HTTP 502");
+    });
+
+    it("still leads with 'Authentication required' and adds the rejection reason", () => {
+      mockIsAuthError.mockReturnValue(true);
+      const error = Object.assign(new Error("Authentication required"), {
+        response: { errors: [{ message: "Authentication required", extensions: { code: "UNAUTHENTICATED" } }] },
+        refreshRejection: "Invalid or revoked refresh token",
+      });
+
+      handleError(error);
+
+      const first = String(mockConsoleError.mock.calls[0][0]);
+      expect(first).toMatch(/^(Error: )?Authentication required/);
+      expect(output()).toContain("Invalid or revoked refresh token");
+      expect(output()).toContain("issues auth login");
+      expect(mockExit).toHaveBeenCalledWith(1);
+    });
+
+    it("prints no rejection line for an auth error without refreshRejection", () => {
+      mockIsAuthError.mockReturnValue(true);
+      handleError(Object.assign(new Error("x"), { response: { errors: [{ message: "x" }] } }));
+
+      expect(output()).toContain("Authentication required");
+      expect(output()).not.toContain("Invalid or revoked");
+    });
+  });
+
   describe("network errors", () => {
     function fetchFailed(cause?: unknown): Error {
       const e = new TypeError("fetch failed");
@@ -148,6 +211,121 @@ describe("handleError", () => {
       handleError(e);
       expect(mockConsoleError).toHaveBeenCalledTimes(1);
       expect(mockConsoleError).toHaveBeenCalledWith("Error: connect ECONNREFUSED 1.2.3.4:443");
+    });
+  });
+
+  // PR #896 review: never print secrets from a request error, and sanitize server text.
+  describe("secrets and server text (#812 review)", () => {
+    function output(): string {
+      return mockConsoleError.mock.calls.map(([msg]) => msg).join("\n");
+    }
+
+    beforeEach(() => {
+      mockIsAuthError.mockReturnValue(false);
+    });
+
+    it("prints only the HTTP status for a request error without GraphQL errors, never its message", () => {
+      // graphql-request's ClientError for a proxy's 502 page, e.g. during `auth login --pat`.
+      const pat = "ghp_SECRETsecret123";
+      const err = Object.assign(
+        new Error(`GraphQL Error (Code: 502): {"response":{"status":502},"request":{"variables":{"token":"${pat}"}}}`),
+        { response: { status: 502, body: "<html>Bad Gateway</html>" }, request: { variables: { token: pat } } },
+      );
+
+      handleError(err);
+
+      expect(output()).toBe("Error: HTTP 502");
+      expect(output()).not.toContain(pat);
+    });
+
+    it("never prints a RefreshFailedError's cause", async () => {
+      const { RefreshFailedError } = (await import("./client.js")) as any;
+      const secret = "rt-SECRET-77";
+      const cause = Object.assign(new Error(`GraphQL Error (Code: 502): {"variables":{"refreshToken":"${secret}"}}`), {
+        response: { status: 502 },
+        request: { variables: { refreshToken: secret } },
+      });
+
+      handleError(new RefreshFailedError("refresh failed: HTTP 502", cause));
+
+      expect(output()).toContain("Error: refresh failed: HTTP 502");
+      expect(output()).not.toContain(secret);
+    });
+
+    it("sanitizes GraphQL error messages", () => {
+      const err = Object.assign(new Error("x"), {
+        response: { errors: [{ message: "\x1b[2J\x1b]0;pwned\x07Not\nfound\u{202e}" }] },
+      });
+
+      handleError(err);
+
+      expect(output()).toBe("Error: Not found");
+    });
+
+    it("prints at most 3 GraphQL errors, then counts the rest", () => {
+      const errors = Array.from({ length: 1000 }, (_, i) => ({ message: `boom ${i}` }));
+      handleError(Object.assign(new Error("x"), { response: { errors } }));
+
+      expect(output()).toBe("Error: boom 0\nError: boom 1\nError: boom 2\nand 997 more");
+    });
+
+    it("prints exactly 3 GraphQL errors without a count", () => {
+      const errors = [{ message: "a" }, { message: "b" }, { message: "c" }];
+      handleError(Object.assign(new Error("x"), { response: { errors } }));
+
+      expect(output()).toBe("Error: a\nError: b\nError: c");
+    });
+
+    it("reduces a non-GraphQL 2xx body (captive portal) to a short sanitized snippet", () => {
+      handleError(
+        new Error(`Invalid execution result: result is not object or array. \nGot:\n<html>\x1b]0;x\x07Hotel WiFi ${"w".repeat(400)}`),
+      );
+
+      expect(mockConsoleError).toHaveBeenCalledTimes(1);
+      expect(output()).toMatch(
+        /^Error: unexpected response from the server \(not a GraphQL result\): <html>Hotel WiFi w+…$/,
+      );
+      expect(Array.from(output()).length).toBeLessThan(170);
+    });
+
+    it("does not echo a body that failed to parse as JSON", () => {
+      handleError(new SyntaxError(`Unexpected token '<', "<html>\x1b[2Jsecret"... is not valid JSON`));
+
+      expect(output()).toBe("Error: unexpected response from the server (not valid JSON)");
+    });
+
+    it("describes a request error without status or GraphQL errors without its message", () => {
+      handleError(Object.assign(new Error('GraphQL Error: {"request":{"variables":{"token":"ghp_x"}}}'), { response: {} }));
+
+      expect(output()).toBe("Error: unexpected response from the server");
+    });
+
+    it("strips escape and control characters from the CLI's own messages and keeps them on one line", () => {
+      handleError(
+        new Error('Multiple projects match repository "o/r":\n  - \x1b[2Jevil\u{202e} (p1)\n  - b (p2)\nPass --project <name-or-id> to select one.'),
+      );
+
+      expect(output()).toBe(
+        'Error: Multiple projects match repository "o/r": - evil (p1) - b (p2) Pass --project <name-or-id> to select one.',
+      );
+    });
+
+    it("caps the CLI's own messages at 500 characters", () => {
+      handleError(new Error("m".repeat(2000)));
+
+      expect(Array.from(output())).toHaveLength("Error: ".length + 500);
+    });
+
+    it("sanitizes the refresh rejection reason", () => {
+      mockIsAuthError.mockReturnValue(true);
+      handleError(
+        Object.assign(new Error("x"), {
+          response: { errors: [{ message: "Authentication required", extensions: { code: "UNAUTHENTICATED" } }] },
+          refreshRejection: "revoked\x1b[31m\n\u{2066}token",
+        }),
+      );
+
+      expect(output()).toContain("Refresh token rejected: revoked token");
     });
   });
 });

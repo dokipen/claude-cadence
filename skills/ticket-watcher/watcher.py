@@ -15,6 +15,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -777,6 +778,24 @@ class IssuesError(RuntimeError):
 
 
 AUTH_MSG = 'AUTH EXPIRED: run "gh auth token | issues auth login --pat -"'
+AUTH_REPEAT_TICKS = 20  # while auth stays expired, repeat it every N ticks
+AUTH_RESTORED_MSG = "auth restored"
+# A slow `issues` call (#812): SIGTERM to its process group after
+# ISSUES_TIMEOUT, SIGKILL ISSUES_TERM_GRACE later if it is still running,
+# then at most ISSUES_REAP_WAIT to collect its output. Worst case for one
+# call: 60 + 15 + 3 = 78 s. A watcher stopped mid-call waits up to 18 s.
+ISSUES_TIMEOUT = 60
+ISSUES_TERM_GRACE = 15
+ISSUES_REAP_WAIT = 3
+ISSUES_STDERR_MAX = 200  # chars of a killed call's stderr that are logged
+
+
+def auth_still_message(ticks):
+    """AUTH_MSG, repeated while auth stays expired, with the tick count."""
+    head, _, fix = AUTH_MSG.partition(": ")
+    return "%s (still, %d ticks): %s" % (head, ticks, fix)
+
+
 NET_RESTART = "kill the saved PID, relaunch with the same --state-dir"
 NET_RESTORED_MSG = "network restored"
 # The issues CLI's cause suffix (services/issues-cli/src/errors.ts):
@@ -803,6 +822,45 @@ def _clean_cause(cause):
     if len(cause) > NET_CAUSE_MAX:
         cause = cause[:NET_CAUSE_MAX - 3] + "..."
     return cause or None
+
+
+# Characters a log line must not carry: C0/C1 controls (ESC, the 8-bit CSI
+# \x9b, ...), zero-width characters, bidi marks, overrides and isolates, and
+# Unicode tags, which hide text or make it read differently than it is.
+# Whitespace controls are left to split(). Written as \U escapes: no
+# invisible characters in this source (Trojan Source).
+_LOG_UNSAFE_RE = re.compile(
+    r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f"
+    r"\U0000200b-\U0000200f\U0000202a-\U0000202e\U00002060-\U00002069"
+    r"\U0000feff\U000e0000-\U000e007f]")
+_JWT_RE = re.compile(r"\beyJ[\w-]*\.[\w-]+\.[\w-]*", re.A)
+_GITHUB_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_|github_pat_)\w+", re.A)
+_BEARER_RE = re.compile(r"\b(bearer) \S+", re.I)
+# Monitor events (#812): CLI text must not pass for the watcher's own.
+_EVENT_WORDS_RE = re.compile(r"\b(?:auth expired|network down)\b", re.I)
+
+
+def _log_tail(text, limit):
+    """The end of `text` as one log-safe line of at most `limit` chars:
+    no ANSI, control, zero-width, bidi or tag characters, whitespace (line
+    breaks too) collapsed, JWTs and GitHub and bearer tokens redacted.
+
+    Only the words a Monitor reacts to are defused: `AUTH EXPIRED` and
+    `NETWORK DOWN` (any case) become `auth-expired` / `network-down`, and
+    any other uppercase `AUTH` (the Monitor filter matches it anywhere)
+    becomes `auth`. The filter's other words are harmless here, as the
+    line always starts with `issues <cmd> killed with`. CLI output must
+    not forge log lines or Monitor events, nor leak a token."""
+    text = " ".join(_LOG_UNSAFE_RE.sub("", strip_ansi(text)).split())
+    text = _JWT_RE.sub("<redacted>", text)
+    text = _GITHUB_TOKEN_RE.sub("<redacted>", text)
+    text = _BEARER_RE.sub(r"\1 <redacted>", text)
+    text = _EVENT_WORDS_RE.sub(
+        lambda m: m.group(0).lower().replace(" ", "-"), text)
+    text = text.replace("AUTH", "auth")
+    if len(text) > limit:
+        text = "..." + text[-(limit - 3):]
+    return text
 
 
 def _net_cause(text):
@@ -897,25 +955,138 @@ def is_network_error(e):
     return any(m in text for m in _NET_MARKERS)
 
 
-def issues_json(args, opener=None):
+def _issues_kill_line(args, sigkill, stderr):
+    """The log line for an `issues` call stopped after ISSUES_TIMEOUT."""
+    if isinstance(stderr, bytes):  # TimeoutExpired keeps raw bytes
+        stderr = stderr.decode("utf-8", "replace")
+    how = "SIGTERM after %gs" % ISSUES_TIMEOUT
+    if sigkill:
+        how += ", then SIGKILL %gs later" % ISSUES_TERM_GRACE
+    # No literal AUTH EXPIRED here: monitors read that as "log in again".
+    line = ("issues %s killed with %s: it may have been refreshing the auth "
+            "token, so an auth expiry right after may come from this kill"
+            % (" ".join(args[:2]), how))
+    tail = _log_tail(stderr or "", ISSUES_STDERR_MAX)
+    return line + "; stderr: " + tail if tail else line
+
+
+def _signal_group(p, sig):
+    """Send `sig` to the call's process group: the CLI and any children
+    it started (start_new_session). Never after the CLI is reaped (its
+    pid may be reused)."""
+    if p.returncode is not None:
+        return
+    try:
+        os.killpg(p.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        # Gone, or (macOS: EPERM) only the exited CLI is left: signal it
+        # alone; send_signal skips a process that has exited.
+        p.send_signal(sig)
+
+
+def _latest(stderr, older):
+    """TimeoutExpired.stderr holds all stderr so far, or None."""
+    return stderr if stderr is not None else older
+
+
+def _close_pipes(p):
+    for f in (p.stdout, p.stderr):
+        if f is not None:
+            f.close()
+
+
+def _reap(p, stderr):
+    """Reap a SIGKILLed call; return its stderr. Output still open after
+    ISSUES_REAP_WAIT seconds (a process outside the group holds the
+    pipes) is dropped unread. Always reaps, whatever is raised."""
+    try:
+        return p.communicate(timeout=ISSUES_REAP_WAIT)[1]
+    except subprocess.TimeoutExpired as e:
+        return _latest(e.stderr, stderr)
+    finally:
+        _close_pipes(p)
+        p.wait()
+
+
+def _stop_issues(p, stderr):
+    """Stop a running `issues` call; return (sigkill, stderr).
+
+    SIGTERM to its process group first: the call may be refreshing the
+    auth token, and on SIGTERM the CLI saves the new tokens before it
+    exits, while SIGKILL can lose them after the old refresh token is
+    already revoked (#812). SIGKILL only if it is still running
+    ISSUES_TERM_GRACE seconds later. Always reaped, pipes closed."""
+    _signal_group(p, signal.SIGTERM)
+    try:
+        # communicate, not wait: the pipes keep draining, so a CLI that
+        # writes while it saves its tokens cannot block on a full pipe.
+        return False, p.communicate(timeout=ISSUES_TERM_GRACE)[1]
+    except subprocess.TimeoutExpired as e:
+        stderr = _latest(e.stderr, stderr)
+    except BaseException:  # e.g. undecodable output: kill now, still reap
+        _signal_group(p, signal.SIGKILL)
+        _reap(p, stderr)
+        raise
+    _signal_group(p, signal.SIGKILL)
+    return True, _reap(p, stderr)
+
+
+def _issues_run(args, log=None):
+    """Run `issues args`; return (returncode, stdout, stderr).
+
+    The CLI runs in its own session (process group), stdin /dev/null. A
+    call still running after ISSUES_TIMEOUT seconds is stopped by
+    _stop_issues; the kill is logged through `log` (one line) and raised
+    as IssuesError (a network error). A watcher stopped mid-call
+    (SIGTERM, SIGINT, SystemExit) stops the call the same way, unlogged,
+    before it exits.
+
+    The own session also means a watcher that is SIGKILLed or crashes,
+    or a kill sent to its process group, no longer reaches an in-flight
+    call: the CLI runs on alone. It can finish and save a refresh, but a
+    hung one keeps the auth lock fresh with its heartbeat until it exits,
+    so other `issues` calls wait up to 15 s and then go on unlocked."""
+    try:
+        p = subprocess.Popen(["issues", *args], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, start_new_session=True)
+    except OSError as e:
+        raise IssuesError("issues %s: %s" % (args[0], e))
+    try:
+        out, err = p.communicate(timeout=ISSUES_TIMEOUT)
+        return p.returncode, out, err
+    except subprocess.TimeoutExpired as e:
+        err = e.stderr
+    except BaseException:
+        # SIGTERM/SIGINT make the watcher raise SystemExit: a bare SIGKILL
+        # here is the mid-refresh kill #812 is about.
+        if p.poll() is None:
+            _stop_issues(p, None)
+        else:
+            _close_pipes(p)
+        raise
+    sigkill, err = _stop_issues(p, err)
+    if log:
+        log(_issues_kill_line(args, sigkill, err))
+    raise IssuesError("issues %s: timed out after %s seconds"
+                      % (" ".join(args[:2]), ISSUES_TIMEOUT))
+
+
+def issues_json(args, opener=None, log=None):
     """Run the `issues` CLI and parse its JSON (preceded by a spinner line).
     `opener` forces the first JSON char ('{' or '['); default: whichever
-    comes first."""
-    try:
-        p = subprocess.run(["issues", *args], capture_output=True, text=True,
-                           timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise IssuesError("issues %s: %s" % (args[0], e))
+    comes first. `log(line)` reports a slow call that was killed."""
+    returncode, stdout, stderr = _issues_run(args, log)
     # Only a failed call's stderr can mean expired auth: a successful
     # `ticket get` prints ticket text, which may quote the error (#769).
-    if p.returncode != 0 and _AUTH_ERR_RE.search(p.stderr or ""):
+    if returncode != 0 and _AUTH_ERR_RE.search(stderr or ""):
         raise AuthExpired()
-    if p.returncode != 0:
+    if returncode != 0:
         # stderr only: is_network_error scans this text, and stdout can
         # hold ticket text (#769).
         raise IssuesError("issues %s failed: %s"
-                          % (" ".join(args[:2]), (p.stderr or "")[-300:]))
-    stdout = p.stdout or ""
+                          % (" ".join(args[:2]), (stderr or "")[-300:]))
+    stdout = stdout or ""
     if opener:
         i = stdout.find(opener)
     else:
@@ -932,13 +1103,15 @@ def issues_json(args, opener=None):
 
 
 class Issues:
-    """Thin wrapper over the `issues` CLI."""
+    """Thin wrapper over the `issues` CLI. `log` gets a line when a slow
+    call is killed; the Watcher sets it to its own log (#812)."""
 
-    def __init__(self, project):
+    def __init__(self, project, log=None):
         self.project = project
+        self.log = log
 
     def _run(self, *args):
-        return issues_json(args)
+        return issues_json(args, log=self.log)
 
     def list_state(self, state):
         """Return [{number, state, blockers:[...]}] for a state."""
@@ -1144,8 +1317,12 @@ class Watcher:
         self.state_dir = state_dir
         self.state_path = os.path.join(state_dir, "state.json")
         self._log = log or self._file_log
+        # A killed slow `issues` call is logged to our log (#812).
+        if getattr(issues, "log", False) is None:
+            issues.log = self.log
         self.auth_logged = False
         self._auth_hit = False
+        self._auth_ticks = 0  # ticks that hit AUTH EXPIRED this outage
         self._net_hit = False
         self._net_unknown = False
         self._net_fails = 0
@@ -1260,8 +1437,10 @@ class Watcher:
                 self.log_once(("tickerr", repr(e)), "tick error: %r" % (e,))
         else:
             if not self._auth_hit:
-                self.auth_logged = False
+                self._auth_ok()
         finally:
+            if self._auth_hit:
+                self._count_auth_tick()
             self._update_net()
             self._check_self()
             try:
@@ -1328,6 +1507,22 @@ class Watcher:
         if not self.auth_logged:
             self.auth_logged = True
             self.log(AUTH_MSG)
+
+    def _count_auth_tick(self):
+        """Count a tick that hit AUTH EXPIRED. While it lasts, the line is
+        repeated with the count every AUTH_REPEAT_TICKS ticks."""
+        self._auth_ticks += 1
+        n = self._auth_ticks
+        if n > 1 and n % AUTH_REPEAT_TICKS == 0:
+            self.log(auth_still_message(n))
+
+    def _auth_ok(self):
+        """A clean tick with no AUTH EXPIRED: end the outage, if any."""
+        self.auth_logged = False
+        n, self._auth_ticks = self._auth_ticks, 0
+        if n:
+            self.log("%s after %d tick%s"
+                     % (AUTH_RESTORED_MSG, n, "" if n == 1 else "s"))
 
     def _tick(self):
         if not self._live_adopted:
@@ -2735,6 +2930,50 @@ def issues_self_login(run=subprocess.run):
     return m.group(1) if m else None
 
 
+ISSUES_CLI_FIX = ("build services/issues-cli from current source (npm ci && "
+                  "npm run build) and put it on PATH: `npm link` there, or a "
+                  "shim running `node <repo>/services/issues-cli/dist/index.js"
+                  " \"$@\"` first on PATH")
+
+
+def issues_cli_api_url(env=None, home=None):
+    """The issues API URL the `issues` CLI will use, mirroring its getApiUrl
+    (services/issues-cli/src/config.ts): a non-empty ISSUES_API_URL, then a
+    truthy apiUrl in ~/.issues-cli/config.json. None when it would fall back
+    to its http://localhost:4000 default (#815)."""
+    env = os.environ if env is None else env
+    if env.get("ISSUES_API_URL"):
+        return env["ISSUES_API_URL"]
+    home = home or os.path.expanduser("~")
+    try:
+        with open(os.path.join(home, ".issues-cli", "config.json")) as f:
+            url = json.load(f).get("apiUrl")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return url or None
+
+
+def preflight(hub_url, env=None, which=shutil.which, home=None):
+    """Host prerequisites, checked once at startup so a missing one is one
+    clear line instead of an IssuesError on every tick (#815). Returns that
+    line, or None when all are present."""
+    missing = []
+    if not which("issues"):
+        missing.append("`issues` CLI not found on PATH (%s)" % ISSUES_CLI_FIX)
+    if not issues_cli_api_url(env, home):
+        missing.append("no issues API URL, so the CLI would use "
+                       "http://localhost:4000 (export ISSUES_API_URL=<graphql "
+                       "URL, e.g. https://cadence.example.com/graphql> or set "
+                       "apiUrl in ~/.issues-cli/config.json; for a local "
+                       "server, export ISSUES_API_URL=http://localhost:4000)")
+    if not hub_url:
+        missing.append("no agent-hub URL (export CADENCE_API_URL=<hub base "
+                       "URL, e.g. https://cadence.example.com> or pass --hub)")
+    if not missing:
+        return None
+    return "watcher prerequisites missing: " + "; ".join(missing)
+
+
 def cmd_peek(args):
     api = os.environ.get("CADENCE_API_URL", "").rstrip("/")
     hub_url = args.hub or (api + "/api/v1" if api else "")
@@ -2813,8 +3052,9 @@ def main(argv=None):
                      "in CLAUDE.md; this watcher only supports issues-api")
     api = os.environ.get("CADENCE_API_URL", "").rstrip("/")
     hub_url = args.hub or (api + "/api/v1" if api else "")
-    if not hub_url:
-        sys.exit("set CADENCE_API_URL or pass --hub")
+    problem = preflight(hub_url)
+    if problem:
+        sys.exit(problem)
     try:
         hub = Hub(hub_url)
     except ValueError as e:

@@ -75,6 +75,37 @@ describe("ensureInit", () => {
     expect(text).toContain("https://issues.example.test/graphql");
   });
 
+  // #812 review: never pass on a ClientError's dump of the request and response.
+  it("describes a request error during init from its parts", () => {
+    const response = { status: 502, body: "<html>Bad Gateway</html>" };
+    const request = { query: "mutation AuthenticateWithGitHubPAT", variables: { token: "ghp_SECRET" } };
+    const err = Object.assign(new Error(`GraphQL Error (Code: 502): ${JSON.stringify({ response, request })}`), {
+      response,
+      request,
+    });
+
+    expect(initFailureMessage(err)).toBe("Initialization failed: HTTP 502");
+  });
+
+  it("warns about an unresolvable project name without the request dump", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    mockGetAuthToken.mockReturnValue("tok");
+    mockGetDefaultProjectName.mockReturnValue("proj");
+    const response = { status: 200, errors: [{ message: "Project\x1b[2J lookup failed", extensions: { code: "INTERNAL_SERVER_ERROR" } }] };
+    const request = { query: "query GetProjectByName($name: String!)", variables: { name: "proj" } };
+    mockResolveProjectName.mockRejectedValueOnce(
+      Object.assign(new Error(`Project lookup failed: ${JSON.stringify({ response, request })}`), { response, request }),
+    );
+
+    await runInit(); // Directly: ensureInit would cache the success for the tests below.
+
+    const written = stderr.mock.calls.map(([s]) => String(s)).join("");
+    expect(written).toContain(
+      'Warning: Could not resolve project name "proj": Project lookup failed (INTERNAL_SERVER_ERROR)\n',
+    );
+    expect(written).not.toContain("GetProjectByName");
+  });
+
   // Runs last among the ensureInit tests: a successful init stays cached until resetInitForTests.
   it("clears the init promise after a failure so the next call retries", async () => {
     mockBootstrapAuth
