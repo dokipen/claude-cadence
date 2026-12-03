@@ -14,7 +14,7 @@ vi.mock("graphql-request", () => {
 });
 
 vi.mock("../config.js", () => ({
-  getApiUrl: () => "http://localhost:4000/graphql",
+  resolveApiUrl: () => ({ url: "http://localhost:4000/graphql", source: "default" }),
   getAuthToken: () => "test-token",
   getDefaultProjectId: () => "proj-default",
   getDefaultProjectName: () => undefined,

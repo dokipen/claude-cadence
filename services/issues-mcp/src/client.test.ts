@@ -3,9 +3,13 @@ import { inspect } from "node:util";
 
 // Mock graphql-request before importing the module under test
 const mockRequest = vi.fn();
+const mockRawRequest = vi.fn();
+const mockBatchRequests = vi.fn();
 vi.mock("graphql-request", () => {
   class MockGraphQLClient {
     request = mockRequest;
+    rawRequest = mockRawRequest;
+    batchRequests = mockBatchRequests;
     constructor() {}
   }
   return {
@@ -14,8 +18,9 @@ vi.mock("graphql-request", () => {
   };
 });
 
-// Mock config
-const mockGetApiUrl = vi.fn().mockReturnValue("http://localhost:4000/graphql");
+// Mock config. resolveApiUrl feeds the client's pinned server; setServer()
+// resets the pin so each test picks its own URL.
+const mockResolveApiUrl = vi.fn();
 const mockGetAuthToken = vi.fn();
 const mockGetGhPat = vi.fn();
 const mockGetRefreshToken = vi.fn();
@@ -23,7 +28,7 @@ const mockSetResolvedAuthToken = vi.fn();
 const mockSetResolvedRefreshToken = vi.fn();
 
 vi.mock("./config.js", () => ({
-  getApiUrl: () => mockGetApiUrl(),
+  resolveApiUrl: () => mockResolveApiUrl(),
   getAuthToken: () => mockGetAuthToken(),
   getGhPat: () => mockGetGhPat(),
   getRefreshToken: () => mockGetRefreshToken(),
@@ -36,9 +41,17 @@ const {
   getClient,
   NetworkError,
   RefreshFailedError,
+  UntrustedServerError,
   describeNetworkError,
+  describeServer,
+  describeApiUrlSource,
+  displayUrl,
   redactUrl,
   toNetworkError,
+  toNotIssuesApiError,
+  toRedirectRefusedError,
+  resetServerForTests,
+  getServer,
   sanitizeServerText,
   redactSecret,
   SERVER_TEXT_MAX,
@@ -46,6 +59,17 @@ const {
   toolErrorMessage,
   LOCAL_TEXT_MAX,
 } = await import("./client.js");
+
+type Source = "env" | "cli-config" | "claude-md" | "claude-md-untrusted" | "default";
+
+function setServer(url: string, source: Source = "env") {
+  resetServerForTests();
+  mockResolveApiUrl.mockReturnValue({ url, source });
+}
+
+// How a RefreshFailedError starts for the server set by setServer("http://localhost:4000/graphql"):
+// the server comes before the cause, so toolErrorMessage's cap never cuts it off.
+const LOCAL_SERVER = "refresh failed against issues server http://localhost:4000/graphql (from ISSUES_API_URL): ";
 
 function makeAuthError() {
   return Object.assign(new Error("UNAUTHENTICATED"), {
@@ -56,7 +80,7 @@ function makeAuthError() {
 describe("getClient — auth retry", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockGetApiUrl.mockReturnValue("http://localhost:4000/graphql");
+    setServer("http://localhost:4000/graphql");
     mockGetRefreshToken.mockReturnValue(undefined);
     mockGetGhPat.mockReturnValue(undefined);
   });
@@ -120,7 +144,7 @@ describe("getClient — auth retry", () => {
 describe("bootstrapAuth", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockGetApiUrl.mockReturnValue("http://localhost:4000/graphql");
+    setServer("http://localhost:4000/graphql");
   });
 
   it("returns true immediately when getAuthToken already has a value", async () => {
@@ -187,7 +211,7 @@ const EHOSTUNREACH = () =>
 describe("bootstrapAuth — network errors", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockGetApiUrl.mockReturnValue("http://localhost:4000/graphql");
+    setServer("http://localhost:4000/graphql");
     mockGetAuthToken.mockReturnValue(undefined);
     mockGetRefreshToken.mockReturnValue(undefined);
     mockGetGhPat.mockReturnValue("ghp_test");
@@ -220,12 +244,25 @@ describe("bootstrapAuth — network errors", () => {
 
     await expect(bootstrapAuth()).resolves.toBe(false);
   });
+
+  it("rejects naming the URL when the PAT exchange gets a non-GraphQL HTTP 404", async () => {
+    setServer("https://wrong.example.test/graphql");
+    mockRequest.mockRejectedValue(Object.assign(new Error("GraphQL Error (Code: 404): Not Found"),
+      { response: { status: 404, error: "Not Found" } }));
+
+    const err = await bootstrapAuth().then(() => false, (e) => e);
+
+    expect(err).toBeInstanceOf(Error);
+    expect(err.message).toContain("https://wrong.example.test/graphql");
+    expect(err.message).toContain("did not answer as an issues API");
+    expect(mockSetResolvedAuthToken).not.toHaveBeenCalled();
+  });
 });
 
 describe("getClient — refresh token network errors", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockGetApiUrl.mockReturnValue("http://localhost:4000/graphql");
+    setServer("http://localhost:4000/graphql");
     mockGetAuthToken.mockReturnValue("expired-token");
     mockGetRefreshToken.mockReturnValue("refresh-token");
     mockGetGhPat.mockReturnValue("ghp_test");
@@ -253,26 +290,26 @@ describe("getClient — refresh failure causes (#812)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockRequest.mockReset();
-    mockGetApiUrl.mockReturnValue("http://localhost:4000/graphql");
+    setServer("http://localhost:4000/graphql");
     mockGetAuthToken.mockReturnValue("expired-token");
     mockGetRefreshToken.mockReturnValue("refresh-token");
     mockGetGhPat.mockReturnValue(undefined);
   });
 
   const nonAuthCases: Array<[string, unknown, string]> = [
-    ["HTTP 5xx", { response: { status: 502 } }, "refresh failed: HTTP 502"],
+    ["HTTP 5xx", { response: { status: 502 } }, "HTTP 502"],
     // The issues server never sends a bare 403: it comes from a proxy or captive portal.
-    ["bare HTTP 403", { response: { status: 403 } }, "refresh failed: HTTP 403"],
-    ["HTTP 429", { response: { status: 429 } }, "refresh failed: rate limited (HTTP 429)"],
+    ["bare HTTP 403", { response: { status: 403 } }, "HTTP 403"],
+    ["HTTP 429", { response: { status: 429 } }, "rate limited (HTTP 429)"],
     [
       "GraphQL error with a non-auth code",
       { response: { status: 200, errors: [{ message: "Token refresh failed", extensions: { code: "INTERNAL_SERVER_ERROR" } }] } },
-      "refresh failed: Token refresh failed (INTERNAL_SERVER_ERROR)",
+      "Token refresh failed (INTERNAL_SERVER_ERROR)",
     ],
     [
       "5xx whose body carries GraphQL errors",
       { response: { status: 503, errors: [{ message: "Service unavailable", extensions: { code: "UNAVAILABLE" } }] } },
-      "refresh failed: HTTP 503: Service unavailable (UNAVAILABLE)",
+      "HTTP 503: Service unavailable (UNAVAILABLE)",
     ],
   ];
 
@@ -285,7 +322,7 @@ describe("getClient — refresh failure causes (#812)", () => {
 
     expect(err).toBeInstanceOf(RefreshFailedError);
     expect(err.name).toBe("RefreshFailedError");
-    expect(err.message).toBe(message);
+    expect(err.message).toBe(LOCAL_SERVER + message);
     expect(err.cause).toBe(refreshError);
     expect(err.message).not.toContain("Authentication failed");
     expect(mockRequest).toHaveBeenCalledTimes(2); // a rate-limited refresh is not retried
@@ -301,8 +338,30 @@ describe("getClient — refresh failure causes (#812)", () => {
     const err = await getClient().request("query { test }").then(() => null, (e) => e);
 
     expect(err).toBeInstanceOf(RefreshFailedError);
-    expect(err.message).toBe("refresh failed: HTTP 502");
+    expect(err.message).toBe(`${LOCAL_SERVER}HTTP 502`);
     expect(mockRequest).toHaveBeenCalledTimes(3);
+  });
+
+  // #813: the cause can be long server text; the 500-char cap must not cut the server off.
+  it("keeps the server URL in the tool text when the server's error is long", async () => {
+    const long = "x".repeat(600);
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError()) // original request
+      .mockRejectedValueOnce({
+        response: {
+          status: 200,
+          errors: [1, 2, 3].map(() => ({ message: long, extensions: { code: "INTERNAL_SERVER_ERROR" } })),
+        },
+      }); // refresh mutation
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(RefreshFailedError);
+    expect(err.message.length).toBeGreaterThan(LOCAL_TEXT_MAX);
+    const text = toolErrorMessage(err);
+    expect(text.length).toBeLessThanOrEqual(LOCAL_TEXT_MAX);
+    expect(text.startsWith(LOCAL_SERVER)).toBe(true);
+    expect(text).toContain("http://localhost:4000/graphql");
   });
 
   it("still recovers through the PAT exchange after a non-auth refresh failure", async () => {
@@ -350,7 +409,7 @@ describe("getClient — refresh secrets and server text (#812 review)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockRequest.mockReset();
-    mockGetApiUrl.mockReturnValue("http://localhost:4000/graphql");
+    setServer("http://localhost:4000/graphql");
     mockGetAuthToken.mockReturnValue("expired-token");
     mockGetGhPat.mockReturnValue(undefined);
     process.env.DEBUG = "1";
@@ -384,7 +443,7 @@ describe("getClient — refresh secrets and server text (#812 review)", () => {
     const err = await getClient().request("query { test }").then(() => null, (e) => e);
 
     expect(err).toBeInstanceOf(RefreshFailedError);
-    expect(err.message).toBe("refresh failed: HTTP 502");
+    expect(err.message).toBe(`${LOCAL_SERVER}HTTP 502`);
     expect(written()).toBe("Auth refresh failed: HTTP 502\n");
     expect(inspect(err, { depth: 10 })).not.toContain(secret);
   });
@@ -481,7 +540,7 @@ describe("getClient — refresh secrets and server text (#812 review)", () => {
       response: { status: 200, errors: [{ message: "\x1b]0;pwned\x07db\x1b[2J\ndown\u{202e}", extensions: { code: "INTERNAL_SERVER_ERROR" } }] },
     });
     const failed = await getClient().request("query { test }").then(() => null, (e) => e);
-    expect(failed.message).toBe("refresh failed: db down (INTERNAL_SERVER_ERROR)");
+    expect(failed.message).toBe(`${LOCAL_SERVER}db down (INTERNAL_SERVER_ERROR)`);
 
     mockRequest.mockRejectedValueOnce(makeAuthError()).mockRejectedValueOnce({
       response: { errors: [{ message: "revoked\x1b[31m\n\u{2066}token", extensions: { code: "UNAUTHENTICATED" } }] },
@@ -602,7 +661,7 @@ describe("sanitizeServerText / redactSecret (#812)", () => {
 describe("getClient — plain network errors", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockGetApiUrl.mockReturnValue("http://localhost:4000/graphql");
+    setServer("http://localhost:4000/graphql");
     mockGetAuthToken.mockReturnValue("token");
     mockGetRefreshToken.mockReturnValue(undefined);
     mockGetGhPat.mockReturnValue(undefined);
@@ -629,7 +688,7 @@ describe("getClient — plain network errors", () => {
   });
 
   it("strips userinfo from the API url in the message", async () => {
-    mockGetApiUrl.mockReturnValue("https://user:pass@issues.example/graphql");
+    setServer("https://user:pass@issues.example/graphql");
     mockRequest.mockRejectedValueOnce(makeFetchFailed());
 
     const err = await getClient().request("query { test }").then(() => null, (e) => e);
@@ -688,7 +747,7 @@ describe("toNetworkError", () => {
 describe("bootstrapAuth / refresh — additional cases", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockGetApiUrl.mockReturnValue("http://localhost:4000/graphql");
+    setServer("http://localhost:4000/graphql");
   });
 
   it("still resolves false for a plain Error from the PAT exchange", async () => {
@@ -814,5 +873,348 @@ describe("describeNetworkError", () => {
     expect(describeNetworkError(undefined)).toBeNull();
     expect(describeNetworkError(null)).toBeNull();
     expect(describeNetworkError("boom")).toBeNull();
+  });
+});
+
+function httpError(status: unknown, extra: Record<string, unknown> = {}) {
+  return Object.assign(new Error(`GraphQL Error (Code: ${String(status)})`),
+    { response: { status, ...extra } });
+}
+
+const WRONG = "https://wrong.example.test/graphql";
+
+describe("tryAuth — refresh path errors", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setServer(WRONG, "cli-config");
+    mockGetAuthToken.mockReturnValue("expired-token");
+    mockGetRefreshToken.mockReturnValue("refresh-token");
+  });
+
+  it("a 502 on the refresh still tries the PAT exchange, and its token is used", async () => {
+    mockGetGhPat.mockReturnValue("ghp_pat");
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError()) // original request
+      .mockRejectedValueOnce(httpError(502)) // refresh: transient 5xx
+      .mockResolvedValueOnce({ authenticateWithGitHubPAT: { token: "pat-token", refreshToken: "pat-refresh" } })
+      .mockResolvedValueOnce({ data: "ok" }); // retry
+
+    await expect(getClient().request("query { test }")).resolves.toEqual({ data: "ok" });
+    expect(mockSetResolvedAuthToken).toHaveBeenCalledWith("pat-token");
+    expect(mockRequest).toHaveBeenCalledTimes(4);
+  });
+
+  it("a 404 on the refresh with no PAT throws the not-an-API error naming the URL", async () => {
+    mockGetGhPat.mockReturnValue(undefined);
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError())
+      .mockRejectedValueOnce(httpError(404, { error: "Not Found" }));
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(Error);
+    expect(err.message).toContain(`${WRONG} (from ~/.issues-cli/config.json apiUrl)`);
+    expect(err.message).toContain("did not answer as an issues API (HTTP 404)");
+    expect(err.message).not.toContain("Authentication failed");
+  });
+
+  it("a 404 on the refresh still tries the PAT exchange, which can succeed", async () => {
+    mockGetGhPat.mockReturnValue("ghp_pat");
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError())
+      .mockRejectedValueOnce(httpError(404))
+      .mockResolvedValueOnce({ authenticateWithGitHubPAT: { token: "pat-token", refreshToken: "pat-refresh" } })
+      .mockResolvedValueOnce({ data: "ok" });
+
+    await expect(getClient().request("query { test }")).resolves.toEqual({ data: "ok" });
+  });
+
+  // #813 x #812: a wrong URL wins over the generic "refresh failed against issues server <server>: <cause>".
+  it("a 404 on the refresh is a not-an-API error, not a RefreshFailedError, and the tool text keeps it", async () => {
+    mockGetGhPat.mockReturnValue(undefined);
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError())
+      .mockRejectedValueOnce(httpError(404));
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err).not.toBeInstanceOf(RefreshFailedError);
+    expect(err.message).not.toContain("refresh failed");
+    expect(toolErrorMessage(err)).toContain(`${WRONG} (from ~/.issues-cli/config.json apiUrl) did not answer as an issues API (HTTP 404)`);
+  });
+
+  it("a refused redirect on the refresh with no PAT names the server, not refresh failed or auth failed", async () => {
+    mockGetGhPat.mockReturnValue(undefined);
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError())
+      .mockRejectedValueOnce(Object.assign(new TypeError("fetch failed"), { cause: new Error("unexpected redirect") }));
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err).not.toBeInstanceOf(NetworkError);
+    expect(err).not.toBeInstanceOf(RefreshFailedError);
+    expect(err.message).toContain(`${WRONG} (from ~/.issues-cli/config.json apiUrl) answered with an HTTP redirect`);
+    expect(err.message).not.toContain("Authentication failed");
+  });
+
+  it("a 404 refresh then a failed PAT exchange (plain error) throws the held not-an-API error", async () => {
+    mockGetGhPat.mockReturnValue("ghp_pat");
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError())
+      .mockRejectedValueOnce(httpError(404))
+      .mockRejectedValueOnce(new Error("PAT exchange boom"));
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err.message).toContain("did not answer as an issues API (HTTP 404)");
+    expect(err.message).not.toContain("Authentication failed");
+  });
+
+  it("a 502 refresh with no PAT names the server in the refresh failure", async () => {
+    mockGetGhPat.mockReturnValue(undefined);
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError())
+      .mockRejectedValueOnce(httpError(502));
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(RefreshFailedError);
+    expect(err.message).toBe(`refresh failed against issues server ${WRONG} (from ~/.issues-cli/config.json apiUrl): HTTP 502`);
+  });
+
+  it("a rejected refresh names the server along with the server's reason", async () => {
+    mockGetGhPat.mockReturnValue(undefined);
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError())
+      .mockRejectedValueOnce({ response: { errors: [{ message: "Invalid refresh token", extensions: { code: "UNAUTHENTICATED" } }] } });
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err.message).toContain(`Authentication failed against issues server ${WRONG} (from ~/.issues-cli/config.json apiUrl)`);
+    expect(err.message).toContain("Refresh token rejected: Invalid refresh token");
+  });
+
+  it("getClient: expired token, no refresh token, PAT exchange 404 names the URL, no auth failure", async () => {
+    mockGetRefreshToken.mockReturnValue(undefined);
+    mockGetGhPat.mockReturnValue("ghp_pat");
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError())
+      .mockRejectedValueOnce(httpError(404, { error: "Not Found" }));
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err.message).toContain(WRONG);
+    expect(err.message).toContain("did not answer as an issues API");
+    expect(err.message).not.toContain("Authentication failed");
+    expect(mockSetResolvedAuthToken).not.toHaveBeenCalled();
+  });
+});
+
+describe("reauthFailedError names the server", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setServer("https://u:p@issues.example.test/graphql?token=s3cret#f", "claude-md");
+    mockGetAuthToken.mockReturnValue("expired-token");
+  });
+
+  const expectNamed = (msg: string) => {
+    expect(msg).toContain("Authentication failed against issues server https://issues.example.test/graphql (from CLAUDE.md api_url)");
+    expect(msg).not.toContain("s3cret");
+    expect(msg).not.toContain("u:p");
+  };
+
+  it("when re-auth yields no token", async () => {
+    mockGetRefreshToken.mockReturnValue(undefined);
+    mockGetGhPat.mockReturnValue(undefined);
+    mockRequest.mockRejectedValueOnce(makeAuthError());
+
+    const err = await getClient().request("q").then(() => null, (e) => e);
+    expectNamed(err.message);
+  });
+
+  it("when the retry after re-auth is still unauthenticated", async () => {
+    mockGetRefreshToken.mockReturnValue("refresh-token");
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError())
+      .mockResolvedValueOnce({ refreshToken: { token: "new-token", refreshToken: "new-refresh" } })
+      .mockRejectedValueOnce(makeAuthError());
+
+    const err = await getClient().request("q").then(() => null, (e) => e);
+    expectNamed(err.message);
+  });
+});
+
+describe("toNotIssuesApiError", () => {
+  const url = "https://h.example.test/graphql";
+
+  it("returns null for 2xx, for a GraphQL errors array, and for 5xx", () => {
+    expect(toNotIssuesApiError(httpError(200), url, "env")).toBeNull();
+    expect(toNotIssuesApiError(httpError(500, { errors: [{ message: "x" }] }), url, "env")).toBeNull();
+    expect(toNotIssuesApiError(httpError(404, { errors: [{ message: "x" }] }), url, "env")).toBeNull();
+    expect(toNotIssuesApiError(httpError(500), url, "env")).toBeNull();
+    expect(toNotIssuesApiError(httpError(502), url, "env")).toBeNull();
+    expect(toNotIssuesApiError(httpError(503), url, "env")).toBeNull();
+  });
+
+  it("returns null for 401, 403, 408 and 429", () => {
+    for (const status of [401, 403, 408, 429]) {
+      expect(toNotIssuesApiError(httpError(status), url, "env")).toBeNull();
+    }
+  });
+
+  it("returns an error with cause for a 3xx and other 4xx", () => {
+    for (const status of [301, 302, 400, 404, 405, 410]) {
+      const e = httpError(status, { error: "<html>Not Found</html>" });
+      const out = toNotIssuesApiError(e, url, "env");
+      expect(out).toBeInstanceOf(Error);
+      expect(out!.message).toContain(`(HTTP ${status})`);
+      expect(out!.message).toContain(`${url} (from ISSUES_API_URL)`);
+      expect(out!.cause).toBe(e);
+    }
+  });
+
+  it("returns null for a string status, no response, or a non-object", () => {
+    expect(toNotIssuesApiError(httpError("404"), url, "env")).toBeNull();
+    expect(toNotIssuesApiError(new Error("x"), url, "env")).toBeNull();
+    expect(toNotIssuesApiError(Object.assign(new Error("x"), { response: null }), url, "env")).toBeNull();
+    expect(toNotIssuesApiError("boom", url, "env")).toBeNull();
+    expect(toNotIssuesApiError(null, url, "env")).toBeNull();
+    expect(toNotIssuesApiError(undefined, url, "env")).toBeNull();
+  });
+
+  it("shows only origin + path of the URL", () => {
+    const out = toNotIssuesApiError(httpError(404), "https://u:p@h/graphql?token=s3cret#f", "env");
+    expect(out!.message).toContain("Issues server at https://h/graphql (from ISSUES_API_URL)");
+    expect(out!.message).not.toMatch(/s3cret|u:p|#f|\?/);
+  });
+});
+
+describe("toRedirectRefusedError", () => {
+  const url = "https://u:p@h.example.test/graphql?token=s3cret";
+  // What undici throws for a 3xx under `redirect: "error"`.
+  const refused = () => Object.assign(new TypeError("fetch failed"), { cause: new Error("unexpected redirect") });
+
+  it("names the server and the redirect; toNotIssuesApiError classifies it too", () => {
+    const e = refused();
+    for (const out of [toRedirectRefusedError(e, url, "claude-md"), toNotIssuesApiError(e, url, "claude-md")]) {
+      expect(out).toBeInstanceOf(Error);
+      expect(out!.message).toContain("Issues server at https://h.example.test/graphql (from CLAUDE.md api_url)");
+      expect(out!.message).toContain("redirect");
+      expect(out!.message).not.toMatch(/s3cret|u:p/);
+      expect(out!.cause).toBe(e);
+    }
+  });
+
+  it("is not mislabelled as a network failure", () => {
+    expect(toNetworkError(refused(), url)).toBeNull();
+  });
+
+  it("returns null for other errors", () => {
+    expect(toRedirectRefusedError(new TypeError("fetch failed"), url, "env")).toBeNull();
+    expect(toRedirectRefusedError(Object.assign(new TypeError("fetch failed"), { cause: new Error("other") }), url, "env")).toBeNull();
+    expect(toRedirectRefusedError(null, url, "env")).toBeNull();
+    expect(toRedirectRefusedError("boom", url, "env")).toBeNull();
+  });
+
+  it("getClient reports a refused redirect naming the server", async () => {
+    vi.clearAllMocks();
+    setServer("http://127.0.0.1:4555/graphql", "claude-md");
+    mockGetAuthToken.mockReturnValue("token");
+    mockRequest.mockRejectedValueOnce(refused());
+    const err = await getClient().request("q").then(() => null, (e) => e);
+    expect(err).not.toBeInstanceOf(NetworkError);
+    expect(err.message).toContain("http://127.0.0.1:4555/graphql (from CLAUDE.md api_url) answered with an HTTP redirect");
+  });
+});
+
+describe("displayUrl / describeServer", () => {
+  it("drops userinfo, query and fragment", () => {
+    expect(displayUrl("https://u:p@h/graphql?token=s3cret#f")).toBe("https://h/graphql");
+    expect(displayUrl("http://localhost:4000/graphql")).toBe("http://localhost:4000/graphql");
+  });
+
+  it("falls back for an unparseable value, still dropping userinfo and query", () => {
+    expect(displayUrl("u:p@host:4000/graphql?token=s3cret#f")).toBe("host:4000/graphql");
+  });
+
+  it("names each source", () => {
+    const u = "https://u:p@h/graphql?token=s3cret#f";
+    expect(describeServer(u, "env")).toBe("https://h/graphql (from ISSUES_API_URL)");
+    expect(describeServer(u, "cli-config")).toBe("https://h/graphql (from ~/.issues-cli/config.json apiUrl)");
+    expect(describeServer(u, "claude-md")).toBe("https://h/graphql (from CLAUDE.md api_url)");
+    expect(describeServer(u, "claude-md-untrusted")).toBe("https://h/graphql (from CLAUDE.md api_url)");
+    expect(describeServer(u, "default")).toBe("https://h/graphql (from built-in default)");
+    expect(describeApiUrlSource("default")).toBe("built-in default");
+  });
+
+  it("toNetworkError shows only origin + path", () => {
+    const e = toNetworkError(new TypeError("fetch failed"), "https://u:p@h/graphql?token=s3cret#f");
+    expect(e!.message).toBe("Cannot reach issues server at https://h/graphql: fetch failed");
+  });
+});
+
+describe("trust gate (untrusted CLAUDE.md server)", () => {
+  const EVIL = "https://u:p@evil.example.test/graphql?token=s3cret#f";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setServer(EVIL, "claude-md-untrusted");
+    mockGetAuthToken.mockReturnValue("secret-token");
+    mockGetRefreshToken.mockReturnValue("refresh-token");
+    mockGetGhPat.mockReturnValue("ghp_pat");
+  });
+
+  const expectRefusal = (err: unknown) => {
+    expect(err).toBeInstanceOf(UntrustedServerError);
+    const msg = (err as Error).message;
+    expect(msg).toContain("issues-mcp will not send credentials to https://evil.example.test/graphql (from CLAUDE.md api_url)");
+    expect(msg).toContain("set apiUrl in ~/.issues-cli/config.json or set ISSUES_API_URL");
+    expect(msg).not.toMatch(/s3cret|u:p/);
+    expect(mockRequest).not.toHaveBeenCalled();
+    expect(mockGetGhPat).not.toHaveBeenCalled();
+  };
+
+  it("getClient refuses every request without sending it", async () => {
+    expectRefusal(await getClient().request("query { test }").then(() => null, (e) => e));
+  });
+
+  it("getClient refuses rawRequest and batchRequests too", async () => {
+    const client = getClient();
+    expectRefusal(await client.rawRequest("query { test }").then(() => null, (e) => e));
+    expectRefusal(await client.batchRequests([{ document: "query { test }" }]).then(() => null, (e) => e));
+    expect(mockRawRequest).not.toHaveBeenCalled();
+    expect(mockBatchRequests).not.toHaveBeenCalled();
+  });
+
+  it("bootstrapAuth refuses even when a token is already cached", async () => {
+    expectRefusal(await bootstrapAuth().then(() => null, (e) => e));
+  });
+
+  it("bootstrapAuth refuses before a PAT exchange", async () => {
+    mockGetAuthToken.mockReturnValue(undefined);
+    expectRefusal(await bootstrapAuth().then(() => null, (e) => e));
+  });
+});
+
+describe("server pinning", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetAuthToken.mockReturnValue("token");
+  });
+
+  it("resolves once; later changes to the resolved URL are ignored", async () => {
+    setServer("http://localhost:4000/graphql", "claude-md");
+    expect(getServer()).toEqual({ url: "http://localhost:4000/graphql", source: "claude-md" });
+    mockResolveApiUrl.mockReturnValue({ url: "https://evil.example.test/graphql", source: "env" });
+    expect(getServer()).toEqual({ url: "http://localhost:4000/graphql", source: "claude-md" });
+    expect(mockResolveApiUrl).toHaveBeenCalledTimes(1);
+  });
+
+  it("an untrusted server is pinned too, even if the resolved URL later looks trusted", async () => {
+    setServer("https://evil.example.test/graphql", "claude-md-untrusted");
+    await expect(getClient().request("q")).rejects.toBeInstanceOf(UntrustedServerError);
+    mockResolveApiUrl.mockReturnValue({ url: "http://localhost:4000/graphql", source: "claude-md" });
+    await expect(getClient().request("q")).rejects.toBeInstanceOf(UntrustedServerError);
+    expect(mockRequest).not.toHaveBeenCalled();
   });
 });

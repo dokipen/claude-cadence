@@ -18,6 +18,7 @@ An issue-driven, multi-agent development workflow plugin for Claude Code.
 - `issues-api` — MCP tools for the issues microservice backend
 - `agent-service` — Interacting with the agentd service via agent-hub WebSocket API
 - `project-ops` — Shared worktree management scripts
+- `remote-test` — Delegate one test to an agent on another agentd host (iOS Simulator, Android device on a Mac) and wait for the result
 - `headless-browser` — Per-session headless Chromium and Playwright MCP for Linux agentd hosts, with human takeover over an SSH tunnel
 
 ### Agents (6 core specialists)
@@ -43,9 +44,15 @@ Consuming projects provide their own `CLAUDE.md` with:
 provider: github          # or "issues-api"
 api_url: http://localhost:4000  # required for issues-api
 project_id: <project-name-or-id> # required for issues-api (accepts name or CUID)
+
+## Remote Test
+ios_host: <agentd host name>      # optional: host for iOS Simulator tests
+android_host: <agentd host name>  # optional: Mac with the Android device attached
 ```
 
 The `Ticket Provider` section is optional. When omitted, the default provider is `github` (GitHub Issues via `gh` CLI), maintaining full backward compatibility.
+
+The `Remote Test` section is optional. It pins the host the `remote-test` skill uses for each device; without it, the skill picks any online macOS host with the repo's `<repo>-claude` profile.
 
 Agents read the project's `CLAUDE.md` to discover stack-specific commands and the ticket provider.
 

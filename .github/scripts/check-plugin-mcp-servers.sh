@@ -11,6 +11,11 @@
 # Usage: bash .github/scripts/check-plugin-mcp-servers.sh [repo-dir]
 #   repo-dir defaults to the current git checkout. Tracked files are copied
 #   from its working tree, so staged and modified files are what is tested.
+#
+# The issues-mcp entry (keyed by name; skipped if absent) also gets a URL
+# probe: the session cwd holds a CLAUDE.md whose "## Ticket Provider" api_url
+# points at a local stub GraphQL server, and one tool call must reach it. A
+# server that ignores CLAUDE.md and falls back to localhost:4000 fails (#813).
 
 set -euo pipefail
 
@@ -54,6 +59,58 @@ const servers = Object.entries(manifest.mcpServers ?? {});
 // Overridable so the self-test can exercise the timeout cheaply.
 const TIMEOUT_MS = Number(process.env.CHECK_PLUGIN_MCP_TIMEOUT_MS) || 20_000;
 const path = require("node:path");
+const http = require("node:http");
+
+// Per-server extra checks, keyed by mcpServers name. A probe's setup() runs
+// before spawn and returns { env, call, hit(), problem, close() }: env is
+// merged into the server env, call is the tools/call params sent after
+// tools/list, and the server passes only if hit() is true by the time the
+// call is answered.
+const probes = {
+  // issues-mcp must find its API URL from the session's CLAUDE.md when the
+  // manifest passes no env. The api_url has no /graphql suffix, so the
+  // server's normalization is exercised too. ISSUES_AUTH_TOKEN skips the gh
+  // PAT exchange, so the first tool call goes straight to the API. The
+  // scratch HOME has no ~/.issues-cli, and ISSUES_API_URL is never set.
+  "issues-mcp": async () => {
+    let hits = 0;
+    const stub = http.createServer((req, res) => {
+      if (req.url.split("?")[0] === "/graphql") hits++;
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: null, errors: [{ message: "stub" }] }));
+      });
+    });
+    const close = () => {
+      stub.close();
+      stub.closeAllConnections?.();
+    };
+    // Close the stub if setup fails after it starts listening; once setup
+    // returns, handshake() owns close().
+    try {
+      await new Promise((resolve, reject) => {
+        stub.once("error", reject);
+        stub.listen(0, "127.0.0.1", resolve);
+      });
+      const { port } = stub.address();
+      fs.writeFileSync(
+        path.join(process.cwd(), "CLAUDE.md"),
+        `## Ticket Provider\nprovider: issues-api\napi_url: http://127.0.0.1:${port}\n`,
+      );
+    } catch (e) {
+      close();
+      throw e;
+    }
+    return {
+      env: { ISSUES_AUTH_TOKEN: "probe-token" },
+      call: { name: "ticket_get", arguments: { id: "probe" } },
+      hit: () => hits > 0,
+      problem: "issues-mcp did not reach the CLAUDE.md api_url (fell back to the localhost default?)",
+      close,
+    };
+  },
+};
 
 // A path a server is started from must not depend on the session's cwd.
 // Anything with a "/" or a script extension that is still relative after
@@ -81,12 +138,26 @@ function expand(value, where, problems) {
   return out;
 }
 
-function handshake(name, cfg) {
+async function handshake(name, cfg) {
+  let probe = null;
+  try {
+    probe = probes[name] ? await probes[name]() : null;
+    return await run(name, cfg, probe);
+  } catch (e) {
+    // A throw in probe setup or the handshake fails this server only.
+    return { name, ok: false, problems: [`check error: ${e?.stack ?? e}`] };
+  } finally {
+    // The stub HTTP server always closes, whatever happened above.
+    probe?.close();
+  }
+}
+
+function run(name, cfg, probe) {
   return new Promise((resolve) => {
     const problems = [];
     const command = expand(cfg.command ?? "", `${name}.command`, problems);
     const args = (cfg.args ?? []).map((a, i) => expand(a, `${name}.args[${i}]`, problems));
-    const env = { PATH: process.env.PATH, HOME: process.env.HOME };
+    const env = { PATH: process.env.PATH, HOME: process.env.HOME, ...probe?.env };
     for (const [k, v] of Object.entries(cfg.env ?? {})) env[k] = expand(v, `${name}.env.${k}`, problems);
     const relHint = "is relative to the session cwd; use ${CLAUDE_PLUGIN_ROOT}/...";
     if (relativePath(command)) problems.push(`${name}.command: ${JSON.stringify(cfg.command)} ${relHint}`);
@@ -112,7 +183,10 @@ function handshake(name, cfg) {
     // A server that exits mid-handshake makes writes fail with EPIPE; the
     // exit handler reports it.
     child.stdin.on("error", () => {});
-    const timer = setTimeout(() => finish(false, `no initialize and tools/list response within ${TIMEOUT_MS} ms`), TIMEOUT_MS);
+    let probing = false;
+    const timer = setTimeout(() => finish(false, probing
+      ? `${probe.problem}: no tools/call response within ${TIMEOUT_MS} ms`
+      : `no initialize and tools/list response within ${TIMEOUT_MS} ms`), TIMEOUT_MS);
     child.on("error", (e) => finish(false, `spawn ${command}: ${e.message}`));
     child.on("exit", (code, sig) => finish(false, `exited (code ${code}, signal ${sig}) before answering initialize and tools/list`));
     child.stderr.on("data", (d) => { stderr += d; });
@@ -131,8 +205,15 @@ function handshake(name, cfg) {
           send({ jsonrpc: "2.0", method: "notifications/initialized" });
           send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
         } else if (msg.id === 2) {
-          if (msg.result?.tools?.length) finish(true);
-          else finish(false, `bad tools/list response: ${line}`);
+          if (!msg.result?.tools?.length) return finish(false, `bad tools/list response: ${line}`);
+          if (!probe) return finish(true);
+          probing = true;
+          send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: probe.call });
+        } else if (msg.id === 3) {
+          // A tool error is fine; only whether the request reached the stub
+          // matters.
+          if (probe.hit()) finish(true);
+          else finish(false, `${probe.problem}; tools/call answered: ${line.slice(0, 300)}`);
         }
       }
     });
@@ -153,7 +234,7 @@ function handshake(name, cfg) {
   let failed = 0;
   for (const r of await Promise.all(servers.map(([n, c]) => handshake(n, c)))) {
     if (r.ok) {
-      console.log(`PASS: ${r.name} completed the MCP handshake and listed tools`);
+      console.log(`PASS: ${r.name} completed the MCP handshake and listed tools${probes[r.name] ? " (URL probe passed)" : ""}`);
       continue;
     }
     failed++;
