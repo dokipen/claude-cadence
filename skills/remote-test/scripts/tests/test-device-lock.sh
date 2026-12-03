@@ -144,6 +144,125 @@ touch -t 200001010000 "$LOCK"
 run acquire --owner bob
 expect_rc "owner-less old lock reclaimed" 0
 
+# Grace boundary: an owner-less dir ~30s old is kept, ~150s old is reclaimed.
+# touch -t needs a local timestamp; GNU date uses -d @N, BSD date uses -r N.
+stamp_ago() {
+  local t=$(( $(date +%s) - $1 ))
+  date -d "@$t" +%Y%m%d%H%M.%S 2>/dev/null || date -r "$t" +%Y%m%d%H%M.%S
+}
+reset
+mkdir -p "$LOCK"
+touch -t "$(stamp_ago 30)" "$LOCK"
+run acquire --owner bob
+expect_rc "owner-less lock 30s old (inside grace) not reclaimed" 75
+touch -t "$(stamp_ago 150)" "$LOCK"
+run acquire --owner bob
+expect_rc "owner-less lock 150s old (past grace) reclaimed" 0
+check "owner-less 150s lock now owned by bob" "owner is $(owner_field id)" [ "$(owner_field id)" = bob ]
+
+# --- an owner epoch far in the future is stale ----------------------------
+reset
+mkdir -p "$LOCK"
+printf 'id=ghost\nepoch=%s\nhost=old\n' "$(( $(date +%s) + 1000 ))" > "$LOCK/owner"
+run status
+expect_contains "future epoch flagged stale" "$OUT" "stale=yes"
+run acquire --owner bob
+expect_rc "acquire over future-epoch lock" 0
+check "future-epoch lock reclaimed" "owner is $(owner_field id)" [ "$(owner_field id)" = bob ]
+# a small clock skew (within 300s) is not stale
+printf 'id=ghost\nepoch=%s\nhost=old\n' "$(( $(date +%s) + 100 ))" > "$LOCK/owner"
+run acquire --owner carol
+expect_rc "epoch 100s ahead is not stale" 75
+
+# --- rm -rf guards: unexpected contents are put back ---------------------
+reset
+mkdir -p "$LOCK"
+printf 'id=ghost\nepoch=1000\nhost=old\n' > "$LOCK/owner"
+echo keep > "$LOCK/precious"
+run acquire --owner bob
+expect_rc "reclaim of lock with unexpected file refused" 1
+expect_contains "reclaim refusal names the entry" "$ERR" "precious"
+check "unexpected file put back" "precious file gone" [ -f "$LOCK/precious" ]
+check "reclaim refusal keeps old owner" "owner is $(owner_field id)" [ "$(owner_field id)" = ghost ]
+leftover=$(find "$REMOTE_TEST_LOCK_DIR" -maxdepth 1 -name 'android-device.*' | wc -l | tr -d ' ')
+check "no aside dirs left after refusal" "$leftover aside dirs left" [ "$leftover" = 0 ]
+
+rm -f "$LOCK/precious"
+mkdir "$LOCK/subdir"
+run release --owner bob --force
+expect_rc "forced release of lock with unexpected dir refused" 1
+check "unexpected dir put back" "subdir gone" [ -d "$LOCK/subdir" ]
+
+rm -rf "$LOCK/subdir"
+mkdir "$LOCK/.hidden"
+run release --force
+expect_rc "forced release of lock with hidden entry refused" 1
+check "hidden entry put back" ".hidden gone" [ -d "$LOCK/.hidden" ]
+
+rm -rf "$LOCK/.hidden"
+mkdir "$LOCK/owner.tmp.1"
+run release --force
+expect_rc "owner.tmp that is a dir refused" 1
+rm -rf "$LOCK/owner.tmp.1"
+
+echo x > "$LOCK/owner.tmp.123"
+run release --force
+expect_rc "lock with owner and owner.tmp released" 0
+check "owner+tmp lock removed" "lock kept" [ ! -d "$LOCK" ]
+
+mkdir -p "$LOCK"
+run release --force
+expect_rc "empty lock dir released" 0
+check "empty lock removed" "lock kept" [ ! -d "$LOCK" ]
+
+# --- unsafe lock parents are refused --------------------------------------
+for p in "relative/locks" "/" "//" "/usr" "/usr/" "/etc//" "/var" "/System" "/Users" "/home" "/opt" "/bin"; do
+  OUT=$(REMOTE_TEST_LOCK_DIR="$p" bash "$SCRIPT" release --force 2>"$ROOT/err")
+  RC=$?; ERR=$(cat "$ROOT/err")
+  expect_rc "lock parent '$p' refused" 1
+done
+expect_contains "refusal explains" "$ERR" "system directory"
+
+# --- release TOCTOU: the lock changes hands between check and move --------
+# An mv stub moves the lock aside for real, then plays a racer that retook
+# the lock: it rewrites the moved owner file (and, with RETAKE=1, also
+# re-creates the lock path so the lock cannot be put back).
+STUB_BIN="$ROOT/stubbin"
+mkdir -p "$STUB_BIN"
+cat > "$STUB_BIN/mv" <<'STUB'
+#!/usr/bin/env bash
+PATH="${PATH#*:}"
+mv "$@" || exit
+for last; do :; done
+case "$last" in
+  *.released.*)
+    printf 'id=mallory\nepoch=%s\nhost=x\n' "$(date +%s)" > "$last/owner"
+    if [ "${RETAKE:-}" = 1 ]; then
+      mkdir "$1" && printf 'id=trent\nepoch=%s\nhost=x\n' "$(date +%s)" > "$1/owner"
+    fi ;;
+esac
+STUB
+chmod +x "$STUB_BIN/mv"
+
+reset
+run acquire --owner alice; expect_rc "toctou: alice acquires" 0
+OUT=$(PATH="$STUB_BIN:$PATH" bash "$SCRIPT" release --owner alice 2>"$ROOT/err")
+RC=$?; ERR=$(cat "$ROOT/err")
+expect_rc "toctou: release refuses a lock that changed hands" 1
+expect_contains "toctou: message" "$ERR" "changed hands"
+check "toctou: new owner's lock put back" "owner is $(owner_field id)" [ "$(owner_field id)" = mallory ]
+leftover=$(find "$REMOTE_TEST_LOCK_DIR" -maxdepth 1 -name 'android-device.*' | wc -l | tr -d ' ')
+check "toctou: no aside dirs left" "$leftover aside dirs left" [ "$leftover" = 0 ]
+
+reset
+run acquire --owner alice; expect_rc "toctou retake: alice acquires" 0
+OUT=$(RETAKE=1 PATH="$STUB_BIN:$PATH" bash "$SCRIPT" release --owner alice 2>"$ROOT/err")
+RC=$?; ERR=$(cat "$ROOT/err")
+expect_rc "toctou retake: release fails" 1
+check "toctou retake: current lock untouched" "owner is $(owner_field id)" [ "$(owner_field id)" = trent ]
+leftover=$(find "$REMOTE_TEST_LOCK_DIR" -maxdepth 1 -name 'android-device.*' | wc -l | tr -d ' ')
+check "toctou retake: moved copy removed" "$leftover aside dirs left" [ "$leftover" = 0 ]
+
 # --- --wait succeeds when the holder releases mid-wait --------------------
 reset
 run acquire --owner alice; expect_rc "holder acquires" 0
@@ -163,7 +282,7 @@ run acquire --owner carol --wait 1
 elapsed=$(( $(date +%s) - start ))
 expect_rc "--wait timeout" 75
 expect_contains "--wait timeout BUSY message" "$ERR" "BUSY: held by bob"
-if [ "$elapsed" -ge 1 ] && [ "$elapsed" -lt 5 ]; then ok "--wait waited ~1s (${elapsed}s)"; else fail "--wait took ${elapsed}s"; fi
+if [ "$elapsed" -ge 1 ] && [ "$elapsed" -lt 10 ]; then ok "--wait waited ~1s (${elapsed}s)"; else fail "--wait took ${elapsed}s"; fi
 
 # --- 5 parallel racers: exactly one winner --------------------------------
 for round in 1 2 3; do

@@ -20,8 +20,19 @@
 #
 # The lock is an atomic mkdir of the lock dir, holding an "owner" file with
 # id=, epoch= and host= lines. Re-acquiring by the same owner succeeds and
-# refreshes the epoch. Staleness comes from the stored epoch; a lock without
-# a readable owner file is judged by the lock dir's age (60s grace).
+# refreshes the epoch. Staleness comes from the stored epoch (an epoch more
+# than 300s in the future also counts as stale); a lock without a readable
+# owner file is judged by the lock dir's age (60s grace).
+#
+# The lock is cooperative: --owner, --ttl and --force are not authenticated,
+# so it only coordinates processes that trust each other (the same user).
+#
+# Safety: the lock parent must be absolute and not / or a system dir (/usr,
+# /bin, /etc, /var, /System, /Users, /home, /opt). A lock dir is removed only
+# if it holds nothing but its owner file (and that file's temp file); else
+# it is put back and the command fails with exit 1. Release re-checks the
+# owner after moving the lock aside and puts it back (exit 1) if the lock
+# changed hands in between.
 #
 # Environment:
 #   REMOTE_TEST_LOCK_DIR   directory that holds the device locks
@@ -30,7 +41,8 @@
 #
 # Exit codes:
 #   0   acquired / released / status printed
-#   1   other error (e.g. release by a non-owner, lock dir not derivable)
+#   1   other error (e.g. release by a non-owner, lock dir not derivable or
+#       unsafe, unexpected files in a lock dir, lock changed hands)
 #   2   usage error
 #   75  BUSY: the lock is held by another owner
 #       ("BUSY: held by <id> since <epoch> on <host>" on stderr)
@@ -108,6 +120,8 @@ is_stale() {
   local dir="$1" now
   if read_owner "$dir"; then
     now=$(date +%s)
+    # An epoch more than 300s in the future is corrupt: treat it as stale.
+    [ $((O_EPOCH - now)) -gt 300 ] && return 0
     [ $((now - O_EPOCH)) -gt "$TTL" ]
     return
   fi
@@ -128,6 +142,26 @@ reclaim() {
     [ -e "$dir" ] || mv "$aside" "$dir" 2>/dev/null || true
     [ -e "$aside" ] || return 1
   fi
+  remove_aside "$aside" "$dir"
+}
+
+# Removes aside dir $1 (moved from lock dir $2) only if it holds nothing but
+# an "owner" file and its temp files, or is empty. Otherwise puts it back at
+# $2 when that path is free, and fails with exit 1.
+remove_aside() {
+  local aside="$1" dir="$2" entry name
+  for entry in "$aside"/* "$aside"/.[!.]* "$aside"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    name="${entry##*/}"
+    case "$name" in
+      owner|owner.tmp.*)
+        if [ -f "$entry" ] && [ ! -L "$entry" ]; then continue; fi ;;
+    esac
+    if [ ! -e "$dir" ] && mv "$aside" "$dir" 2>/dev/null; then
+      die "lock dir $dir holds unexpected entry '$name'; left it in place, not removed"
+    fi
+    die "lock dir moved to $aside holds unexpected entry '$name'; not removed (could not put it back at $dir)"
+  done
   rm -rf "$aside"
 }
 
@@ -163,7 +197,7 @@ cmd_acquire() {
 }
 
 cmd_release() {
-  local aside
+  local aside checked
   [ -d "$LOCK" ] || return 0
   if [ "$FORCE" != 1 ]; then
     if ! read_owner "$LOCK"; then
@@ -173,9 +207,23 @@ cmd_release() {
       die "lock $LOCK is held by $O_ID, not $OWNER; use --force to release it"
     fi
   fi
+  checked="${O_ID:-}"
   aside="$LOCK_PARENT/$DEVICE.released.$$.${RANDOM}${RANDOM}"
   if mv "$LOCK" "$aside" 2>/dev/null; then
-    rm -rf "$aside"
+    # The lock may have been reclaimed and retaken between the owner check
+    # and the move; if so, put the new owner's lock back.
+    if [ "$FORCE" != 1 ]; then
+      read_owner "$aside" || O_ID=""
+      if [ "$O_ID" != "$checked" ]; then
+        [ -e "$LOCK" ] || mv "$aside" "$LOCK" 2>/dev/null || true
+        if [ -e "$aside" ]; then
+          remove_aside "$aside" "$LOCK"
+          die "lock $LOCK changed hands (now ${O_ID:-unknown}) during release, and its path was retaken; removed the moved copy"
+        fi
+        die "lock $LOCK changed hands (now ${O_ID:-unknown}) during release; left it in place"
+      fi
+    fi
+    remove_aside "$aside" "$LOCK"
   elif [ -d "$LOCK" ]; then
     die "cannot release $LOCK"
   fi
@@ -239,6 +287,18 @@ case "$OWNER" in
 esac
 
 LOCK_PARENT=$(lock_parent)
+# Guard the rm -rf of lock dirs against a dangerous lock parent.
+case "$LOCK_PARENT" in
+  /*) ;;
+  *) die "lock dir '$LOCK_PARENT' must be an absolute path" ;;
+esac
+_lp="$LOCK_PARENT"
+while [ "${_lp%/}" != "$_lp" ]; do _lp="${_lp%/}"; done
+case "$_lp" in
+  ''|/usr|/bin|/etc|/var|/System|/Users|/home|/opt)
+    die "refusing lock dir '$LOCK_PARENT': it is / or a system directory" ;;
+esac
+LOCK_PARENT="$_lp"
 LOCK="$LOCK_PARENT/$DEVICE"
 
 case "$CMD" in
