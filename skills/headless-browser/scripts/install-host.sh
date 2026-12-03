@@ -112,12 +112,30 @@ npm ci --ignore-scripts --no-audit --no-fund --prefix "$tools_dir"
 echo "==> Chromium and system libraries (lockfile playwright-core) into $browsers_path"
 PLAYWRIGHT_BROWSERS_PATH="$browsers_path" node "$tools_dir/node_modules/.bin/playwright-core" install --with-deps chromium
 
-# The Chromium step above just ran apt-get update (via --with-deps).
+# Headed mode is optional: a failure here warns and the install goes on, so
+# the permission checks and the state root below still happen.
 echo "==> headed-mode packages: ${HEADED_PACKAGES[*]}"
 if command -v apt-get >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${HEADED_PACKAGES[@]}"
+    if ! DEBIAN_FRONTEND=noninteractive apt-get update \
+        || ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${HEADED_PACKAGES[@]}"; then
+        echo "WARNING: apt-get could not install ${HEADED_PACKAGES[*]}; headed mode (HB_HEADED=1) will be unavailable until they are installed. Continuing." >&2
+    fi
 else
     echo "apt-get not found. For headed mode (HB_HEADED=1), install with your package manager: ${HEADED_PACKAGES[*]} (Xvfb, xauth, x11vnc, noVNC with vnc.html, websockify)."
+fi
+
+# The novnc package may ship its own proxy service on port 6080. Keep it off:
+# browser.sh starts a per-session websockify on 127.0.0.1 instead.
+novnc_state=""
+if command -v systemctl >/dev/null 2>&1; then
+    novnc_state="$(systemctl list-unit-files novnc.service 2>/dev/null | awk '$1 == "novnc.service" { print $2 }')" || true
+fi
+if [[ "$novnc_state" == masked ]]; then
+    echo "==> novnc.service is already masked"
+elif [[ -n "$novnc_state" ]]; then
+    echo "==> disabling and masking novnc.service (browser.sh runs its own per-session noVNC proxy)"
+    systemctl disable --now novnc.service || echo "WARNING: could not disable novnc.service" >&2
+    systemctl mask novnc.service || echo "WARNING: could not mask novnc.service" >&2
 fi
 
 chmod -R a+rX "$browsers_path"

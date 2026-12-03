@@ -118,9 +118,14 @@ chmod +x "$STUBS"/*
 # stays a bash process so its command line keeps the args browser.sh checks.
 HSTUBS="$TMP/hstubs"
 mkdir -p "$HSTUBS"
+# Like real Xvfb it takes the lock file exclusively, reclaims a lock naming a
+# dead or garbage pid, and refuses one naming a live pid.
 #   STUB_XVFB_FAIL="99 100"   exit 1 at once on those displays
 #   STUB_XVFB_RACE="99"       on those displays, leave a foreign lock and socket, exit 1
 #   STUB_XVFB_TCP=6000        also listen on 0.0.0.0:6000 (a violation)
+#   STUB_XVFB_HANG=1          stay alive but never become ready (no lock, no socket)
+#   STUB_XVFB_NOSOCK=1        no socket file; list the abstract socket in
+#                             $HB_PROC_NET_UNIX instead (a private /tmp)
 cat > "$HSTUBS/Xvfb" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "$STUB_HDIR/Xvfb.$$"
@@ -131,18 +136,38 @@ case " ${STUB_XVFB_FAIL:-} " in *" $disp "*) echo "Fatal server error: display $
 case " ${STUB_XVFB_RACE:-} " in
     *" $disp "*) printf '%10d\n' 1 > "$lock"; : > "$sock"; echo "Server is already active for display $disp" >&2; exit 1 ;;
 esac
+if [[ -n "${STUB_XVFB_HANG:-}" ]]; then
+    sleep 300 & child=$!
+    trap 'kill $child 2>/dev/null; exit 0' TERM INT
+    wait $child; exit 0
+fi
+claim() { ( set -C; printf '%10d\n' "$$" > "$lock" ) 2> /dev/null; }
+if ! claim; then
+    old="$(tr -d ' \n' < "$lock" 2> /dev/null || true)"
+    if [[ "$old" =~ ^[0-9]+$ ]] && ps -p "$old" > /dev/null 2>&1; then
+        echo "Server is already active for display $disp" >&2; exit 1
+    fi
+    rm -f "$lock"
+    claim || { echo "Server is already active for display $disp" >&2; exit 1; }
+fi
 mkdir -p "$HB_X11_DIR" "$STUB_LISTEN"
-printf '%10d\n' "$$" > "$lock"
-: > "$sock"
+if [[ -n "${STUB_XVFB_NOSOCK:-}" ]]; then
+    rm -f "$sock"
+    echo "0000000000000000: 00000002 00000000 00010000 0001 01 4242 @/tmp/.X11-unix/X$disp" >> "$HB_PROC_NET_UNIX"
+else
+    : > "$sock"
+fi
 [[ -z "${STUB_XVFB_TCP:-}" ]] || echo "0.0.0.0:$STUB_XVFB_TCP" > "$STUB_LISTEN/$$"
 sleep 300 & child=$!
 trap 'kill $child 2>/dev/null; rm -f "$lock" "$sock" "$STUB_LISTEN/$$"; exit 0' TERM INT
 wait $child
 EOF
 # xauth -q -f FILE add :N . COOKIE: creates FILE, logs the call.
+#   STUB_XAUTH_FAIL=1   fail without creating FILE
 cat > "$HSTUBS/xauth" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$STUB_HDIR/xauth.calls"
+if [[ -n "${STUB_XAUTH_FAIL:-}" ]]; then echo "xauth: timeout in locking authority file" >&2; exit 1; fi
 prev=""
 for a in "$@"; do [[ "$prev" == -f ]] && : > "$a"; prev="$a"; done
 EOF
@@ -197,8 +222,11 @@ export STUB_ARGV="$TMP/argv" STUB_LAUNCHES="$TMP/launches"
 export STUB_HDIR="$TMP/hd" STUB_LISTEN="$TMP/listen" HB_X11_DIR="$TMP/x11" HB_X_LOCK_DIR="$TMP/xlock"
 export HB_XVFB="$HSTUBS/Xvfb" HB_XAUTH="$HSTUBS/xauth" HB_X11VNC="$HSTUBS/x11vnc" HB_WEBSOCKIFY="$HSTUBS/websockify"
 export HB_NOVNC_DIR="$TMP/novnc"
+# Abstract X sockets come from this fixture, never the host's /proc/net/unix.
+export HB_PROC_NET_UNIX="$TMP/net_unix"
 mkdir -p "$STUB_HDIR" "$STUB_LISTEN" "$HB_X11_DIR" "$HB_X_LOCK_DIR"
 : > "$STUB_LAUNCHES"
+: > "$HB_PROC_NET_UNIX"
 unset AGENTD_SESSION_ID HB_SESSION HB_HEADED HB_NO_SANDBOX HB_MCP_BIN HB_OWNER_PID HB_SSH_HOST HB_LOCAL_PORT 2>/dev/null || true
 
 new_owner() { sleep 300 & OWNER=$!; PIDS+=("$OWNER"); }
@@ -736,6 +764,7 @@ has "chromium keeps the per-session HOME" "HOME=$ROOT/h1/home" "$cenv"
 lacks "password not in start output" "$PW" "$out"
 st="$(HB_SESSION=h1 bash "$BROWSER" status)"
 has "status mode" "mode=headed" "$st"
+has "status helpers=ok" "helpers=ok" "$st"
 has "status ws_port" "ws_port=6080" "$st"
 lacks "password not in status" "$PW" "$st"
 stj="$(HB_SESSION=h1 bash "$BROWSER" status --json)"
@@ -743,6 +772,7 @@ check "status json mode" headed "$(printf '%s' "$stj" | jq -r .mode)"
 check "status json display is a string" ":99 string" "$(printf '%s' "$stj" | jq -r '"\(.display) \(.display | type)"')"
 check "status json vnc_port is a number" "5900 number" "$(printf '%s' "$stj" | jq -r '"\(.vnc_port) \(.vnc_port | type)"')"
 check "status json ws_port is a number" "6080 number" "$(printf '%s' "$stj" | jq -r '"\(.ws_port) \(.ws_port | type)"')"
+check "status json helpers" ok "$(printf '%s' "$stj" | jq -r .helpers)"
 lacks "password not in status json" "$PW" "$stj"
 sj="$(HB_SESSION=h1 HB_OWNER_PID=$OH bash "$BROWSER" start --json)"
 lacks "password not in start --json" "$PW" "$sj"
@@ -778,7 +808,9 @@ HB_SESSION=hl bash "$BROWSER" stop > /dev/null
 out="$(HB_SESSION=h1 HB_SSH_HOST=bootsy bash "$BROWSER" takeover --reason "pick a file")"
 has "headed takeover reason" "NEEDS HUMAN: pick a file" "$out"
 has "headed takeover tunnel (default 6080)" "1. On your Mac: ssh -N -L 127.0.0.1:6080:127.0.0.1:6080 -- bootsy" "$out"
-has "headed takeover noVNC URL" "2. Open http://localhost:6080/vnc.html?autoconnect=1&resize=scale&password=$PW" "$out"
+has "headed takeover noVNC URL" "2. Open http://localhost:6080/vnc.html?autoconnect=1&resize=scale and enter the VNC password when asked:" "$out"
+has "headed takeover password on its own line" $'\n'"   VNC password: $PW"$'\n' "$out"
+lacks "headed takeover: no password in the URL" "password=" "$out"
 has "headed takeover step 3 mentions the window" "3. Do the step in the browser window; file pickers, popups and dialogs show there." "$out"
 lacks "headed takeover: no chrome://inspect" "chrome://inspect" "$out"
 lacks "headed takeover never 0.0.0.0" "0.0.0.0" "$out"
@@ -790,16 +822,35 @@ has "headed takeover shows the page host" "browser window (https://idp.example.c
 lacks "headed takeover drops the URL query" "secret" "$out"
 rc=0; out="$(HB_SESSION=h1 HB_SSH_HOST=bootsy HB_LOCAL_PORT=80 bash "$BROWSER" takeover 2>&1)" || rc=$?
 check "headed takeover validates HB_LOCAL_PORT" 1 "$rc"
-# websockify must be ours: a pid file naming a bystander makes takeover die.
+# Every helper must be ours: a pid file naming a bystander makes takeover die,
+# status say helpers=down, and a reusing start warn (but still reuse).
 sleep 300 & UNREL=$!; PIDS+=("$UNREL")
 echo "$UNREL" > "$ROOT/h1/websockify.pid"
 rc=0; out="$(HB_SESSION=h1 HB_SSH_HOST=bootsy bash "$BROWSER" takeover 2>&1)" || rc=$?
 check "takeover dies when websockify is not ours" 1 "$rc"
-has "takeover noVNC-not-running message" "noVNC (websockify) is not running" "$out"
+has "takeover helpers-not-running message" "headed-mode helpers (Xvfb, x11vnc, websockify) are not running" "$out"
+has "takeover helpers message: stop then start --headed" "run browser.sh stop, then browser.sh start --headed" "$out"
 lacks "takeover without noVNC prints no recipe" "ssh -N" "$out"
 echo "$WP" > "$ROOT/h1/websockify.pid"
+echo "$UNREL" > "$ROOT/h1/x11vnc.pid"
+rc=0; out="$(HB_SESSION=h1 HB_SSH_HOST=bootsy bash "$BROWSER" takeover 2>&1)" || rc=$?
+check "takeover dies when x11vnc is not ours" 1 "$rc"
+has "takeover x11vnc down message" "helpers (Xvfb, x11vnc, websockify) are not running" "$out"
+lacks "takeover with x11vnc down prints no password" "$PW" "$out"
+rc=0; st="$(HB_SESSION=h1 bash "$BROWSER" status)" || rc=$?
+check "status with helpers down still exits 0" 0 "$rc"
+has "status helpers=down" "helpers=down" "$st"
+check "status json helpers down" down "$(HB_SESSION=h1 bash "$BROWSER" status --json | jq -r .helpers)"
+hreset
+rc=0; out="$(HB_SESSION=h1 HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2> "$TMP/reuse.err")" || rc=$?
+check "reuse with helpers down exits 0" 0 "$rc"
+has "reuse with helpers down: same browser" "pid=$CP" "$out"
+has "reuse with helpers down: warning on stderr" "WARNING: headed-mode helpers" "$(cat "$TMP/reuse.err")"
+check "reuse with helpers down launched nothing" "0 0" "$(nlaunch) $(hcount Xvfb)"
+echo "$VP" > "$ROOT/h1/x11vnc.pid"
 rc=0; HB_SESSION=h1 HB_SSH_HOST=bootsy bash "$BROWSER" takeover > /dev/null 2>&1 || rc=$?
-check "takeover works again with the real pid" 0 "$rc"
+check "takeover works again with the real pids" 0 "$rc"
+check "reuse with helpers ok: no warning" "" "$(HB_SESSION=h1 HB_OWNER_PID=$OH bash "$BROWSER" start 2>&1 > /dev/null)"
 
 # 14e. stop kills all four and removes the dir; the X files go with Xvfb.
 HB_SESSION=h1 bash "$BROWSER" stop > /dev/null
@@ -900,17 +951,44 @@ for v in "x11vnc:STUB_VNC_ADDR=0.0.0.0:0.0.0.0:5900" "websockify:STUB_WS_ADDR=0.
     check "$name violation: no X files" "" "$(xfiles)"
 done
 
-# 14j. Display choice: skip displays with a lock or a socket; retry past a racer.
+# 14j. Display choice: skip a live lock and a bound abstract socket; reclaim
+# stale locks and leftover sockets; retry past a racer.
 hreset
-: > "$HB_X_LOCK_DIR/.X99-lock"; : > "$HB_X11_DIR/X100"
+printf '%10d\n' "$OH" > "$HB_X_LOCK_DIR/.X99-lock"
+echo "0000000000000000: 00000002 00000000 00010000 0001 01 4242 @/tmp/.X11-unix/X100" > "$HB_PROC_NET_UNIX"
 out="$(HB_SESSION=dsp HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)"
-has "lock on :99 and socket on :100 -> :101" "display=:101" "$out"
+has "live lock on :99 and abstract socket on :100 -> :101" "display=:101" "$out"
 check "Xvfb started on :101 only" ":101 -screen 0 1280x800x24 -nolisten tcp -auth $ROOT/dsp/xauth " "$(hflat Xvfb)"
 check "Xvfb launched once" 1 "$(hcount Xvfb)"
 check "cookie is for :101" yes "$(yn contains "$(cat "$STUB_HDIR/xauth.calls")" " add :101 . ")"
 check "chromium DISPLAY :101" yes "$(yn contains "$(cat "$STUB_ARGV.$(cat "$ROOT/dsp/pid").env")" "DISPLAY=:101")"
 HB_SESSION=dsp bash "$BROWSER" stop > /dev/null
-rm -f "${HB_X_LOCK_DIR:?}/.X99-lock" "${HB_X11_DIR:?}/X100"
+rm -f "${HB_X_LOCK_DIR:?}/.X99-lock"; : > "$HB_PROC_NET_UNIX"
+for stale in 999999 garbage ""; do
+    hreset
+    printf '%10s\n' "$stale" > "$HB_X_LOCK_DIR/.X99-lock"; : > "$HB_X11_DIR/X99"
+    rc=0; out="$(HB_SESSION=stl HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)" || rc=$?
+    check "stale lock '$stale' + leftover socket: start ok" 0 "$rc"
+    has "stale lock '$stale' + leftover socket: :99 reused" "display=:99" "$out"
+    check "stale lock '$stale': Xvfb owns the lock" "$(hpid Xvfb)" "$(tr -d ' \n' < "$HB_X_LOCK_DIR/.X99-lock")"
+    HB_SESSION=stl bash "$BROWSER" stop > /dev/null
+    check "stale lock '$stale': lock and socket gone after stop" "" "$(xfiles)"
+done
+# A socket file alone (no lock) is free too.
+hreset
+: > "$HB_X11_DIR/X99"
+out="$(HB_SESSION=stl HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)"
+has "socket file without a lock: :99 used" "display=:99" "$out"
+HB_SESSION=stl bash "$BROWSER" stop > /dev/null
+# Private /tmp: no socket file, only the abstract socket. Still ready.
+hreset
+rc=0; out="$(STUB_XVFB_NOSOCK=1 HB_SESSION=nosock HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)" || rc=$?
+check "abstract socket only: start ok" 0 "$rc"
+has "abstract socket only: display :99" "display=:99" "$out"
+check "abstract socket only: no socket file" no "$(exists "$HB_X11_DIR/X99")"
+check "abstract socket only: X socket made nowhere else" "" "$(ls -A "$HB_X11_DIR")"
+HB_SESSION=nosock bash "$BROWSER" stop > /dev/null
+: > "$HB_PROC_NET_UNIX"
 hreset
 out="$(STUB_XVFB_RACE=99 HB_SESSION=race2 HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)"
 has "racer on :99 -> :100" "display=:100" "$out"
@@ -957,19 +1035,45 @@ has "novnc dir message" "has no vnc.html" "$out"
 rc=0; out="$(HB_X11VNC="$TMP/novnc/vnc.html" HB_SESSION=miss HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)" || rc=$?
 check "non-executable HB_X11VNC fails" 1 "$rc"
 has "non-executable message" "HB_X11VNC=$TMP/novnc/vnc.html is not executable" "$out"
-if command -v x11vnc > /dev/null 2>&1 || command -v websockify > /dev/null 2>&1; then
-    echo "ok   - missing-tool list: skipped (x11vnc or websockify is installed on this host)"
-else
-    rc=0; out="$(env -u HB_X11VNC -u HB_WEBSOCKIFY HB_SESSION=miss HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)" || rc=$?
-    check "missing tools fail start" 1 "$rc"
-    has "missing tools are all listed" "headed mode needs: x11vnc websockify." "$out"
-    has "missing tools point at install-host.sh" "sudo bash $SCRIPTS/install-host.sh" "$out"
-    rc=0; out="$(env -u HB_X11VNC -u HB_WEBSOCKIFY HB_HEADED=1 HB_SESSION=miss HB_OWNER_PID=$OH bash "$BROWSER" start 2>&1)" || rc=$?
-    check "missing tools fail an HB_HEADED=1 start too" 1 "$rc"
-fi
+for bad in relative/novnc / // "$TMP/novnc/../novnc" "$TMP/x/.."; do
+    rc=0; out="$(HB_NOVNC_DIR="$bad" HB_SESSION=miss HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)" || rc=$?
+    check "HB_NOVNC_DIR '$bad' rejected" 1 "$rc"
+    has "HB_NOVNC_DIR '$bad' message" "must be an absolute path other than /, with no '..'" "$out"
+done
+# Restricted PATH: the stubs plus symlinks to the real tools browser.sh needs
+# up to the headed-tool check, and never x11vnc or websockify, so the
+# missing-tool list is tested even on a host that has them installed.
+RB="$TMP/restricted-bin"
+mkdir -p "$RB"
+ln -s "$STUBS/ss" "$RB/ss"
+for c in bash env stat id mkdir rmdir date ps tr find sleep rm mv touch cat head tail grep awk od sed; do
+    ln -sf "$(command -v "$c")" "$RB/$c"
+done
+for c in x11vnc websockify; do
+    if PATH="$RB" command -v "$c" > /dev/null 2>&1; then echo "ABORT - $c resolves on the restricted PATH"; exit 1; fi
+done
+check "restricted PATH: ss is the stub" "$RB/ss" "$(PATH="$RB" command -v ss)"
+rc=0; out="$(env -u HB_X11VNC -u HB_WEBSOCKIFY PATH="$RB" HB_SESSION=miss HB_OWNER_PID=$OH "$BASH" "$BROWSER" start --headed 2>&1)" || rc=$?
+check "missing tools fail start" 1 "$rc"
+has "missing tools are all listed" "headed mode needs: x11vnc websockify." "$out"
+has "missing tools point at install-host.sh" "sudo bash $SCRIPTS/install-host.sh" "$out"
+rc=0; out="$(env -u HB_X11VNC -u HB_WEBSOCKIFY PATH="$RB" HB_HEADED=1 HB_SESSION=miss HB_OWNER_PID=$OH "$BASH" "$BROWSER" start 2>&1)" || rc=$?
+check "missing tools fail an HB_HEADED=1 start too" 1 "$rc"
+has "HB_HEADED=1: missing tools listed" "headed mode needs: x11vnc websockify." "$out"
 check "missing tools: nothing launched" "0 0 0 0" "$(nlaunch) $(hcount Xvfb) $(hcount x11vnc) $(hcount websockify)"
 check "missing tools: no dir" no "$(exists "$ROOT/miss")"
 check "missing tools: no xauth call" "" "$(cat "$STUB_HDIR/xauth.calls")"
+# A healthy headed browser is reused even if a tool has vanished since.
+hreset
+HB_SESSION=vanish HB_OWNER_PID=$OH bash "$BROWSER" start --headed > /dev/null 2>&1
+CP_VANISH="$(cat "$ROOT/vanish/pid")"
+hreset
+rc=0; out="$(env -u HB_X11VNC -u HB_WEBSOCKIFY PATH="$RB" HB_SESSION=vanish HB_OWNER_PID=$OH "$BASH" "$BROWSER" start --headed 2>&1)" || rc=$?
+check "tool vanished: headed session still reused" 0 "$rc"
+has "tool vanished: same browser" "pid=$CP_VANISH" "$out"
+check "tool vanished: nothing launched" "0 0" "$(nlaunch) $(hcount Xvfb)"
+HB_SESSION=vanish bash "$BROWSER" stop > /dev/null
+hreset
 # A headless start never needs the headed tools.
 rc=0; out="$(env -u HB_X11VNC -u HB_WEBSOCKIFY -u HB_NOVNC_DIR HB_SESSION=miss HB_OWNER_PID=$OH bash "$BROWSER" start 2>&1)" || rc=$?
 check "headless start needs no headed tools" 0 "$rc"
@@ -986,7 +1090,10 @@ echo "$BY1" > "$ROOT/ks/xvfb.pid"; echo "$BY2" > "$ROOT/ks/x11vnc.pid"; echo "$B
 HB_SESSION=ks bash "$BROWSER" stop > /dev/null
 wait_for gone "$CP" || true
 check "ks: chromium stopped" no "$(alive "$CP")"
-sleep 0.3
+# Settle: stop is synchronous; the watchdog is the only thing that could still
+# act on this session, so wait for it to be gone too.
+wait_for gone "$WD" || true
+check "ks: watchdog gone" no "$(alive "$WD")"
 check "ks: bystander named as Xvfb survives stop" yes "$(alive "$BY1")"
 check "ks: bystander named as x11vnc survives stop" yes "$(alive "$BY2")"
 check "ks: bystander named as websockify survives stop" yes "$(alive "$BY3")"
@@ -1006,7 +1113,73 @@ check "ks2: x11vnc not stopped through a foreign pid file" yes "$(alive "$VP")"
 kill "$VP" 2>/dev/null || true
 wait_for gone "$VP" || true
 
+# 14n. Chromium failing in headed mode tears down Xvfb (and starts no VNC).
+for how in exit noport; do
+    hreset
+    if [[ "$how" == exit ]]; then
+        rc=0; out="$(STUB_EXIT=plain HB_SESSION=hcf HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)" || rc=$?
+        has "headed chromium $how: log tail" "fake chromium: boom" "$out"
+    else
+        rc=0; out="$(STUB_NO_PORT=1 HB_START_TIMEOUT=1 HB_SESSION=hcf HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)" || rc=$?
+        has "headed chromium $how: timeout message" "did not write DevToolsActivePort within 1s" "$out"
+    fi
+    check "headed chromium $how: start fails" 1 "$rc"
+    wait_for all_gone "$(hpid Xvfb)" "$(last_launch)" || true
+    check "headed chromium $how: chromium gone" no "$(alive "$(last_launch)")"
+    check "headed chromium $how: Xvfb gone" no "$(alive "$(hpid Xvfb)")"
+    check "headed chromium $how: no x11vnc or websockify started" "0 0" "$(hcount x11vnc) $(hcount websockify)"
+    check "headed chromium $how: no dir" no "$(exists "$ROOT/hcf")"
+    check "headed chromium $how: no X lock, socket or listener" "" "$(xfiles)"
+done
+
+# 14o. start_xvfb failures: xauth fails; Xvfb alive but never ready.
+hreset
+rc=0; out="$(STUB_XAUTH_FAIL=1 HB_SESSION=xaf HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)" || rc=$?
+check "xauth failure fails start" 1 "$rc"
+has "xauth failure message" "xauth ($HSTUBS/xauth) failed" "$out"
+has "xauth failure log tail" "timeout in locking authority file" "$out"
+check "xauth failure: nothing launched" "0 0" "$(nlaunch) $(hcount Xvfb)"
+check "xauth failure: no dir" no "$(exists "$ROOT/xaf")"
+hreset
+rc=0; out="$(STUB_XVFB_HANG=1 HB_START_TIMEOUT=1 HB_SESSION=xhang HB_OWNER_PID=$OH bash "$BROWSER" start --headed 2>&1)" || rc=$?
+check "Xvfb never ready fails start" 1 "$rc"
+has "Xvfb never ready message" "did not start display :99 within 1s" "$out"
+wait_for gone "$(hpid Xvfb)" || true
+check "Xvfb never ready: Xvfb killed" no "$(alive "$(hpid Xvfb)")"
+check "Xvfb never ready: chromium never launched" 0 "$(nlaunch)"
+check "Xvfb never ready: no dir" no "$(exists "$ROOT/xhang")"
+check "Xvfb never ready: no X files" "" "$(xfiles)"
+
+# 14p. Two headed sessions side by side: distinct displays and ports; stopping
+# one leaves the other's four processes alone.
+hreset
+HB_SESSION=c1 HB_OWNER_PID=$OH bash "$BROWSER" start --headed > /dev/null 2>&1
+HB_SESSION=c2 HB_OWNER_PID=$OH bash "$BROWSER" start --headed > /dev/null 2>&1
+check "two sessions: displays" "99 100" "$(cat "$ROOT/c1/display") $(cat "$ROOT/c2/display")"
+check "two sessions: vnc ports" "5900 5901" "$(cat "$ROOT/c1/vnc_port") $(cat "$ROOT/c2/vnc_port")"
+check "two sessions: ws ports" "6080 6081" "$(cat "$ROOT/c1/ws_port") $(cat "$ROOT/c2/ws_port")"
+load4 c1; C1=("$CP" "$XP" "$VP" "$WP")
+load4 c2
+four "two sessions: c2 up" yes
+HB_SESSION=c1 bash "$BROWSER" stop > /dev/null
+wait_for all_gone "${C1[@]}" || true
+check "two sessions: c1 all gone" yes "$(yn all_gone "${C1[@]}")"
+four "two sessions: c2 survives stopping c1" yes
+st="$(HB_SESSION=c2 bash "$BROWSER" status)"
+has "two sessions: c2 status ok" "helpers=ok" "$st"
+check "two sessions: c2 X lock still its own" "$XP" "$(tr -d ' \n' < "$HB_X_LOCK_DIR/.X100-lock")"
+HB_SESSION=c2 bash "$BROWSER" stop > /dev/null
+wait_for all_gone "$CP" "$XP" "$VP" "$WP" || true
+four "two sessions: c2 stopped" no
+
 check "no stray X files after the headed tests" "" "$(xfiles)"
+# No stub process outlives its test (the 14m bystanders are plain sleeps).
+leaked=""
+for f in "$STUB_HDIR"/*.pids "$STUB_HDIR"/archive.list "$STUB_LAUNCHES"; do
+    [[ -f "$f" ]] || continue
+    while read -r p; do if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then leaked+=" $p"; fi; done < "$f"
+done
+check "no stub process left running" "" "$leaked"
 
 rm -rf "$ROOT/prefix"
 check "no state dirs left" "" "$(ls "$ROOT")"

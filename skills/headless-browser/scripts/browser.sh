@@ -23,6 +23,8 @@
 #      the tests shorten it. HB_X11_DIR (default /tmp/.X11-unix) and
 #      HB_X_LOCK_DIR (default /tmp) are where start looks for X sockets and
 #      .X<N>-lock files; real Xvfb ignores them, the tests' stub uses them.
+#      HB_PROC_NET_UNIX (default /proc/net/unix; missing = none) lists the
+#      abstract X sockets (@/tmp/.X11-unix/X<N>).
 # See ../SKILL.md.
 set -euo pipefail
 
@@ -165,6 +167,28 @@ stop_helpers() {
     done
 }
 
+# helpers_ok DIR: Xvfb, x11vnc and websockify of DIR all run (same markers
+# as stop_helpers).
+helpers_ok() {
+    local d="$1" pair pid
+    for pair in "xvfb.pid:$d/xauth" "x11vnc.pid:$d/vncpass" "websockify.pid:$d/websockify.log"; do
+        pid="$(read_file "$d/${pair%%:*}")"
+        if [[ -z "$pid" ]] || ! is_ours "$pid" "${pair#*:}"; then return 1; fi
+    done
+}
+
+# wait_ours PID MARKER: right after a launch, wait (up to 2s) until PID has
+# exec'd into a command line carrying MARKER, or has died, so a teardown that
+# follows at once can still identify and kill it.
+wait_ours() {
+    local i
+    for ((i = 0; i < 40; i++)); do
+        is_ours "$1" "$2" && return 0
+        alive "$1" || return 0
+        sleep 0.05
+    done
+}
+
 # kill_session DIR [skip-watchdog]: stop the watchdog, browser and headed-mode
 # helpers of DIR if their pids still belong to it, then remove DIR.
 kill_session() {
@@ -249,6 +273,9 @@ find_headed_tools() {
     command -v ss >/dev/null 2>&1 || MISSING+=" ss(iproute2)"
     NOVNC_DIR=""
     if [[ -n "${HB_NOVNC_DIR:-}" ]]; then
+        # websockify serves this whole dir over the tunnel: absolute, no '..', not /.
+        [[ "$HB_NOVNC_DIR" == /* && "/$HB_NOVNC_DIR/" != *"/../"* && ! "$HB_NOVNC_DIR" =~ ^/+$ ]] \
+            || die "HB_NOVNC_DIR=$HB_NOVNC_DIR must be an absolute path other than /, with no '..'"
         [[ -f "$HB_NOVNC_DIR/vnc.html" ]] || die "HB_NOVNC_DIR=$HB_NOVNC_DIR has no vnc.html"
         NOVNC_DIR="$HB_NOVNC_DIR"
     else
@@ -278,29 +305,30 @@ mode_of() {
 
 # print_summary DIR [json]. Never prints the VNC password.
 print_summary() {
-    local d="$1" json="${2:-}" name pid port mode display="" vport="" wport=""
+    local d="$1" json="${2:-}" name pid port mode display="" vport="" wport="" helpers=down
     name="${d##*/}"; pid="$(read_file "$d/pid")"; port="$(read_file "$d/port")"
     mode="$(mode_of "$d")"
     if [[ "$mode" == headed ]]; then
         display="$(read_file "$d/display")"; vport="$(read_file "$d/vnc_port")"; wport="$(read_file "$d/ws_port")"
         [[ "$vport" =~ ^[0-9]+$ ]] || vport=0
         [[ "$wport" =~ ^[0-9]+$ ]] || wport=0
+        if helpers_ok "$d"; then helpers=ok; fi
     fi
     if [[ -n "$json" ]]; then
         if command -v jq >/dev/null 2>&1; then
             if [[ "$mode" == headed ]]; then
                 jq -n --arg session "$name" --argjson pid "$pid" --argjson port "$port" \
                     --arg cdp "http://127.0.0.1:$port" --arg profile "$d/profile" --arg mode "$mode" \
-                    --arg display ":$display" --argjson vnc_port "$vport" --argjson ws_port "$wport" \
-                    '{session:$session,pid:$pid,port:$port,cdp:$cdp,profile:$profile,mode:$mode,display:$display,vnc_port:$vnc_port,ws_port:$ws_port}'
+                    --arg display ":$display" --argjson vnc_port "$vport" --argjson ws_port "$wport" --arg helpers "$helpers" \
+                    '{session:$session,pid:$pid,port:$port,cdp:$cdp,profile:$profile,mode:$mode,display:$display,vnc_port:$vnc_port,ws_port:$ws_port,helpers:$helpers}'
             else
                 jq -n --arg session "$name" --argjson pid "$pid" --argjson port "$port" \
                     --arg cdp "http://127.0.0.1:$port" --arg profile "$d/profile" --arg mode "$mode" \
                     '{session:$session,pid:$pid,port:$port,cdp:$cdp,profile:$profile,mode:$mode}'
             fi
         elif [[ "$mode" == headed ]]; then
-            printf '{"session":"%s","pid":%s,"port":%s,"cdp":"http://127.0.0.1:%s","profile":"%s","mode":"%s","display":":%s","vnc_port":%s,"ws_port":%s}\n' \
-                "$name" "$pid" "$port" "$port" "$d/profile" "$mode" "$display" "$vport" "$wport"
+            printf '{"session":"%s","pid":%s,"port":%s,"cdp":"http://127.0.0.1:%s","profile":"%s","mode":"%s","display":":%s","vnc_port":%s,"ws_port":%s,"helpers":"%s"}\n' \
+                "$name" "$pid" "$port" "$port" "$d/profile" "$mode" "$display" "$vport" "$wport" "$helpers"
         else
             printf '{"session":"%s","pid":%s,"port":%s,"cdp":"http://127.0.0.1:%s","profile":"%s","mode":"%s"}\n' \
                 "$name" "$pid" "$port" "$port" "$d/profile" "$mode"
@@ -309,7 +337,7 @@ print_summary() {
         printf 'session=%s\npid=%s\nport=%s\ncdp=http://127.0.0.1:%s\nprofile=%s\nmode=%s\n' \
             "$name" "$pid" "$port" "$port" "$d/profile" "$mode"
         if [[ "$mode" == headed ]]; then
-            printf 'display=:%s\nvnc_port=%s\nws_port=%s\n' "$display" "$vport" "$wport"
+            printf 'display=:%s\nvnc_port=%s\nws_port=%s\nhelpers=%s\n' "$display" "$vport" "$wport" "$helpers"
         fi
     fi
 }
@@ -387,14 +415,36 @@ fail_start() {
 
 log_tail() { tail -n 20 "$1" 2>/dev/null || true; }
 
+# abstract_x_socket N: the abstract socket @/tmp/.X11-unix/XN is listed in
+# /proc/net/unix (HB_PROC_NET_UNIX; a missing file lists nothing). Linux X
+# servers listen there too, and a private /tmp hides the socket file.
+abstract_x_socket() {
+    local f="${HB_PROC_NET_UNIX:-/proc/net/unix}"
+    [[ -r "$f" ]] || return 1
+    awk -v s="@/tmp/.X11-unix/X$1" '$NF == s { f = 1 } END { exit !f }' "$f" 2>/dev/null
+}
+
+# display_taken N LOCKDIR: a live X server owns display N: its lock file names a live
+# pid, or its abstract socket is bound (even with no lock file: anti-squat).
+# A lock naming a dead or garbage pid and a leftover socket file are free;
+# Xvfb reclaims both.
+display_taken() {
+    local n="$1" lockd="$2" lockpid
+    if [[ -L "$lockd/.X$n-lock" ]]; then return 0; fi
+    lockpid="$(read_file "$lockd/.X$n-lock")"; lockpid="${lockpid//[[:space:]]/}"
+    if [[ -n "$lockpid" ]] && alive "$lockpid"; then return 0; fi
+    abstract_x_socket "$n"
+}
+
 # start_xvfb TIMEOUT: Xvfb on the first free display from 99 up, with an
 # xauth cookie and no TCP. A display lost to a racer (Xvfb exits) is retried
 # on the next one, up to 10 times. Sets DISPLAY_NUM.
 start_xvfb() {
-    local timeout="$1" x11="${HB_X11_DIR:-/tmp/.X11-unix}" lockd="${HB_X_LOCK_DIR:-/tmp}" n=99 tries pid cookie lockpid i ok
+    local timeout="$1" x11="${HB_X11_DIR:-/tmp/.X11-unix}" lockd="${HB_X_LOCK_DIR:-/tmp}" n=99 tries pid cookie lockpid i ok old_umask
     x11="${x11%/}"; lockd="${lockd%/}"
+    old_umask="$(umask)"; umask 077
     for ((tries = 0; tries < 10; tries++)); do
-        while [[ -e "$lockd/.X$n-lock" || -L "$lockd/.X$n-lock" || -e "$x11/X$n" || -L "$x11/X$n" ]]; do
+        while display_taken "$n" "$lockd"; do
             (( ++n < 400 )) || fail_start "no free X display from :99 to :399"
         done
         cookie="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
@@ -408,17 +458,22 @@ $(log_tail "$DIR/xauth.log")"
             > "$DIR/xvfb.log" 2>&1 < /dev/null &
         pid=$!
         printf '%s\n' "$pid" > "$DIR/xvfb.pid"
+        wait_ours "$pid" "$DIR/xauth"
         ok=""
         for ((i = 0; i < timeout * 10; i++)); do
-            # Ours once the socket exists and the lock file names our pid.
+            # Ours once the lock file names our pid and the socket is up: the
+            # file in $x11, or the abstract one (a private /tmp hides the file).
             lockpid="$(read_file "$lockd/.X$n-lock")"; lockpid="${lockpid//[[:space:]]/}"
-            if [[ -e "$x11/X$n" && "$lockpid" == "$pid" ]]; then ok=1; break; fi
+            if [[ "$lockpid" == "$pid" ]] && { [[ -e "$x11/X$n" ]] || abstract_x_socket "$n"; }; then
+                ok=1; break
+            fi
             alive "$pid" || break
             sleep 0.1
         done
         if [[ -n "$ok" ]] && alive "$pid"; then
             DISPLAY_NUM="$n"
             printf '%s\n' "$n" > "$DIR/display"
+            umask "$old_umask"
             return 0
         fi
         alive "$pid" && fail_start "Xvfb ($XVFB) did not start display :$n within ${timeout}s. Log tail:
@@ -429,12 +484,13 @@ $(log_tail "$DIR/xvfb.log")"
 $(log_tail "$DIR/xvfb.log")"
 }
 
-# start_listener NAME PIDFILE LOG LO HI TIMEOUT: run the command in LAUNCH
-# (an array; the literal word @PORT@ is replaced by the chosen port) on the
-# first free loopback port in LO..HI. A port lost to a racer (the process
-# exits) is retried on a higher one, up to 5 times. Sets LISTEN_PORT.
+# start_listener NAME PIDFILE LOG MARKER LO HI TIMEOUT: run the command in
+# LAUNCH (an array; the literal word @PORT@ is replaced by the chosen port) on
+# the first free loopback port in LO..HI. MARKER is a word of its command
+# line (see wait_ours). A port lost to a racer (the process exits) is retried
+# on a higher one, up to 5 times. Sets LISTEN_PORT.
 start_listener() {
-    local name="$1" pidfile="$2" log="$3" lo="$4" hi="$5" timeout="$6" tries port pid rc a argv
+    local name="$1" pidfile="$2" log="$3" marker="$4" lo="$5" hi="$6" timeout="$7" tries port pid rc a argv
     for ((tries = 0; tries < 5; tries++)); do
         port="$(free_port "$lo" "$hi")" || fail_start "no free port for $name in $lo-$hi"
         argv=()
@@ -442,6 +498,7 @@ start_listener() {
         nohup "${argv[@]}" >> "$log" 2>&1 < /dev/null &
         pid=$!
         printf '%s\n' "$pid" > "$DIR/$pidfile"
+        wait_ours "$pid" "$marker"
         rc=0; wait_listen "$pid" "$port" "$timeout" || rc=$?
         if (( rc == 0 )); then LISTEN_PORT="$port"; return 0; fi
         (( rc == 2 )) && fail_start "$name did not listen on 127.0.0.1:$port within ${timeout}s. Log tail:
@@ -455,27 +512,36 @@ $(log_tail "$log")"
 # start_headed_helpers TIMEOUT: x11vnc on display DISPLAY_NUM (password file,
 # -localhost, no IPv6), then websockify serving noVNC. Sets VNC_PORT, WS_PORT.
 start_headed_helpers() {
-    local timeout="$1" pw
+    local timeout="$1" pw old_umask
+    old_umask="$(umask)"; umask 077
     pw="$(rand_alnum 8)" || fail_start "cannot generate the VNC password"
     printf '%s\n' "$pw" > "$DIR/vncpass"
     chmod 600 "$DIR/vncpass"
     LAUNCH=("$X11VNC" -display ":$DISPLAY_NUM" -auth "$DIR/xauth" -localhost -noipv6
         -rfbport @PORT@ -passwdfile "$DIR/vncpass" -forever -shared -quiet)
-    start_listener x11vnc x11vnc.pid "$DIR/x11vnc.log" 5900 5999 "$timeout"
+    start_listener x11vnc x11vnc.pid "$DIR/x11vnc.log" "$DIR/vncpass" 5900 5999 "$timeout"
     VNC_PORT="$LISTEN_PORT"
     printf '%s\n' "$VNC_PORT" > "$DIR/vnc_port"
+    refresh_lock
     LAUNCH=("$WEBSOCKIFY" --web "$NOVNC_DIR" --log-file "$DIR/websockify.log"
         "127.0.0.1:@PORT@" "127.0.0.1:$VNC_PORT")
-    start_listener websockify websockify.pid "$DIR/websockify.log" 6080 6179 "$timeout"
+    start_listener websockify websockify.pid "$DIR/websockify.log" "$DIR/websockify.log" 6080 6179 "$timeout"
     WS_PORT="$LISTEN_PORT"
     printf '%s\n' "$WS_PORT" > "$DIR/ws_port"
+    umask "$old_umask"
 }
+
+# refresh_lock: touch the start lock between slow phases, so a waiter sees a
+# start that is making progress and does not steal its lock as stale.
+refresh_lock() { if [[ -n "$LOCK" ]]; then touch "$LOCK" 2>/dev/null || true; fi; }
 
 release_lock() { if [[ -n "$LOCK" ]]; then rmdir "$LOCK" 2>/dev/null || true; fi; LOCK=""; }
 
 # lock_session TIMEOUT: serialise start per session with a mkdir lock. A lock
-# older than TIMEOUT+10s is stale: it is renamed away (atomic, so only one
-# waiter steals it) and removed. Gives up after TIMEOUT+HB_LOCK_GRACE seconds.
+# not touched for TIMEOUT+10s is stale: it is renamed away (atomic, so only
+# one waiter steals it) and removed. A headed start, whose phases each wait up
+# to TIMEOUT, touches it after Xvfb, Chromium and x11vnc (refresh_lock). A
+# waiter gives up after TIMEOUT+HB_LOCK_GRACE seconds.
 lock_session() {
     local l="$STATE_ROOT/.$SESSION.lock" stale=$(( $1 + 10 )) grace="${HB_LOCK_GRACE:-15}" deadline m said=""
     is_uint "$grace" || die "HB_LOCK_GRACE must be a positive integer"
@@ -524,8 +590,6 @@ cmd_start() {
     done
     resolve_session
     find_chromium
-    # Before anything starts: a headed start with a missing tool fails here.
-    if [[ "$want" == headed ]]; then find_headed_tools; fi
 
     local timeout="${HB_START_TIMEOUT:-20}" interval="${HB_WATCHDOG_INTERVAL:-5}"
     is_uint "$timeout" || die "HB_START_TIMEOUT must be a positive integer"
@@ -547,11 +611,18 @@ cmd_start() {
             [[ "$want" == headed ]] && hv=1
             die "session $SESSION already runs a $have browser, not $want. Run browser.sh stop first. The Playwright MCP stays bound to the old browser's CDP port: for MCP use, set HB_HEADED=$hv in the profile's MCP \"env\" object and start a new session."
         fi
+        # Still reused: the Playwright MCP is bound to this browser's CDP port.
+        if [[ "$have" == headed ]] && ! helpers_ok "$DIR"; then
+            echo "browser.sh: WARNING: headed-mode helpers (Xvfb, x11vnc, websockify) of $SESSION are not all running; takeover will fail. Run browser.sh stop, then browser.sh start --headed." >&2
+        fi
         print_summary "$DIR" "$json"
         return 0
     fi
     local headed=""
     [[ "$want" == headed ]] && headed=1
+    # A healthy headed browser is reused above even if a tool vanished since;
+    # a new headed start with a missing tool fails here, before anything starts.
+    if [[ -n "$headed" ]]; then find_headed_tools; fi
     resolve_owner
 
     # Clean stale state from an earlier run.
@@ -565,8 +636,9 @@ cmd_start() {
     local args=() xenv=()
     if [[ -n "$headed" ]]; then
         start_xvfb "$timeout"
+        refresh_lock
         # No window manager: the window is placed at 0,0 and sized to the screen.
-        args+=(--ozone-platform=x11 --window-position=0,0 "--window-size=1280,800")
+        args+=(--ozone-platform=x11 "--window-position=0,0" "--window-size=1280,800")
         xenv+=("DISPLAY=:$DISPLAY_NUM" "XAUTHORITY=$DIR/xauth")
     else
         args+=(--headless=new)
@@ -619,6 +691,7 @@ $tail_out$hint"
     fi
 
     printf '%s\n' "$port" > "$DIR/port"
+    refresh_lock
 
     local bad
     if [[ -n "$headed" ]]; then
@@ -726,14 +799,13 @@ cmd_takeover() {
 
     resolve_session
     live "$DIR" || die "no live browser for session $SESSION; run browser.sh start first"
-    local port url="" list mode wport pw wpid
+    local port url="" list mode wport pw
     mode="$(mode_of "$DIR")"
     if [[ "$mode" == headed ]]; then
         [[ -n "${HB_LOCAL_PORT:-}" ]] || lport=6080
-        wport="$(read_file "$DIR/ws_port")"; pw="$(read_file "$DIR/vncpass")"; wpid="$(read_file "$DIR/websockify.pid")"
-        if ! [[ "$wport" =~ ^[0-9]+$ && "$pw" =~ ^[A-Za-z0-9]+$ && -n "$wpid" ]] \
-            || ! is_ours "$wpid" "$DIR/websockify.log"; then
-            die "noVNC (websockify) is not running for session $SESSION; run browser.sh stop, then browser.sh start --headed"
+        wport="$(read_file "$DIR/ws_port")"; pw="$(read_file "$DIR/vncpass")"
+        if ! [[ "$wport" =~ ^[0-9]+$ && "$pw" =~ ^[A-Za-z0-9]+$ ]] || ! helpers_ok "$DIR"; then
+            die "headed-mode helpers (Xvfb, x11vnc, websockify) are not running for session $SESSION; run browser.sh stop, then browser.sh start --headed"
         fi
     fi
     port="$(read_file "$DIR/port")"
@@ -749,7 +821,8 @@ cmd_takeover() {
     echo "NEEDS HUMAN: $reason"
     if [[ "$mode" == headed ]]; then
         echo "1. On your Mac: ssh -N -L 127.0.0.1:$lport:127.0.0.1:$wport -- $host"
-        echo "2. Open http://localhost:$lport/vnc.html?autoconnect=1&resize=scale&password=$pw"
+        echo "2. Open http://localhost:$lport/vnc.html?autoconnect=1&resize=scale and enter the VNC password when asked:"
+        echo "   VNC password: $pw"
         if [[ -n "$url" ]]; then
             echo "3. Do the step in the browser window ($url); file pickers, popups and dialogs show there. Then tell the agent \"continue\""
         else
