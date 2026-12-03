@@ -121,7 +121,12 @@ if command -v apt-get >/dev/null 2>&1; then
         echo "WARNING: apt-get could not install ${HEADED_PACKAGES[*]}; headed mode (HB_HEADED=1) will be unavailable until they are installed. Continuing." >&2
     fi
 else
-    echo "apt-get not found. For headed mode (HB_HEADED=1), install with your package manager: ${HEADED_PACKAGES[*]} (Xvfb, xauth, x11vnc, noVNC with vnc.html, websockify)."
+    echo "apt-get not found. For headed mode (HB_HEADED=1), install with your package manager: Xvfb, xauth, x11vnc, noVNC (vnc.html) and websockify (Debian names: ${HEADED_PACKAGES[*]})."
+    if command -v pacman >/dev/null 2>&1; then
+        echo "  Arch: pacman -S xorg-server-xvfb xorg-xauth x11vnc; novnc and python-websockify are AUR packages."
+        echo "  Without the AUR: pipx install websockify (then HB_WEBSOCKIFY=<path> if it is not on agentd's PATH) and"
+        echo "  git clone https://github.com/novnc/noVNC <dir> (then HB_NOVNC_DIR=<dir>)."
+    fi
 fi
 
 # The novnc package may ship its own proxy service on port 6080. Keep it off:

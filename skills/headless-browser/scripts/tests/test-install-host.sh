@@ -188,7 +188,7 @@ check "no apt-get: exits 0" 0 "$rc"
 c="$(calls)"
 lacks "no apt-get: nothing apt-installed" "apt-get" "$c"
 has "no apt-get: chromium still installed" "playwright-core install --with-deps chromium" "$c"
-has "no apt-get: fallback message" "apt-get not found. For headed mode (HB_HEADED=1), install with your package manager: xvfb xauth x11vnc novnc websockify" "$out"
+has "no apt-get: fallback message" "apt-get not found. For headed mode (HB_HEADED=1), install with your package manager: Xvfb, xauth, x11vnc, noVNC (vnc.html) and websockify (Debian names: xvfb xauth x11vnc novnc websockify)." "$out"
 has "headed mode documented in the closing notes" '"HB_HEADED":"1"' "$out"
 
 # 3c. apt-get failures warn, and the install goes on to the checks and the state root.
