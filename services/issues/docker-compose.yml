@@ -4,7 +4,8 @@ services:
     build: .
     restart: unless-stopped
     ports:
-      - "4000:4000"
+      # Loopback only: reach the service remotely via Caddy at /graphql (see #844).
+      - "127.0.0.1:4000:4000"
     volumes:
       - issues-data:/app/data
     # Overrides the Dockerfile HEALTHCHECK so `docker compose up --wait` can
@@ -24,6 +25,17 @@ services:
       - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID:-}
       - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET:?GITHUB_CLIENT_SECRET must be set. Run ./install.sh or create a .env file.}
       - PORT=4000
+      # Per-IP GraphQL rate limit (requests per RATE_LIMIT_WINDOW_MS, default
+      # 60s). With TRUST_PROXY below, each client IP gets its own bucket, but
+      # every agent session on one agent host still shares that host's IP, so
+      # keep this well above the service default of 100/min.
+      - RATE_LIMIT_GENERAL_MAX=${RATE_LIMIT_GENERAL_MAX:-1000}
+      # Use the first X-Forwarded-For entry as the client IP for rate limiting.
+      # Safe because port 4000 is loopback-only, so only Caddy and host-local
+      # processes reach it, and Caddy replaces any client-supplied
+      # X-Forwarded-For with the real client IP. Set TRUST_PROXY=false if you
+      # run the service without Caddy in front.
+      - TRUST_PROXY=${TRUST_PROXY:-true}
 
 volumes:
   issues-data:

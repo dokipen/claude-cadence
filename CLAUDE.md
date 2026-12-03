@@ -20,6 +20,7 @@ An issue-driven, multi-agent development workflow plugin for Claude Code.
 - `project-ops` — Shared worktree management scripts
 - `deploy-agentd` — Deploy agentd safely, with the macOS signing that keeps its Local Network permission
 - `remote-test` — Delegate one test to an agent on another agentd host (iOS Simulator, iPhone or Android device on a Mac, under one device lock) and wait for the result
+- `device-run` — Run the project's app on this host's simulator or an attached phone through `mise run dev:device`, with screenshots (phones under the shared device lock)
 - `headless-browser` — Per-session headless Chromium and Playwright MCP for Linux agentd hosts, with human takeover over an SSH tunnel
 
 ### Agents (6 core specialists)
@@ -113,6 +114,15 @@ Bump the `version` field in `.claude-plugin/plugin.json` only when preparing a r
 Path patterns (relative to repo root) that require manual QA when touched by a PR. Used by Phase 6 of `/lead`. Consuming projects should define their own patterns matching their stack; omit this section entirely to skip Phase 6 for all PRs.
 
 QA for services that host or run agent sessions happens on throwaway instances that the lead starts itself: its own config, port, data dir and service label, with throwaway sessions only. It never redeploys or restarts installed or production services, because that kills live sessions, including the lead's own. Deploy scripts are QA'd with PATH stubs, never with a real deploy. For agentd/agent-hub, see `commands/lead/scripts/qa-agent-services.sh` and Phase 6 of `/lead`. Consuming projects should state the same rule for their own long-running services.
+
+Mobile projects can add a `### Device changes` subsection. Each item is `- PATTERN [CAPABILITY]`: an ERE path prefix (backticks allowed) and the device it needs, one of `ios-simulator` (the default when omitted), `ios-device` or `android-device`. Text after a `#` that follows the capability is a comment. A line with an unknown capability, other text after the capability or an invalid pattern is skipped with a warning. Phase 6 runs the app on a simulator unless the matched pattern names a phone, and attaches a screenshot from the device to the PR (stored on the repo's `qa-screenshots` branch). This needs the project's `mise run dev:device` task (mobile-pipeline task contract). Parsed by `commands/lead/scripts/device-qa.sh`, which reads the patterns from the base branch, so a new pattern applies only after it merges. An unanchored pattern is grouped as `^(PAT)`, so `a/|b/` anchors both branches. This repo has no mobile app, so the example below is fenced and not read:
+
+```markdown
+### Device changes
+- `lib/` ios-simulator
+- `ios/Runner/` ios-device
+- `android/app/` android-device  # needs the Pixel on the Mac
+```
 
 ### Agent-service changes
 - `services/agents/`

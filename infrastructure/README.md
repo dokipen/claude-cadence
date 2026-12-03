@@ -11,7 +11,9 @@ Caddy provides a single entry point for the Claude Cadence backend services with
 
 | Path | Upstream | Protocol |
 |------|----------|----------|
-| `/graphql` | `localhost:4000` | HTTP — Issues service (GraphQL) |
+| `/graphql` | `127.0.0.1:4000` | HTTP — Issues service (GraphQL) |
+
+The issues service's `docker-compose.yml` publishes port 4000 on `127.0.0.1` only, so Caddy is the only way to reach it from other hosts.
 
 ## Usage
 
