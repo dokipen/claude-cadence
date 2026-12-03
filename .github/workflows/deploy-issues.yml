@@ -80,7 +80,7 @@ jobs:
           echo "==> Waiting for service to be ready..."
           for i in $(seq 1 30); do
             status=$(curl -so /dev/null -w '%{http_code}' \
-              http://localhost:4000/graphql \
+              http://127.0.0.1:4000/graphql \
               -H 'Content-Type: application/json' \
               -d '{"query":"{ __typename }"}' 2>/dev/null || true)
             if [ "$status" -ge 200 ] && [ "$status" -lt 300 ]; then
