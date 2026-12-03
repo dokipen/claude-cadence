@@ -1,0 +1,23 @@
+{
+  "description": "A section ends at the next heading of any level, keys must start at column 0, and a value is its first whitespace token.",
+  "ticket_provider": {
+    "file": "CLAUDE.md",
+    "provider": "issues-api",
+    "project_id": null,
+    "api_url": "http://localhost:4000"
+  },
+  "verification": {
+    "file": "CLAUDE.md",
+    "command": null
+  },
+  "remote_test": {
+    "file": "CLAUDE.md",
+    "ios_host": "mac-tight",
+    "android_host": null
+  },
+  "issues_mcp": {
+    "source": "claude-md",
+    "file": "CLAUDE.md",
+    "url": "http://localhost:4000/graphql"
+  }
+}

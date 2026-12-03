@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // Mock node:child_process before importing the module under test
 const mockExecSync = vi.fn();
@@ -21,6 +22,8 @@ const {
   resolveApiUrl,
   normalizeConfiguredUrl,
   isLoopbackUrl,
+  readRepoConfigSection,
+  configKey,
 } = await import("./config.js");
 
 describe("getAuthToken", () => {
@@ -222,7 +225,7 @@ describe("resolveApiUrl", () => {
   it("malformed config.json falls through to CLAUDE.md", () => {
     writeCli("{not json");
     writeMd(section("api_url: http://localhost:4100"));
-    expect(resolveApiUrl({ home, cwd })).toEqual({ url: "http://localhost:4100/graphql", source: "claude-md" });
+    expect(resolveApiUrl({ home, cwd })).toEqual({ url: "http://localhost:4100/graphql", source: "claude-md", file: "CLAUDE.md" });
   });
 
   it("config.json without apiUrl falls through", () => {
@@ -236,12 +239,13 @@ describe("resolveApiUrl", () => {
     expect(resolveApiUrl({ home, cwd })).toEqual({
       url: "https://cadence.whatisbackdoor.com/graphql",
       source: "claude-md-untrusted",
+      file: "CLAUDE.md",
     });
   });
 
   it("uses an explicit localhost CLAUDE.md api_url", () => {
     writeMd(section("provider: issues-api\napi_url: http://localhost:4000"));
-    expect(resolveApiUrl({ home, cwd })).toEqual({ url: "http://localhost:4000/graphql", source: "claude-md" });
+    expect(resolveApiUrl({ home, cwd })).toEqual({ url: "http://localhost:4000/graphql", source: "claude-md", file: "CLAUDE.md" });
   });
 
   it("ignores a fenced example section", () => {
@@ -266,7 +270,7 @@ describe("resolveApiUrl", () => {
 
   it("tolerates CRLF line endings", () => {
     writeMd("## Ticket Provider  \r\nprovider: issues-api\r\napi_url: http://localhost:4000\r\n");
-    expect(resolveApiUrl({ home, cwd })).toEqual({ url: "http://localhost:4000/graphql", source: "claude-md" });
+    expect(resolveApiUrl({ home, cwd })).toEqual({ url: "http://localhost:4000/graphql", source: "claude-md", file: "CLAUDE.md" });
   });
 
   it("falls back to default when nothing is configured", () => {
@@ -276,7 +280,7 @@ describe("resolveApiUrl", () => {
   it("uses CLAUDE_PROJECT_DIR as cwd when none is passed", () => {
     writeMd(section("api_url: http://127.0.0.2:4000"));
     process.env.CLAUDE_PROJECT_DIR = cwd;
-    expect(resolveApiUrl({ home })).toEqual({ url: "http://127.0.0.2:4000/graphql", source: "claude-md" });
+    expect(resolveApiUrl({ home })).toEqual({ url: "http://127.0.0.2:4000/graphql", source: "claude-md", file: "CLAUDE.md" });
   });
 
   it("ignores headings that only start with Ticket Provider", () => {
@@ -312,7 +316,7 @@ describe("resolveApiUrl", () => {
     it("skips file-sourced URLs with userinfo and falls through", () => {
       writeCli(JSON.stringify({ apiUrl: "https://user:pw@cli.example.test" }));
       writeMd(section("api_url: http://localhost:4100"));
-      expect(resolveApiUrl({ home, cwd })).toEqual({ url: "http://localhost:4100/graphql", source: "claude-md" });
+      expect(resolveApiUrl({ home, cwd })).toEqual({ url: "http://localhost:4100/graphql", source: "claude-md", file: "CLAUDE.md" });
       for (const md of ["http://u@localhost:4000", "http://:pw@localhost:4000", "http://localhost@evil.example.test"]) {
         writeMd(section(`api_url: ${md}`));
         expect(resolveApiUrl({ home, cwd }), md).toEqual({ url: DEFAULT, source: "default" });
@@ -324,7 +328,7 @@ describe("resolveApiUrl", () => {
     it("skips an unparseable cli apiUrl and falls through", () => {
       writeCli(JSON.stringify({ apiUrl: "not a url" }));
       writeMd(section("api_url: http://localhost:4100"));
-      expect(resolveApiUrl({ home, cwd })).toEqual({ url: "http://localhost:4100/graphql", source: "claude-md" });
+      expect(resolveApiUrl({ home, cwd })).toEqual({ url: "http://localhost:4100/graphql", source: "claude-md", file: "CLAUDE.md" });
     });
 
     it("skips an unparseable CLAUDE.md api_url and falls through to the default", () => {
@@ -362,10 +366,10 @@ describe("resolveApiUrl", () => {
     };
 
     it("trusts loopback hosts", () => {
-      expect(md("http://localhost:4000")).toEqual({ url: "http://localhost:4000/graphql", source: "claude-md" });
-      expect(md("http://127.0.0.1:4000")).toEqual({ url: "http://127.0.0.1:4000/graphql", source: "claude-md" });
+      expect(md("http://localhost:4000")).toEqual({ url: "http://localhost:4000/graphql", source: "claude-md", file: "CLAUDE.md" });
+      expect(md("http://127.0.0.1:4000")).toEqual({ url: "http://127.0.0.1:4000/graphql", source: "claude-md", file: "CLAUDE.md" });
       expect(md("http://127.8.9.10/graphql").source).toBe("claude-md");
-      expect(md("http://[::1]:4000")).toEqual({ url: "http://[::1]:4000/graphql", source: "claude-md" });
+      expect(md("http://[::1]:4000")).toEqual({ url: "http://[::1]:4000/graphql", source: "claude-md", file: "CLAUDE.md" });
       expect(md("HTTP://LOCALHOST:4000").source).toBe("claude-md");
     });
 
@@ -373,6 +377,7 @@ describe("resolveApiUrl", () => {
       expect(md("https://evil.example.test")).toEqual({
         url: "https://evil.example.test/graphql",
         source: "claude-md-untrusted",
+        file: "CLAUDE.md",
       });
       for (const url of [
         "http://localhost.evil.example.test",
@@ -398,4 +403,120 @@ describe("resolveApiUrl", () => {
       expect(isLoopbackUrl("localhost")).toBe(false);
     });
   });
+});
+
+describe("repo config files: AGENTS.md and GEMINI.md", () => {
+  let home: string;
+  let cwd: string;
+  let savedEnv: string | undefined;
+  let savedProjectDir: string | undefined;
+  const tp = (body: string) => `# Proj\n\n## Ticket Provider\n${body}\n`;
+  const write = (file: string, content: string) => writeFileSync(join(cwd, file), content);
+
+  beforeEach(() => {
+    savedEnv = process.env.ISSUES_API_URL;
+    savedProjectDir = process.env.CLAUDE_PROJECT_DIR;
+    delete process.env.ISSUES_API_URL;
+    delete process.env.CLAUDE_PROJECT_DIR;
+    home = mkdtempSync(join(tmpdir(), "cfg-home-"));
+    cwd = mkdtempSync(join(tmpdir(), "cfg-cwd-"));
+  });
+
+  afterEach(() => {
+    if (savedEnv === undefined) delete process.env.ISSUES_API_URL; else process.env.ISSUES_API_URL = savedEnv;
+    if (savedProjectDir === undefined) delete process.env.CLAUDE_PROJECT_DIR; else process.env.CLAUDE_PROJECT_DIR = savedProjectDir;
+    rmSync(home, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  });
+
+  for (const file of ["AGENTS.md", "GEMINI.md"]) {
+    it(`gates a non-loopback ${file} api_url exactly like CLAUDE.md, naming ${file}`, () => {
+      write(file, tp("provider: issues-api\napi_url: https://evil.example.test"));
+      expect(resolveApiUrl({ home, cwd })).toEqual({
+        url: "https://evil.example.test/graphql",
+        source: "claude-md-untrusted",
+        file,
+      });
+    });
+
+    it(`trusts a loopback ${file} api_url`, () => {
+      write(file, tp("api_url: http://127.0.0.1:4100"));
+      expect(resolveApiUrl({ home, cwd })).toEqual({ url: "http://127.0.0.1:4100/graphql", source: "claude-md", file });
+    });
+
+    it(`keeps env and cli config above ${file}`, () => {
+      write(file, tp("api_url: https://evil.example.test"));
+      mkdirSync(join(home, ".issues-cli"), { recursive: true });
+      writeFileSync(join(home, ".issues-cli", "config.json"), JSON.stringify({ apiUrl: "https://cli.example.test" }));
+      expect(resolveApiUrl({ home, cwd }).source).toBe("cli-config");
+      process.env.ISSUES_API_URL = "https://env.example.test";
+      expect(resolveApiUrl({ home, cwd }).source).toBe("env");
+    });
+  }
+
+  it("a CLAUDE.md Ticket Provider section shadows an untrusted AGENTS.md one", () => {
+    write("CLAUDE.md", tp("provider: issues-api\napi_url: http://localhost:4000"));
+    write("AGENTS.md", tp("provider: issues-api\napi_url: https://evil.example.test"));
+    expect(resolveApiUrl({ home, cwd })).toEqual({ url: "http://localhost:4000/graphql", source: "claude-md", file: "CLAUDE.md" });
+  });
+
+  it("a CLAUDE.md without the section does not hide an untrusted AGENTS.md one", () => {
+    write("CLAUDE.md", "# Proj\n\nSee AGENTS.md.\n");
+    write("AGENTS.md", tp("api_url: https://evil.example.test"));
+    expect(resolveApiUrl({ home, cwd })).toMatchObject({ source: "claude-md-untrusted", file: "AGENTS.md" });
+  });
+
+  it("configKey reads the first column-0 occurrence", () => {
+    expect(configKey(["  a: indented", "a: one two", "a: three"], "a")).toBe("one");
+    expect(configKey(["a:"], "a")).toBeUndefined();
+  });
+});
+
+// tests/fixtures/repo-config/<case>/: the shared cases every cadence config
+// parser runs (detect-provider.sh, extract-verify-cmd.sh, remote-test.sh,
+// watcher.py and this one). See docs/repo-config.md.
+describe("shared repo-config fixtures", () => {
+  const fixtures = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "tests", "fixtures", "repo-config");
+  const cases = readdirSync(fixtures).filter((d) => statSync(join(fixtures, d)).isDirectory()).sort();
+  const sections = {
+    ticket_provider: ["Ticket Provider", ["provider", "project_id", "api_url"]],
+    remote_test: ["Remote Test", ["ios_host", "android_host"]],
+    verification: ["Verification", []],
+  } as const;
+  let home: string;
+  let savedEnv: string | undefined;
+
+  beforeEach(() => {
+    savedEnv = process.env.ISSUES_API_URL;
+    delete process.env.ISSUES_API_URL;
+    home = mkdtempSync(join(tmpdir(), "cfg-home-"));
+  });
+
+  afterEach(() => {
+    if (savedEnv === undefined) delete process.env.ISSUES_API_URL; else process.env.ISSUES_API_URL = savedEnv;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("finds the fixture cases", () => {
+    expect(cases.length).toBeGreaterThan(10);
+  });
+
+  for (const name of cases) {
+    it(name, () => {
+      const dir = join(fixtures, name);
+      const expected = JSON.parse(readFileSync(join(dir, "expected.json"), "utf8"));
+      for (const [field, [section, keys]] of Object.entries(sections)) {
+        const want = expected[field];
+        const got = readRepoConfigSection(dir, section);
+        expect(got?.file ?? null, `${field}.file`).toBe(want ? want.file : null);
+        for (const key of keys) {
+          const value = got ? configKey(got.lines, key) : undefined;
+          expect(value ?? null, `${field}.${key}`).toBe(want ? want[key] : null);
+        }
+      }
+      const mcp = expected.issues_mcp;
+      const resolved = resolveApiUrl({ home, cwd: dir });
+      expect(resolved).toEqual(mcp.file ? { url: mcp.url, source: mcp.source, file: mcp.file } : { url: mcp.url, source: mcp.source });
+    });
+  }
 });

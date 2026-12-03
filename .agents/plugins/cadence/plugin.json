@@ -1,0 +1,13 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "cadence",
+  "displayName": "Claude Cadence",
+  "version": "0.1.0",
+  "description": "Issue-driven, multi-agent development workflow with git worktrees, structured phases, and specialist delegation",
+  "repository": "https://github.com/dokipen/claude-cadence",
+  "suggestedPrompts": [
+    "/lead <ticket number>",
+    "/refine <ticket number>",
+    "/create-ticket"
+  ]
+}

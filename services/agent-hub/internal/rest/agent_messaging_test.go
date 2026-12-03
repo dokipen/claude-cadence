@@ -510,6 +510,48 @@ func TestListAgentSessions_Filters(t *testing.T) {
 	}
 }
 
+// agentd's stale_network flag (#835) reaches discovery, and is omitted when false.
+func TestListAgentSessions_StaleNetwork(t *testing.T) {
+	h, wsURL := newMessagingTestHub(t)
+	connectFakeAgent(t, h, wsURL, "agent-a", cadenceProfiles, sessionsHandler([]wireSession{
+		{ID: "s-stale", Name: "cadence-lead-835", AgentProfile: "cadence", State: "running", StaleNetwork: true},
+		{ID: "s-fresh", Name: "cadence-lead-836", AgentProfile: "cadence", State: "running"},
+	}, nil))
+	mux := messagingMux(h, generousLimiter())
+
+	rw := httptest.NewRecorder()
+	mux.ServeHTTP(rw, httptest.NewRequest("GET", "/api/v1/agent-sessions", nil))
+	if rw.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rw.Code, rw.Body.String())
+	}
+	var raw struct {
+		Sessions []map[string]json.RawMessage `json:"sessions"`
+	}
+	if err := json.Unmarshal(rw.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, s := range raw.Sessions {
+		var id string
+		_ = json.Unmarshal(s["session_id"], &id)
+		seen[id] = true
+		flag, ok := s["stale_network"]
+		switch id {
+		case "s-stale":
+			if !ok || string(flag) != "true" {
+				t.Errorf("s-stale: want stale_network true, got %q (present=%v)", flag, ok)
+			}
+		case "s-fresh":
+			if ok {
+				t.Errorf("s-fresh: stale_network must be omitted, got %q", flag)
+			}
+		}
+	}
+	if !seen["s-stale"] || !seen["s-fresh"] {
+		t.Fatalf("missing sessions: %v", seen)
+	}
+}
+
 func TestListAgentSessions_BadTicket(t *testing.T) {
 	h, _ := newMessagingTestHub(t)
 	mux := messagingMux(h, generousLimiter())

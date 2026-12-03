@@ -1,6 +1,6 @@
 import { useState, useRef, useCallback } from "react";
 import { createSession } from "../api/agentHubClient";
-import { normalizeRepo } from "../hooks/useAgents";
+import { pickClaudeProfileKey } from "../utils/claudeProfile";
 import type { Agent, Session } from "../types";
 import type { AgentSession } from "../hooks/useAllSessions";
 import styles from "../styles/agents.module.css";
@@ -9,9 +9,12 @@ export type WatcherMode = "lead" | "refine";
 
 export const WATCHER_MODES: readonly WatcherMode[] = ["lead", "refine"];
 
-/** Slash command each watcher session is started with. */
+/**
+ * Slash command each watcher session is started with. Both watchers work
+ * every existing ticket by default (#833), so neither needs `--include all`.
+ */
 export const WATCHER_PROMPTS: Record<WatcherMode, string> = {
-  lead: "/cadence:lead-watch --include all",
+  lead: "/cadence:lead-watch",
   refine: "/cadence:refine-watch",
 };
 
@@ -21,15 +24,12 @@ export function watcherSessionName(projectId: string, mode: WatcherMode): string
 }
 
 /**
- * The profile to launch a watcher with on the given agent: the first (by key)
- * non-shell profile bound to the project's repo, or undefined if none.
+ * The profile to launch a watcher with on the given agent: its Claude profile
+ * for the project's repo (watchers run Claude Code slash commands), or
+ * undefined if it has none.
  */
 export function watcherProfileKey(agent: Agent, repoUrl: string): string | undefined {
-  const target = normalizeRepo(repoUrl);
-  return Object.entries(agent.profiles)
-    .filter(([, p]) => p.type !== "shell" && !!p.repo && normalizeRepo(p.repo) === target)
-    .map(([key]) => key)
-    .sort()[0];
+  return pickClaudeProfileKey(agent, repoUrl);
 }
 
 /** The live (creating/running) watcher session for the mode, if any. */
@@ -118,7 +118,12 @@ export function WatcherLauncher({ agents, sessions, projectId, repoUrl, onLaunch
         </select>
         {selectedAgent && !profileKey && (
           <p className={styles.watcherHint} data-testid="watcher-profile-hint">
-            No profile for this project on {selectedAgent.name}
+            No Claude profile for this project on {selectedAgent.name}
+          </p>
+        )}
+        {profileKey && (
+          <p className={styles.watcherHint} data-testid="watcher-profile">
+            Profile: <code>{profileKey}</code>
           </p>
         )}
         {WATCHER_MODES.map((mode) => {

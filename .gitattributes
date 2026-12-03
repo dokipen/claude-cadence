@@ -2,3 +2,7 @@
 # `npm run build` in the service; CI fails if they drift from the source.
 services/issues-mcp/dist/index.js linguist-generated=true
 services/agent-hub-mcp/dist/index.js linguist-generated=true
+
+# Shared config-parser fixtures (#827): the crlf case must keep its CRLF line
+# endings, so no fixture file is line-ending normalized.
+tests/fixtures/repo-config/** -text

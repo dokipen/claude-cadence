@@ -408,3 +408,35 @@ describe("AgentLauncher handleLaunch concurrency guard", () => {
     expect(vi.mocked(createSession)).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("AgentLauncher default profile (#832)", () => {
+  it("defaults to the Claude profile when an agy profile sorts first", async () => {
+    mockUseAgents.mockReturnValue({ agents: [], loading: false, error: null });
+    const repo = "https://github.com/org/repandmate";
+    mockUseAgentProfiles.mockReturnValue([
+      makeProfileEntry("heavy", "repandmate-agy", repo),
+      makeProfileEntry("heavy", "repandmate-claude", repo),
+      makeProfileEntry("heavy", "repandmate-gemini", repo),
+    ]);
+    vi.mocked(createSession).mockResolvedValueOnce({ id: "s", name: "lead-7" } as never);
+    const { getByTestId, getByRole } = render(
+      <AgentLauncher ticketNumber={7} repoUrl={repo} onLaunched={vi.fn()} />,
+    );
+    expect((getByTestId("profile-select") as HTMLSelectElement).value).toBe("heavy/repandmate-claude");
+    await act(async () => {
+      fireEvent.click(getByRole("button", { name: "Lead" }));
+    });
+    expect(createSession).toHaveBeenCalledWith("heavy", "repandmate-claude", "lead-7", ["/lead 7"]);
+  });
+
+  it("falls back to the first profile when none is a Claude profile", () => {
+    mockUseAgents.mockReturnValue({ agents: [], loading: false, error: null });
+    const repo = "https://github.com/org/repandmate";
+    mockUseAgentProfiles.mockReturnValue([
+      makeProfileEntry("heavy", "repandmate-agy", repo),
+      makeProfileEntry("heavy", "repandmate-gemini", repo),
+    ]);
+    const { getByTestId } = render(<AgentLauncher ticketNumber={7} repoUrl={repo} onLaunched={vi.fn()} />);
+    expect((getByTestId("profile-select") as HTMLSelectElement).value).toBe("heavy/repandmate-agy");
+  });
+});

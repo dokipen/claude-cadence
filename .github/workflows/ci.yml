@@ -57,6 +57,8 @@ jobs:
               - '.github/workflows/ci.yml'
             issues-mcp:
               - 'services/issues-mcp/**'
+              # config.test.ts runs the shared config-parser fixtures (#827).
+              - 'tests/fixtures/repo-config/**'
               - '.github/workflows/ci.yml'
             agent-hub-mcp:
               - 'services/agent-hub-mcp/**'
@@ -401,17 +403,38 @@ jobs:
       # Self-test for the agent tools check, on fixture agents.
       - name: Test agent tools check
         run: bash .github/scripts/tests/test-check-agent-tools.sh
+      # The checked-in .agents/plugins/cadence/ bundle (Antigravity/agy) is
+      # generated from commands/, skills/, agents/ and
+      # .claude-plugin/plugin.json; fail if it is stale.
+      - name: Check AGY plugin bundle is up to date
+        run: python3 scripts/sync-agy.py --check
+      # Unit tests for the agy bundle generator (scripts/sync-agy.py).
+      - name: Test AGY bundle generator
+        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+      # The generated agy agents: block-list tools from agy's built-ins,
+      # reviewers read-only, valid model tier, subagent flags set.
+      - name: Check AGY agent tools allowlists
+        run: bash .github/scripts/check-agy-agent-tools.sh
+      # Self-test for the agy agent tools check, on fixture agents.
+      - name: Test AGY agent tools check
+        run: bash .github/scripts/tests/test-check-agy-agent-tools.sh
       # Runs on every PR (no path filter): plugin.json, the bundles and their
       # gitignore rules all decide whether an installed plugin's MCP servers start.
       - name: Check plugin MCP servers start from an installed copy
         run: bash .github/scripts/check-plugin-mcp-servers.sh
       - name: Test plugin MCP server check
         run: bash .github/scripts/tests/test-check-plugin-mcp-servers.sh
+      # The agy bundle's MCP servers, both in-repo (agy --add-dir <clone>) and
+      # as staged by scripts/install-agy.sh for `agy plugin install`.
+      - name: Check AGY MCP servers start, in-repo and staged
+        run: bash .github/scripts/check-agy-mcp-servers.sh
+      - name: Test AGY MCP server check
+        run: bash .github/scripts/tests/test-check-agy-mcp-servers.sh
       - name: Run script test suites
         run: |
           shopt -s globstar nullglob
           status=0
-          for t in commands/**/scripts/tests/test-*.sh skills/**/scripts/tests/test-*.sh; do
+          for t in commands/**/scripts/tests/test-*.sh skills/**/scripts/tests/test-*.sh scripts/tests/test-*.sh; do
             echo "::group::$t"
             bash "$t" || status=1
             echo "::endgroup::"

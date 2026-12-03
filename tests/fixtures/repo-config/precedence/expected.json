@@ -1,0 +1,23 @@
+{
+  "description": "All three files hold every section with different values: CLAUDE.md wins each one, so the non-loopback api_url in AGENTS.md is never read.",
+  "ticket_provider": {
+    "file": "CLAUDE.md",
+    "provider": "issues-api",
+    "project_id": "from-claude",
+    "api_url": "http://127.0.0.1:4001"
+  },
+  "verification": {
+    "file": "CLAUDE.md",
+    "command": "make claude"
+  },
+  "remote_test": {
+    "file": "CLAUDE.md",
+    "ios_host": "claude-ios",
+    "android_host": "claude-android"
+  },
+  "issues_mcp": {
+    "source": "claude-md",
+    "file": "CLAUDE.md",
+    "url": "http://127.0.0.1:4001/graphql"
+  }
+}

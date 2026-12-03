@@ -1,6 +1,6 @@
 ---
 name: remote-test
-description: Hand one test or QA check to an agent on another agentd host and wait for a PASS/FAIL result. Use when a session needs a check its own host can't run, such as an iOS Simulator test, an Xcode build, simctl screenshots or Fastlane (macOS only), or a test on a physical Android device plugged into a Mac. Also covers the remote side, when a session was started to run such a delegated test.
+description: Hand one test or QA check to an agent on another agentd host and wait for a PASS/FAIL result. Use when a session needs a check its own host can't run, such as an iOS Simulator test, an Xcode build, simctl screenshots or Fastlane (macOS only), or a test on a physical iPhone or Android phone plugged into a Mac. Also covers the remote side, when a session was started to run such a delegated test, and the device lock any session on the device host must take before using the phone itself.
 user-invokable: false
 ---
 
@@ -23,10 +23,16 @@ echo "${CADENCE_ROOT:-}"
 If empty, resolve it:
 
 ```bash
-if [ -f ".claude-plugin/plugin.json" ]; then
+if [ -n "${PLUGIN_ROOT:-}" ] && [ -d "${PLUGIN_ROOT}/skills" ]; then
+  CADENCE_ROOT="$PLUGIN_ROOT"
+elif [ -f ".claude-plugin/plugin.json" ]; then
   CADENCE_ROOT="$(pwd)"
 elif [ -d ".claude/plugins/cadence" ]; then
   CADENCE_ROOT="$(pwd)/.claude/plugins/cadence"
+elif [ -d "${HOME}/.gemini/config/plugins/cadence" ]; then
+  CADENCE_ROOT="${HOME}/.gemini/config/plugins/cadence"
+elif [ -d ".agents/plugins/cadence" ]; then
+  CADENCE_ROOT="$(pwd)/.agents/plugins/cadence"
 else
   echo "ERROR: cadence plugin root not found. Set CADENCE_ROOT env var to the plugin directory." >&2
   exit 1
@@ -43,21 +49,40 @@ LOCK="$CADENCE_ROOT/skills/remote-test/scripts/device-lock.sh"
 
 The caller needs `CADENCE_API_URL` (hub base URL), `$AGENTD_SESSION_ID` (the remote agent replies to it), and `HUB_API_TOKEN` if the hub requires one (see the `agent-service` skill, Authentication).
 
+## Devices
+
+`--device` names what the test needs:
+
+| `--device` | What | Host key | Lock |
+|---|---|---|---|
+| `ios-simulator` | iOS Simulator (Xcode) | `ios_host` | none: simulators are per-session |
+| `ios-device` | physical iPhone on USB | `ios_device_host`, else `ios_host` | `device-lock.sh --device ios-device` |
+| `android-device` | physical Android phone on USB | `android_host` | `device-lock.sh --device android-device` |
+
+Each phone is leased to one session at a time through `device-lock.sh`, the only device lock:
+- **Owner**: the agentd session (`$AGENTD_SESSION_ID`). Outside agentd the default owner differs per shell (`pid-$$`), so pass the same `--owner ID` to every `acquire`, `renew` and `release`.
+- **Lease**: 10 min (`--lease SECS`, 1 to 86400, or `REMOTE_TEST_LOCK_LEASE`; an invalid value makes `acquire` and `renew` exit 2, while `status` and `release` still work). Extend it with `renew` (or by re-acquiring as the same owner) before it ends. Once the lease has expired or the heartbeat is lost, `renew` refuses (exit 1, `lease expired; acquire again`) and the next `acquire` (by anyone, including you) reclaims it and takes a fresh lock. If `acquire` exits 1 because it could not write the lock (disk full, lock dir not writable), it releases any lock it held for you, even one you held before that call: assume you no longer hold it. If `renew` exits 1, treat the lease as lost too.
+- **Keepalive**: `acquire` starts a detached keepalive that writes a heartbeat every 30s. It belongs to the holder's agentd session, so it dies with it; a heartbeat older than 90s marks the lock stale, so a dead holder's lock frees within 2 min.
+- **Not attached**: `acquire` first checks the phone is there (`adb devices` for Android, `xcrun devicectl list devices` for the iPhone). If not, it exits 69 at once with `NOT ATTACHED: <device> is not attached to <host>: ...`, without waiting.
+- **Busy**: held by another owner past `--wait`, it exits 75 (`BUSY: held by ...`).
+- `status` prints `free` or `held id=... expires_in=...s beat_age=...s stale=yes|no`.
+
 ## Choosing the host
 
 `start` picks an online hub agent with `os` = `darwin` (`--os` to change) that has the `<repo>-claude` profile. To pin a host, in order of precedence:
 
 1. `--host NAME`
 2. `REMOTE_TEST_HOST` env
-3. An optional `## Remote Test` section in the project's `CLAUDE.md`, per device:
+3. An optional `## Remote Test` section in the project's `CLAUDE.md` (or `AGENTS.md`, then `GEMINI.md`, if `CLAUDE.md` has none; see [`docs/repo-config.md`](../../docs/repo-config.md)), per device:
 
 ```markdown
 ## Remote Test
 ios_host: mac
-android_host: mac    # the Mac the phone is plugged into
+ios_device_host: mac  # the Mac the iPhone is plugged into
+android_host: mac     # the Mac the Android phone is plugged into
 ```
 
-The `CLAUDE.md` keys apply only when `--device` is given. If a pinned host is unknown, offline or lacks the profile, `start` exits 3 and lists the online hosts; it does not fall back to another host.
+The `CLAUDE.md` keys apply only when `--device` is given; `ios-device` uses `ios_host` when `ios_device_host` is unset. If a pinned host is unknown, offline or lacks the profile, `start` exits 3 and lists the online hosts; it does not fall back to another host.
 
 ## Caller side
 
@@ -86,7 +111,7 @@ The `CLAUDE.md` keys apply only when `--device` is given. If a pinned host is un
 ### After a timed-out run
 
 `stop` the session (step 7). A killed remote agent can leave two things behind on its host:
-- **A device lock.** It expires after 2h (`REMOTE_TEST_LOCK_TTL`). To free it sooner, someone on that host runs `device-lock.sh status` to see the holder, then `device-lock.sh release --force`.
+- **A device lock.** It frees itself within about 2 min once the remote session is stopped (its keepalive dies with it), and at the latest when its 10-min lease ends. `device-lock.sh status --device <D>` on that host shows the holder; `release --device <D> --force` frees it at once.
 - **A test worktree** (`.worktrees/test-<N>-<slug>-<sha7>`). The next run prunes or removes it before adding its own.
 
 Post the result on the PR (or the ticket, before a PR exists).
@@ -107,24 +132,39 @@ bash "$RT" start --ticket 817 --slug simctl --device ios-simulator \
 
 `instructions.txt`:
 ```
-Run `adb devices`. PASS = a line ending in `device`.
-Then install and launch the app with the repo's `run-android-device` skill
-and check the sign-in screen loads. FAIL if the build, install or launch fails.
+Install and launch the app with the repo's `run-android-device` skill
+and check the sign-in screen loads. PASS = it loads. FAIL if the build, install
+or launch fails.
 ```
 ```bash
 bash "$RT" start --ticket 512 --slug android-signin --device android-device \
   --instructions-file "$SCRATCH/instructions.txt" --pr 530
 ```
 
+### Example: iPhone on the Mac
+
+`instructions.txt`:
+```
+Build the app for the attached iPhone and install and launch it with
+`xcrun devicectl device install app` / `device process launch`.
+PASS = it launches and the sign-in screen loads. FAIL otherwise; include the error.
+```
+```bash
+bash "$RT" start --ticket 836 --slug iphone-signin --device ios-device \
+  --instructions-file "$SCRATCH/instructions.txt" --pr 840
+```
+
+The remote session takes the `ios-device` lock itself; you do not lock anything on the caller side.
+
 ## Remote side
 
 Follow this when your prompt says you are running a delegated test. The prompt gives the branch, SHA, device, instructions, ticket, optional PR, and the caller session id.
 
 1. **Check out the SHA, detached, in a new worktree.** The session starts in the shared clone, so never check out or switch branches there. The worktree path is `.worktrees/test-<N>-<slug>-<sha7>` (`<sha7>` is the SHA's first 7 characters). In the clone root, run `git worktree prune` and `git fetch origin '<branch>'`; if that path already exists (left by a killed run), remove it with `git worktree remove --force <path>`, and if that fails (an unregistered leftover dir), `rm -rf` that exact `.worktrees/test-<N>-<slug>-<sha7>` path; then run `git worktree add --detach <path> '<sha>'` and work inside it. Confirm `git rev-parse HEAD` equals the SHA.
-2. **android-device only:**
-   - Run `adb devices`. Unless some line ends in `device` (not `unauthorized` or `offline`), report **BLOCKED** (no authorized device) and stop.
-   - Take the device lock: `bash "$LOCK" acquire --device android-device --wait 600 --owner "$AGENTD_SESSION_ID"`. Exit 75 means another test holds it: report **BUSY**. `$LOCK` is this skill's `scripts/device-lock.sh`. If the skill did not load but the repo under test is claude-cadence, use `skills/remote-test/scripts/device-lock.sh` in the test worktree. Otherwise use the prompt's fallback, which writes the same `owner` file format (`id=`, `epoch=`, `host=` lines) so the two exclude each other. The fallback derives the lock path from the clone's git common dir (`<root>/repos/<owner>/<repo>/.git` gives `<root>/locks/android-device`); if `git rev-parse` fails or the clone is not under an absolute `<root>/repos/<owner>/<repo>`, it prints and reports **BLOCKED** (unexpected clone layout; set `REMOTE_TEST_LOCK_DIR` or use `device-lock.sh`) and locks nothing. It also reports **BLOCKED** if `$AGENTD_SESSION_ID` is empty, and removes only that exact lock path, and only when its owner epoch is over 7200s old.
-   - Release it in every case once you are done, pass or fail: `bash "$LOCK" release --device android-device --owner "$AGENTD_SESSION_ID"`.
+2. **ios-device and android-device only** (`<D>` is the prompt's device):
+   - Take the device lock: `bash "$LOCK" acquire --device <D> --wait 600`. `$LOCK` is this skill's `scripts/device-lock.sh`; if the skill did not load but the repo under test is claude-cadence, use `skills/remote-test/scripts/device-lock.sh` in the test worktree. If neither exists, report **BLOCKED** (no device-lock.sh). Exit 69: the phone is not attached; report **BLOCKED** with its `NOT ATTACHED` line. Exit 75: another session holds it; report **BUSY**.
+   - The lease is 10 min. On long runs, `bash "$LOCK" renew --device <D>` before it ends.
+   - Release it in every case once you are done, pass or fail: `bash "$LOCK" release --device <D>`.
 3. **Run the instructions** exactly as written.
 4. **Reply to the caller** once with `agent_session_send`: one line, at most 4000 bytes, first word `PASS`, `FAIL`, `BLOCKED` or `BUSY`, then the command and the key output or failure lines.
 5. **Post the full result** (commands, SHA, host, full relevant output, secrets redacted) as a PR comment if a PR was given (`gh pr comment`), otherwise as a ticket comment (see the `ticket-provider` skill, **Comment** operation).
@@ -139,8 +179,22 @@ Rules:
 - Test only. No edits, commits, pushes, merges, ticket transitions or deploys.
 - Never restart, redeploy or touch the installed agentd, agent-hub or production services, and never touch other sessions.
 - Shut down simulators, dev servers and temp files you started.
-- On Android, uninstall nothing and change no device settings; installing the build under test is the only change allowed.
+- On a phone (Android or iPhone), uninstall nothing and change no device settings, profiles or trust; installing the build under test is the only change allowed.
 - If the instructions are ambiguous or the toolchain is missing (no Xcode, no simulator runtime, no adb), report **BLOCKED** with the reason. Do not improvise.
+
+## Using a phone directly on the device host
+
+Any session on the device host that uses the iPhone or Android phone itself (not through `remote-test`) must take the same lock, so it and delegated runs wait for each other. Never run `adb` or `devicectl` against a phone without holding its lock.
+
+```bash
+bash "$LOCK" acquire --device ios-device --wait 600   # or android-device
+# ... use the phone; on runs over 10 min:
+bash "$LOCK" renew --device ios-device
+# ... when done, pass or fail:
+bash "$LOCK" release --device ios-device
+```
+
+Exit 69 means the phone is not attached; 75 means another session holds it. Outside an agentd session (no `$AGENTD_SESSION_ID`), add the same `--owner ID` to all three commands.
 
 ## Limits
 
@@ -148,5 +202,5 @@ Rules:
 - A 409 means the caller is no longer running; the ticket or PR comment is then the only result.
 - Sends are rate limited (see the `agent-service` skill, Errors); the remote agent sends once.
 - Delivery is fire-and-forget. The caller's `wait` guard and the durable comment cover a lost message.
-- One delegated test at a time per physical Android device. Locks older than 2h (`REMOTE_TEST_LOCK_TTL`), or with an epoch more than 5 minutes in the future, are treated as stale; `device-lock.sh status` shows the holder.
-- The device lock is cooperative: `--owner`, `--ttl` and `--force` are not authenticated, so it only coordinates sessions that trust each other (the same OS user). It refuses a lock dir that is relative, has `.` or `..` components, or is `/` or a system dir, and never deletes a lock dir holding anything besides its `owner` file.
+- One session at a time per phone. A lock is stale, and the next `acquire` takes it, when its lease (10 min, `REMOTE_TEST_LOCK_LEASE`) has expired, its heartbeat is older than 90s (`REMOTE_TEST_LOCK_GRACE`: the holder session died), or its epoch is more than 5 minutes in the future. `device-lock.sh status` shows the holder. `REMOTE_TEST_DEVICE_CHECK=0` skips the attached check.
+- The device lock is cooperative: `--owner`, `--lease` and `--force` are not authenticated, so it only coordinates sessions that trust each other (the same OS user). The lock dir (`REMOTE_TEST_LOCK_DIR`, else `<agentd root>/locks`) must be owned by the current user and not writable by group or others; every command exits 1 otherwise (`acquire` creates it with mode 700). Only the lock dir itself is checked, so its parent directories must not be group- or world-writable either. It also refuses a lock dir that is relative, has `.` or `..` components, or is `/` or a system dir, and never deletes a lock dir holding anything besides its `owner` and `beat` files. Run `device-lock.sh` by a path containing a `/` (e.g. `./device-lock.sh` or `"$LOCK"`), not via `bash -s` or stdin: `acquire` and `renew` start the keepalive from it and exit 1 otherwise. `REMOTE_TEST_LOCK_BEAT` and `REMOTE_TEST_LOCK_POLL` must be above 0.

@@ -1099,7 +1099,7 @@ describe("AgentManager — watcher launcher", () => {
       fireEvent.click(getByTestId("launch-lead-watch"));
     });
     expect(mockCreateSession).toHaveBeenCalledWith("test-agent", "claude", "proj-a-lead-watcher", [
-      "/cadence:lead-watch --include all",
+      "/cadence:lead-watch",
     ]);
     expect(mockOptimisticAddSession).toHaveBeenCalledWith(session, "test-agent");
     expect(capturedWindows.some((w) => w.key === "test-agent:watch-1")).toBe(true);

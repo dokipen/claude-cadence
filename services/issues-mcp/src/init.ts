@@ -34,15 +34,15 @@ export function resetInitForTests(): void {
 
 export async function runInit(): Promise<void> {
   // Pinned once per process (see getServer).
-  const { url, source } = getServer();
+  const { url, source, file } = getServer();
   if (source === "claude-md-untrusted") {
     // Fail closed before any request or credential is sent.
-    throw new UntrustedServerError(url);
+    throw new UntrustedServerError(url, file);
   }
   if (!serverAnnounced) {
     serverAnnounced = true;
     // stderr only: stdout carries the MCP protocol.
-    process.stderr.write(`issues-mcp: using issues server ${describeServer(url, source)}\n`);
+    process.stderr.write(`issues-mcp: using issues server ${describeServer(url, source, file)}\n`);
   }
 
   if (!getAuthToken()) {
@@ -50,7 +50,7 @@ export async function runInit(): Promise<void> {
     const ok = await bootstrapAuth();
     if (!ok) {
       throw new Error(
-        `Authentication failed against issues server ${describeServer(url, source)}. ` +
+        `Authentication failed against issues server ${describeServer(url, source, file)}. ` +
         "Set ISSUES_AUTH_TOKEN or ensure `gh auth token` returns a valid token.",
       );
     }

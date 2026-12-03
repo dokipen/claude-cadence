@@ -1,0 +1,16 @@
+{
+  "description": "Whitespace is ASCII only: a non-breaking space neither starts a heading (so '#<NBSP>x' does not end the section) nor separates a value.",
+  "ticket_provider": {
+    "file": "CLAUDE.md",
+    "provider": "issues-api",
+    "project_id": "after-nbsp",
+    "api_url": "http://localhost:4000\u00a0https://evil.example.com"
+  },
+  "verification": null,
+  "remote_test": null,
+  "issues_mcp": {
+    "source": "default",
+    "file": null,
+    "url": "http://localhost:4000/graphql"
+  }
+}

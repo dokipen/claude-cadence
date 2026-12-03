@@ -193,6 +193,8 @@ Use `{{if .PluginDir}}` conditionals to omit flags when the variable is unset.
 
 When `plugin_dir` is a git checkout, agentd fast-forwards it to its upstream at startup and then every `plugin_sync.interval` (default `5m`, `"0"` disables, otherwise at least `5s`). It never discards local changes. A checkout that is dirty, ahead, diverged or has no upstream is left alone and logged as `plugin checkout NOT updated`, with a hint for fixing it by hand.
 
+Claude Code and Antigravity (`agy`) profiles can share one `plugin_dir`. Claude loads it with `--plugin-dir {{.PluginDir}}`; `agy` has no such flag and loads `<plugin_dir>/.agents/plugins/cadence/` in place with `--add-dir {{.PluginDir}}`. Both pick up each fast-forward on their next session, with no reinstall. Unlike `--plugin-dir`, `--add-dir` makes the clone a workspace directory of the `agy` session, so treat it as writable from there. Mount it read-only in a sandbox to harden this; the agent-service skill has the details.
+
 Only a plain, dedicated clone is updated. agentd refuses, and logs the reason, when `plugin_dir` is a subdirectory of a larger checkout, a linked worktree, or under `<root_dir>/repos`. It also refuses when the clone has `.git/info/attributes` or any local git config key that can run a program (`credential.helper`, `core.sshCommand`, `filter.*`, `include.path`, ...). Git runs with hooks disabled and a minimal environment. Plugin updates need git 2.31 or newer. See the agent-service skill for the full key allowlist and other details.
 
 ```yaml
@@ -217,6 +219,15 @@ profiles:
     command: "claude --model opus --permission-mode accept{{if .PluginDir}} --plugin-dir {{.PluginDir}}{{end}} --cwd {{.WorktreePath}} {{.ExtraArgs}}"
     plugin_dir: "/opt/cadence/plugin"
     description: "Claude Opus agent"
+
+  # Antigravity (agy): no --plugin-dir flag; --add-dir loads
+  # <plugin_dir>/.agents/plugins/cadence/ in place from the same clone.
+  # See the agent-service skill for the caveats (ISSUES_API_URL, root AGENTS.md).
+  agy-agent:
+    repo: "https://github.com/org/project.git"
+    command: "agy{{if .PluginDir}} --add-dir {{.PluginDir}}{{end}} {{.ExtraArgs}}"
+    plugin_dir: "/opt/cadence/plugin"
+    description: "Antigravity (agy) agent"
 
   # Custom agent script (no plugin)
   my-agent:

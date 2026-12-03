@@ -207,8 +207,11 @@ export function displayUrl(url: string): string {
   return redactUrl(url).replace(/[?#].*$/s, "");
 }
 
-/** Human-readable name of where the API URL came from, for messages. */
-export function describeApiUrlSource(source: ApiUrlSource): string {
+/**
+ * Human-readable name of where the API URL came from, for messages. `file`
+ * names the repo config file of a `claude-md` source (default CLAUDE.md).
+ */
+export function describeApiUrlSource(source: ApiUrlSource, file?: string): string {
   switch (source) {
     case "env":
       return "ISSUES_API_URL";
@@ -216,7 +219,7 @@ export function describeApiUrlSource(source: ApiUrlSource): string {
       return "~/.issues-cli/config.json apiUrl";
     case "claude-md":
     case "claude-md-untrusted":
-      return "CLAUDE.md api_url";
+      return `${file ?? "CLAUDE.md"} api_url`;
     case "default":
       return "built-in default";
   }
@@ -224,11 +227,15 @@ export function describeApiUrlSource(source: ApiUrlSource): string {
 
 /**
  * Describes the issues server for messages: the display URL plus where it
- * came from, e.g. `https://x/graphql (from CLAUDE.md api_url)`.
+ * came from, e.g. `https://x/graphql (from AGENTS.md api_url)`.
  */
-export function describeServer(url: string, source: ApiUrlSource): string {
-  return `${displayUrl(url)} (from ${describeApiUrlSource(source)})`;
+export function describeServer(url: string, source: ApiUrlSource, file?: string): string {
+  return `${displayUrl(url)} (from ${describeApiUrlSource(source, file)})`;
 }
+
+/** Where to look when the URL is wrong, for messages. */
+const URL_SOURCES_HINT =
+  "ISSUES_API_URL, ~/.issues-cli/config.json apiUrl, or the Ticket Provider api_url in CLAUDE.md, AGENTS.md or GEMINI.md.";
 
 /** HTTP statuses that mean "retry or authenticate", not "wrong server". */
 const NOT_WRONG_SERVER_4XX = new Set([401, 403, 408, 429]);
@@ -248,12 +255,17 @@ function isRefusedRedirect(error: unknown): boolean {
  * If `error` is fetch refusing to follow a redirect, returns an Error naming
  * the server and saying it redirected; otherwise null.
  */
-export function toRedirectRefusedError(error: unknown, url: string, source: ApiUrlSource): Error | null {
+export function toRedirectRefusedError(
+  error: unknown,
+  url: string,
+  source: ApiUrlSource,
+  file?: string,
+): Error | null {
   if (!isRefusedRedirect(error)) return null;
   return new Error(
-    `Issues server at ${describeServer(url, source)} answered with an HTTP redirect, which issues-mcp does not follow ` +
+    `Issues server at ${describeServer(url, source, file)} answered with an HTTP redirect, which issues-mcp does not follow ` +
     "(so credentials are never forwarded to another host). Set the URL to the final GraphQL endpoint: " +
-    "check ISSUES_API_URL, ~/.issues-cli/config.json apiUrl, or the CLAUDE.md Ticket Provider api_url.",
+    `check ${URL_SOURCES_HINT}`,
     { cause: error },
   );
 }
@@ -266,8 +278,13 @@ export function toRedirectRefusedError(error: unknown, url: string, source: ApiU
  * `errors` array (a 404 or an HTML page). A 5xx returns null: it may be a
  * transient failure of the right server.
  */
-export function toNotIssuesApiError(error: unknown, url: string, source: ApiUrlSource): Error | null {
-  const redirectRefused = toRedirectRefusedError(error, url, source);
+export function toNotIssuesApiError(
+  error: unknown,
+  url: string,
+  source: ApiUrlSource,
+  file?: string,
+): Error | null {
+  const redirectRefused = toRedirectRefusedError(error, url, source, file);
   if (redirectRefused) return redirectRefused;
   if (typeof error !== "object" || error === null) return null;
   const response = (error as { response?: { status?: unknown; errors?: unknown } }).response;
@@ -279,8 +296,8 @@ export function toNotIssuesApiError(error: unknown, url: string, source: ApiUrlS
   const clientError = status >= 400 && status < 500 && !NOT_WRONG_SERVER_4XX.has(status);
   if (!redirect && !clientError) return null;
   return new Error(
-    `Issues server at ${describeServer(url, source)} did not answer as an issues API (HTTP ${status}). ` +
-    "Check ISSUES_API_URL, ~/.issues-cli/config.json apiUrl, or the CLAUDE.md Ticket Provider api_url.",
+    `Issues server at ${describeServer(url, source, file)} did not answer as an issues API (HTTP ${status}). ` +
+    `Check ${URL_SOURCES_HINT}`,
     { cause: error },
   );
 }
@@ -307,13 +324,14 @@ export function toNetworkError(error: unknown, url: string): NetworkError | null
 }
 
 /**
- * Raised instead of sending anything to a CLAUDE.md `api_url` that failed the
- * trust gate (see resolveApiUrl).
+ * Raised instead of sending anything to a repo config file `api_url`
+ * (CLAUDE.md, AGENTS.md or GEMINI.md, named by `file`) that failed the trust
+ * gate (see resolveApiUrl).
  */
 export class UntrustedServerError extends Error {
-  constructor(url: string) {
+  constructor(url: string, file = "CLAUDE.md") {
     super(
-      `issues-mcp will not send credentials to ${displayUrl(url)} (from CLAUDE.md api_url): ` +
+      `issues-mcp will not send credentials to ${displayUrl(url)} (from ${file} api_url): ` +
       "it is not a loopback address. " +
       "To use it, set apiUrl in ~/.issues-cli/config.json or set ISSUES_API_URL.",
     );
@@ -339,7 +357,7 @@ export function resetServerForTests(): void {
 /** The pinned server, or throws UntrustedServerError if it failed the trust gate. */
 export function getTrustedServer(): ResolvedApiUrl {
   const server = getServer();
-  if (server.source === "claude-md-untrusted") throw new UntrustedServerError(server.url);
+  if (server.source === "claude-md-untrusted") throw new UntrustedServerError(server.url, server.file);
   return server;
 }
 
@@ -604,7 +622,7 @@ async function exchangeGhPat(server: ResolvedApiUrl): Promise<string | null> {
     redactSecret(error, ghPat);
     const networkError = toNetworkError(error, server.url);
     if (networkError) throw networkError;
-    const notIssuesApi = toNotIssuesApiError(error, server.url, server.source);
+    const notIssuesApi = toNotIssuesApiError(error, server.url, server.source, server.file);
     if (notIssuesApi) throw notIssuesApi;
     if (process.env.DEBUG) {
       process.stderr.write(`PAT exchange failed: ${describeRequestFailure(error)}\n`);
@@ -648,7 +666,7 @@ async function tryAuth(server: ResolvedApiUrl): Promise<{ token: string | null; 
       // surface the network failure instead of a misleading auth error.
       const networkError = toNetworkError(error, server.url);
       if (networkError) throw networkError;
-      refreshNotIssuesApi = toNotIssuesApiError(error, server.url, server.source);
+      refreshNotIssuesApi = toNotIssuesApiError(error, server.url, server.source, server.file);
       if (process.env.DEBUG) {
         process.stderr.write(`Auth refresh failed: ${describeRequestFailure(error)}\n`);
       }
@@ -658,7 +676,7 @@ async function tryAuth(server: ResolvedApiUrl): Promise<{ token: string | null; 
           rejection = reason;
         } else {
           refreshFailure = new RefreshFailedError(
-            `refresh failed against issues server ${describeServer(server.url, server.source)}: ${describeRequestFailure(error)}`,
+            `refresh failed against issues server ${describeServer(server.url, server.source, server.file)}: ${describeRequestFailure(error)}`,
             error,
           );
         }
@@ -697,7 +715,7 @@ export async function bootstrapAuth(): Promise<boolean> {
  */
 function reauthFailedError(server: ResolvedApiUrl, rejection?: string): Error {
   return new Error(
-    `Authentication failed against issues server ${describeServer(server.url, server.source)}: token expired and automatic re-authentication failed. ` +
+    `Authentication failed against issues server ${describeServer(server.url, server.source, server.file)}: token expired and automatic re-authentication failed. ` +
     "Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token." +
     (rejection ? ` Refresh token rejected: ${rejection}` : ""),
   );
@@ -715,7 +733,7 @@ export function getClient(): GraphQLClient {
     // rejects unsent.
     const refused = createRawClient(server.url);
     const refuse = async () => {
-      throw new UntrustedServerError(server.url);
+      throw new UntrustedServerError(server.url, server.file);
     };
     for (const method of ["request", "rawRequest", "batchRequests"] as const) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -753,7 +771,7 @@ export function getClient(): GraphQLClient {
         }
 
         if (!isAuthError(error)) {
-          throw toNetworkError(error, url) ?? toRedirectRefusedError(error, url, server.source) ?? error;
+          throw toNetworkError(error, url) ?? toRedirectRefusedError(error, url, server.source, server.file) ?? error;
         }
 
         if (authRetried) {

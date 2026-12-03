@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "issues-mcp": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/../../../services/issues-mcp/dist/index.js"
+      ]
+    },
+    "agent-hub-mcp": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/../../../services/agent-hub-mcp/dist/index.js"
+      ]
+    }
+  }
+}
