@@ -109,6 +109,8 @@ finish() { # <state> <message> <exit code>
     write_status "$1" "$2"
     finished=true
     find "$SPOOL/results" -maxdepth 1 -type f -mtime +30 -delete 2>/dev/null || true
+    # Temp files a killed run left behind (this run's are already renamed).
+    find "$SPOOL" "$SPOOL/results" -maxdepth 1 -type f -name '.*' -mmin +60 -delete 2>/dev/null || true
     next_request
     exit "$3"
 }
