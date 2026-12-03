@@ -2,9 +2,13 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 // Mock graphql-request before importing the module under test
 const mockRequest = vi.fn();
+const mockRawRequest = vi.fn();
+const mockBatchRequests = vi.fn();
 vi.mock("graphql-request", () => {
   class MockGraphQLClient {
     request = mockRequest;
+    rawRequest = mockRawRequest;
+    batchRequests = mockBatchRequests;
     constructor() {}
   }
   return {
@@ -43,6 +47,7 @@ const {
   redactUrl,
   toNetworkError,
   toNotIssuesApiError,
+  toRedirectRefusedError,
   resetServerForTests,
   getServer,
 } = await import("./client.js");
@@ -633,6 +638,44 @@ describe("toNotIssuesApiError", () => {
   });
 });
 
+describe("toRedirectRefusedError", () => {
+  const url = "https://u:p@h.example.test/graphql?token=s3cret";
+  // What undici throws for a 3xx under `redirect: "error"`.
+  const refused = () => Object.assign(new TypeError("fetch failed"), { cause: new Error("unexpected redirect") });
+
+  it("names the server and the redirect; toNotIssuesApiError classifies it too", () => {
+    const e = refused();
+    for (const out of [toRedirectRefusedError(e, url, "claude-md"), toNotIssuesApiError(e, url, "claude-md")]) {
+      expect(out).toBeInstanceOf(Error);
+      expect(out!.message).toContain("Issues server at https://h.example.test/graphql (from CLAUDE.md api_url)");
+      expect(out!.message).toContain("redirect");
+      expect(out!.message).not.toMatch(/s3cret|u:p/);
+      expect(out!.cause).toBe(e);
+    }
+  });
+
+  it("is not mislabelled as a network failure", () => {
+    expect(toNetworkError(refused(), url)).toBeNull();
+  });
+
+  it("returns null for other errors", () => {
+    expect(toRedirectRefusedError(new TypeError("fetch failed"), url, "env")).toBeNull();
+    expect(toRedirectRefusedError(Object.assign(new TypeError("fetch failed"), { cause: new Error("other") }), url, "env")).toBeNull();
+    expect(toRedirectRefusedError(null, url, "env")).toBeNull();
+    expect(toRedirectRefusedError("boom", url, "env")).toBeNull();
+  });
+
+  it("getClient reports a refused redirect naming the server", async () => {
+    vi.clearAllMocks();
+    setServer("http://127.0.0.1:4555/graphql", "claude-md");
+    mockGetAuthToken.mockReturnValue("token");
+    mockRequest.mockRejectedValueOnce(refused());
+    const err = await getClient().request("q").then(() => null, (e) => e);
+    expect(err).not.toBeInstanceOf(NetworkError);
+    expect(err.message).toContain("http://127.0.0.1:4555/graphql (from CLAUDE.md api_url) answered with an HTTP redirect");
+  });
+});
+
 describe("displayUrl / describeServer", () => {
   it("drops userinfo, query and fragment", () => {
     expect(displayUrl("https://u:p@h/graphql?token=s3cret#f")).toBe("https://h/graphql");
@@ -682,6 +725,14 @@ describe("trust gate (untrusted CLAUDE.md server)", () => {
 
   it("getClient refuses every request without sending it", async () => {
     expectRefusal(await getClient().request("query { test }").then(() => null, (e) => e));
+  });
+
+  it("getClient refuses rawRequest and batchRequests too", async () => {
+    const client = getClient();
+    expectRefusal(await client.rawRequest("query { test }").then(() => null, (e) => e));
+    expectRefusal(await client.batchRequests([{ document: "query { test }" }]).then(() => null, (e) => e));
+    expect(mockRawRequest).not.toHaveBeenCalled();
+    expect(mockBatchRequests).not.toHaveBeenCalled();
   });
 
   it("bootstrapAuth refuses even when a token is already cached", async () => {

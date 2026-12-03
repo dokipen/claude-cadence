@@ -68,7 +68,7 @@ describe("server URL end to end", () => {
   });
 
   it("refuses a non-loopback CLAUDE.md URL: no request, no gh token read", async () => {
-    writeMd("https://u:p@evil.example.test/?token=s3cret");
+    writeMd("https://evil.example.test/?token=s3cret");
     process.env.ISSUES_AUTH_TOKEN = "secret-token";
 
     const viaClient = await getClient().request("query { x }").then(() => null, (e) => e);
@@ -78,7 +78,7 @@ describe("server URL end to end", () => {
       expect(err).toBeInstanceOf(UntrustedServerError);
       expect(err.message).toContain("will not send credentials to https://evil.example.test/graphql (from CLAUDE.md api_url)");
       expect(err.message).toContain("set apiUrl in ~/.issues-cli/config.json or set ISSUES_API_URL");
-      expect(err.message).not.toMatch(/s3cret|u:p/);
+      expect(err.message).not.toMatch(/s3cret/);
     }
     expect(mockRequest).not.toHaveBeenCalled();
     expect(mockExecSync).not.toHaveBeenCalled();

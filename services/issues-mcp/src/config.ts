@@ -64,7 +64,8 @@ function readFileOrUndefined(path: string): string | undefined {
  * Normalizes a file-sourced URL: trims it, and gives a URL whose path is empty
  * or only slashes the path `/graphql`, keeping any query string. Returns
  * undefined (so the caller falls through to the next source) for a value that
- * does not parse as a URL or whose scheme is not http or https.
+ * does not parse as a URL, whose scheme is not http or https, or that carries
+ * userinfo (a username or password).
  */
 export function normalizeConfiguredUrl(raw: string): string | undefined {
   let parsed: URL;
@@ -74,13 +75,14 @@ export function normalizeConfiguredUrl(raw: string): string | undefined {
     return undefined;
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+  if (parsed.username !== "" || parsed.password !== "") return undefined;
   if (/^\/*$/.test(parsed.pathname)) parsed.pathname = "/graphql";
   return parsed.href;
 }
 
 /**
- * True when `url` points at this machine: `localhost`, `*.localhost`,
- * 127.0.0.0/8 or `[::1]`. Expects a URL that already parses.
+ * True when `url` points at this machine: `localhost`, 127.0.0.0/8 or `[::1]`.
+ * `*.localhost` is not trusted: how it resolves depends on the system resolver.
  */
 export function isLoopbackUrl(url: string): boolean {
   let host: string;
@@ -89,7 +91,7 @@ export function isLoopbackUrl(url: string): boolean {
   } catch {
     return false;
   }
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (host === "localhost") return true;
   if (host === "[::1]") return true;
   // WHATWG URL parsing canonicalizes IPv4 (e.g. 127.1 -> 127.0.0.1).
   return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
@@ -157,10 +159,11 @@ function readClaudeMdApiUrl(cwd: string): string | undefined {
  *   3. `<cwd>/CLAUDE.md` `## Ticket Provider` `api_url` (provider must be issues-api if set)
  *   4. http://localhost:4000/graphql
  * Sources 2 and 3 are normalized (see normalizeConfiguredUrl); a value that
- * does not parse or is not http/https is skipped. A CLAUDE.md URL whose host
- * is not loopback is returned as `claude-md-untrusted` and does NOT fall
- * through to the default: the client fails closed naming it. (Matching the
- * saved CLI apiUrl is not checked: a valid CLI apiUrl always wins first.)
+ * does not parse, is not http/https, or carries userinfo is skipped. A
+ * CLAUDE.md URL whose host is not loopback is returned as `claude-md-untrusted`
+ * and does NOT fall through to the default: the client fails closed naming it.
+ * To use such a server, set it as the CLI apiUrl or ISSUES_API_URL; both rank
+ * above CLAUDE.md.
  * `cwd` defaults to CLAUDE_PROJECT_DIR when set, else process.cwd().
  */
 export function resolveApiUrl(opts: { cwd?: string; home?: string } = {}): ResolvedApiUrl {
@@ -183,10 +186,6 @@ export function resolveApiUrl(opts: { cwd?: string; home?: string } = {}): Resol
   }
 
   return { url: DEFAULT_API_URL, source: "default" };
-}
-
-export function getApiUrl(): string {
-  return resolveApiUrl().url;
 }
 
 export function getAuthToken(): string | undefined {

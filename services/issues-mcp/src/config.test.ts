@@ -19,7 +19,6 @@ const {
   cacheProjectIdByName,
   clearProjectNameCache,
   resolveApiUrl,
-  getApiUrl,
   normalizeConfiguredUrl,
   isLoopbackUrl,
 } = await import("./config.js");
@@ -275,9 +274,9 @@ describe("resolveApiUrl", () => {
   });
 
   it("uses CLAUDE_PROJECT_DIR as cwd when none is passed", () => {
-    writeMd(section("api_url: http://projdir.localhost:4000"));
+    writeMd(section("api_url: http://127.0.0.2:4000"));
     process.env.CLAUDE_PROJECT_DIR = cwd;
-    expect(resolveApiUrl({ home })).toEqual({ url: "http://projdir.localhost:4000/graphql", source: "claude-md" });
+    expect(resolveApiUrl({ home })).toEqual({ url: "http://127.0.0.2:4000/graphql", source: "claude-md" });
   });
 
   it("ignores headings that only start with Ticket Provider", () => {
@@ -301,6 +300,25 @@ describe("resolveApiUrl", () => {
     it("trims a whitespace-padded cli apiUrl", () => {
       writeCli(JSON.stringify({ apiUrl: "  https://cli.example.test  " }));
       expect(resolveApiUrl({ home, cwd })).toEqual({ url: "https://cli.example.test/graphql", source: "cli-config" });
+    });
+
+    it("trims tabs and newlines around a cli apiUrl", () => {
+      writeCli(JSON.stringify({ apiUrl: "\t\n https://cli.example.test/api \r\n\t" }));
+      const resolved = resolveApiUrl({ home, cwd });
+      expect(resolved).toEqual({ url: "https://cli.example.test/api", source: "cli-config" });
+      expect(resolved.url).not.toMatch(/\s/);
+    });
+
+    it("skips file-sourced URLs with userinfo and falls through", () => {
+      writeCli(JSON.stringify({ apiUrl: "https://user:pw@cli.example.test" }));
+      writeMd(section("api_url: http://localhost:4100"));
+      expect(resolveApiUrl({ home, cwd })).toEqual({ url: "http://localhost:4100/graphql", source: "claude-md" });
+      for (const md of ["http://u@localhost:4000", "http://:pw@localhost:4000", "http://localhost@evil.example.test"]) {
+        writeMd(section(`api_url: ${md}`));
+        expect(resolveApiUrl({ home, cwd }), md).toEqual({ url: DEFAULT, source: "default" });
+      }
+      expect(normalizeConfiguredUrl("https://user@h.example.test")).toBeUndefined();
+      expect(normalizeConfiguredUrl("https://:pw@h.example.test")).toBeUndefined();
     });
 
     it("skips an unparseable cli apiUrl and falls through", () => {
@@ -348,7 +366,6 @@ describe("resolveApiUrl", () => {
       expect(md("http://127.0.0.1:4000")).toEqual({ url: "http://127.0.0.1:4000/graphql", source: "claude-md" });
       expect(md("http://127.8.9.10/graphql").source).toBe("claude-md");
       expect(md("http://[::1]:4000")).toEqual({ url: "http://[::1]:4000/graphql", source: "claude-md" });
-      expect(md("http://api.localhost:4000").source).toBe("claude-md");
       expect(md("HTTP://LOCALHOST:4000").source).toBe("claude-md");
     });
 
@@ -363,7 +380,8 @@ describe("resolveApiUrl", () => {
         "http://10.0.0.1:4000",
         "http://[::2]:4000",
         "http://0.0.0.0:4000",
-        "http://localhost@evil.example.test",
+        "http://api.localhost:4000",
+        "http://localhost.:4000",
       ]) {
         expect(md(url).source, url).toBe("claude-md-untrusted");
       }
@@ -379,11 +397,5 @@ describe("resolveApiUrl", () => {
     it("isLoopbackUrl rejects an unparseable value", () => {
       expect(isLoopbackUrl("localhost")).toBe(false);
     });
-  });
-
-  it("getApiUrl returns resolveApiUrl().url", () => {
-    process.env.ISSUES_API_URL = "https://env.example.test";
-    expect(getApiUrl()).toBe(resolveApiUrl().url);
-    expect(getApiUrl()).toBe("https://env.example.test");
   });
 });

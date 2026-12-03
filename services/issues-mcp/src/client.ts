@@ -42,7 +42,9 @@ function createRawClient(url: string, token?: string): GraphQLClient {
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   }
-  return new GraphQLClient(url, { headers });
+  // Never follow redirects: fetch would replay the POST body (a gh PAT or a
+  // refresh token) and headers to whatever host the Location names.
+  return new GraphQLClient(url, { headers, redirect: "error" });
 }
 
 export function isAuthError(error: unknown): boolean {
@@ -232,13 +234,41 @@ export function describeServer(url: string, source: ApiUrlSource): string {
 const NOT_WRONG_SERVER_4XX = new Set([401, 403, 408, 429]);
 
 /**
+ * True when `error` is fetch refusing a redirect (`redirect: "error"`): undici
+ * throws TypeError "fetch failed" whose cause has the message "unexpected redirect".
+ */
+function isRefusedRedirect(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  if ((error as { response?: unknown }).response !== undefined) return false;
+  const cause = (error as { cause?: unknown }).cause;
+  return cause instanceof Error && cause.message === "unexpected redirect";
+}
+
+/**
+ * If `error` is fetch refusing to follow a redirect, returns an Error naming
+ * the server and saying it redirected; otherwise null.
+ */
+export function toRedirectRefusedError(error: unknown, url: string, source: ApiUrlSource): Error | null {
+  if (!isRefusedRedirect(error)) return null;
+  return new Error(
+    `Issues server at ${describeServer(url, source)} answered with an HTTP redirect, which issues-mcp does not follow ` +
+    "(so credentials are never forwarded to another host). Set the URL to the final GraphQL endpoint: " +
+    "check ISSUES_API_URL, ~/.issues-cli/config.json apiUrl, or the CLAUDE.md Ticket Provider api_url.",
+    { cause: error },
+  );
+}
+
+/**
  * If `error` is an HTTP failure that says the URL is not an issues GraphQL
- * endpoint, returns an Error naming the server; otherwise null. That is a 3xx,
+ * endpoint, returns an Error naming the server; otherwise null. That is a
+ * refused redirect (see toRedirectRefusedError), a 3xx,
  * or a 4xx other than 401, 403, 408 and 429, whose body has no GraphQL
  * `errors` array (a 404 or an HTML page). A 5xx returns null: it may be a
  * transient failure of the right server.
  */
 export function toNotIssuesApiError(error: unknown, url: string, source: ApiUrlSource): Error | null {
+  const redirectRefused = toRedirectRefusedError(error, url, source);
+  if (redirectRefused) return redirectRefused;
   if (typeof error !== "object" || error === null) return null;
   const response = (error as { response?: { status?: unknown; errors?: unknown } }).response;
   if (typeof response !== "object" || response === null) return null;
@@ -259,10 +289,13 @@ export function toNotIssuesApiError(error: unknown, url: string, source: ApiUrlS
  * If `error` is a transport-level failure (no GraphQL response, and either a
  * coded cause or undici's bare "fetch failed"), returns a NetworkError
  * describing it; otherwise returns null. `url` is shown via displayUrl.
+ * A refused redirect is not a network failure: it returns null so the caller
+ * reports it via toRedirectRefusedError instead of "Cannot reach".
  */
 export function toNetworkError(error: unknown, url: string): NetworkError | null {
   if (error instanceof NetworkError) return error;
   if (typeof error !== "object" || error === null) return null;
+  if (isRefusedRedirect(error)) return null;
   if ((error as { response?: unknown }).response !== undefined) return null;
   const message = error instanceof Error ? error.message : String((error as { message?: unknown }).message ?? "");
   const detail = describeNetworkError(error);
@@ -281,7 +314,7 @@ export class UntrustedServerError extends Error {
   constructor(url: string) {
     super(
       `issues-mcp will not send credentials to ${displayUrl(url)} (from CLAUDE.md api_url): ` +
-      "it is not a loopback address and not your saved issues CLI server. " +
+      "it is not a loopback address. " +
       "To use it, set apiUrl in ~/.issues-cli/config.json or set ISSUES_API_URL.",
     );
     this.name = "UntrustedServerError";
@@ -409,12 +442,16 @@ function reauthFailedError(server: ResolvedApiUrl): Error {
 export function getClient(): GraphQLClient {
   const server = getServer();
   if (server.source === "claude-md-untrusted") {
-    // Fail closed: no token in the headers, and every request rejects unsent.
+    // Fail closed: no token in the headers, and every request-sending method
+    // rejects unsent.
     const refused = createRawClient(server.url);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (refused as any).request = async () => {
+    const refuse = async () => {
       throw new UntrustedServerError(server.url);
     };
+    for (const method of ["request", "rawRequest", "batchRequests"] as const) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (refused as any)[method] = refuse;
+    }
     return refused;
   }
   const url = server.url;
@@ -447,7 +484,7 @@ export function getClient(): GraphQLClient {
         }
 
         if (!isAuthError(error)) {
-          throw toNetworkError(error, url) ?? error;
+          throw toNetworkError(error, url) ?? toRedirectRefusedError(error, url, server.source) ?? error;
         }
 
         if (authRetried) {

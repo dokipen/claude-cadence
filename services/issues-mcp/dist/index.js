@@ -34887,6 +34887,7 @@ function normalizeConfiguredUrl(raw) {
     return void 0;
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return void 0;
+  if (parsed.username !== "" || parsed.password !== "") return void 0;
   if (/^\/*$/.test(parsed.pathname)) parsed.pathname = "/graphql";
   return parsed.href;
 }
@@ -34897,7 +34898,7 @@ function isLoopbackUrl(url) {
   } catch {
     return false;
   }
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (host === "localhost") return true;
   if (host === "[::1]") return true;
   return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
 }
@@ -35017,7 +35018,7 @@ function createRawClient(url, token) {
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   }
-  return new GraphQLClient(url, { headers });
+  return new GraphQLClient(url, { headers, redirect: "error" });
 }
 function isAuthError(error2) {
   const err5 = error2;
@@ -35123,7 +35124,22 @@ function describeServer(url, source) {
   return `${displayUrl(url)} (from ${describeApiUrlSource(source)})`;
 }
 var NOT_WRONG_SERVER_4XX = /* @__PURE__ */ new Set([401, 403, 408, 429]);
+function isRefusedRedirect(error2) {
+  if (typeof error2 !== "object" || error2 === null) return false;
+  if (error2.response !== void 0) return false;
+  const cause = error2.cause;
+  return cause instanceof Error && cause.message === "unexpected redirect";
+}
+function toRedirectRefusedError(error2, url, source) {
+  if (!isRefusedRedirect(error2)) return null;
+  return new Error(
+    `Issues server at ${describeServer(url, source)} answered with an HTTP redirect, which issues-mcp does not follow (so credentials are never forwarded to another host). Set the URL to the final GraphQL endpoint: check ISSUES_API_URL, ~/.issues-cli/config.json apiUrl, or the CLAUDE.md Ticket Provider api_url.`,
+    { cause: error2 }
+  );
+}
 function toNotIssuesApiError(error2, url, source) {
+  const redirectRefused = toRedirectRefusedError(error2, url, source);
+  if (redirectRefused) return redirectRefused;
   if (typeof error2 !== "object" || error2 === null) return null;
   const response = error2.response;
   if (typeof response !== "object" || response === null) return null;
@@ -35141,6 +35157,7 @@ function toNotIssuesApiError(error2, url, source) {
 function toNetworkError(error2, url) {
   if (error2 instanceof NetworkError) return error2;
   if (typeof error2 !== "object" || error2 === null) return null;
+  if (isRefusedRedirect(error2)) return null;
   if (error2.response !== void 0) return null;
   const message = error2 instanceof Error ? error2.message : String(error2.message ?? "");
   const detail = describeNetworkError(error2);
@@ -35153,7 +35170,7 @@ function toNetworkError(error2, url) {
 var UntrustedServerError = class extends Error {
   constructor(url) {
     super(
-      `issues-mcp will not send credentials to ${displayUrl(url)} (from CLAUDE.md api_url): it is not a loopback address and not your saved issues CLI server. To use it, set apiUrl in ~/.issues-cli/config.json or set ISSUES_API_URL.`
+      `issues-mcp will not send credentials to ${displayUrl(url)} (from CLAUDE.md api_url): it is not a loopback address. To use it, set apiUrl in ~/.issues-cli/config.json or set ISSUES_API_URL.`
     );
     this.name = "UntrustedServerError";
   }
@@ -35236,9 +35253,12 @@ function getClient() {
   const server2 = getServer();
   if (server2.source === "claude-md-untrusted") {
     const refused = createRawClient(server2.url);
-    refused.request = async () => {
+    const refuse = async () => {
       throw new UntrustedServerError(server2.url);
     };
+    for (const method of ["request", "rawRequest", "batchRequests"]) {
+      refused[method] = refuse;
+    }
     return refused;
   }
   const url = server2.url;
@@ -35267,7 +35287,7 @@ function getClient() {
           continue;
         }
         if (!isAuthError(error2)) {
-          throw toNetworkError(error2, url) ?? error2;
+          throw toNetworkError(error2, url) ?? toRedirectRefusedError(error2, url, server2.source) ?? error2;
         }
         if (authRetried) {
           throw reauthFailedError(server2);
