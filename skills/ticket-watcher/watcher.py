@@ -1428,7 +1428,7 @@ class StaleCheck:
 class Watcher:
     def __init__(self, mode, hub, issues, host, profile, prefix, state_dir,
                  max_sessions=None, include=(), include_all=False,
-                 clock=time.time, log=None, peek=None, orphans=True,
+                 new_only=False, clock=time.time, log=None, peek=None, orphans=True,
                  nudge_after=10, sleep=time.sleep, refine_idle_reap=5,
                  orphan_grace=10, merged_pr=None, worked=None,
                  self_login=None, hold=DEFAULT_HOLD, local_work=None,
@@ -1458,6 +1458,11 @@ class Watcher:
         self.max = max_sessions or (3 if mode == "refine" else 5)
         self.include = set(include)
         self.include_all = include_all
+        # new_only: tickets already in the source state at first start are
+        # a baseline that is not launched unless in `include` (#833). By
+        # default every existing ticket is worked.
+        self.new_only = new_only
+        self._restart_requeued = False  # once per process (#833)
         self.clock = clock
         self.orphans = orphans and mode == "lead"
         self.nudge_after = nudge_after  # minutes
@@ -1758,20 +1763,40 @@ class Watcher:
                 self.log_once(("adopterr", repr(e)),
                               "startup adoption skipped (hub sessions: %r), "
                               "retrying next tick" % (e,))
+        if self.mode == "lead" and not self.self_login:
+            self.log_once(("noself",), "own issues login unknown: "
+                          "assigned tickets are not launched (pass "
+                          "--self-login)")
         src = self.issues.list_state(self.source)
         nums = sorted(t["number"] for t in src)
         seen = set(self.s["seen"])
-        inc = set(nums) if self.include_all else self.include
+        new_only = self.new_only and not self.include_all
+        inc = self.include if new_only else set(nums)
+        if self.new_only and self.include_all:
+            self.log_once(("incall-newonly",), "--include all overrides "
+                          "--new-only: every existing %s ticket is queued"
+                          % self.source)
+        elif not self.new_only and self.include:
+            self.log_once(("inc-ignored",), "--include %s has no effect "
+                          "without --new-only: every existing %s ticket is "
+                          "queued" % (",".join(str(n) for n in
+                                               sorted(self.include)),
+                                      self.source))
         if not self.s["baselined"]:
             self.s["baselined"] = True
+            self._restart_requeued = True
             self.s["seen"] = sorted(nums)
-            self.log("baseline (not launched): %s" % nums)
-            skipped = [n for n in nums if n not in inc]
-            if skipped:
-                self.log("%d existing %s tickets NOT launched; restart with "
-                         "--include %s (or --include all)"
-                         % (len(skipped), self.source,
-                            ",".join(str(n) for n in skipped)))
+            if new_only:
+                self.log("baseline (not launched): %s" % nums)
+                skipped = [n for n in nums if n not in inc]
+                if skipped:
+                    self.log("%d existing %s tickets NOT launched; restart "
+                             "with --include %s (or without --new-only)"
+                             % (len(skipped), self.source,
+                                ",".join(str(n) for n in skipped)))
+            else:
+                self.log("baseline: %d existing %s tickets queued: %s"
+                         % (len(nums), self.source, nums))
             for n in sorted(inc & set(nums)):
                 self._enqueue(n)
         else:
@@ -1780,9 +1805,21 @@ class Watcher:
                     seen.add(n)
                     self._enqueue(n)
             self.s["seen"] = sorted(seen)
-            for n in sorted(inc & set(nums)):
-                if str(n) not in self.s["launches"] and n not in self.s["queue"] \
-                        and str(n) not in self.s["tracked"]:
+            # Restart on a state dir baselined earlier: queue the existing
+            # tickets that were skipped then. Any ticket ever launched is in
+            # `launches` (so one at the 3-launch cap stays blocked). Once
+            # per process: a ticket dropped from the queue later (e.g. its
+            # session already exists) is not re-queued every tick.
+            if not self._restart_requeued:
+                self._restart_requeued = True
+                req = [n for n in sorted(inc & set(nums))
+                       if str(n) not in self.s["launches"]
+                       and n not in self.s["queue"]
+                       and str(n) not in self.s["tracked"]]
+                if req:
+                    self.log("restart: %d existing %s tickets never launched, "
+                             "queued: %s" % (len(req), self.source, req))
+                for n in req:
                     self._enqueue(n)
         extra = {}
         if self.orphans:
@@ -2422,8 +2459,12 @@ class Watcher:
         who = t.get("assignee")
         if who:
             if not self.self_login:
-                self.log_once(("noself",), "own issues login unknown: the "
-                              "assignee check is skipped (pass --self-login)")
+                # Fail closed (#833): every existing ticket is launched by
+                # default, so an assigned one may be someone's claimed work.
+                self.log_once(("noself",), "own issues login unknown: "
+                              "assigned tickets are not launched (pass "
+                              "--self-login)")
+                reason = "assigned to %s (own login unknown)" % who
             elif who != self.self_login:
                 reason = "assigned to %s" % who
         ours = self.s["launches"].get(str(n), 0) > 0
@@ -3450,7 +3491,13 @@ def main(argv=None):
     ap.add_argument("--max", type=int)
     ap.add_argument("--poll", type=int, default=30)
     ap.add_argument("--include", default="",
-                    help="comma-separated baseline ticket numbers, or 'all'")
+                    help="with --new-only: comma-separated existing ticket "
+                         "numbers to launch anyway. 'all' is accepted (the "
+                         "default already works every existing ticket)")
+    ap.add_argument("--new-only", action="store_true",
+                    help="do not launch tickets already in the source state "
+                         "at first start (unless listed in --include); only "
+                         "tickets that arrive later are worked")
     ap.add_argument("--no-orphans", action="store_true",
                     help="lead mode: do not relaunch IN_PROGRESS tickets "
                          "that have no session")
@@ -3551,6 +3598,7 @@ def main(argv=None):
         f.write(str(os.getpid()))
     w = Watcher(args.mode, hub, Issues(project), host, profile, prefix,
                 args.state_dir, args.max, inc, include_all=inc_all,
+                new_only=args.new_only,
                 orphans=not args.no_orphans, nudge_after=args.nudge_after,
                 refine_idle_reap=args.refine_idle_reap,
                 orphan_grace=args.orphan_grace, merged_pr=gh_merged_pr,
