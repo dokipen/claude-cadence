@@ -92,7 +92,7 @@ Run `claude plugin update cadence@claude-cadence` to update, then restart Claude
 
 Claude Cadence agents read your project's `CLAUDE.md` to discover stack-specific commands. Add a `## Verification` section, and a `## Build` section if the project has a build step.
 
-**Recommended: one [mise](https://mise.jdx.dev) task per section.** The task installs and uses the tools pinned in the repo (`mise.toml`, `mise.lock`), so an agent and CI run exactly the same thing instead of drifting apart:
+**Recommended: one [mise](https://mise.jdx.dev) task per section.** The task uses the tools pinned in the repo (`mise.toml`, `mise.lock`), so an agent and CI run the same thing instead of drifting apart. On a fresh checkout, run `mise run setup` (or `mise install`) first if mise is not set to install missing tools automatically. Pre-flight runs only the first command in `## Verification`, so keep it to one line:
 
 ```markdown
 ## Verification
