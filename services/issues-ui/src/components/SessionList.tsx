@@ -69,10 +69,10 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
           aria-hidden={isCollapsed}
           className={`${styles.sidebarContent}${isCollapsed ? ` ${styles.sidebarContentHidden}` : ""}`}
         >
+          {children}
           <div className={styles.sidebarHeaderContainer}>
             <h3 className={styles.sidebarTitle}>Agents</h3>
           </div>
-          {children}
           {agents.length === 0 && (
             <p className={styles.sidebarEmpty}>No agents registered.</p>
           )}
