@@ -31,8 +31,8 @@ describe("loadOsc52Clipboard", () => {
   let term: Terminal;
 
   beforeEach(() => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2026-12-03T00:00:00Z"));
+    // Only the gate's clock is faked; xterm's write queue keeps real timers.
+    vi.useFakeTimers({ toFake: ["performance"] });
     writeText = vi.fn(() => Promise.resolve());
     readText = vi.fn(() => Promise.resolve("viewer secret"));
     vi.stubGlobal("navigator", { clipboard: { writeText, readText } });
@@ -72,6 +72,11 @@ describe("loadOsc52Clipboard", () => {
     it("treats an empty selection parameter as the system clipboard", async () => {
       await write(term, osc52(b64("default target"), ""));
       expect(writeText).toHaveBeenCalledWith("default target");
+    });
+
+    it("honours multi-target selections that include the clipboard", async () => {
+      await write(term, osc52(b64("both"), "pc"));
+      expect(writeText).toHaveBeenCalledWith("both");
     });
 
     it("ignores the PRIMARY and other selection targets", async () => {
@@ -158,11 +163,11 @@ describe("loadOsc52Clipboard", () => {
 
     it("drops a copy once the interaction window has passed", async () => {
       fireEvent.pointerUp(target);
-      vi.setSystemTime(Date.now() + INTERACTION_WINDOW_MS - 1);
+      vi.advanceTimersByTime(INTERACTION_WINDOW_MS - 1);
       await write(term, osc52(b64("in time")));
       expect(writeText).toHaveBeenCalledWith("in time");
 
-      vi.setSystemTime(Date.now() + 2);
+      vi.advanceTimersByTime(2);
       await write(term, osc52(b64("too late")));
       expect(writeText).toHaveBeenCalledTimes(1);
     });

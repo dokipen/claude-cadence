@@ -8,7 +8,8 @@ import { ClipboardAddon, type IClipboardProvider, type ClipboardSelectionType } 
 //
 // Session output is untrusted (an agent can be prompt-injected, or `cat` a
 // hostile file), so:
-// - Only the system clipboard is written: selection "c", or "" (the default).
+// - Only the system clipboard is written: a selection containing "c", or ""
+//   (the default).
 // - A write is honoured only shortly after the viewer pressed a key or a
 //   pointer button in this terminal. A copy in Claude Code is a mouse drag (or
 //   a typed command), so real copies pass; output alone can't plant text on
@@ -22,7 +23,10 @@ import { ClipboardAddon, type IClipboardProvider, type ClipboardSelectionType } 
 //   viewer's clipboard and type it into the session, letting anything running
 //   there exfiltrate whatever the viewer last copied.
 
-export const INTERACTION_WINDOW_MS = 10_000;
+// 5s: Claude Code sends OSC 52 the moment the mouse is released, and browsers
+// that require user activation for clipboard writes (Firefox ~5s, Safari) would
+// reject a later write anyway.
+export const INTERACTION_WINDOW_MS = 5_000;
 export const MAX_COPY_CHARS = 1_000_000;
 
 const INTERACTION_EVENTS = ["pointerdown", "pointerup", "keydown"] as const;
@@ -34,7 +38,7 @@ function warnDropped(reason: unknown): void {
 export function loadOsc52Clipboard(term: Terminal, interactionTarget: HTMLElement): void {
   let lastInteraction = Number.NEGATIVE_INFINITY;
   const markInteraction = () => {
-    lastInteraction = Date.now();
+    lastInteraction = performance.now(); // monotonic: wall-clock changes can't reopen the gate
   };
 
   // Loaded as an addon so term.dispose() (reconnect, unmount) removes the
@@ -58,12 +62,13 @@ export function loadOsc52Clipboard(term: Terminal, interactionTarget: HTMLElemen
     writeText(selection: ClipboardSelectionType, text: string): void {
       // The typed enum only lists c/p, but the addon passes the raw parameter.
       const target: string = selection;
-      if ((target !== "c" && target !== "") || !text) return;
+      // "" is the default target; multi-target forms like "pc" include it.
+      if ((target !== "" && !target.includes("c")) || !text) return;
       if (text.length > MAX_COPY_CHARS) {
         warnDropped(`${text.length} chars exceeds the ${MAX_COPY_CHARS} limit`);
         return;
       }
-      if (Date.now() - lastInteraction > INTERACTION_WINDOW_MS) {
+      if (performance.now() - lastInteraction > INTERACTION_WINDOW_MS) {
         warnDropped("no recent keyboard or pointer input in the terminal");
         return;
       }
