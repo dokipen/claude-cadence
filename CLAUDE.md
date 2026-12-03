@@ -19,7 +19,7 @@ An issue-driven, multi-agent development workflow plugin for Claude Code.
 - `agent-service` — Interacting with the agentd service via agent-hub WebSocket API
 - `project-ops` — Shared worktree management scripts
 - `deploy-agentd` — Deploy agentd safely, with the macOS signing that keeps its Local Network permission
-- `remote-test` — Delegate one test to an agent on another agentd host (iOS Simulator, Android device on a Mac) and wait for the result
+- `remote-test` — Delegate one test to an agent on another agentd host (iOS Simulator, iPhone or Android device on a Mac, under one device lock) and wait for the result
 - `headless-browser` — Per-session headless Chromium and Playwright MCP for Linux agentd hosts, with human takeover over an SSH tunnel
 
 ### Agents (6 core specialists)
@@ -47,8 +47,9 @@ api_url: http://localhost:4000  # required for issues-api
 project_id: <project-name-or-id> # required for issues-api (accepts name or CUID)
 
 ## Remote Test
-ios_host: <agentd host name>      # optional: host for iOS Simulator tests
-android_host: <agentd host name>  # optional: Mac with the Android device attached
+ios_host: <agentd host name>         # optional: host for iOS Simulator tests
+ios_device_host: <agentd host name>  # optional: Mac with the iPhone attached (default: ios_host)
+android_host: <agentd host name>     # optional: Mac with the Android device attached
 ```
 
 **Verification and Build: one mise task each (recommended).** Put a single [mise](https://mise.jdx.dev) task in each section, `mise run verify` and `mise run build:<platform>`, rather than a long command line. `## Build` is optional; include it only if the project has a build step. The task uses the tools pinned in the repo's `mise.toml` and `mise.lock`, so an agent session and CI run the same thing instead of drifting apart. On a fresh checkout, run `mise run setup` (or `mise install`) first if mise is not set to install missing tools automatically. A free-form command (e.g. `flutter analyze && flutter test`) is still supported; nothing parses these sections differently. For mobile projects, use the task names from the mobile-pipeline task contract (`dokipen/mobile-pipeline`, `docs/task-contract.md`):
@@ -66,7 +67,7 @@ mise run build:android
 
 The `Ticket Provider` section is optional. When omitted, the default provider is `github` (GitHub Issues via `gh` CLI), maintaining full backward compatibility.
 
-The `Remote Test` section is optional. It pins the host the `remote-test` skill uses for each device; without it, the skill picks any online macOS host with the repo's `<repo>-claude` profile.
+The `Remote Test` section is optional. It pins the host the `remote-test` skill uses for each device (`ios-simulator`, `ios-device`, `android-device`); without it, the skill picks any online macOS host with the repo's `<repo>-claude` profile.
 
 Agents read the project's `CLAUDE.md` to discover stack-specific commands and the ticket provider. Repos driven by harnesses that read `AGENTS.md` or `GEMINI.md` (e.g. Antigravity) can put these sections there instead: for each section, the first of `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` holding a real (non-fenced) one wins. See [`docs/repo-config.md`](docs/repo-config.md).
 
