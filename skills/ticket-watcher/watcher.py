@@ -1174,6 +1174,11 @@ def _session_value_ok(key, v):
     return _SESSION_NAME_RE.fullmatch(v) is not None  # profile, host
 
 
+def _clip(v, limit=40):
+    """A label value cut for a log line: hold reasons must stay short."""
+    return v if len(v) <= limit else v[:limit] + "..."
+
+
 def session_request(labels):
     """Parse a ticket's label names into session settings (#822). Returns
     (req, reasons): req maps each of model/effort/profile/host found to its
@@ -1202,7 +1207,7 @@ def session_request(labels):
         if not v:
             reasons.append("empty %s value" % key)
         elif not _session_value_ok(key, v):
-            reasons.append("%s %r not allowed" % (key, v))
+            reasons.append("%s %r not allowed" % (key, _clip(v)))
         else:
             req[key] = v
     # One line per key: a key repeated three times is reported once.
@@ -1258,6 +1263,48 @@ def pick_host(agents, profile, explicit=None, prefer=None):
         return None, "profile %s is unknown" % profile
     return None, ("profile %s is on several online hosts (%s); add a host "
                   "label" % (profile, ", ".join(cands)))
+
+
+def normalize_repo(repo):
+    """Repo URL compared like agent-hub's normalizeRepoFilter: lower case,
+    no `.git` / trailing `/`, github.com URLs as `owner/repo`, other URLs
+    without their scheme."""
+    s = (repo or "").lower()
+    if s.endswith(".git"):
+        s = s[:-4]
+    if s.endswith("/"):
+        s = s[:-1]
+    for p in ("https://github.com/", "http://github.com/"):
+        if s.startswith(p):
+            return s[len(p):]
+    for p in ("https://", "http://"):
+        if s.startswith(p):
+            return s[len(p):]
+    return s
+
+
+def _profile_info(agents, host, profile):
+    a = next((a for a in agents if a.get("name") == host), None)
+    info = ((a or {}).get("profiles") or {}).get(profile)
+    return info if isinstance(info, dict) else None
+
+
+def profile_allowed(agents, profile, host, own_host, own_profile, allow=()):
+    """None when a `profile:` label may name `profile` on `host` (#822),
+    else the hold reason. Allowed: the watcher's own profile, an
+    --allow-profile name, or a non-shell profile on `host` for the same
+    (non-empty) repo as the watcher's own profile on its own host. Generic
+    (no repo) and shell profiles need --allow-profile."""
+    if profile == own_profile or profile in allow:
+        return None
+    own = _profile_info(agents, own_host, own_profile) or {}
+    mine = normalize_repo(own.get("repo"))
+    info = _profile_info(agents, host, profile) or {}
+    if mine and normalize_repo(info.get("repo")) == mine \
+            and info.get("type") != "shell":
+        return None
+    return ("profile %s is not allowed (not this repo's; see --allow-profile)"
+            % profile)
 
 
 # ---------------------------------------------------------------- watcher
@@ -1385,7 +1432,9 @@ class Watcher:
                  orphan_grace=10, merged_pr=None, worked=None,
                  self_login=None, hold=DEFAULT_HOLD, local_work=None,
                  activity_window=30, repo=None, selfcheck=None,
-                 reexec_on_update=False):
+                 reexec_on_update=False, allow_profiles=()):
+        # profile: labels beyond our own repo's profiles (#822)
+        self.allow_profiles = set(allow_profiles)
         # selfcheck: StaleCheck (or None); logs CODE UPDATED / CWD GONE (#773)
         self.selfcheck = selfcheck
         self.reexec_on_update = reexec_on_update
@@ -1444,7 +1493,9 @@ class Watcher:
         self._hold = False  # launches held: a session is BLOCKED (#736)
         self._hold_logged = 0.0
         self._live_adopted = False  # startup adoption done (#772)
-        self._live_untracked = set()  # our-named live sessions not tracked
+        # host -> our-named live sessions not tracked (#822: every host
+        # whose list was loaded this tick)
+        self._live_untracked = {}
         self._own_re = re.compile(r"^%s-%s-(\d+)$"
                                   % (re.escape(prefix), re.escape(mode)))
         self.s = {"seen": [], "queue": [], "tracked": {}, "launches": {},
@@ -1563,6 +1614,10 @@ class Watcher:
                               % type(e).__name__]
             host, why = pick_host(agents, tgt["profile"], req.get("host"),
                                   prefer=self.host)
+            if not why:
+                why = profile_allowed(agents, tgt["profile"], host,
+                                      self.host, self.profile,
+                                      self.allow_profiles)
             if why:
                 return None, [why]
             tgt["host"] = host
@@ -1586,7 +1641,7 @@ class Watcher:
                 new_tick()
         self._all_sessions = None
         self._agents = None
-        self._live_untracked = set()
+        self._live_untracked = {}
         self._auth_hit = False
         self._net_hit = False
         self._net_unknown = False
@@ -1796,11 +1851,13 @@ class Watcher:
             self.log_once(("orphan-skip", "err"),
                           "orphan scan skipped (hub sessions: %r)" % (e,))
             return queued()
-        if not sessions and self.s["tracked"]:
+        here = [k for k, tr in self.s["tracked"].items()
+                if self._host_of(tr) == self.host]
+        if not sessions and here:
             self.s["orphan_candidates"] = {}
             self.log_once(("orphan-skip", "empty"),
                           "orphan scan skipped (hub reports no sessions "
-                          "but %d are tracked)" % len(self.s["tracked"]))
+                          "but %d are tracked)" % len(here))
             return queued()
         by_host = {self.host: self._by_name(sessions)}
         prev = self.s["orphan_candidates"]
@@ -2054,7 +2111,7 @@ class Watcher:
             c += 1
         # Live sessions named like ours that no tracked entry covers (e.g.
         # launched by a watcher killed before it saved) hold slots too.
-        return c + len(self._live_untracked)
+        return c + sum(len(v) for v in self._live_untracked.values())
 
     def _reserved(self):
         """Slots held for our own orphan candidates (#772): a ticket this
@@ -2096,6 +2153,8 @@ class Watcher:
         Tickets a human took over (renamed sessions) and manual-only tickets
         are left alone. Besides our host, the hosts that workable tickets'
         labels name are scanned; any session-list error retries later."""
+        # Our host first: a hub outage fails before any issues call.
+        own = self.hub.sessions_strict(self.host)  # raises: retry later
         states = ("REFINED", "IN_PROGRESS") if self.mode == "lead" \
             else ("BACKLOG",)
         workable = {t["number"]: t for st in states
@@ -2109,7 +2168,8 @@ class Watcher:
              if tg is not None and not tg["manual"]} - {self.host})
         found = []
         for host in hosts:
-            lst = self.hub.sessions_strict(host)  # raises: retry later
+            lst = own if host == self.host \
+                else self.hub.sessions_strict(host)  # raises: retry later
             found += [(host, x) for x in
                       sorted(lst, key=lambda x: str(x.get("name")))]
         sids = {t.get("sid") for t in self.s["tracked"].values()}
@@ -2213,22 +2273,35 @@ class Watcher:
                 self.log_once(("launcherr", n, repr(e)),
                               "#%d launch error: %r" % (n, e))
 
-    def _count_live_untracked(self, lst):
+    def _count_live_untracked(self, lst, host=None):
         # Any live session with our name pattern holds a slot, whoever made
         # it: over-counting only delays launches; under-counting overruns.
-        names = {t.get("name") for t in self.s["tracked"].values()}
-        self._live_untracked = {
+        # Counted per host: sessions on label-chosen hosts count too (#822).
+        host = host or self.host
+        names = {t.get("name") for t in self.s["tracked"].values()
+                 if self._host_of(t) == host}
+        live = {
             x["name"] for x in lst
             if self.own_number(x.get("name")) is not None and is_live(x)
             and x["name"] not in names}
-        if self._live_untracked:
-            self.log_once(("untracked-live", tuple(sorted(self._live_untracked))),
-                          "%d live untracked session(s) count toward the cap: "
-                          "%s" % (len(self._live_untracked),
-                                  ", ".join(sorted(self._live_untracked))))
+        self._live_untracked[host] = live
+        if not live:
+            return
+        if host == self.host:
+            key, shown = ("untracked-live", tuple(sorted(live))), sorted(live)
+        else:
+            shown = ["%s on %s" % (nm, host) for nm in sorted(live)]
+            key = ("untracked-live", host, tuple(sorted(live)))
+        self.log_once(key, "%d live untracked session(s) count toward the "
+                      "cap: %s" % (len(live), ", ".join(shown)))
 
     def _launch_one(self, n, by_num, existing):
         name = self.name(n)
+        if name in existing[self.host]:
+            self.log("#%d: session %s already exists, dropping" % (n, name))
+            self.s["queue"].remove(n)
+            self._drop_orphan(n)
+            return
         t = by_num.get(n)
         # Session labels (#822) pick host, profile and flags. Manual-only and
         # invalid labels keep the ticket queued without taking a cap slot.
@@ -2242,8 +2315,10 @@ class Watcher:
             return
         host = tgt["host"]
         if host not in existing:  # fail closed: another host's list
-            existing[host] = {x["name"] for x in self.hub.sessions_strict(host)}
-        if name in existing[host]:
+            lst = self.hub.sessions_strict(host)
+            existing[host] = {x["name"] for x in lst}
+            self._count_live_untracked(lst, host)
+        if name in existing[host]:  # same name on our host checked above
             self.log("#%d: session %s already exists, dropping" % (n, name))
             self.s["queue"].remove(n)
             self._drop_orphan(n)
@@ -3300,6 +3375,11 @@ def main(argv=None):
     ap.add_argument("--no-default-hold", action="store_true",
                     help="drop the built-in hold list (sudo, rm -rf, "
                          "--force, kill, ...); only --hold patterns apply")
+    ap.add_argument("--allow-profile", action="append", default=[],
+                    metavar="NAME",
+                    help="profile a `profile:` ticket label may name besides "
+                         "this repo's own profiles (#822), e.g. a generic or "
+                         "shell profile. Repeatable")
     ap.add_argument("--reexec-on-update", action="store_true",
                     help="re-exec with the same argv when watcher.py changes "
                          "on disk and still compiles (state persists; the "
@@ -3346,6 +3426,9 @@ def main(argv=None):
                                   if x.strip()]
     except ValueError:
         sys.exit("--include takes comma-separated ticket numbers or 'all'")
+    for p in args.allow_profile:
+        if _SESSION_NAME_RE.fullmatch(p) is None:
+            sys.exit("bad --allow-profile name: %r" % p)
     hold = ([] if args.no_default_hold else list(DEFAULT_HOLD)) + args.hold
     try:
         for p in args.hold:
@@ -3373,7 +3456,8 @@ def main(argv=None):
                 hold=hold,
                 peek=lambda h, s: peek_screen(hub_url, h, s),
                 selfcheck=StaleCheck(__file__),
-                reexec_on_update=args.reexec_on_update)
+                reexec_on_update=args.reexec_on_update,
+                allow_profiles=args.allow_profile)
     w.log("watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds"
           % (project, args.mode, host, profile, prefix, w.max, args.poll))
     if "/.worktrees/" in os.getcwd() + "/":

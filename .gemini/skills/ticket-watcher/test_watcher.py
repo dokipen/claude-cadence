@@ -6384,10 +6384,16 @@ class MultiHub(FakeHub):
         super().__init__()
         self.hsess = {"mac": self.sess, "box": {}}
         self.ops = []
+        repo = "https://github.com/Own/Repo.git"
         self.agents_list = [
-            {"name": "mac", "online": True, "profiles": {"p-claude": {}}},
-            {"name": "box", "online": True,
-             "profiles": {"p-claude": {}, "alt": {}}}]
+            {"name": "mac", "online": True,
+             "profiles": {"p-claude": {"repo": repo, "type": "claude"}}},
+            {"name": "box", "online": True, "profiles": {
+                "p-claude": {"repo": repo, "type": "claude"},
+                "alt": {"repo": "own/repo", "type": "claude"},  # same repo
+                "gen": {"repo": "", "type": "claude"},  # generic
+                "sh": {"repo": "own/repo", "type": "shell"},
+                "other": {"repo": "o/other", "type": "claude"}}}]
         self.sess_error = {}  # host -> exception for sessions_strict
 
     def add_on(self, host, name, **kw):
@@ -6504,16 +6510,20 @@ def test_agents_cached_once_per_tick(tmp_path):
 
 def test_invalid_labels_hold_without_cap_slot(tmp_path):
     mk, wt, iss, hub, clk, logs = _labeled(tmp_path, max_sessions=1)
-    iss.set(2, "BACKLOG", labels=["model:opus --dangerously"])
-    iss.set(3, "BACKLOG")
+    iss.set(1, "BACKLOG")
     wt.tick()
-    assert hub.created == [("PID-refine-3", "/refine 3")]
+    assert len(hub.created) == 1  # the cap of 1 is now full
+    iss.set(2, "BACKLOG", labels=["model:opus --dangerously"])
+    wt.tick()
+    assert [c[2] for c in hub.create_calls] == ["PID-refine-1"]
     assert 2 in wt.s["queue"]
-    assert hub.create_calls[0][4] is None
     held = [m for m in logs if "#2 held: invalid session labels" in m]
     assert len(held) == 1 and "model 'opus --dangerously' not allowed" \
         in held[0]
-    assert not any("#2 queued: cap" in m for m in logs)
+    assert not any("#2 queued: cap" in m for m in logs)  # held before cap
+    iss.set(2, "BACKLOG")  # fixed, but the cap is still full
+    wt.tick()
+    assert any("#2 queued: cap of 1" in m for m in logs)
 
 
 def test_held_logged_once_again_on_change_and_launches_when_fixed(tmp_path):
@@ -6643,19 +6653,30 @@ def _on_box(tmp_path, mode="lead", **kw):
     return mk, wt, iss, hub, clk, logs, sid
 
 
-def test_launch_exists_check_uses_target_host(tmp_path):
+def test_launch_exists_check_watcher_host_then_target_host(tmp_path):
     mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
                                            hub_cls=MultiHub)
-    hub.add_on("mac", "PID-lead-1")  # same name, but on the other host
+    hub.agents_list.append({"name": "third", "online": True, "profiles": {}})
+    hub.hsess["third"] = {}
+    # a same-name session on the watcher host blocks, even for host:box
+    hub.add_on("mac", "PID-lead-1")
     iss.set(1, "REFINED", labels=["host:box"])
     wt.tick()
-    assert [c[0] for c in hub.create_calls] == ["box"]
-    assert ("sessions_strict", "box") in hub.ops
+    assert hub.create_calls == []
+    assert "#1: session PID-lead-1 already exists, dropping" in logs
+    # ... and one only on the target host blocks it too
     iss.set(2, "REFINED", labels=["host:box"])
     hub.add_on("box", "PID-lead-2")
     wt.tick()
-    assert len(hub.create_calls) == 1
+    assert hub.create_calls == []
     assert "#2: session PID-lead-2 already exists, dropping" in logs
+    assert ("sessions_strict", "box") in hub.ops
+    # one on an unrelated third host does not
+    hub.add_on("third", "PID-lead-3")
+    iss.set(3, "REFINED", labels=["host:box"])
+    wt.tick()
+    assert [c[:3] for c in hub.create_calls] == [("box", "p-claude",
+                                                  "PID-lead-3")]
 
 
 def test_session_lookup_and_approve_on_target_host(tmp_path):
@@ -6821,3 +6842,177 @@ def test_adoption_rejects_default_profile_when_ticket_asks_other(tmp_path):
 def test_adoption_unlabeled_ticket_requires_default_host(tmp_path):
     wt, hub, logs, sid = _adopt(tmp_path, [], "mac")
     assert wt.s["tracked"]["7"]["host"] == "mac"
+
+
+# ---- profile allowlist, _clip, cap/orphan/adoption details (#822 review)
+
+def test_clip_truncates_long_values():
+    assert w._clip("a" * 40) == "a" * 40
+    assert w._clip("a" * 41) == "a" * 40 + "..."
+    reasons = w.session_request(["model:" + "x" * 100])[1]
+    assert reasons == ["model %r not allowed" % ("x" * 40 + "...")]
+
+
+def _own_agents(**profiles):
+    return [{"name": "mac", "online": True, "profiles": {
+        "own": {"repo": "https://github.com/Acme/App.git", "type": "claude"}}},
+        {"name": "box", "online": True, "profiles": profiles}]
+
+
+def test_normalize_repo_forms():
+    forms = ["https://github.com/Acme/App.git", "http://github.com/acme/app/",
+             "acme/app", "ACME/APP.git"]
+    assert {w.normalize_repo(f) for f in forms} == {"acme/app"}
+    assert w.normalize_repo("https://git.x.io/a/b.git") == "git.x.io/a/b"
+    assert w.normalize_repo(None) == "" == w.normalize_repo("")
+
+
+def test_profile_allowed_rules():
+    ag = _own_agents(
+        same={"repo": "acme/app", "type": "claude"},
+        url={"repo": "https://GitHub.com/acme/app.git", "type": "claude"},
+        other={"repo": "acme/other", "type": "claude"},
+        gen={"repo": "", "type": "claude"}, norepo={"type": "claude"},
+        sh={"repo": "acme/app", "type": "shell"})
+
+    def chk(profile, host="box", allow=(), ag=ag):
+        return w.profile_allowed(ag, profile, host, "mac", "own", allow)
+    assert chk("own", "mac") is None  # the default profile
+    assert chk("same") is None
+    assert chk("url") is None  # normalized across URL and .git forms
+    for bad in ("other", "gen", "norepo", "sh", "missing"):
+        why = chk(bad)
+        assert why == ("profile %s is not allowed (not this repo's; see "
+                       "--allow-profile)" % bad)
+    for ok in ("gen", "sh", "other", "missing"):
+        assert chk(ok, allow=(ok,)) is None
+    # repo is matched on the target host's entry for that profile
+    assert chk("same", "mac") is not None
+
+
+def test_profile_allowed_own_info_unknown():
+    ag = [{"name": "box", "online": True, "profiles": {
+        "same": {"repo": "acme/app", "type": "claude"},
+        "gen": {"repo": "", "type": "claude"}}}]
+    assert w.profile_allowed(ag, "same", "box", "mac", "own") is not None
+    assert w.profile_allowed(ag, "gen", "box", "mac", "own") is not None
+    assert w.profile_allowed(ag, "own", "box", "mac", "own") is None
+    assert w.profile_allowed(ag, "gen", "box", "mac", "own", ["gen"]) is None
+    # an own profile with no repo makes every repo match impossible
+    ag2 = [{"name": "mac", "online": True,
+            "profiles": {"own": {"repo": ""}}}] + ag
+    assert w.profile_allowed(ag2, "gen", "box", "mac", "own") is not None
+
+
+@pytest.mark.parametrize("profile", ["gen", "sh", "other"])
+def test_label_profile_not_allowed_is_held(tmp_path, profile):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, hub_cls=MultiHub)
+    iss.set(2, "BACKLOG", labels=["host:box", "profile:" + profile])
+    wt.tick()
+    assert hub.created == [] and 2 in wt.s["queue"]
+    assert ("#2 held: invalid session labels (profile %s is not allowed "
+            "(not this repo's; see --allow-profile))" % profile) in logs
+
+
+def test_profile_only_label_not_allowed_is_held(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, hub_cls=MultiHub)
+    iss.set(2, "BACKLOG", labels=["profile:other"])
+    wt.tick()
+    assert hub.created == []
+    assert any("profile other is not allowed" in m for m in logs)
+
+
+@pytest.mark.parametrize("profile", ["gen", "sh", "other"])
+def test_allow_profile_lets_label_through(tmp_path, profile):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, hub_cls=MultiHub,
+                                           allow_profiles=[profile])
+    iss.set(2, "BACKLOG", labels=["host:box", "profile:" + profile])
+    wt.tick()
+    assert hub.create_calls[0][:2] == ("box", profile)
+
+
+def test_default_profile_label_allowed_without_lookup_of_repo(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, hub_cls=MultiHub)
+    iss.set(2, "BACKLOG", labels=["host:box", "profile:p-claude"])
+    wt.tick()
+    assert hub.create_calls[0][:2] == ("box", "p-claude")
+
+
+def test_manual_only_wins_over_invalid_labels(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead")
+    iss.set(2, "REFINED", labels=["manual-only", "model:BAD", "host:"])
+    wt.tick()
+    assert hub.created == []
+    assert "#2 is manual-only, not launching" in logs
+    assert not any("held" in m for m in logs)
+    tgt, reasons = wt._target({"labels": ["model:BAD", "manual-only"]})
+    assert tgt["manual"] and reasons == []
+
+
+def test_orphan_relaunch_with_host_and_profile_labels(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
+                                           hub_cls=MultiHub, orphan_grace=0)
+    iss.set(5, "IN_PROGRESS", labels=["host:box", "profile:alt",
+                                      "model:opus"])
+    for _ in range(3):
+        wt.tick()
+    assert hub.create_calls == [("box", "alt", "PID-lead-5", "/lead 5",
+                                 ["--model", "opus"])]
+    tr = wt.s["tracked"]["5"]
+    assert (tr["host"], tr["profile"]) == ("box", "alt")
+
+
+def test_old_tracked_entry_falls_back_to_watcher_host(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead")
+    assert wt._host_of({"sid": "x"}) == "mac"
+    assert wt._host_of({"sid": "x", "host": None}) == "mac"
+    assert wt._host_of({"sid": "x", "host": "box"}) == "box"
+
+
+def test_orphan_empty_guard_counts_only_watcher_host_entries(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
+                                           hub_cls=MultiHub, orphan_grace=0)
+    iss.set(1, "REFINED", labels=["host:box"])
+    wt.tick()
+    assert wt.s["tracked"]["1"]["host"] == "box"
+    iss.set(5, "IN_PROGRESS")  # orphan on the (empty) watcher host
+    for _ in range(3):
+        wt.tick()
+    assert ("PID-lead-5", "/lead 5") in hub.created
+    assert not any(m.startswith("orphan scan skipped") for m in logs)
+
+
+def test_orphan_empty_guard_still_trips_for_watcher_host_entries(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
+                                           hub_cls=MultiHub, orphan_grace=0)
+    iss.set(1, "REFINED")
+    wt.tick()
+    hub.sess.clear()  # the hub reports nothing for our tracked session
+    iss.set(5, "IN_PROGRESS")
+    for _ in range(3):
+        wt.tick()
+    assert [c[2] for c in hub.create_calls] == ["PID-lead-1"]
+    assert any(m.startswith("orphan scan skipped") for m in logs)
+
+
+def test_live_untracked_session_on_other_host_counts_toward_cap(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
+                                           hub_cls=MultiHub, max_sessions=1)
+    hub.add_on("box", "PID-lead-9")  # live, nobody tracks it
+    iss.set(1, "REFINED", labels=["host:box"])
+    wt.tick()
+    assert hub.create_calls == []
+    assert any("#1 queued: cap of 1 sessions reached" in m for m in logs)
+    assert any("count toward the cap: PID-lead-9 on box" in m for m in logs)
+
+
+def test_adopt_live_lists_sessions_before_tickets(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    calls = []
+    real = iss.list_state
+    iss.list_state = lambda st: calls.append(st) or real(st)
+    hub.strict_error = RuntimeError("hub down")
+    with pytest.raises(RuntimeError):
+        wt._adopt_live()
+    assert calls == []

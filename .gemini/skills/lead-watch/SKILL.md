@@ -57,7 +57,7 @@ nohup "$PY" -u "$CADENCE_ROOT/skills/ticket-watcher/watcher.py" --mode lead --st
 echo $! > "$REFINED/pid"
 ```
 
-Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project`, `--hub`, `--include 733,734` (also launch these already-REFINED tickets) or `--include all` (launch every existing REFINED ticket; cap and blocker rules still apply), `--reexec-on-update` (re-exec itself on the same PID when `watcher.py` changes on disk and still compiles). Pass through anything the user supplied.
+Optional `$ARGS`: `--host`, `--profile`, `--allow-profile NAME` (repeatable; lets a `profile:` ticket label use that profile, see **Per-ticket session settings** below), `--max N`, `--poll SECONDS`, `--project`, `--hub`, `--include 733,734` (also launch these already-REFINED tickets) or `--include all` (launch every existing REFINED ticket; cap and blocker rules still apply), `--reexec-on-update` (re-exec itself on the same PID when `watcher.py` changes on disk and still compiles). Pass through anything the user supplied.
 
 **Per-ticket session settings (#822).** Ticket labels override the launch per ticket: `model:<name>` and `effort:<level>` add `--model`/`--effort` to the session (Gemini CLI CLI profiles), `profile:<name>` and `host:<name>` launch with another agentd profile or on another host, and `manual-only` keeps the ticket from being launched, relaunched or adopted. Invalid labels hold the ticket instead of falling back to the defaults. See **Per-ticket session settings** in `skills/ticket-watcher/SKILL.md` for the allowed values and host resolution.
 
