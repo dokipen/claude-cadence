@@ -3,7 +3,10 @@
 BINARY := agent-hub
 BINARY_LINUX := agent-hub-linux
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-LDFLAGS := -ldflags "-X main.Version=$(VERSION)"
+# Commit time of HEAD (RFC 3339): GET /api/v1/version reports it so the UI can
+# tell an older hub build from a newer one (#809).
+COMMIT_TIME := $(shell git log -1 --format=%cI 2>/dev/null)
+LDFLAGS := -ldflags "-X main.Version=$(VERSION) -X main.CommitTime=$(COMMIT_TIME)"
 
 build:
 	go build $(LDFLAGS) -o $(BINARY) ./cmd/agent-hub

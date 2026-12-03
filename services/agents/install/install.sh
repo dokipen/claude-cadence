@@ -357,7 +357,8 @@ install_binary() {
         info "Installing pre-built binary to $INSTALL_DIR/$BINARY_NAME..."
     elif command -v go >/dev/null 2>&1 && [[ -f "$service_dir/go.mod" ]]; then
         info "Building agentd from source..."
-        (cd "$service_dir" && go build -ldflags "-X github.com/dokipen/claude-cadence/services/agents/internal/hub.Version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)" -o agentd ./cmd/agentd)
+        local hub_pkg="github.com/dokipen/claude-cadence/services/agents/internal/hub"
+        (cd "$service_dir" && go build -ldflags "-X $hub_pkg.Version=$(git describe --tags --always --dirty 2>/dev/null || echo dev) -X $hub_pkg.CommitTime=$(git log -1 --format=%cI 2>/dev/null)" -o agentd ./cmd/agentd)
     else
         error "No agentd binary found and Go is not installed. Build first with 'make build'."
     fi

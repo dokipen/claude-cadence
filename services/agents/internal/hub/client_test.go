@@ -1194,6 +1194,11 @@ func TestConnectEnforcesHubReadLimit(t *testing.T) {
 }
 
 func TestClientRegisterIncludesMetadataAndConfig(t *testing.T) {
+	// CommitTime is stamped via ldflags in real builds (#809).
+	prevCommitTime := CommitTime
+	CommitTime = "2026-12-03T07:27:20-05:00"
+	t.Cleanup(func() { CommitTime = prevCommitTime })
+
 	got := make(chan registerParams, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
@@ -1240,6 +1245,9 @@ func TestClientRegisterIncludesMetadataAndConfig(t *testing.T) {
 	case p := <-got:
 		if p.Version == "" || p.OS != runtime.GOOS || p.Arch != runtime.GOARCH {
 			t.Errorf("metadata missing: %+v", p)
+		}
+		if p.CommitTime != "2026-12-03T07:27:20-05:00" {
+			t.Errorf("commit_time = %q, want the stamped CommitTime", p.CommitTime)
 		}
 		if p.ConfigPath != cfgPath {
 			t.Errorf("config_path = %q", p.ConfigPath)

@@ -80,10 +80,13 @@ const MaxConfigReportBytes = 256 * 1024
 
 // AgentMeta is build/host metadata reported by agentd at registration.
 type AgentMeta struct {
-	Version  string `json:"version"`
-	Hostname string `json:"hostname"`
-	OS       string `json:"os"`
-	Arch     string `json:"arch"`
+	Version string `json:"version"`
+	// CommitTime is the UTC RFC 3339 commit time of the agentd build, or ""
+	// when the agentd predates it or sent no valid time (#809).
+	CommitTime string `json:"commit_time"`
+	Hostname   string `json:"hostname"`
+	OS         string `json:"os"`
+	Arch       string `json:"arch"`
 }
 
 // Config YAML sources reported in ConfigReport.Source.
@@ -155,7 +158,7 @@ func (a *ConnectedAgent) Meta() AgentMeta {
 func (a *ConnectedAgent) setReport(params *RegisterParams) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.meta = AgentMeta{Version: redact.String(params.Version), Hostname: redact.String(params.Hostname), OS: redact.String(params.OS), Arch: redact.String(params.Arch)}
+	a.meta = AgentMeta{Version: redact.String(params.Version), CommitTime: NormalizeCommitTime(params.CommitTime), Hostname: redact.String(params.Hostname), OS: redact.String(params.OS), Arch: redact.String(params.Arch)}
 	a.configPath = redact.String(params.ConfigPath)
 	a.configReport = redactConfigJSON(a.Name, params.Config)
 	a.configYAML, a.configSource = "", ""

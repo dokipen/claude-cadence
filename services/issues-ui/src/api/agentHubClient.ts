@@ -149,18 +149,24 @@ export async function fetchAgentConfig(name: string): Promise<AgentConfigReport>
   return hubFetch(`/agents/${encodeURIComponent(name)}/config`, undefined, validateAgentConfigReport);
 }
 
-function validateHubVersion(data: unknown): string {
+export interface HubVersion {
+  version: string;
+  /** RFC 3339 commit time of the hub build; "" when the hub does not report one. */
+  commitTime: string;
+}
+
+function validateHubVersion(data: unknown): HubVersion {
   if (!isRecord(data) || typeof data.version !== "string") {
     throw new HubError(502, 'Invalid version response: missing "version"');
   }
-  return data.version;
+  return { version: data.version, commitTime: str(data.commit_time) };
 }
 
 /**
- * Fetch the agent-hub build version. Throws HubError with routeMissing=true
- * when the running hub predates the version endpoint.
+ * Fetch the agent-hub build version and commit time. Throws HubError with
+ * routeMissing=true when the running hub predates the version endpoint.
  */
-export async function fetchHubVersion(): Promise<string> {
+export async function fetchHubVersion(): Promise<HubVersion> {
   return hubFetch("/version", { cache: "no-store" }, validateHubVersion);
 }
 

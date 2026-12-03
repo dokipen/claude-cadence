@@ -93,3 +93,72 @@ func TestIntegration_AgentsReportVersion(t *testing.T) {
 		t.Errorf("get agent: %d %s, want version def5678", code, body)
 	}
 }
+
+func TestIntegration_VersionEndpoint_CommitTime(t *testing.T) {
+	_, baseURL := startIntegrationServer(t, testConfig("api-tok", "agent-tok"),
+		rest.WithVersion("abc1234"), rest.WithCommitTime("2026-12-03T07:27:20-05:00"))
+	code, body := doReq(t, "GET", baseURL+"/api/v1/version", "")
+	want := `{"commit_time":"2026-12-03T12:27:20Z","version":"abc1234"}`
+	if code != 200 || body != want {
+		t.Fatalf("got %d %q, want 200 %q", code, body, want)
+	}
+}
+
+func TestIntegration_VersionEndpoint_InvalidCommitTimeOmitted(t *testing.T) {
+	_, baseURL := startIntegrationServer(t, testConfig("api-tok", "agent-tok"),
+		rest.WithVersion("abc1234"), rest.WithCommitTime("not-a-time"))
+	code, body := doReq(t, "GET", baseURL+"/api/v1/version", "")
+	if code != 200 || body != `{"version":"abc1234"}` {
+		t.Fatalf("got %d %q, want 200 {\"version\":\"abc1234\"}", code, body)
+	}
+}
+
+func TestIntegration_AgentsReportCommitTime(t *testing.T) {
+	apiToken, agentToken := "api-tok", "agent-tok"
+	h, baseURL := startIntegrationServer(t, testConfig(apiToken, agentToken))
+	registerAgentWithReport(t, baseURL, agentToken, &hub.RegisterParams{
+		Name: "t-agent", Version: "def5678", CommitTime: "2026-12-02T15:10:00-05:00",
+	})
+	registerAgentWithReport(t, baseURL, agentToken, &hub.RegisterParams{
+		Name: "junk-agent", Version: "def5678", CommitTime: "yesterday",
+	})
+	waitForAgent(t, h, "t-agent")
+	waitForAgent(t, h, "junk-agent")
+
+	code, body := doReq(t, "GET", baseURL+"/api/v1/agents", apiToken)
+	if code != 200 {
+		t.Fatalf("list status %d: %s", code, body)
+	}
+	var list struct {
+		Agents []struct {
+			Name       string `json:"name"`
+			CommitTime string `json:"commit_time"`
+		} `json:"agents"`
+	}
+	if err := json.Unmarshal([]byte(body), &list); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	got := map[string]string{}
+	for _, a := range list.Agents {
+		got[a.Name] = a.CommitTime
+	}
+	if got["t-agent"] != "2026-12-02T20:10:00Z" {
+		t.Errorf("t-agent commit_time = %q, want 2026-12-02T20:10:00Z", got["t-agent"])
+	}
+	if ct, ok := got["junk-agent"]; !ok || ct != "" {
+		t.Errorf("junk-agent commit_time = %q (present %v), want empty", ct, ok)
+	}
+
+	code, body = doReq(t, "GET", baseURL+"/api/v1/agents/t-agent", apiToken)
+	var one struct {
+		CommitTime string `json:"commit_time"`
+	}
+	if code != 200 || json.Unmarshal([]byte(body), &one) != nil || one.CommitTime != "2026-12-02T20:10:00Z" {
+		t.Errorf("get agent: %d %s, want commit_time 2026-12-02T20:10:00Z", code, body)
+	}
+
+	code, body = doReq(t, "GET", baseURL+"/api/v1/agents/t-agent/config", apiToken)
+	if code != 200 || json.Unmarshal([]byte(body), &one) != nil || one.CommitTime != "2026-12-02T20:10:00Z" {
+		t.Errorf("get agent config: %d %s, want commit_time 2026-12-02T20:10:00Z", code, body)
+	}
+}

@@ -14,8 +14,11 @@ COPY agent-hub/ .
 # Production deploys (install/deploy.sh) build via `make build-linux`, which
 # sets it from `git describe`; without the build-arg the hub reports "dev",
 # which the UI treats as unknown rather than stale.
+# COMMIT_TIME (RFC 3339, e.g. from `git log -1 --format=%cI`) lets the UI tell
+# an older hub from a newer one; without it the version is compared by sha only.
 ARG VERSION=dev
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags "-X main.Version=${VERSION}" -o agent-hub ./cmd/agent-hub
+ARG COMMIT_TIME=
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags "-X main.Version=${VERSION} -X main.CommitTime=${COMMIT_TIME}" -o agent-hub ./cmd/agent-hub
 
 FROM alpine:3.21
 

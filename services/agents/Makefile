@@ -4,7 +4,10 @@ BINARY := agentd
 BINARY_LINUX := agentd-linux
 MODULE := github.com/dokipen/claude-cadence/services/agents
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-LDFLAGS := -ldflags "-X $(MODULE)/internal/hub.Version=$(VERSION)"
+# Commit time of HEAD (RFC 3339), reported to the hub at register so the UI
+# can tell an older agentd build from a newer one (#809).
+COMMIT_TIME := $(shell git log -1 --format=%cI 2>/dev/null)
+LDFLAGS := -ldflags "-X $(MODULE)/internal/hub.Version=$(VERSION) -X $(MODULE)/internal/hub.CommitTime=$(COMMIT_TIME)"
 
 # NAME is required for deploy-agent (e.g., make deploy-agent NAME=bootsy)
 NAME ?=

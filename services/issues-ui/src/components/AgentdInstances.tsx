@@ -5,7 +5,7 @@ import type { AgentConfigReport } from "../api/agentHubClient";
 import type { AgentSession } from "../hooks/useAllSessions";
 import type { Agent } from "../types";
 import { ComponentVersions } from "./ComponentVersions";
-import { compareToUi, shortVersion } from "../utils/buildVersion";
+import { compareToUi, isBehindUi, shortVersion } from "../utils/buildVersion";
 import styles from "../styles/agentd-instances.module.css";
 
 interface AgentdInstancesProps {
@@ -34,6 +34,18 @@ function hostLabel(a: Agent): string {
 }
 
 /** Render text in a <pre>, highlighting every occurrence of `marker` as redacted. */
+/** An agentd's version, marked when it is behind the UI build (a newer one is not, #809). */
+function AgentdVersion({ version, commitTime }: { version: string; commitTime: string }) {
+  const comparison = compareToUi(version, commitTime);
+  if (!isBehindUi(comparison)) return <>{shortVersion(version)}</>;
+  const relation = comparison === "older" ? "Older than" : "Differs from";
+  return (
+    <span className={styles.stale} title={`${relation} the UI build — redeploy agentd if UI features fail`}>
+      {shortVersion(version)} ⚠
+    </span>
+  );
+}
+
 function RedactedText({ text, marker, testId }: { text: string; marker: string; testId: string }) {
   const parts = text.split(marker);
   return (
@@ -168,13 +180,7 @@ export function AgentdInstances({ sessions }: AgentdInstancesProps) {
                 </td>
                 <td data-testid={`agentd-status-${a.name}`}>{a.status}</td>
                 <td data-testid={`agentd-version-${a.name}`}>
-                  {compareToUi(a.version) === "differs" ? (
-                    <span className={styles.stale} title="Differs from the UI build — redeploy agentd if UI features fail">
-                      {shortVersion(a.version)} ⚠
-                    </span>
-                  ) : (
-                    shortVersion(a.version)
-                  )}
+                  <AgentdVersion version={a.version} commitTime={a.commitTime} />
                 </td>
                 <td>{hostLabel(a)}</td>
                 <td>{formatLastSeen(a.lastSeen)}</td>

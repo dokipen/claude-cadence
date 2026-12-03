@@ -12,7 +12,9 @@ RUN go mod download
 
 COPY agents/ .
 ARG VERSION=dev
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags "-X github.com/dokipen/claude-cadence/services/agents/internal/hub.Version=${VERSION}" -o agentd ./cmd/agentd
+# COMMIT_TIME: RFC 3339 commit time (`git log -1 --format=%cI`), reported to the hub (#809).
+ARG COMMIT_TIME=
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags "-X github.com/dokipen/claude-cadence/services/agents/internal/hub.Version=${VERSION} -X github.com/dokipen/claude-cadence/services/agents/internal/hub.CommitTime=${COMMIT_TIME}" -o agentd ./cmd/agentd
 
 # Runtime stage
 FROM alpine:3.21
