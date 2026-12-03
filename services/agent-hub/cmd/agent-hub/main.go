@@ -22,6 +22,10 @@ import (
 // Version is set at build time via -ldflags "-X main.Version=...".
 var Version = "dev"
 
+// CommitTime is the RFC 3339 commit time of the build, set via
+// -ldflags "-X main.CommitTime=...". Empty for unstamped builds.
+var CommitTime = ""
+
 func main() {
 	// Operator subcommands run before the server's flag parsing.
 	if len(os.Args) > 1 && os.Args[1] == "pins" {
@@ -95,7 +99,7 @@ func main() {
 	}
 
 	// Create and start REST server.
-	srv := rest.New(h, cfg, append(restOpts, rest.WithVersion(Version))...)
+	srv := rest.New(h, cfg, append(restOpts, rest.WithVersion(Version), rest.WithCommitTime(CommitTime))...)
 
 	// Background goroutine to snapshot gauge metrics periodically.
 	metricsCtx, metricsCancel := context.WithCancel(context.Background())

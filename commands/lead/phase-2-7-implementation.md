@@ -47,7 +47,20 @@ For each task from the Phase 1 breakdown, delegate to an agent:
    - `code-reviewer` — always
    - `security-engineer` — always for PRs that add or modify code, scripts, agent definitions, or workflow instructions; skip for purely informational doc changes
    - `performance-engineer` — when the PR touches DB queries, HTTP handlers, file I/O, memory allocation, resource lifecycle, async patterns, or loop-heavy algorithms; **skip** for docs-only, config-only, or agent/skill definition changes
-   - `tester` — when the PR adds or modifies tests (validate test quality and coverage)
+   - `tester` — when the PR adds or modifies tests (validate test quality and coverage). The tester may run the existing test suite in the PR worktree. Mutation checks and "does the test fail without the fix" checks run in a scratch worktree of the PR head, never in the PR worktree, and the tester removes the scratch worktree when done, whether the check passed or failed. See **Review-Time Verification** in `agents/tester.md`.
+
+   **Review agents are strictly read-only on the PR worktree.** This covers `code-reviewer`, `security-engineer`, `performance-engineer` and `tester`. The lead may be fixing earlier findings in the worktree while reviews run, and a reviewer that edits a file there, or restores one from its own backup, silently wipes the lead's change. Put this in every review brief, re-review briefs included:
+
+   > Do not create, edit, revert or restore any file in the PR worktree. If you need to change code to check something, do it in a scratch worktree at `<SCRATCH_PATH>`: create it from inside the PR worktree with `git worktree add --detach <SCRATCH_PATH> HEAD`, and remove it when done with `git worktree remove --force <SCRATCH_PATH>`. Never pass the PR worktree path to `git worktree remove`.
+
+   Give `<SCRATCH_PATH>` as a literal absolute path, one per agent; the agent does not have your shell variables. Derive it from the main repo root, which works whether or not `$WORKTREE_DIR` is under `.worktrees/`. The suffix is the agent's name (`-scratch-tester`, `-scratch-code-reviewer`, ...):
+   ```bash
+   AGENT=tester   # the agent this brief is for
+   : "${WORKTREE_DIR:?}" "${BRANCH:?}"
+   echo "$(dirname "$(git -C "$WORKTREE_DIR" rev-parse --path-format=absolute --git-common-dir)")/.worktrees/$BRANCH-scratch-$AGENT"
+   ```
+   Check that the printed path starts with `/` and contains `/.worktrees/` before putting it in a brief.
+   The scratch worktree is checked out from `HEAD`, so it holds committed state only: commit any fix the check must include before sending the brief. It is for checks the agent is allowed to run anyway; an edit the safety check denies is still reported as TASK BLOCKED, not routed around (see [Safety-Check Blocks](permission-blocks.md)).
 2. Collect all findings, then triage by severity (Critical/Warning block merge; Suggestions don't block, but are still fixed in this PR by default — see the convention below)
 3. Fix-review loop: assign fixes, push, re-review (max 3 cycles before escalation)
 4. Handle deferred findings using the convention below
@@ -189,19 +202,18 @@ docker compose -p <PROJECT_NAME> down
    - If timeout is exceeded: report the timeout and the still-pending check(s) to the user
 2. Close the ticket (see ticket-provider skill — **Close Ticket** operation):
    - **GitHub:** The PR's `Fixes #N` auto-closes it; remove the `in-progress` label: `gh issue edit [NUMBER] --remove-label "in-progress"`
-3. Sync blocked labels using the `update-blocked-labels.sh` script in this command's `scripts/` directory
-4. Return to default branch and pull latest (skip if `WORKTREE_PREEXISTING` — the worktree is not ours to clean up):
+3. Return to default branch and pull latest (skip if `WORKTREE_PREEXISTING` — the worktree is not ours to clean up):
    ```bash
    _COMMON_DIR="$(git rev-parse --git-common-dir)"
    cd "${_COMMON_DIR}/.."
    DEFAULT_BRANCH="$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||')"
    git checkout "${DEFAULT_BRANCH:-main}" && git pull
    ```
-5. Clean up worktree using the `project-ops` skill's `cleanup-worktree.sh` script (skip if `WORKTREE_PREEXISTING`):
+4. Clean up worktree using the `project-ops` skill's `cleanup-worktree.sh` script (skip if `WORKTREE_PREEXISTING`):
    ```bash
    bash "$CADENCE_ROOT/skills/project-ops/scripts/cleanup-worktree.sh" "$BRANCH"
    ```
-6. **Post completion to issue** (see ticket-provider skill — **Comment** operation):
+5. **Post completion to issue** (see ticket-provider skill — **Comment** operation):
 
    Include the session ID if `$AGENTD_SESSION_ID` is set:
 
@@ -210,6 +222,6 @@ docker compose -p <PROJECT_NAME> down
 
    **Session ID:** `[AGENTD_SESSION_ID]`
    ```
-7. Report completion to the user, including the ticket number, title, and PR link (e.g., "Completed #42: Add user authentication. Merged via PR #[PR-NUMBER].")
+6. Report completion to the user, including the ticket number, title, and PR link (e.g., "Completed #42: Add user authentication. Merged via PR #[PR-NUMBER].")
 
 > **Note:** If this phase is skipped (e.g., conversation ends early), cleanup happens automatically the next time `/new-work` creates a worktree — the `cleanup-merged-worktrees.sh` pre-flight detects merged PRs and cleans up their worktrees, branches, and labels.

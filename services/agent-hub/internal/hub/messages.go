@@ -35,7 +35,10 @@ type RegisterParams struct {
 	// Optional agent metadata and effective config report (issue #706).
 	// Config is raw agentd-reported JSON: it is redacted before storage and
 	// must never be logged.
-	Version    string          `json:"version,omitempty"`
+	Version string `json:"version,omitempty"`
+	// CommitTime is the RFC 3339 commit time of the agentd build (#809).
+	// The hub keeps it only if it parses (NormalizeCommitTime).
+	CommitTime string          `json:"commit_time,omitempty"`
 	Hostname   string          `json:"hostname,omitempty"`
 	OS         string          `json:"os,omitempty"`
 	Arch       string          `json:"arch,omitempty"`
@@ -147,6 +150,11 @@ const (
 // GetTerminalEndpointParams is sent by the hub to request the ttyd address for a session.
 type GetTerminalEndpointParams struct {
 	SessionID string `json:"session_id"`
+	// Join tells agentd another browser already has this session's terminal
+	// open on the relay path, so it reuses its running relay rather than
+	// starting a fresh one (which would replay or repaint for every viewer).
+	// Older agentd ignore it.
+	Join bool `json:"join,omitempty"`
 }
 
 // GetTerminalEndpointResult contains the ttyd endpoint for a session.

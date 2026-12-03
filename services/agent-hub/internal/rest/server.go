@@ -27,12 +27,19 @@ type Option func(*options)
 
 type options struct {
 	version    string
+	commitTime string
 	auditStore *audit.Store
 }
 
 // WithVersion sets the build version reported by GET /api/v1/version.
 func WithVersion(v string) Option {
 	return func(o *options) { o.version = v }
+}
+
+// WithCommitTime sets the build's RFC 3339 commit time reported by
+// GET /api/v1/version, so the UI can tell an older hub from a newer one (#809).
+func WithCommitTime(t string) Option {
+	return func(o *options) { o.commitTime = t }
 }
 
 // WithAuditStore sets the audit store for agentd config writes. Without one,
@@ -85,7 +92,7 @@ func New(h *hub.Hub, cfg *config.Config, opts ...Option) *Server {
 	// Build version — unauthenticated so a stale deploy is visible without a
 	// token. Registered on the outer mux: the more specific pattern takes
 	// precedence over the auth-protected "/api/v1/" subtree.
-	var versionHandler http.Handler = http.HandlerFunc(handleVersion(o.version))
+	var versionHandler http.Handler = http.HandlerFunc(handleVersion(o.version, o.commitTime))
 	versionHandler = rateLimiter(cfg.RateLimit)(versionHandler)
 	versionHandler = metricsMiddleware(versionHandler)
 	mux.Handle("GET /api/v1/version", versionHandler)

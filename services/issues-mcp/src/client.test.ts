@@ -30,7 +30,8 @@ vi.mock("./config.js", () => ({
   setResolvedRefreshToken: (token: string) => mockSetResolvedRefreshToken(token),
 }));
 
-const { bootstrapAuth, getClient } = await import("./client.js");
+const { bootstrapAuth, getClient, NetworkError, describeNetworkError, redactUrl, toNetworkError } =
+  await import("./client.js");
 
 function makeAuthError() {
   return Object.assign(new Error("UNAUTHENTICATED"), {
@@ -156,5 +157,296 @@ describe("bootstrapAuth", () => {
     expect(result).toBe(false);
     expect(mockSetResolvedAuthToken).not.toHaveBeenCalled();
     expect(mockSetResolvedRefreshToken).not.toHaveBeenCalled();
+  });
+});
+
+function makeFetchFailed(cause?: unknown) {
+  const e = new TypeError("fetch failed");
+  if (cause !== undefined) (e as any).cause = cause;
+  return e;
+}
+
+const EHOSTUNREACH = () =>
+  Object.assign(new Error("connect EHOSTUNREACH 192.168.86.28:443"),
+    { code: "EHOSTUNREACH", address: "192.168.86.28", port: 443 });
+
+describe("bootstrapAuth — network errors", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetApiUrl.mockReturnValue("http://localhost:4000/graphql");
+    mockGetAuthToken.mockReturnValue(undefined);
+    mockGetRefreshToken.mockReturnValue(undefined);
+    mockGetGhPat.mockReturnValue("ghp_test");
+  });
+
+  it("rejects with NetworkError when the PAT exchange cannot reach the server", async () => {
+    mockRequest.mockRejectedValue(makeFetchFailed(EHOSTUNREACH()));
+
+    const err = await bootstrapAuth().then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(NetworkError);
+    expect(err.message).toContain("Cannot reach issues server at http://localhost:4000/graphql");
+    expect(err.message).toContain("fetch failed (EHOSTUNREACH 192.168.86.28:443)");
+    expect(err.message).not.toContain("Authentication failed");
+    expect(mockSetResolvedAuthToken).not.toHaveBeenCalled();
+  });
+
+  it("treats a bare 'fetch failed' without a cause as a network error", async () => {
+    mockRequest.mockRejectedValue(makeFetchFailed());
+
+    const err = await bootstrapAuth().then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(NetworkError);
+    expect(err.message).toContain("Cannot reach issues server at");
+  });
+
+  it("still resolves false for a GraphQL error with a response", async () => {
+    mockRequest.mockRejectedValue(Object.assign(new Error("bad pat"),
+      { response: { errors: [{ message: "bad pat" }] } }));
+
+    await expect(bootstrapAuth()).resolves.toBe(false);
+  });
+});
+
+describe("getClient — refresh token network errors", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetApiUrl.mockReturnValue("http://localhost:4000/graphql");
+    mockGetAuthToken.mockReturnValue("expired-token");
+    mockGetRefreshToken.mockReturnValue("refresh-token");
+    mockGetGhPat.mockReturnValue("ghp_test");
+  });
+
+  it("propagates NetworkError when the refresh mutation cannot reach the server", async () => {
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError())
+      .mockRejectedValueOnce(makeFetchFailed(EHOSTUNREACH()));
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(NetworkError);
+    expect(err.message).toContain("Cannot reach issues server at");
+    expect(err.message).toContain("EHOSTUNREACH 192.168.86.28:443");
+    expect(err.message).not.toContain("Authentication failed");
+    // must not fall through to the PAT exchange
+    expect(mockRequest).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("getClient — plain network errors", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetApiUrl.mockReturnValue("http://localhost:4000/graphql");
+    mockGetAuthToken.mockReturnValue("token");
+    mockGetRefreshToken.mockReturnValue(undefined);
+    mockGetGhPat.mockReturnValue(undefined);
+  });
+
+  it("turns a network failure on the tool's own request into a NetworkError", async () => {
+    const fetchFailed = makeFetchFailed(EHOSTUNREACH());
+    mockRequest.mockRejectedValueOnce(fetchFailed);
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(NetworkError);
+    expect(err.message).toBe(
+      "Cannot reach issues server at http://localhost:4000/graphql: fetch failed (EHOSTUNREACH 192.168.86.28:443)");
+    expect(err.cause).toBe(fetchFailed);
+    expect(mockRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it("rethrows non-network, non-auth errors unchanged", async () => {
+    const gqlErr = Object.assign(new Error("fetch failed"), { response: { errors: [{ message: "x" }] } });
+    mockRequest.mockRejectedValueOnce(gqlErr);
+
+    await expect(getClient().request("query { test }")).rejects.toBe(gqlErr);
+  });
+
+  it("strips userinfo from the API url in the message", async () => {
+    mockGetApiUrl.mockReturnValue("https://user:pass@issues.example/graphql");
+    mockRequest.mockRejectedValueOnce(makeFetchFailed());
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(NetworkError);
+    expect(err.message).toContain("Cannot reach issues server at https://issues.example/graphql:");
+    expect(err.message).not.toContain("user");
+    expect(err.message).not.toContain("pass");
+  });
+});
+
+describe("redactUrl", () => {
+  it("removes user:pass@ and leaves other urls unchanged", () => {
+    expect(redactUrl("https://user:pass@host")).toBe("https://host");
+    expect(redactUrl("https://token@host:4000/graphql")).toBe("https://host:4000/graphql");
+    expect(redactUrl("http://localhost:4000/graphql")).toBe("http://localhost:4000/graphql");
+    expect(redactUrl("https://host/path?q=a@b")).toBe("https://host/path?q=a@b");
+  });
+
+  it("removes userinfo when there is no scheme", () => {
+    expect(redactUrl("user:pw@host:4000")).toBe("host:4000");
+    expect(redactUrl("user@host")).toBe("host");
+    expect(redactUrl("//user:pw@host:4000")).toBe("//host:4000");
+    expect(redactUrl("user:pw@host:4000/graphql")).toBe("host:4000/graphql");
+  });
+
+  it("leaves an @ in the path or query alone", () => {
+    expect(redactUrl("https://host/a@b")).toBe("https://host/a@b");
+    expect(redactUrl("host/a@b")).toBe("host/a@b");
+    expect(redactUrl("host?q=a@b")).toBe("host?q=a@b");
+    expect(redactUrl("https://user:pw@host/a@b")).toBe("https://host/a@b");
+  });
+});
+
+describe("toNetworkError", () => {
+  it("does not treat a URL parse failure (ERR_INVALID_URL) as a network error", () => {
+    const err = new TypeError("Failed to parse URL from user:pw@host:4000",
+      { cause: Object.assign(new TypeError("Invalid URL"), { code: "ERR_INVALID_URL", input: "user:pw@host:4000" }) });
+    expect(describeNetworkError(err)).toBeNull();
+    expect(toNetworkError(err, "user:pw@host:4000")).toBeNull();
+  });
+
+  it("still treats a bare 'fetch failed' as a network error, but only that exact message", () => {
+    expect(toNetworkError(new TypeError("fetch failed"), "http://localhost:4000/graphql"))
+      .toBeInstanceOf(NetworkError);
+    expect(toNetworkError(new TypeError("fetch failed: other"), "http://localhost:4000/graphql")).toBeNull();
+    expect(toNetworkError(new TypeError("Failed to parse URL from x"), "x")).toBeNull();
+  });
+
+  it("does not treat an error with a response as a network error, even if it says 'fetch failed'", () => {
+    const err = Object.assign(new TypeError("fetch failed"), { response: { status: 502 } });
+    expect(toNetworkError(err, "http://localhost:4000/graphql")).toBeNull();
+  });
+});
+
+describe("bootstrapAuth / refresh — additional cases", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetApiUrl.mockReturnValue("http://localhost:4000/graphql");
+  });
+
+  it("still resolves false for a plain Error from the PAT exchange", async () => {
+    mockGetAuthToken.mockReturnValue(undefined);
+    mockGetGhPat.mockReturnValue("ghp_test");
+    mockRequest.mockRejectedValue(new Error("boom"));
+
+    await expect(bootstrapAuth()).resolves.toBe(false);
+  });
+
+  it("rejects with NetworkError when refresh fails with an auth error and the PAT exchange cannot connect", async () => {
+    mockGetAuthToken.mockReturnValue("expired-token");
+    mockGetRefreshToken.mockReturnValue("refresh-token");
+    mockGetGhPat.mockReturnValue("ghp_test");
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError()) // original request
+      .mockRejectedValueOnce(makeAuthError()) // refresh mutation rejected by the server
+      .mockRejectedValueOnce(makeFetchFailed(EHOSTUNREACH())); // PAT exchange cannot connect
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(NetworkError);
+    expect(err.message).toContain("EHOSTUNREACH 192.168.86.28:443");
+    expect(err.message).not.toContain("Authentication failed");
+    expect(mockRequest).toHaveBeenCalledTimes(3);
+  });
+});
+
+// Mirrors services/issues-cli/src/network.test.ts; keep the two in sync.
+describe("describeNetworkError", () => {
+  const coded = (fields: Record<string, unknown>) => Object.assign(new Error("x"), fields);
+
+  it("formats code, address and port from the cause", () => {
+    expect(describeNetworkError(makeFetchFailed(EHOSTUNREACH())))
+      .toBe("EHOSTUNREACH 192.168.86.28:443");
+  });
+
+  it("formats an address without a port", () => {
+    expect(describeNetworkError(makeFetchFailed(coded({ code: "ECONNRESET", address: "10.0.0.1" }))))
+      .toBe("ECONNRESET 10.0.0.1");
+  });
+
+  it("uses hostname when there is no address", () => {
+    expect(describeNetworkError(makeFetchFailed(coded({ code: "ENOTFOUND", hostname: "issues.example" }))))
+      .toBe("ENOTFOUND issues.example");
+    expect(describeNetworkError(makeFetchFailed(coded({ code: "EAI_AGAIN", hostname: "issues.example" }))))
+      .toBe("EAI_AGAIN issues.example");
+  });
+
+  it("returns only the code when there is no address or hostname", () => {
+    expect(describeNetworkError(makeFetchFailed(coded({ code: "ENOTFOUND" })))).toBe("ENOTFOUND");
+    expect(describeNetworkError(makeFetchFailed(coded({ code: "UND_ERR_CONNECT_TIMEOUT" }))))
+      .toBe("UND_ERR_CONNECT_TIMEOUT");
+  });
+
+  it("ignores empty strings", () => {
+    expect(describeNetworkError(makeFetchFailed(coded({ code: "" })))).toBeNull();
+    expect(describeNetworkError(makeFetchFailed(
+      coded({ code: "ENOTFOUND", address: "", hostname: "issues.example" }))))
+      .toBe("ENOTFOUND issues.example");
+    expect(describeNetworkError(makeFetchFailed(coded({ code: "ENOTFOUND", address: "", hostname: "" }))))
+      .toBe("ENOTFOUND");
+    expect(describeNetworkError(makeFetchFailed(coded({ code: "ECONNRESET", address: "10.0.0.1", port: "" }))))
+      .toBe("ECONNRESET 10.0.0.1");
+  });
+
+  it("rejects codes that are not error-code shaped", () => {
+    expect(describeNetworkError(makeFetchFailed(coded({ code: "econnrefused" })))).toBeNull();
+    expect(describeNetworkError(makeFetchFailed(coded({ code: "E" })))).toBeNull();
+    expect(describeNetworkError(makeFetchFailed(coded({ code: "ERR BAD" })))).toBeNull();
+    expect(describeNetworkError(makeFetchFailed(coded({ code: 42 })))).toBeNull();
+  });
+
+  it("rejects Node ERR_* codes such as ERR_INVALID_URL, and ERROR", () => {
+    for (const code of ["ERR_INVALID_URL", "ERR_SOCKET_CLOSED", "ERROR"]) {
+      expect(describeNetworkError(makeFetchFailed(coded({ code, address: "1.2.3.4", port: 1 })))).toBeNull();
+    }
+    expect(describeNetworkError(makeFetchFailed(new AggregateError([
+      coded({ code: "ERR_INVALID_URL", address: "1.2.3.4", port: 1 }),
+    ], "")))).toBeNull();
+  });
+
+  it("accepts EHOSTUNREACH, EAI_AGAIN and UND_ERR_* codes", () => {
+    for (const code of ["EHOSTUNREACH", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"]) {
+      expect(describeNetworkError(makeFetchFailed(coded({ code })))).toBe(code);
+    }
+  });
+
+  it("brackets IPv6 addresses that have a port", () => {
+    expect(describeNetworkError(makeFetchFailed(coded({ code: "ECONNREFUSED", address: "::1", port: 4000 }))))
+      .toBe("ECONNREFUSED [::1]:4000");
+    expect(describeNetworkError(makeFetchFailed(coded({ code: "ECONNREFUSED", address: "::1" }))))
+      .toBe("ECONNREFUSED ::1");
+  });
+
+  it("uses the first coded entry of an AggregateError", () => {
+    const agg = new AggregateError([
+      coded({ code: "ECONNREFUSED", address: "::1", port: 4000 }),
+      coded({ code: "ECONNREFUSED", address: "127.0.0.1", port: 4000 }),
+    ], "");
+    expect(describeNetworkError(makeFetchFailed(agg))).toBe("ECONNREFUSED [::1]:4000");
+  });
+
+  it("skips AggregateError entries without a valid code", () => {
+    const agg = new AggregateError([
+      coded({ code: "bogus", address: "10.0.0.9", port: 1 }),
+      coded({ code: "ETIMEDOUT", address: "127.0.0.1", port: 4000 }),
+    ], "");
+    expect(describeNetworkError(makeFetchFailed(agg))).toBe("ETIMEDOUT 127.0.0.1:4000");
+  });
+
+  it("uses an AggregateError's own code with the first entry's address", () => {
+    const agg = Object.assign(new AggregateError([
+      coded({ address: "::1", port: 4000 }),
+    ], ""), { code: "ECONNREFUSED" });
+    expect(describeNetworkError(makeFetchFailed(agg))).toBe("ECONNREFUSED [::1]:4000");
+  });
+
+  it("returns null with no cause, no code, or non-errors", () => {
+    expect(describeNetworkError(makeFetchFailed())).toBeNull();
+    expect(describeNetworkError(makeFetchFailed(new Error("inner")))).toBeNull();
+    expect(describeNetworkError(new Error("x"))).toBeNull();
+    expect(describeNetworkError(undefined)).toBeNull();
+    expect(describeNetworkError(null)).toBeNull();
+    expect(describeNetworkError("boom")).toBeNull();
   });
 });

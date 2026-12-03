@@ -361,14 +361,15 @@ func (h *Hub) Get(name string) (*ConnectedAgent, bool) {
 
 // AgentInfo is a snapshot of an agent's state for the REST API.
 type AgentInfo struct {
-	Name     string                 `json:"name"`
-	Profiles map[string]ProfileInfo `json:"profiles"`
-	Status   AgentStatus            `json:"status"`
-	LastSeen time.Time              `json:"last_seen"`
-	Version  string                 `json:"version"`
-	Hostname string                 `json:"hostname"`
-	OS       string                 `json:"os"`
-	Arch     string                 `json:"arch"`
+	Name       string                 `json:"name"`
+	Profiles   map[string]ProfileInfo `json:"profiles"`
+	Status     AgentStatus            `json:"status"`
+	LastSeen   time.Time              `json:"last_seen"`
+	Version    string                 `json:"version"`
+	CommitTime string                 `json:"commit_time"`
+	Hostname   string                 `json:"hostname"`
+	OS         string                 `json:"os"`
+	Arch       string                 `json:"arch"`
 }
 
 // List returns a snapshot of all registered agents.
@@ -380,14 +381,15 @@ func (h *Hub) List() []AgentInfo {
 	for _, agent := range h.agents {
 		meta := agent.Meta()
 		list = append(list, AgentInfo{
-			Name:     agent.Name,
-			Profiles: agent.Profiles,
-			Status:   agent.Status(),
-			LastSeen: agent.LastSeen(),
-			Version:  meta.Version,
-			Hostname: meta.Hostname,
-			OS:       meta.OS,
-			Arch:     meta.Arch,
+			Name:       agent.Name,
+			Profiles:   agent.Profiles,
+			Status:     agent.Status(),
+			LastSeen:   agent.LastSeen(),
+			Version:    meta.Version,
+			CommitTime: meta.CommitTime,
+			Hostname:   meta.Hostname,
+			OS:         meta.OS,
+			Arch:       meta.Arch,
 		})
 	}
 	return list

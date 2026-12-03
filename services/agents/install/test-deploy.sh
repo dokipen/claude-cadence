@@ -2,15 +2,15 @@
 # Tests for deploy.sh's --detach path, self-kill guard, sandbox overrides and
 # macOS code signing.
 # deploy.sh runs from a copy of the service tree under a temp dir; launchctl,
-# systemd-run, systemctl, ssh, sudo, scp, pgrep, pkill, make, codesign and
-# security are stubbed on PATH
+# systemd-run, systemctl, ssh, sudo, scp, pgrep, pkill, make, mv, cp, rm,
+# codesign and security are stubbed on PATH
 # (a canary checks this first), so nothing touches a real agentd.
 # Run: bash install/test-deploy.sh
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 
 fails=0
 check() { # desc expected actual
@@ -24,6 +24,7 @@ lacks() { # desc needle haystack
 }
 # GNU first: GNU `stat -f` succeeds (it prints filesystem info), BSD `stat -c` fails.
 mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+inode() { stat -c %i "$1" 2>/dev/null || stat -f %i "$1"; }
 exists() { if [[ -e "$1" ]]; then echo yes; else echo no; fi; }
 
 # --- service tree copy (SERVICE_DIR for the script under test) ---
@@ -49,7 +50,9 @@ case "$1" in
         printf '%s\n' "$STUB_PRINT" ;;
     bootstrap)
         [[ "$3" == *agentd-deploy-test.plist ]] && cp "$3" "$CALLS.plist"
-        [[ -z "${STUB_BOOTSTRAP_FAIL:-}" ]] || exit 5 ;;
+        [[ -z "${STUB_BOOTSTRAP_FAIL:-}" ]] || exit 5
+        # agentd's own plist refused (e.g. the job is still loaded)
+        if [[ "$3" == *com.cadence.agentd-test.plist && -n "${STUB_AGENTD_BOOTSTRAP_FAIL:-}" ]]; then exit 5; fi ;;
 esac
 exit 0
 EOF
@@ -79,15 +82,35 @@ fi
 cat > /dev/null
 # the live-session probe arrives on stdin as "bash -s"
 if [[ "$*" == *"bash -s"* ]]; then printf '%s' "${STUB_SSH_LIVE:-}"; fi
+# The hub's env file is 0600 root (#809): only a sudo read gets the token.
+if [[ "${*: -1}" == *"sudo -n grep '^HUB_AGENT_TOKEN=' /etc/agent-hub/env"* ]]; then
+    [[ -z "${STUB_SSH_TOKEN_FAIL:-}" ]] || exit 1   # e.g. sudo -n needs a password
+    echo "tok-from-hub"
+fi
 exit 0
 EOF
 cat > "$STUBS/sudo" <<'EOF'
 #!/usr/bin/env bash
 echo "sudo $*" >> "$CALLS"
-# Only ever reached from the ssh stub's fake-root branch.
+# Reached from the ssh stub's fake-root branch and from local-mode adopt
+# installs into a root-owned dir (#810).
 : "${REMOTE_ROOT:?sudo stub: REMOTE_ROOT unset}"
 [[ -z "${STUB_SUDO_FAIL:-}" ]] || exit 1   # e.g. sudo -n needing a password
-[[ "$1" != -n ]] || shift
+if [[ "$1" == -n ]]; then
+    [[ -z "${STUB_SUDO_N_FAIL:-}" ]] || exit 1   # no cached credentials; a prompt could still work
+    shift
+fi
+if [[ "$1" == -v ]]; then
+    [[ -z "${STUB_SUDO_V_FAIL:-}" ]] || exit 1   # wrong password / cancelled
+    exit 0
+fi
+# Emulate root writing into a non-writable dir: open it for the command only.
+if [[ -n "${STUB_SUDO_RW_DIR:-}" ]]; then
+    chmod u+w "$STUB_SUDO_RW_DIR"
+    rc=0; "$@" || rc=$?
+    chmod u-w "$STUB_SUDO_RW_DIR"
+    exit "$rc"
+fi
 exec "$@"
 EOF
 cat > "$STUBS/scp" <<'EOF'
@@ -97,11 +120,36 @@ EOF
 cat > "$STUBS/pgrep" <<'EOF'
 #!/usr/bin/env bash
 echo "pgrep $*" >> "$CALLS"
+[[ -z "${STUB_PGREP_NONE:-}" ]] || exit 1   # no stale agentd process
 exit 0
 EOF
 cat > "$STUBS/pkill" <<'EOF'
 #!/usr/bin/env bash
 echo "pkill $*" >> "$CALLS"
+# STUB_PKILL_REAL: really apply the (sandbox-pinned) pattern, to see which
+# processes it would end.
+[[ -z "${STUB_PKILL_REAL:-}" ]] || exec /usr/bin/pkill "$@"
+exit 0
+EOF
+# mv/cp pass through, except for the failures a test asks for (#810).
+cat > "$STUBS/mv" <<'EOF'
+#!/usr/bin/env bash
+echo "mv $*" >> "$CALLS"
+if [[ -n "${STUB_MV_FAIL:-}" && "${*: -1}" == */agentd ]]; then exit 1; fi
+exec /bin/mv "$@"
+EOF
+cat > "$STUBS/rm" <<'EOF'
+#!/usr/bin/env bash
+# Only a staged binary can fail to be removed; everything else is the real rm.
+# STUB_RM_FAIL fires only when the LAST argument matches */.agentd.new.*.
+if [[ -n "${STUB_RM_FAIL:-}" && "${*: -1}" == */.agentd.new.* ]]; then echo "rm $*" >> "$CALLS"; exit 1; fi
+exec /bin/rm "$@"
+EOF
+cat > "$STUBS/cp" <<'EOF'
+#!/usr/bin/env bash
+echo "cp $*" >> "$CALLS"
+if [[ -n "${STUB_CP_FAIL:-}" && "${*: -1}" == */.agentd.new.* ]]; then exit 1; fi
+exec /bin/cp "$@"
 EOF
 cat > "$STUBS/make" <<'EOF'
 #!/usr/bin/env bash
@@ -150,7 +198,8 @@ EOF
 chmod +x "$STUBS"/*
 
 # Canary: every external command that could reach the real system resolves to a stub.
-for c in launchctl systemd-run systemctl ssh sudo scp pgrep pkill make codesign security; do
+hash -r   # bash 3.2 would otherwise keep serving commands it already hashed
+for c in launchctl systemd-run systemctl ssh sudo scp pgrep pkill make mv cp rm codesign security; do
     resolved="$(PATH="$STUBS:$PATH" command -v "$c")"
     if [[ "$resolved" != "$STUBS/$c" ]]; then
         echo "ABORT - stub for $c not first on PATH ($resolved)"; exit 1
@@ -170,8 +219,10 @@ UNITDIR="$REMOTE/etc/systemd/system"
 UNIT="$UNITDIR/agentd.service"
 DROPINS="$UNITDIR/agentd.service.d"
 reset() {
+    chmod -R u+w "$SB/usrlocal" "$SB/bin" "$SB/dotconfig" 2>/dev/null || true
+    rm -rf "$SB/linkdir" "$SB/plists" "$SB/usrlocal" "$SB/dotconfig" "$SB/varlib" "$SB/Logs" "${SB:?}/bin" "$SB/root"
     rm -f "$CALLS" "$CALLS.plist" "$SB/sessions"/*.json "$SB/config/env" "$SB/config/start.sh"; rm -rf "$SB/logs"
-    rm -f "$SB/bin/agentd.req" "$SVC/agentd.req"
+    rm -f "$SVC/agentd.req"
     rm -rf "$REMOTE"; mkdir -p "$UNITDIR"
     printf '%s\n' "[Service]" "ExecStart=/usr/local/bin/agentd --config /etc/agentd/config.yaml" > "$UNIT"
 }
@@ -183,13 +234,24 @@ run() {
     while [[ "$1" != "--" ]]; do envs+=("$1"); shift; done
     shift
     rc=0
-    out="$(env -u AGENTD_SESSION_ID -u AGENTD_DEPLOY_CALLER_SESSION -u HUB_AGENT_TOKEN \
-        -u AGENTD_DEPLOY_HUB_TOKEN -u AGENTD_DEPLOY_HUB_TOKEN_FILE \
-        PATH="$STUBS:$PATH" CALLS="$CALLS" REMOTE_ROOT="$REMOTE" \
-        AGENTD_LABEL=com.cadence.agentd-test AGENTD_DEPLOY_LABEL=com.cadence.agentd-deploy-test \
-        AGENTD_BIN_DIR="$SB/bin" AGENTD_CONFIG_DIR="$SB/config" AGENTD_ROOT_DIR="$SB/root" \
-        AGENTD_PLIST_DIR="$SB/plists" AGENTD_DEPLOY_LOG_DIR="$SB/logs" \
-        ${envs[@]+"${envs[@]}"} bash "$DEPLOY" --name test "$@" 2>&1 < /dev/null)" || rc=$?
+    local -a cmd=(env -u AGENTD_SESSION_ID -u AGENTD_DEPLOY_CALLER_SESSION -u HUB_AGENT_TOKEN
+        -u AGENTD_DEPLOY_HUB_TOKEN -u AGENTD_DEPLOY_HUB_TOKEN_FILE
+        PATH="$STUBS:$PATH" CALLS="$CALLS" REMOTE_ROOT="$REMOTE"
+        AGENTD_LABEL=com.cadence.agentd-test AGENTD_DEPLOY_LABEL=com.cadence.agentd-deploy-test
+        AGENTD_BIN_DIR="$SB/bin" AGENTD_CONFIG_DIR="$SB/config" AGENTD_ROOT_DIR="$SB/root"
+        AGENTD_PLIST_DIR="$SB/plists" AGENTD_DEPLOY_LOG_DIR="$SB/logs"
+        ${envs[@]+"${envs[@]}"} bash "$DEPLOY" --name test "$@")
+    if [[ -n "${RUN_TTY:-}" ]]; then
+        # stdin is a pty: BSD/macOS `script -q file cmd...`, util-linux `script -qec cmd file`
+        if [[ "$(uname)" == Darwin ]]; then
+            out="$(script -q /dev/null "${cmd[@]}" 2>&1 < /dev/null)" || rc=$?
+        else
+            out="$(script -qec "$(printf '%q ' "${cmd[@]}")" /dev/null 2>&1 < /dev/null)" || rc=$?
+        fi
+        out="${out//$'\r'/}"
+    else
+        out="$("${cmd[@]}" 2>&1 < /dev/null)" || rc=$?
+    fi
 }
 calls() { cat "$CALLS" 2>/dev/null || true; }
 logpath() { printf '%s\n' "$out" | sed -n 's/^DEPLOY_LOG=//p'; }
@@ -269,7 +331,7 @@ has "child gets --force" "<string>--force</string>" "$(cat "$CALLS.plist")"
 # 6b. Caller has a live PTY holder (#700): no refusal, no "will die" warning.
 reset
 bash -c 'exec -a "agentd __pty-holder" sleep 300' & FAKE_HOLDER=$!
-trap 'kill "$FAKE_HOLDER" 2>/dev/null; rm -rf "$TMP"' EXIT
+trap 'kill "$FAKE_HOLDER" "${FAKE_AGENTD:-$FAKE_HOLDER}" "${FAKE_H2:-$FAKE_HOLDER}" 2>/dev/null; chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$TMP/c.sock"
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     [[ "$(ps -o command= -p "$FAKE_HOLDER" 2>/dev/null)" == *"agentd __pty-holder"* ]] && break
@@ -371,15 +433,15 @@ has "job without pid: not reported running" "agentd is not running" "$out"
 #      rewritten in place (running PTY holders execute the old file); no temp
 #      file left; "running" only when launchd shows a pid.
 reset
-printf 'old' > "$SB/bin/agentd"
+mkdir -p "$SB/bin"; printf 'old' > "$SB/bin/agentd"
 exec 9< "$SB/bin/agentd"   # a "running holder" keeps the old inode open
-old_ino="$(ls -i "$SB/bin/agentd" | awk '{print $1}')"
+old_ino="$(inode "$SB/bin/agentd")"
 run AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_AGENTD_PRINT=$'\tstate = running\n\tpid = 4242' -- --force
 check "redeploy exit" 0 "$rc"
 check "new binary content installed" "fake" "$(cat "$SB/bin/agentd")"
 check "old inode untouched (holder still sees old bytes)" "old" "$(cat <&9)"
 exec 9<&-
-lacks "binary inode replaced" "$old_ino" "$(ls -i "$SB/bin/agentd" | awk '{print $1}')"
+lacks "binary inode replaced" "$old_ino" "$(inode "$SB/bin/agentd")"
 check "no temp binary left" "" "$(find "$SB/bin" -name '.agentd.new.*')"
 check "binary mode 755" "755" "$(mode "$SB/bin/agentd")"
 has "job with pid: reported running" "agentd is running locally." "$out"
@@ -416,6 +478,19 @@ reset
 run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_HUB_TOKEN=tok -- --host remote1
 check "remote deploy from another host allowed" 0 "$rc"
 has "remote deploy completes" "Deploy complete!" "$out"
+
+# 16b. Remote, no token handed in: read from the hub host's 0600 env file
+#      with sudo (#809).
+reset
+run -- --host remote1 --force
+check "remote deploy reading hub token exit" 0 "$rc"
+has "hub token read with sudo -n" "sudo -n grep '^HUB_AGENT_TOKEN=' /etc/agent-hub/env" "$(calls)"
+has "remote deploy with hub-read token completes" "Deploy complete!" "$out"
+reset
+run STUB_SSH_TOKEN_FAIL=1 -- --host remote1 --force
+check "hub token read failure exits non-zero" 1 "$rc"
+has "hub token read failure names the sudo cause" "passwordless sudo is unavailable" "$out"
+lacks "nothing stopped when the token is unreadable" "systemctl stop" "$(calls)"
 
 # 17. Remote: KillMode=process drop-in written and daemon-reloaded BEFORE the
 #     stop (#701), so the stop already uses it.
@@ -548,7 +623,513 @@ check "spares agentd on another config (QA)" none "$(m "/w/services/agents/agent
 check "spares config path prefix" none "$(m "/Users/u/bin/agentd --config ${cfg}.bak")"
 check "spares agentd-foo binary" none "$(m "/x/agentd-spike698 --config $cfg")"
 
-# 20. macOS code signing (#805): a stable Apple identity, picked from the
+# 20. Upgrading an install.sh install in place (#810). The plist, config and
+#     binary live in places unrelated to AGENTD_BIN_DIR / CONFIG_DIR / ROOT_DIR,
+#     all still under the sandbox dir.
+UL="$SB/usrlocal/bin"
+DC="$SB/dotconfig"
+APLIST="$SB/plists/com.cadence.agentd-test.plist"
+# adopt_setup [arg0 [arg1 [arg2]]]: install.sh-shaped plist, config and old binary
+adopt_setup() {
+    local -a args=("$@")
+    [[ $# -gt 0 ]] || args=("$UL/agentd" --config "$DC/config.yaml")
+    mkdir -p "$UL" "$DC" "$SB/varlib/sessions" "$SB/plists" "$SB/Logs"
+    printf 'old' > "$UL/agentd"; chmod 755 "$UL/agentd"
+    printf 'root_dir: "%s"\nsession:\n  dir: "%s"\nhub:\n  url: "ws://127.0.0.1:9/ws/agent"\n' \
+        "$SB/varlib" "$SB/varlib/sessions" > "$DC/config.yaml"
+    # Rendered from the real template the way install.sh's render_template does
+    # (XML-encoded values), with the token set by ADOPT_TOKEN. The template's
+    # Label is the real one: swap in the test label, and never leave it behind.
+    local a
+    : > "$TMP/args.xml"
+    for a in ${args[@]+"${args[@]}"}; do printf '        <string>%s</string>\n' "$(xml_enc "$a")" >> "$TMP/args.xml"; done
+    sed \
+        -e "s|<string>com.cadence.agentd</string>|<string>com.cadence.agentd-test</string>|" \
+        -e "s|__USER__|tester|g" \
+        -e "s|__ROOT_DIR__|$(sed_esc "$(xml_enc "$SB/varlib")")|g" \
+        -e "s|__LOG_DIR__|$(sed_esc "$(xml_enc "$SB/Logs")")|g" \
+        -e "s|__DAEMON_PATH__|/usr/bin:/bin|g" \
+        -e "s|__HUB_AGENT_TOKEN__|$(sed_esc "$(xml_enc "${ADOPT_TOKEN:-plist-tok&<9>}")")|g" \
+        "$HERE/agentd.plist.tmpl" |
+        awk -v f="$TMP/args.xml" '
+            /<array>/ { print; while ((getline l < f) > 0) print l; skip=1; next }
+            /<\/array>/ { skip=0 }
+            !skip { print }' > "$APLIST"
+    if [[ -n "${ADOPT_NO_WD:-}" ]]; then
+        sed -e '/<key>WorkingDirectory<\/key>/,+1d' "$APLIST" > "$APLIST.tmp" && mv "$APLIST.tmp" "$APLIST"
+    fi
+    if grep -q '<string>com.cadence.agentd</string>' "$APLIST"; then
+        echo "ABORT - test plist still names the real label"; exit 1
+    fi
+    adopt_snapshot
+}
+adopt_snapshot() { cp "$APLIST" "$TMP/plist.orig"; cp "$DC/config.yaml" "$TMP/config.orig"; }
+xml_enc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+sed_esc() { printf '%s' "$1" | sed 's/[&|\\]/\\&/g'; }
+unchanged() { # desc file orig
+    check "$1" 0 "$(cmp -s "$2" "$3"; echo $?)"
+}
+none_created() { # prefix: nothing deploy.sh-shaped appeared
+    check "$1: nothing at the deploy bin dir" "no" "$(exists "$SB/bin/agentd")"
+    check "$1: AGENTD_ROOT_DIR not created" "no" "$(exists "$SB/root")"
+    check "$1: no env/start.sh in config dir" "nono" "$(exists "$SB/config/env")$(exists "$SB/config/start.sh")"
+    check "$1: no env/start.sh beside adopted config" "nono" "$(exists "$DC/env")$(exists "$DC/start.sh")"
+}
+
+# 20a. Adopt: replace the binary at the adopted path, touch nothing else.
+reset; adopt_setup
+exec 9< "$UL/agentd"
+old_ino="$(inode "$UL/agentd")"
+run -- --force
+c="$(calls)"
+check "adopt: exit" 0 "$rc"
+has "adopt: completes" "Deploy complete!" "$out"
+has "adopt: info line" "Found an install.sh install ($APLIST): upgrading $UL/agentd in place." "$out"
+check "adopt: binary replaced" "fake" "$(cat "$UL/agentd")"
+check "adopt: old inode untouched" "old" "$(cat <&9)"
+exec 9<&-
+lacks "adopt: inode replaced" "$old_ino" "$(inode "$UL/agentd")"
+check "adopt: binary mode 755" "755" "$(mode "$UL/agentd")"
+check "adopt: no temp binary left" "" "$(find "$UL" -name '.agentd.new.*')"
+none_created "adopt"
+check "adopt: plist byte-identical" 0 "$(cmp -s "$APLIST" "$TMP/plist.orig"; echo $?)"
+check "adopt: config byte-identical" 0 "$(cmp -s "$DC/config.yaml" "$TMP/config.orig"; echo $?)"
+lacks "adopt: no ssh (no token handed over)" "ssh" "$c"
+has "adopt: boots out the test label" "launchctl bootout gui/$(id -u)/com.cadence.agentd-test" "$c"
+has "adopt: bootstraps the existing plist" "launchctl bootstrap gui/$(id -u) $APLIST" "$c"
+has "adopt: stale kill uses adopted paths" "pkill -f ^$sb_ere/usrlocal/bin/agentd --config $sb_ere/dotconfig/config\\.yaml( |\$)" "$c"
+check "adopt: never touches the real label" 0 "$(printf '%s\n' "$c" | grep -cE '/com\.cadence\.agentd($| )' || true)"
+has "adopt: plist keeps its XML-encoded token (& and <)" "plist-tok&amp;&lt;9&gt;" "$(cat "$APLIST")"
+adopt_pat="$(printf '%s\n' "$c" | sed -n 's/^pkill -f //p' | head -1)"
+if command -v plutil >/dev/null 2>&1; then
+    check "adopt: rendered plist lints" 0 "$(plutil -lint -s "$APLIST" >/dev/null 2>&1; echo $?)"
+fi
+
+# 20b. A handed-over token is ignored (the plist keeps its own) but still consumed.
+reset; adopt_setup
+tokfile="$TMP/tok3"; printf 'tok-123' > "$tokfile"
+run AGENTD_DEPLOY_HUB_TOKEN_FILE="$tokfile" -- --force
+check "adopt+token file: exit" 0 "$rc"
+has "adopt+token file: warns it is ignored" "ignored" "$out"
+check "adopt+token file: file deleted" "no" "$(exists "$tokfile")"
+check "adopt+token file: plist unchanged" 0 "$(cmp -s "$APLIST" "$TMP/plist.orig"; echo $?)"
+lacks "adopt+token file: no ssh" "ssh" "$(calls)"
+reset; adopt_setup
+run AGENTD_DEPLOY_HUB_TOKEN=tok-123 -- --force
+check "adopt+token env: exit" 0 "$rc"
+has "adopt+token env: warns it is ignored" "ignored" "$out"
+check "adopt+token env: plist unchanged" 0 "$(cmp -s "$APLIST" "$TMP/plist.orig"; echo $?)"
+
+# 20c. Live session found via the adopted config's session dir, no --force.
+reset; adopt_setup
+printf '{"id":"%s","name":"lead-810","state":2,"agent_pid":%s}' "$CALLER" "$$" > "$SB/varlib/sessions/s1.json"
+run --
+check "adopt live sessions: refused" 1 "$rc"
+has "adopt live sessions: listed" "lead-810" "$out"
+c="$(calls)"
+lacks "adopt live sessions: no bootout" "bootout" "$c"
+lacks "adopt live sessions: no pkill" "pkill" "$c"
+check "adopt live sessions: binary untouched" "old" "$(cat "$UL/agentd")"
+
+# 20d. Root-owned binary dir.
+if [[ "$(id -u)" -ne 0 ]]; then
+    reset; adopt_setup; chmod 555 "$UL"
+    run STUB_SUDO_FAIL=1 -- --force
+    c="$(calls)"
+    check "adopt needs root: exit" 1 "$rc"
+    has "adopt needs root: message" "needs root" "$out"
+    has "adopt needs root: kickstart instruction" "kickstart" "$out"
+    has "adopt needs root: sudo mv instruction" "sudo mv" "$out"
+    has "adopt needs root: temp name from sudo mktemp" "sudo mktemp $UL/.agentd.new.XXXXXX" "$out"
+    has "adopt needs root: copies to the mktemp file" 'sudo chmod 755 "$t"' "$out"
+    lacks "adopt needs root: no predictable <bin>.new name" "$UL/agentd.new" "$out"
+    lacks "adopt needs root: no bootout" "bootout" "$c"
+    lacks "adopt needs root: no pkill" "pkill" "$c"
+    check "adopt needs root: binary untouched" "old" "$(cat "$UL/agentd")"
+    check "adopt needs root: plist unchanged" 0 "$(cmp -s "$APLIST" "$TMP/plist.orig"; echo $?)"
+
+    reset; adopt_setup; chmod 555 "$UL"
+    old_ino="$(inode "$UL/agentd")"
+    run STUB_SUDO_RW_DIR="$UL" -- --force
+    c="$(calls)"
+    check "adopt via sudo: exit" 0 "$rc"
+    has "adopt via sudo: uses sudo -n" "sudo -n " "$c"
+    check "adopt via sudo: binary replaced" "fake" "$(cat "$UL/agentd")"
+    lacks "adopt via sudo: inode replaced" "$old_ino" "$(inode "$UL/agentd")"
+    check "adopt via sudo: binary mode 755" "755" "$(mode "$UL/agentd")"
+    check "adopt via sudo: dir left read-only" "555" "$(mode "$UL")"
+    has "adopt via sudo: bootstrap existing plist" "launchctl bootstrap gui/$(id -u) $APLIST" "$c"
+
+    # 20e. --detach in the caller refuses before launching anything.
+    reset; adopt_setup; chmod 555 "$UL"
+    run AGENTD_DEPLOY_OS=Darwin STUB_SUDO_FAIL=1 -- --detach --force
+    c="$(calls)"
+    check "adopt detach needs root: exit" 1 "$rc"
+    has "adopt detach needs root: message" "needs root" "$out"
+    lacks "adopt detach needs root: nothing launched" "bootstrap" "$c"
+    lacks "adopt detach needs root: no bootout" "bootout" "$c"
+else
+    echo "skip - root-owned bin dir tests (20d/20e): running as root, chmod 555 does not bind"
+fi
+
+# 20f. Unrecognized plist: refuse, touch nothing.
+reset; adopt_setup /usr/bin/python3 foo bar
+run -- --force
+c="$(calls)"
+check "unrecognized plist: exit" 1 "$rc"
+has "unrecognized plist: message" "Unrecognized launchd plist" "$out"
+lacks "unrecognized plist: no bootout" "bootout" "$c"
+lacks "unrecognized plist: no pkill" "pkill" "$c"
+check "unrecognized plist: plist unchanged" 0 "$(cmp -s "$APLIST" "$TMP/plist.orig"; echo $?)"
+check "unrecognized plist: binary untouched" "old" "$(cat "$UL/agentd")"
+
+# 20g. Sandbox escape: adopted binary outside the sandbox dir.
+reset; adopt_setup /usr/local/bin/agentd --config "$DC/config.yaml"
+run -- --force
+c="$(calls)"
+check "sandbox escape: exit" 1 "$rc"
+has "sandbox escape: message" "outside the sandbox" "$out"
+lacks "sandbox escape: no bootout" "bootout" "$c"
+lacks "sandbox escape: no pkill" "pkill" "$c"
+check "sandbox escape: plist unchanged" 0 "$(cmp -s "$APLIST" "$TMP/plist.orig"; echo $?)"
+
+# 20h. A deploy.sh-shaped plist keeps the old behaviour (start.sh rewritten).
+reset; adopt_setup /bin/bash "$SB/config/start.sh" ""
+run AGENTD_DEPLOY_HUB_TOKEN=tok-123 -- --force
+check "deploy-shaped plist: exit" 0 "$rc"
+lacks "deploy-shaped plist: not adopted" "install.sh install" "$out"
+check "deploy-shaped plist: start.sh written" "yes" "$(exists "$SB/config/start.sh")"
+check "deploy-shaped plist: binary at the deploy bin dir" "fake" "$(cat "$SB/bin/agentd")"
+check "deploy-shaped plist: plist rewritten" 1 "$(cmp -s "$APLIST" "$TMP/plist.orig" && echo 0 || echo 1)"
+
+# 20i. deploy.sh-shaped path, root-owned $SB/bin: settled before anything is stopped.
+if [[ "$(id -u)" -ne 0 ]]; then
+    reset; mkdir -p "$SB/bin"; printf 'old' > "$SB/bin/agentd"; chmod 555 "$SB/bin"
+    run AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_SUDO_FAIL=1 -- --force
+    c="$(calls)"
+    check "shaped needs root: exit" 1 "$rc"
+    has "shaped needs root: message" "needs root" "$out"
+    lacks "shaped needs root: no bootout" "bootout" "$c"
+    lacks "shaped needs root: no pkill" "pkill" "$c"
+    check "shaped needs root: binary untouched" "old" "$(cat "$SB/bin/agentd")"
+    check "shaped needs root: no env/start.sh" "nono" "$(exists "$SB/config/env")$(exists "$SB/config/start.sh")"
+
+    reset; mkdir -p "$SB/bin"; printf 'old' > "$SB/bin/agentd"; chmod 555 "$SB/bin"
+    run AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_SUDO_RW_DIR="$SB/bin" -- --force
+    check "shaped via sudo: exit" 0 "$rc"
+    has "shaped via sudo: uses sudo -n" "sudo -n " "$(calls)"
+    check "shaped via sudo: binary replaced" "fake" "$(cat "$SB/bin/agentd")"
+    check "shaped via sudo: dir left read-only" "555" "$(mode "$SB/bin")"
+
+    reset; mkdir -p "$SB/bin"; chmod 555 "$SB/bin"
+    run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_SUDO_FAIL=1 -- --detach --force
+    c="$(calls)"
+    check "shaped detach needs root: exit" 1 "$rc"
+    has "shaped detach needs root: message" "needs root" "$out"
+    lacks "shaped detach needs root: no bootstrap" "bootstrap" "$c"
+else
+    echo "skip - deploy.sh-shaped root-owned bin dir tests (20i): running as root, chmod 555 does not bind"
+fi
+
+# 20j. PTY holders survive (#700): the adopted stale pattern ends only the
+#      agentd on the adopted config, never `<bin> __pty-holder ...`. First the
+#      pattern against command lines, then for real: the pkill stub applies the
+#      (sandbox-pinned) pattern to a fake agentd and a fake holder.
+apm() { if printf '%s\n' "$1" | grep -qE "$adopt_pat"; then echo match; else echo none; fi; }
+check "adopted pattern read from 20a" "yes" "$([[ -n "$adopt_pat" ]] && echo yes || echo no)"
+check "adopted pattern matches agentd on the adopted config" match "$(apm "$UL/agentd --config $DC/config.yaml")"
+check "adopted pattern spares a pty holder" none "$(apm "$UL/agentd __pty-holder --sock /x/h.sock")"
+check "adopted pattern spares a holder naming the config" none "$(apm "$UL/agentd __pty-holder --config $DC/config.yaml")"
+check "adopted pattern spares another agentd binary" none "$(apm "/usr/local/bin/agentd --config $DC/config.yaml")"
+gone() { # pid: ended (or a zombie), within ~3s
+    local s
+    for _ in $(seq 30); do
+        s="$(ps -o stat= -p "$1" 2>/dev/null || true)"
+        [[ -z "$s" || "$s" == Z* ]] && return 0
+        sleep 0.1
+    done
+    return 1
+}
+reset; adopt_setup
+bash -c 'exec -a "$0 --config $1" sleep 300' "$UL/agentd" "$DC/config.yaml" & FAKE_AGENTD=$!
+bash -c 'exec -a "$0 __pty-holder" sleep 300' "$UL/agentd" & FAKE_H2=$!
+for _ in $(seq 20); do
+    [[ "$(ps -o command= -p "$FAKE_AGENTD" 2>/dev/null)" == *"--config"* &&
+       "$(ps -o command= -p "$FAKE_H2" 2>/dev/null)" == *"__pty-holder"* ]] && break
+    sleep 0.1
+done
+run STUB_PKILL_REAL=1 -- --force
+check "holder run: exit" 0 "$rc"
+check "stale agentd on the adopted config ended" yes "$(gone "$FAKE_AGENTD" && echo yes || echo no)"
+check "pty holder still alive after the deploy" yes "$(s="$(ps -o stat= -p "$FAKE_H2" 2>/dev/null || true)"; [[ -n "$s" && "$s" != Z* ]] && echo yes || echo no)"
+kill "$FAKE_H2" "$FAKE_AGENTD" 2>/dev/null || true
+
+# 20k. sudo on a terminal: `sudo -n true` fails (no cached credentials) but the
+#      terminal can prompt. Driven under `script` so stdin is a pty.
+if [[ "$(id -u)" -eq 0 ]]; then
+    echo "skip - sudo TTY prompt tests (20k): running as root, chmod 555 does not bind"
+elif ! command -v script >/dev/null 2>&1; then
+    echo "skip - sudo TTY prompt tests (20k): no script(1) to give deploy.sh a terminal"
+else
+    if [[ "$(uname)" == Darwin ]]; then
+        probe="$(script -q /dev/null bash -c '[[ -t 0 ]] && echo TTYOK' 2>&1 < /dev/null || true)"
+    else
+        probe="$(script -qec "bash -c '[[ -t 0 ]] && echo TTYOK'" /dev/null 2>&1 < /dev/null || true)"
+    fi
+    if [[ "$probe" != *TTYOK* ]]; then
+        echo "skip - sudo TTY prompt tests (20k): script(1) here does not provide a tty on stdin"
+    else
+        reset; adopt_setup; chmod 555 "$UL"
+        RUN_TTY=1 run STUB_SUDO_N_FAIL=1 STUB_SUDO_RW_DIR="$UL" -- --force
+        c="$(calls)"
+        check "tty sudo: exit" 0 "$rc"
+        has "tty sudo: prompts with sudo -v" "sudo -v" "$c"
+        has "tty sudo: replaces as root with plain sudo" "Replacing $UL/agentd as root (sudo)." "$out"
+        check "tty sudo: binary replaced" "fake" "$(cat "$UL/agentd")"
+        check "tty sudo: binary mode 755" "755" "$(mode "$UL/agentd")"
+
+        reset; adopt_setup; chmod 555 "$UL"
+        RUN_TTY=1 run STUB_SUDO_N_FAIL=1 STUB_SUDO_V_FAIL=1 -- --force
+        c="$(calls)"
+        check "tty sudo -v fails: exit" 1 "$rc"
+        has "tty sudo -v fails: message" "sudo failed; nothing was changed" "$out"
+        lacks "tty sudo -v fails: no bootout" "bootout" "$c"
+        lacks "tty sudo -v fails: no pkill" "pkill" "$c"
+        check "tty sudo -v fails: binary untouched" "old" "$(cat "$UL/agentd")"
+    fi
+fi
+
+# 20l. Plists adoption must refuse (exit 1, nothing stopped, plist unchanged).
+neg() { # desc message-substring [binary-untouched: yes|no]
+    run -- --force
+    local c; c="$(calls)"
+    check "$1: exit" 1 "$rc"
+    has "$1: message" "$2" "$out"
+    lacks "$1: no bootout" "bootout" "$c"
+    lacks "$1: no pkill" "pkill" "$c"
+    unchanged "$1: plist unchanged" "$APLIST" "$TMP/plist.orig"
+    if [[ "${3:-yes}" == yes ]]; then check "$1: binary untouched" "old" "$(cat "$UL/agentd")"; fi
+}
+reset; adopt_setup "$UL/../bin/agentd" --config "$DC/config.yaml"
+neg "dotdot in binary path" "unusable path"
+reset; adopt_setup bin/agentd --config "$DC/config.yaml"
+neg "relative binary path" "unusable path"
+reset; adopt_setup "$UL/a"$'\t'"b/agentd" --config "$DC/config.yaml"
+neg "control char in binary path" "unusable path"
+reset; adopt_setup "$UL/agentd" --config "$SB/dotconfig/../config.yaml"
+neg "dotdot in config path" "unusable path"
+reset; adopt_setup "$UL/agentd" --config /usr/local/etc/agentd/config.yaml
+neg "config outside the sandbox" "outside the sandbox"
+reset; adopt_setup "$UL/agentd" --config
+neg "two arguments" "Unrecognized launchd plist"
+reset; adopt_setup "$UL/agentd" --config "$DC/config.yaml" extra
+neg "four arguments" "Unrecognized launchd plist"
+reset; adopt_setup "$UL/agentd" -c "$DC/config.yaml"
+neg "no --config flag" "Unrecognized launchd plist"
+reset; adopt_setup; : > "$APLIST"; adopt_snapshot
+neg "empty plist" "Unrecognized launchd plist"
+reset; adopt_setup; printf 'not <a> plist' > "$APLIST"; adopt_snapshot
+neg "malformed plist" "Unrecognized launchd plist"
+reset; adopt_setup "$SB/nodir/agentd" --config "$DC/config.yaml"
+neg "missing binary dir" "does not exist; nothing was changed"
+check "missing binary dir: not created" "no" "$(exists "$SB/nodir")"
+reset; adopt_setup; rm -f "$UL/agentd"; ln -s "$DC/config.yaml" "$UL/agentd"
+neg "binary is a symlink" "not a regular file" no
+check "binary symlink: still a link" "yes" "$([[ -L "$UL/agentd" ]] && echo yes || echo no)"
+check "binary symlink: target untouched" 0 "$(cmp -s "$DC/config.yaml" "$TMP/config.orig"; echo $?)"
+reset; adopt_setup; mv "$DC/config.yaml" "$DC/real.yaml"; ln -s real.yaml "$DC/config.yaml"; adopt_snapshot
+neg "adopted config is a symlink" "is a symlink"
+has "adopted config is a symlink: outside the sandbox" "outside the sandbox" "$out"
+
+# A user-owned symlink in the bin dir path: fine while the dir is writable (no
+# root involved), refused once replacing the binary would need root.
+reset; adopt_setup "$SB/linkdir/agentd" --config "$DC/config.yaml"; ln -s "$UL" "$SB/linkdir"
+run -- --force
+check "writable bin dir via symlink: exit" 0 "$rc"
+check "writable bin dir via symlink: binary replaced via the link" "fake" "$(cat "$UL/agentd")"
+if [[ "$(id -u)" -ne 0 ]]; then
+    reset; adopt_setup "$SB/linkdir/agentd" --config "$DC/config.yaml"; ln -s "$UL" "$SB/linkdir"; chmod 555 "$UL"
+    run STUB_SUDO_RW_DIR="$UL" -- --force
+    c="$(calls)"
+    check "root-needed bin dir via symlink: exit" 1 "$rc"
+    has "root-needed bin dir via symlink: message" "goes through symlink" "$out"
+    lacks "root-needed bin dir via symlink: no bootout" "bootout" "$c"
+    lacks "root-needed bin dir via symlink: no pkill" "pkill" "$c"
+    lacks "root-needed bin dir via symlink: no sudo" "sudo" "$c"
+    check "root-needed bin dir via symlink: binary untouched" "old" "$(cat "$UL/agentd")"
+else
+    echo "skip - root-needed bin dir via symlink (20l): running as root, chmod 555 does not bind"
+fi
+
+# 20m. Adopt variants that must still work.
+reset; ADOPT_NO_WD=1 adopt_setup
+run --
+check "no WorkingDirectory: exit" 0 "$rc"
+has "no WorkingDirectory: noted" "(no WorkingDirectory)" "$out"
+check "no WorkingDirectory: binary replaced" "fake" "$(cat "$UL/agentd")"
+unchanged "no WorkingDirectory: plist unchanged" "$APLIST" "$TMP/plist.orig"
+lacks "no --force, no sessions, writable dir: no sudo" "sudo" "$(calls)"
+
+reset; adopt_setup
+printf 'root_dir: "%s"\nsession:\n  dir: "%s"\n' "$SB/varlib" "$SB/varlib/sessions" > "$DC/config.yaml"; adopt_snapshot
+run --
+check "config without hub: exit" 0 "$rc"
+has "config without hub: warns" "has no 'hub:' section" "$out"
+unchanged "config without hub: config not appended to" "$DC/config.yaml" "$TMP/config.orig"
+
+reset; adopt_setup
+printf 'ttyd:\n  advertise_address: "1.2.3.4"\n' >> "$DC/config.yaml"; adopt_snapshot
+run --
+check "ttyd block: exit" 0 "$rc"
+check "ttyd block: stripped" 0 "$(grep -c '^ttyd:' "$DC/config.yaml" || true)"
+check "ttyd block: hub section kept" 1 "$(grep -c '^hub:' "$DC/config.yaml" || true)"
+unchanged "ttyd block: backup is the original" "$DC/config.yaml.bak" "$TMP/config.orig"
+before_stop="${out%%Stopping existing agentd*}"
+has "ttyd block: stripped before agentd is stopped" "Deprecated 'ttyd:' block" "$before_stop"
+has "ttyd block: agentd was stopped after" "Stopping existing agentd" "$out"
+
+if [[ "$(id -u)" -ne 0 ]]; then
+    reset; adopt_setup
+    printf 'ttyd:\n  advertise_address: "1.2.3.4"\n' >> "$DC/config.yaml"; adopt_snapshot
+    chmod 555 "$DC"
+    run --
+    chmod 755 "$DC"
+    check "ttyd, config dir read-only: exit" 0 "$rc"
+    has "ttyd, config dir read-only: warns" "not writable; leaving it" "$out"
+    unchanged "ttyd, config dir read-only: config unchanged" "$DC/config.yaml" "$TMP/config.orig"
+    check "ttyd, config dir read-only: no backup" "no" "$(exists "$DC/config.yaml.bak")"
+    check "ttyd, config dir read-only: binary replaced" "fake" "$(cat "$UL/agentd")"
+else
+    echo "skip - read-only config dir test (20m): running as root, chmod 555 does not bind"
+fi
+
+# --detach on an adopted install: the token is dropped in the caller (no token
+# file, nothing forwarded) and the child is the plain deploy.
+reset; adopt_setup
+run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 -- --detach
+c="$(calls)"
+check "adopt detach: exit" 0 "$rc"
+has "adopt detach: token ignored" "ignored" "$out"
+check "adopt detach: no token file created" "" "$(find "$SB/logs" -name 'hub-token-*' 2>/dev/null)"
+plist="$(cat "$CALLS.plist" 2>/dev/null || true)"
+has "adopt detach: child runs deploy.sh" "<string>$DEPLOY</string>" "$plist"
+lacks "adopt detach: child not re-detached" "<string>--detach</string>" "$plist"
+lacks "adopt detach: token not forwarded" "tok-123" "$plist"
+lacks "adopt detach: no token file forwarded" "AGENTD_DEPLOY_HUB_TOKEN_FILE" "$plist"
+lacks "adopt detach: agentd itself untouched in the caller" "com.cadence.agentd-test" "$c"
+unchanged "adopt detach: plist unchanged" "$APLIST" "$TMP/plist.orig"
+
+# 20m2. No plutil: the python3 plistlib fallback reads the same plists.
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "skip - python3 plist fallback tests (20m2): no python3"
+else
+    reset; adopt_setup
+    run AGENTD_DEPLOY_PLUTIL=/nonexistent/plutil -- --force
+    c="$(calls)"
+    check "python3 fallback adopt: exit" 0 "$rc"
+    has "python3 fallback adopt: info line" "Found an install.sh install ($APLIST): upgrading $UL/agentd in place." "$out"
+    check "python3 fallback adopt: binary replaced" "fake" "$(cat "$UL/agentd")"
+    unchanged "python3 fallback adopt: plist unchanged" "$APLIST" "$TMP/plist.orig"
+    has "python3 fallback adopt: bootstraps the existing plist" "launchctl bootstrap gui/$(id -u) $APLIST" "$c"
+
+    reset; adopt_setup "$UL/agentd" --config "$DC/config.yaml" extra
+    run AGENTD_DEPLOY_PLUTIL=/nonexistent/plutil -- --force
+    c="$(calls)"
+    check "python3 fallback four arguments: exit" 1 "$rc"
+    has "python3 fallback four arguments: message" "Unrecognized launchd plist" "$out"
+    lacks "python3 fallback four arguments: no bootout" "bootout" "$c"
+    check "python3 fallback four arguments: binary untouched" "old" "$(cat "$UL/agentd")"
+fi
+
+# 20n. Failure after the stop puts the job back; failure while staging stops nothing.
+reset; adopt_setup
+run STUB_MV_FAIL=1 STUB_AGENTD_PRINT=$'\tstate = running\n\tpid = 4242' -- --force
+c="$(calls)"
+check "mv fails after bootout: exit" 1 "$rc"
+has "mv fails after bootout: error" "Failed to install $UL/agentd" "$out"
+has "mv fails after bootout: job restarted" "agentd was restarted" "$out"
+boot_line="$(printf '%s\n' "$c" | grep -n 'launchctl bootout gui/.*/com.cadence.agentd-test' | head -1 | cut -d: -f1)"
+bs_line="$(printf '%s\n' "$c" | grep -n "launchctl bootstrap gui/.* $APLIST" | tail -1 | cut -d: -f1)"
+check "mv fails after bootout: re-bootstrapped after the bootout" "yes" "$([[ -n "$boot_line" && -n "$bs_line" && "$boot_line" -lt "$bs_line" ]] && echo yes || echo no)"
+check "mv fails after bootout: no staged file left" "" "$(find "$UL" -name '.agentd.new.*')"
+check "mv fails after bootout: binary still the old one" "old" "$(cat "$UL/agentd")"
+unchanged "mv fails after bootout: plist unchanged" "$APLIST" "$TMP/plist.orig"
+
+# 5a. the job was loaded (pid shown): put back as above.
+reset; adopt_setup
+run STUB_MV_FAIL=1 STUB_AGENTD_PRINT=$'\tstate = running\n\tpid = 4242' -- --force
+c="$(calls)"
+check "mv fails, job loaded: exit" 1 "$rc"
+has "mv fails, job loaded: restarted" "agentd was restarted" "$out"
+has "mv fails, job loaded: bootstrap of the plist" "launchctl bootstrap gui/$(id -u) $APLIST" "$c"
+# 5b. the job was not loaded and no stale process: nothing was stopped, so
+#     nothing is started.
+reset; adopt_setup
+run STUB_MV_FAIL=1 STUB_PGREP_NONE=1 -- --force
+c="$(calls)"
+check "mv fails, nothing was running: exit" 1 "$rc"
+lacks "mv fails, nothing was running: no bootout" "bootout" "$c"
+lacks "mv fails, nothing was running: no bootstrap" "bootstrap" "$c"
+lacks "mv fails, nothing was running: no restore warning" "bootstrapping" "$out"
+lacks "mv fails, nothing was running: no 'restarted' claim" "agentd was restarted" "$out"
+lacks "mv fails, nothing was running: no not-running alarm" "AGENTD IS NOT RUNNING" "$out"
+check "mv fails, nothing was running: staged file removed" "" "$(find "$UL" -name '.agentd.new.*')"
+# 5b2. only a stale process matched (pgrep succeeds, the label is not loaded):
+#      it is stopped, but there is no loaded job to put back.
+reset; adopt_setup
+run STUB_MV_FAIL=1 -- --force
+c="$(calls)"
+check "mv fails, stale process only: exit" 1 "$rc"
+has "mv fails, stale process only: stale process killed" "pkill -f" "$c"
+has "mv fails, stale process only: bootout ran" "launchctl bootout gui/$(id -u)/com.cadence.agentd-test" "$c"
+lacks "mv fails, stale process only: no bootstrap" "launchctl bootstrap" "$c"
+lacks "mv fails, stale process only: no 'restarted' claim" "agentd was restarted" "$out"
+lacks "mv fails, stale process only: no not-running alarm" "AGENTD IS NOT RUNNING" "$out"
+check "mv fails, stale process only: staged file removed" "" "$(find "$UL" -name '.agentd.new.*')"
+# 5c. bootstrap refused because the job is (still) loaded with a pid.
+reset; adopt_setup
+run STUB_MV_FAIL=1 STUB_AGENTD_BOOTSTRAP_FAIL=1 STUB_AGENTD_PRINT=$'\tstate = running\n\tpid = 4242' -- --force
+check "restore refused, job running: exit" 1 "$rc"
+has "restore refused, job running: says still loaded and running" "agentd is still loaded and running" "$out"
+lacks "restore refused, job running: no 'restarted' claim" "agentd was restarted" "$out"
+lacks "restore refused, job running: no not-running alarm" "AGENTD IS NOT RUNNING" "$out"
+# 6. the staged file cannot be removed: say so and how to delete it.
+reset; adopt_setup
+run STUB_MV_FAIL=1 STUB_RM_FAIL=1 -- --force
+check "staged file undeletable: exit" 1 "$rc"
+has "staged file undeletable: warns" "Could not remove the staged binary" "$out"
+has "staged file undeletable: says how to delete it" "rm -f $UL/.agentd.new." "$out"
+rm -f "$UL"/.agentd.new.*
+
+reset; adopt_setup
+run STUB_CP_FAIL=1 -- --force
+c="$(calls)"
+check "staging fails: exit" 1 "$rc"
+has "staging fails: nothing changed" "nothing was changed" "$out"
+lacks "staging fails: no bootout" "bootout" "$c"
+lacks "staging fails: no pkill" "pkill" "$c"
+check "staging fails: no staged file left" "" "$(find "$UL" -name '.agentd.new.*')"
+check "staging fails: binary untouched" "old" "$(cat "$UL/agentd")"
+
+# 20o. A symlinked token file is neither read nor deleted.
+reset
+printf 'tok-secret' > "$TMP/tgt"; ln -sf "$TMP/tgt" "$TMP/toklink"
+run AGENTD_DEPLOY_HUB_TOKEN_FILE="$TMP/toklink" -- --force
+check "symlink token file: refused" 1 "$rc"
+has "symlink token file: message" "not a regular file" "$out"
+check "symlink token file: target intact" "tok-secret" "$(cat "$TMP/tgt")"
+check "symlink token file: link left alone" "yes" "$([[ -L "$TMP/toklink" ]] && echo yes || echo no)"
+check "symlink token file: no env written" "no" "$(exists "$SB/config/env")"
+reset; adopt_setup
+run AGENTD_DEPLOY_HUB_TOKEN_FILE="$TMP/toklink" -- --force
+check "adopt + symlink token file: exit" 0 "$rc"
+has "adopt + symlink token file: warns" "not a regular file" "$out"
+check "adopt + symlink token file: target intact" "tok-secret" "$(cat "$TMP/tgt")"
+check "adopt + symlink token file: link left alone" "yes" "$([[ -L "$TMP/toklink" ]] && echo yes || echo no)"
+rm -f "$TMP/toklink" "$TMP/tgt"
+reset
+
+# 21. macOS code signing (#805): a stable Apple identity, picked from the
 #     keychain, signs the build before the running agentd is stopped.
 DEVID="1111111111111111111111111111111111111111"
 APPDEV="2222222222222222222222222222222222222222"
@@ -583,12 +1164,19 @@ has "explicit identity wins" "codesign --force --sign My Cert --identifier com.c
 lacks "explicit identity skips the keychain lookup" "security find-identity" "$(calls)"
 
 # Same identity as the installed binary: no re-approval warning; a different one warns.
+DEVREQ="identifier \"com.cadence.agentd\" and certificate leaf = H\"$DEVID\""
+signed_as() { # file requirement: an installed binary whose stub signature is <requirement>
+    mkdir -p "$(dirname "$1")"
+    [[ -e "$1" ]] || printf 'old' > "$1"
+    printf '%s' "$2" > "$1.req"
+}
 reset
-printf 'identifier "com.cadence.agentd" and certificate leaf = H"%s"' "$DEVID" > "$SB/bin/agentd.req"
+signed_as "$SB/bin/agentd" "$DEVREQ"
 run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_IDENTITIES="$IDS" -- --force
+has "same identity: reads the installed requirement" "codesign -d -r - $SB/bin/agentd" "$(calls)"
 lacks "same identity: no warning" "code identity changed" "$out"
 reset
-printf 'cdhash H"oldbuild"' > "$SB/bin/agentd.req"
+signed_as "$SB/bin/agentd" 'cdhash H"oldbuild"'
 run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_IDENTITIES="$IDS" -- --force
 has "changed identity: Local Network warning" "Privacy & Security > Local Network" "$out"
 

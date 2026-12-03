@@ -14,6 +14,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/dokipen/claude-cadence/services/agent-hub/internal/hub"
+	"github.com/google/uuid"
 )
 
 // startTestHub creates a hub and HTTP server that accepts agent WebSocket
@@ -845,8 +846,9 @@ func TestHandleTerminalProxy_RelayKeepalivePreventsBrowserDrop(t *testing.T) {
 // connectRelayAgent registers an agent that responds to getTerminalEndpoint
 // with {relay: true}. After sending that response it echoes every binary
 // frame it receives back to the hub as a binary frame using the same session
-// UUID — simulating a PTY that echoes its input.
-func connectRelayAgent(t *testing.T, hubURL, name string) {
+// UUID — simulating a PTY that echoes its input. If joins is given, the join
+// flag of each getTerminalEndpoint request is sent on it.
+func connectRelayAgent(t *testing.T, hubURL, name string, joins ...chan<- bool) {
 	t.Helper()
 	wsURL := "ws" + strings.TrimPrefix(hubURL, "http")
 	conn, _, err := websocket.Dial(context.Background(), wsURL, nil)
@@ -890,6 +892,11 @@ func connectRelayAgent(t *testing.T, hubURL, name string) {
 			var resp *hub.Response
 			switch req.Method {
 			case "getTerminalEndpoint":
+				if len(joins) > 0 {
+					var p hub.GetTerminalEndpointParams
+					_ = json.Unmarshal(req.Params, &p)
+					joins[0] <- p.Join
+				}
 				result, _ := json.Marshal(hub.GetTerminalEndpointResult{Relay: true})
 				resp = &hub.Response{
 					JSONRPC: "2.0",
@@ -1483,4 +1490,94 @@ func TestHandleTerminalProxy_RelaySessionLimit(t *testing.T) {
 		t.Fatalf("new connection after slot freed failed: %v", err)
 	}
 	defer newConn.Close(websocket.StatusNormalClosure, "done")
+}
+
+// TestHandleTerminalProxy_RelayFanOut covers #806 end to end through the hub
+// proxy: two browsers on one session both receive the session's output,
+// either one closing leaves the other streaming, and agentd is told whether
+// a browser joins a session already open (reuse its relay) or opens it
+// afresh (start a new relay that replays or repaints for it).
+func TestHandleTerminalProxy_RelayFanOut(t *testing.T) {
+	h, hubURL := startTestHub(t, "")
+	joins := make(chan bool, 8)
+	connectRelayAgent(t, hubURL, "fanout-agent", joins)
+	waitForAgent(t, h, "fanout-agent")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ws/terminal/{agent_name}/{session_id}", HandleTerminalProxy(h, nil, 0, ""))
+	proxySrv := httptest.NewServer(mux)
+	defer proxySrv.Close()
+
+	sessionID := "66666666-7777-8888-9999-000000000000"
+	sessionUUID := uuid.MustParse(sessionID)
+	proxyWSURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http") + "/ws/terminal/fanout-agent/" + sessionID
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	agent, _ := h.Get("fanout-agent")
+	dial := func(name string, wantJoin bool) *websocket.Conn {
+		t.Helper()
+		c, _, err := websocket.Dial(ctx, proxyWSURL, nil)
+		if err != nil {
+			t.Fatalf("%s: dial: %v", name, err)
+		}
+		select {
+		case got := <-joins:
+			if got != wantJoin {
+				t.Fatalf("%s: agentd got join=%v, want %v", name, got, wantJoin)
+			}
+		case <-ctx.Done():
+			t.Fatalf("%s: agentd never got getTerminalEndpoint", name)
+		}
+		return c
+	}
+	// The browser's relay registers after the dial returns; wait for it so
+	// frames sent next are not dropped for want of a listener.
+	waitRelays := func(n int) {
+		t.Helper()
+		for ctx.Err() == nil {
+			if agent.TerminalRelayCount(sessionUUID) == n {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("want %d browser relays on the session, have %d", n, agent.TerminalRelayCount(sessionUUID))
+	}
+	read := func(name string, c *websocket.Conn, want string) {
+		t.Helper()
+		_, data, err := c.Read(ctx)
+		if err != nil {
+			t.Fatalf("%s: read: %v", name, err)
+		}
+		if string(data) != want {
+			t.Fatalf("%s: got %q, want %q", name, data, want)
+		}
+	}
+
+	viewer := dial("viewer", false)
+	defer viewer.CloseNow()
+	waitRelays(1)
+	peek := dial("peek", true)
+	waitRelays(2)
+
+	// The mock agent echoes input as session output, which the hub must fan
+	// out to both browsers.
+	if err := viewer.Write(ctx, websocket.MessageBinary, []byte("both")); err != nil {
+		t.Fatalf("viewer write: %v", err)
+	}
+	read("viewer", viewer, "echo:both")
+	read("peek", peek, "echo:both")
+
+	peek.Close(websocket.StatusNormalClosure, "peek done")
+	waitRelays(1)
+	if err := viewer.Write(ctx, websocket.MessageBinary, []byte("after")); err != nil {
+		t.Fatalf("viewer write: %v", err)
+	}
+	read("viewer after peek left", viewer, "echo:after")
+
+	viewer.Close(websocket.StatusNormalClosure, "done")
+	waitRelays(0)
+	again := dial("reopened viewer", false)
+	again.CloseNow()
 }

@@ -61,6 +61,10 @@ message Agent {
   string os = 7;
   // arch is the agentd CPU architecture, e.g. "amd64" (empty if not reported).
   string arch = 8;
+  // commit_time is the agentd build's commit time, UTC RFC3339 (empty if the
+  // agentd predates it or reported no valid time). The UI compares it with its
+  // own build's commit time to flag only agentds that are older (#809).
+  string commit_time = 9;
 }
 
 // CreateSessionRequest is the JSON body for POST /sessions/:agentName/sessions.

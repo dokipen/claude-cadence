@@ -53,7 +53,7 @@ type ConnectedAgent struct {
 	configSource  string // ConfigSourceFile, ConfigSourceParsed or ""
 
 	terminalMu       sync.Mutex
-	terminalChannels map[uuid.UUID]*terminalRelay
+	terminalChannels map[uuid.UUID]relaySet // every browser relay open on each session
 }
 
 // terminalRelay is one registered relay channel. The close-once guard makes
@@ -74,16 +74,24 @@ func (r *terminalRelay) close() {
 	r.closeOnce.Do(func() { close(r.ch) })
 }
 
+// relaySet is the set of browser relays open on one session. agentd sends a
+// session's output once, over a single relay per session, and the hub fans
+// each frame out to every browser in the set (#806).
+type relaySet map[*terminalRelay]struct{}
+
 // MaxConfigReportBytes caps the agent-reported config accepted at
 // registration. Larger reports are ignored (registration still succeeds).
 const MaxConfigReportBytes = 256 * 1024
 
 // AgentMeta is build/host metadata reported by agentd at registration.
 type AgentMeta struct {
-	Version  string `json:"version"`
-	Hostname string `json:"hostname"`
-	OS       string `json:"os"`
-	Arch     string `json:"arch"`
+	Version string `json:"version"`
+	// CommitTime is the UTC RFC 3339 commit time of the agentd build, or ""
+	// when the agentd predates it or sent no valid time (#809).
+	CommitTime string `json:"commit_time"`
+	Hostname   string `json:"hostname"`
+	OS         string `json:"os"`
+	Arch       string `json:"arch"`
 }
 
 // Config YAML sources reported in ConfigReport.Source.
@@ -155,7 +163,7 @@ func (a *ConnectedAgent) Meta() AgentMeta {
 func (a *ConnectedAgent) setReport(params *RegisterParams) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.meta = AgentMeta{Version: redact.String(params.Version), Hostname: redact.String(params.Hostname), OS: redact.String(params.OS), Arch: redact.String(params.Arch)}
+	a.meta = AgentMeta{Version: redact.String(params.Version), CommitTime: NormalizeCommitTime(params.CommitTime), Hostname: redact.String(params.Hostname), OS: redact.String(params.OS), Arch: redact.String(params.Arch)}
 	a.configPath = redact.String(params.ConfigPath)
 	a.configReport = redactConfigJSON(a.Name, params.Config)
 	a.configYAML, a.configSource = "", ""
@@ -216,7 +224,7 @@ func NewConnectedAgent(name string, conn *websocket.Conn, params *RegisterParams
 		lastSeen:         time.Now(),
 		conn:             conn,
 		pending:          make(map[string]chan *Response),
-		terminalChannels: make(map[uuid.UUID]*terminalRelay),
+		terminalChannels: make(map[uuid.UUID]relaySet),
 	}
 	a.setReport(params)
 	return a
@@ -286,22 +294,31 @@ func (a *ConnectedAgent) TouchIfOnline() {
 }
 
 // RegisterTerminalRelay creates a buffered channel for terminal frames for the
-// given session. Returns the receive channel and a cleanup function that
-// removes the registration and closes the channel. Calling the cleanup
-// function more than once is safe.
+// given session, alongside any other browser already open on it. Returns the
+// receive channel and a cleanup function that removes this registration only
+// and closes its channel. Calling the cleanup function more than once is safe.
 func (a *ConnectedAgent) RegisterTerminalRelay(sessionID uuid.UUID) (<-chan []byte, func()) {
 	relay := &terminalRelay{ch: make(chan []byte, terminalChannelBufSize)}
 
 	a.terminalMu.Lock()
-	a.terminalChannels[sessionID] = relay
+	set := a.terminalChannels[sessionID]
+	if set == nil {
+		set = relaySet{}
+		a.terminalChannels[sessionID] = set
+	}
+	set[relay] = struct{}{}
 	a.terminalMu.Unlock()
 
 	cleanup := func() {
 		a.terminalMu.Lock()
 		defer a.terminalMu.Unlock()
-		// Only delete if the map still points to OUR relay.
-		if a.terminalChannels[sessionID] == relay {
-			delete(a.terminalChannels, sessionID)
+		// Remove only OUR relay; other browsers on the session stay. The set
+		// may already be gone or replaced if CloseTerminalChannel(s) ran.
+		if set, ok := a.terminalChannels[sessionID]; ok {
+			delete(set, relay)
+			if len(set) == 0 {
+				delete(a.terminalChannels, sessionID)
+			}
 		}
 		// Close under terminalMu (see terminalRelay invariant) so it cannot
 		// race a concurrent DeliverTerminalFrame send. Idempotent: safe even
@@ -311,50 +328,79 @@ func (a *ConnectedAgent) RegisterTerminalRelay(sessionID uuid.UUID) (<-chan []by
 	return relay.ch, cleanup
 }
 
-// DeliverTerminalFrame routes a decoded frame payload to the channel registered
-// for sessionID. Returns false if no relay is registered for that session, or
-// if the relay's buffer is full and the frame was dropped.
+// DeliverTerminalFrame routes a decoded frame payload to every browser relay
+// registered for sessionID. Returns false if no relay is registered for that
+// session, or if every relay's buffer was full and the frame was dropped. A
+// full buffer drops the frame for that browser only.
 //
-// The lookup, payload copy, and non-blocking send all happen while holding
-// terminalMu. Channels are only closed while holding terminalMu, so the send
-// can never race a close. The send is non-blocking (select/default), so
-// holding the lock across it cannot stall other terminalMu users.
+// The lookup, payload copy, and non-blocking sends all happen while holding
+// terminalMu. Channels are only closed while holding terminalMu, so a send
+// can never race a close. The sends are non-blocking (select/default), so
+// holding the lock across them cannot stall other terminalMu users. Drops
+// are logged once per frame, after the lock is released.
 func (a *ConnectedAgent) DeliverTerminalFrame(sessionID uuid.UUID, payload []byte) bool {
 	a.terminalMu.Lock()
-	defer a.terminalMu.Unlock()
-
-	relay, ok := a.terminalChannels[sessionID]
-	if !ok {
+	set := a.terminalChannels[sessionID]
+	if len(set) == 0 {
+		a.terminalMu.Unlock()
 		return false
 	}
 
-	// Copy payload so the caller's buffer can be reused.
+	// Copy payload so the caller's buffer can be reused. Receivers only read
+	// it, so every relay can share the one copy.
 	buf := make([]byte, len(payload))
 	copy(buf, payload)
 
-	select {
-	case relay.ch <- buf:
-		return true
-	default:
-		// Channel full — drop the frame rather than blocking the read loop.
+	delivered, dropped := false, 0
+	for relay := range set {
+		select {
+		case relay.ch <- buf:
+			delivered = true
+		default:
+			// Channel full — drop the frame for this browser rather than
+			// blocking the read loop.
+			dropped++
+		}
+	}
+	browsers := len(set)
+	a.terminalMu.Unlock()
+
+	if dropped > 0 {
 		slog.Warn("terminal relay channel full, dropping frame",
 			"session_id", sessionID,
 			"payload_len", len(payload),
+			"dropped_for", dropped,
+			"browsers", browsers,
 		)
-		return false
 	}
+	return delivered
 }
 
-// CloseTerminalChannel closes the relay channel for a single session and removes
-// it from the map. Safe to call when no relay is registered for the session.
-// The close happens under terminalMu (see terminalRelay invariant).
+// HasTerminalRelay reports whether a browser has sessionID's terminal open on
+// the relay path.
+func (a *ConnectedAgent) HasTerminalRelay(sessionID uuid.UUID) bool {
+	return a.TerminalRelayCount(sessionID) > 0
+}
+
+// TerminalRelayCount returns how many browsers have sessionID's terminal open
+// on the relay path.
+func (a *ConnectedAgent) TerminalRelayCount(sessionID uuid.UUID) int {
+	a.terminalMu.Lock()
+	defer a.terminalMu.Unlock()
+	return len(a.terminalChannels[sessionID])
+}
+
+// CloseTerminalChannel closes every browser relay channel for a single session
+// and removes the session from the map. Safe to call when no relay is
+// registered for the session. The closes happen under terminalMu (see
+// terminalRelay invariant).
 func (a *ConnectedAgent) CloseTerminalChannel(sessionID uuid.UUID) {
 	a.terminalMu.Lock()
 	defer a.terminalMu.Unlock()
-	if relay, ok := a.terminalChannels[sessionID]; ok {
+	for relay := range a.terminalChannels[sessionID] {
 		relay.close()
-		delete(a.terminalChannels, sessionID)
 	}
+	delete(a.terminalChannels, sessionID)
 }
 
 // CloseTerminalChannels closes all terminal relay channels and clears the map.
@@ -365,8 +411,10 @@ func (a *ConnectedAgent) CloseTerminalChannels() {
 	a.terminalMu.Lock()
 	defer a.terminalMu.Unlock()
 
-	for id, relay := range a.terminalChannels {
-		relay.close()
+	for id, set := range a.terminalChannels {
+		for relay := range set {
+			relay.close()
+		}
 		delete(a.terminalChannels, id)
 	}
 }

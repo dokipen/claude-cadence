@@ -30,6 +30,12 @@ import (
 // time with -ldflags "-X github.com/dokipen/claude-cadence/services/agents/internal/hub.Version=...".
 var Version = "dev"
 
+// CommitTime is the RFC 3339 commit time of the agentd build, reported to the
+// hub so the UI can tell an older agentd from a newer one (#809). Override at
+// build time with -ldflags "-X .../internal/hub.CommitTime=...". Empty for
+// unstamped builds.
+var CommitTime = ""
+
 // terminalRelayChannelBufSize is the buffer size for per-session relay input channels.
 // 256 entries absorbs larger PTY output bursts (e.g. cat of a large file) without
 // dropping frames or blocking the hub read loop.
@@ -111,6 +117,9 @@ type Client struct {
 	// frames from the hub (browser input forwarded to the PTY session).
 	relayCh   map[string]chan []byte
 	relayChMu sync.Mutex
+	// relayOwner maps session ID → its running terminal relay (see
+	// claimRelay). Guarded by relayChMu; allocated on first use.
+	relayOwner map[string]*relayClaim
 
 	// maxMessageBytes is the largest JSON-RPC text frame the connected hub
 	// accepts, negotiated from the register acknowledgement (see
@@ -330,6 +339,7 @@ func (c *Client) register(ctx context.Context, conn *websocket.Conn) error {
 			MaxPorts:         c.ttyd.MaxPorts,
 		},
 		Version:    Version,
+		CommitTime: CommitTime,
 		OS:         runtime.GOOS,
 		Arch:       runtime.GOARCH,
 		ConfigPath: c.configPath,
@@ -502,9 +512,13 @@ func (c *Client) dispatchBinaryFrame(data []byte) {
 		return
 	}
 	sessID := sessionUUID.String()
+	// The send happens under relayChMu, which RegisterRelaySession's cleanup
+	// also holds when it closes the channel, so a relay being replaced (every
+	// shell-session open does this, #806) can never make this send on a
+	// closed channel. The send is non-blocking, so holding the lock is cheap.
 	c.relayChMu.Lock()
+	defer c.relayChMu.Unlock()
 	ch, ok := c.relayCh[sessID]
-	c.relayChMu.Unlock()
 	if !ok {
 		slog.Debug("relay: no relay channel for session, dropping frame", "session_id", sessID)
 		return
@@ -564,8 +578,26 @@ func (c *Client) dispatchSessionAsync(ctx context.Context, conn *websocket.Conn,
 			var p getTerminalEndpointParams
 			if err := json.Unmarshal(req.Params, &p); err == nil {
 				skipReplay := !c.dispatcher.IsShellSession(p.SessionID)
-				relayCtx, relayCancel := context.WithCancel(ctx)
-				go c.runTerminalRelay(relayCtx, relayCancel, conn, p.SessionID, c.ptyMgr, skipReplay)
+				// Only a TUI session joins a running relay: the repaint below
+				// serves the newcomer without disturbing the others. A shell
+				// session always gets a fresh relay so the newcomer is sure of
+				// its history replay, which the hub then also shows the other
+				// open viewers. A reload or strict-mode remount can reach the
+				// hub before the old socket's close does, so join is not a
+				// reliable sign that another viewer is really watching.
+				join := p.Join && skipReplay
+				if relayCtx, relayCancel, release, ok := c.claimRelay(ctx, p.SessionID, conn, join); ok {
+					go func() {
+						defer release()
+						c.runTerminalRelay(relayCtx, relayCancel, conn, p.SessionID, c.ptyMgr, skipReplay)
+					}()
+				} else {
+					// Another browser joined a TUI session whose relay is
+					// already running on this hub connection. The hub fans the
+					// relay's output out to every browser, so the newcomer only
+					// needs the TUI to redraw.
+					go func() { _ = c.ptyMgr.Repaint(ctx, p.SessionID) }()
+				}
 			}
 		}
 	}
@@ -674,16 +706,67 @@ func marshalErrorResponse(id, message string) []byte {
 	return b
 }
 
+// relayClaim is the running terminal relay for one session: the hub
+// connection it writes to and the context that stops it.
+type relayClaim struct {
+	conn   *websocket.Conn
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// claimRelay decides whether a getTerminalEndpoint for sessionID on hub
+// connection conn needs a new terminal relay. Every browser viewing a session
+// shares one relay: its frames carry only the session ID and the hub fans
+// them out to all of the session's browsers (#806), so a second relay would
+// make the hub deliver every byte twice.
+//
+// join is set by the hub when the session already has a browser open. If so
+// and a live relay is running on conn, claimRelay returns ok=false and the
+// caller reuses it. Otherwise (the first browser, an older hub that never
+// sets join, a relay that is shutting down, or one left from an earlier hub
+// connection) any existing relay is stopped and ok=true hands back the
+// context for a fresh one, whose ServeTerminal replays the ring buffer or
+// repaints for the new browser as before. A relay outlives its last browser,
+// so without this a browser reopening a shell session would get no history.
+//
+// The caller must start the relay with relayCtx and relayCancel and call
+// release when it exits; a release leaves a newer claim alone.
+func (c *Client) claimRelay(parent context.Context, sessionID string, conn *websocket.Conn, join bool) (relayCtx context.Context, relayCancel context.CancelFunc, release func(), ok bool) {
+	if parsed, err := uuid.Parse(sessionID); err == nil {
+		sessionID = parsed.String()
+	}
+	c.relayChMu.Lock()
+	defer c.relayChMu.Unlock()
+	if c.relayOwner == nil {
+		c.relayOwner = make(map[string]*relayClaim)
+	}
+	if cur := c.relayOwner[sessionID]; cur != nil {
+		if join && cur.conn == conn && cur.ctx.Err() == nil {
+			return nil, nil, nil, false
+		}
+		cur.cancel()
+	}
+	relayCtx, relayCancel = context.WithCancel(parent)
+	claim := &relayClaim{conn: conn, ctx: relayCtx, cancel: relayCancel}
+	c.relayOwner[sessionID] = claim
+	return relayCtx, relayCancel, func() {
+		c.relayChMu.Lock()
+		defer c.relayChMu.Unlock()
+		if c.relayOwner[sessionID] == claim {
+			delete(c.relayOwner, sessionID)
+		}
+	}, true
+}
+
 // RegisterRelaySession creates a buffered input channel for terminal relay
 // frames destined for sessionID. Returns the channel and a cleanup function
 // that removes the registration. The caller must invoke cleanup when the relay
 // session ends.
 //
-// When a new relay for the same session registers (e.g. React strict-mode
-// double-connect), the old relay's context is NOT cancelled immediately.
-// The old relay's ServeTerminal keeps its writers entry until relay#2's
-// ServeTerminal atomically replaces it via the generation check, eliminating
-// the nil-writers window that would otherwise cause dropped PTY output.
+// A newer registration for the same session (a relay started on a new hub
+// connection while the old one is still winding down) replaces the map entry;
+// the old relay's cleanup then leaves the newer entry in place. Browsers on
+// one hub connection share a single relay (see claimRelay).
 func (c *Client) RegisterRelaySession(sessionID string, relayCancel context.CancelFunc) (<-chan []byte, func()) {
 	// Normalize to canonical lowercase UUID form so the key always matches
 	// dispatchBinaryFrame's lookup, which uses uuid.UUID.String().
@@ -710,6 +793,9 @@ func (c *Client) RegisterRelaySession(sessionID string, relayCancel context.Canc
 			relayCancel()
 			// Close so the relay loop's `case payload, ok := <-ch` branch
 			// detects teardown via the !ok path instead of blocking forever.
+			// Safe outside the lock: dispatchBinaryFrame sends only while
+			// holding relayChMu and finding ch in the map, and ch has left
+			// the map (or was already replaced) by now.
 			close(ch)
 		})
 	}
@@ -825,6 +911,7 @@ type registerParams struct {
 
 	// Optional agent metadata and redacted effective config (issue #706).
 	Version    string          `json:"version,omitempty"`
+	CommitTime string          `json:"commit_time,omitempty"`
 	Hostname   string          `json:"hostname,omitempty"`
 	OS         string          `json:"os,omitempty"`
 	Arch       string          `json:"arch,omitempty"`

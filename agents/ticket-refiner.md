@@ -96,7 +96,8 @@ A refined ticket must have ALL of the following:
 | Priority | `gh issue view N --json labels --jq '.labels[].name \| select(startswith("priority:"))'` | `issues ticket view N --project $PROJECT --json` (read `priority` field) |
 | Type label | `gh issue view N --json labels --jq '.labels[].name \| select(. == "bug" or . == "enhancement" or . == "documentation" or . == "testing" or . == "performance")'` | `issues ticket view N --project $PROJECT --json` (read `labels` array) |
 | Blockers linked (if any) | Check via GitHub dependencies API | `mcp__issues__ticket_get` (read `blockedBy` array); if a blocker is missing, add it with `mcp__issues__ticket_block_add` |
-| Blocked status correct | See "Blocked Label Logic" below | Enforced via state machine (no label needed) |
+
+**Never add a `blocked` label.** A blocker is recorded only as a block link. Open blockers do not keep a ticket out of `REFINED`: when every other criterion is met, refine it. The links enforce the wait (the state machine refuses `IN_PROGRESS` while a blocker is open, and `/lead-watch` waits on open blockers), so the ticket starts on its own when its blockers close.
 
 ### Issues API Native Fields
 
@@ -152,6 +153,7 @@ When assessing priority, consider: Does this block other work? Is there a securi
    - **Get the direction right**: `blocker` is the prerequisite, `blocked` is the ticket that must wait. Confirm both tickets are in the same project and that the link would not create a cycle (the blocker must not itself be blocked by this ticket).
    - **Remove sparingly**: use `mcp__issues__ticket_block_remove` only for a link that is clearly wrong (reversed, duplicated, or pointing at the wrong ticket). Never remove a link just because the blocker looks nearly done, and never remove a human-created link without escalating.
    - **Verify and report**: after any add or remove, re-read the ticket and confirm `blockedBy` matches what you intended. List every change under "Relationships Changed" in your output.
+   - **Still refine**: open blockers are not a refinement gap. If every other criterion is met, the status is REFINED; never leave the ticket in BACKLOG, or add a `blocked` label, because of its blockers.
 
 ## Output Format
 

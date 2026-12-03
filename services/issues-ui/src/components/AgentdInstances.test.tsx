@@ -60,8 +60,9 @@ const report = (over: Record<string, unknown> = {}) => ({
 
 beforeEach(() => {
   vi.stubGlobal("__BUILD_SHA__", UI_SHA);
+  vi.stubGlobal("__BUILD_COMMIT_TIME__", "2026-12-02T21:34:00Z");
   mockFetchHubVersion.mockReset();
-  mockFetchHubVersion.mockResolvedValue("adcac39");
+  mockFetchHubVersion.mockResolvedValue({ version: "adcac39", commitTime: "2026-12-02T21:34:00Z" });
   mockFetchConfig.mockReset();
   mockAgents.value = [agent({}), agent({ name: "a2", status: "offline", version: "" })];
 });
@@ -223,20 +224,29 @@ describe("AgentdInstances", () => {
     expect(screen.getByTestId("agentd-version-a1").textContent).toBe("adcac39");
   });
 
-  it("flags an agent-hub and agentd whose sha differs from the UI", async () => {
-    mockFetchHubVersion.mockResolvedValue("f476151");
+  it("flags an agent-hub and agentd older than the UI build", async () => {
+    mockFetchHubVersion.mockResolvedValue({ version: "f476151", commitTime: "2026-12-01T00:00:00Z" });
     mockAgents.value = [agent({ version: "1111111" }), agent({ name: "a2", version: "adcac39-dirty" })];
     render(<AgentdInstances sessions={sessions} />);
     const warnings = await screen.findByTestId("version-warnings");
-    expect(warnings.textContent).toContain("agent-hub f476151 differs from the UI build adcac39");
+    expect(warnings.textContent).toContain("agent-hub f476151 is older than the UI build adcac39");
     expect(warnings.textContent).toContain("a1 (1111111)");
     expect(warnings.textContent).not.toContain("a2");
     expect(screen.getByTestId("agentd-version-a1").textContent).toContain("⚠");
+    expect(screen.getByTestId("agentd-version-a1").querySelector("span")?.title).toMatch(/^Older than the UI build/);
     expect(screen.getByTestId("agentd-version-a2").textContent).toBe("adcac39-dirty");
   });
 
+  it("does not flag an agentd newer than the UI build (#809)", async () => {
+    mockAgents.value = [agent({ version: "9c6a968", commitTime: "2026-12-03T12:27:20Z" })];
+    render(<AgentdInstances sessions={sessions} />);
+    await waitFor(() => expect(screen.getByTestId("version-hub").textContent).toBe("adcac39"));
+    expect(screen.queryByTestId("version-warnings")).toBeNull();
+    expect(screen.getByTestId("agentd-version-a1").textContent).toBe("9c6a968");
+  });
+
   it("does not flag non-sha versions such as dev", async () => {
-    mockFetchHubVersion.mockResolvedValue("dev");
+    mockFetchHubVersion.mockResolvedValue({ version: "dev", commitTime: "" });
     render(<AgentdInstances sessions={sessions} />);
     await waitFor(() => expect(screen.getByTestId("version-hub").textContent).toBe("dev"));
     expect(screen.queryByTestId("version-warnings")).toBeNull();

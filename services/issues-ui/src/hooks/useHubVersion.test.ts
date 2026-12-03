@@ -5,7 +5,7 @@ import { renderHook, waitFor } from "@testing-library/react";
 // Rejecting results are kept out of vi.fn() so the spy does not register an unhandled derived rejection.
 const { mockFetch, impl } = vi.hoisted(() => ({
   mockFetch: vi.fn(),
-  impl: { fn: (): Promise<unknown> => Promise.resolve("dev") },
+  impl: { fn: (): Promise<unknown> => Promise.resolve({ version: "dev", commitTime: "" }) },
 }));
 
 vi.mock("../api/agentHubClient", () => {
@@ -24,10 +24,12 @@ beforeEach(() => mockFetch.mockReset());
 
 describe("useHubVersion", () => {
   it("starts loading, then reports the version", async () => {
-    impl.fn = () => Promise.resolve("adcac39");
+    impl.fn = () => Promise.resolve({ version: "adcac39", commitTime: "2026-12-03T12:27:20Z" });
     const { result } = renderHook(() => useHubVersion());
     expect(result.current).toEqual({ status: "loading" });
-    await waitFor(() => expect(result.current).toEqual({ status: "ok", version: "adcac39" }));
+    await waitFor(() =>
+      expect(result.current).toEqual({ status: "ok", version: "adcac39", commitTime: "2026-12-03T12:27:20Z" }),
+    );
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 

@@ -895,7 +895,7 @@ func TestServeTerminal_VimCompatible_OutputDelivery(t *testing.T) {
 // buffer and never delivered to the browser.
 //
 // The fix (PR #675) removes the oldCancel() call so relay#1 stays alive until
-// relay#2's ServeTerminal atomically takes over via the writerGen check. This test
+// relay#2's ServeTerminal has registered its own writer (writers fan out, #806). This test
 // verifies the pty-layer invariant: writers is non-nil whenever a relay is active.
 //
 // The test fails with pre-fix code (unconditional cancel before B registers) and
@@ -956,7 +956,7 @@ func TestServeTerminal_WriterNeverNilDuringHandoff(t *testing.T) {
 	// Step 3: Connect client B and wait for ServeTerminal#2 to register its
 	// writer. 50ms is generous — the HTTP upgrade + ServeTerminal lock acquisition
 	// takes <5ms on localhost. After this sleep both wf1 (A) and wf2 (B) are
-	// registered and writerGen has been incremented by B.
+	// registered.
 	connB, _, dialErrB := websocket.Dial(ctx, wsURL, nil)
 	if dialErrB != nil {
 		cancelA()
@@ -971,9 +971,8 @@ func TestServeTerminal_WriterNeverNilDuringHandoff(t *testing.T) {
 	//   unconditionally set sess.writers = nil, even though B was already
 	//   registered — creating a nil-writers window until B's next write.
 	//
-	// Post-fix pty code (writerGen, PR #670): ServeTerminal#1's deferred cleanup
-	//   checks if sess.writerGen == myGen. Since B incremented writerGen, A's
-	//   defer is a no-op and sess.writers stays [wf2]. No nil-writers window.
+	// Current pty code (#806): ServeTerminal#1's deferred cleanup removes only
+	//   its own writer, so sess.writers stays [wf2]. No nil-writers window.
 	cancelA()
 	connA.CloseNow()
 

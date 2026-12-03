@@ -113,4 +113,41 @@ describe("handleError", () => {
     expect(output).not.toContain("Rate limit");
     expect(mockExit).toHaveBeenCalledWith(1);
   });
+
+  describe("network errors", () => {
+    function fetchFailed(cause?: unknown): Error {
+      const e = new TypeError("fetch failed");
+      if (cause !== undefined) (e as any).cause = cause;
+      return e;
+    }
+    beforeEach(() => {
+      mockIsAuthError.mockReturnValue(false);
+    });
+
+    // Edge cases of the cause formatting live in network.test.ts; these only
+    // check that handleError wires the detail into its message.
+    it("appends the cause detail to the message", () => {
+      handleError(fetchFailed(Object.assign(new Error("connect EHOSTUNREACH 192.168.86.28:443"),
+        { code: "EHOSTUNREACH", address: "192.168.86.28", port: 443 })));
+      expect(mockConsoleError).toHaveBeenCalledTimes(1);
+      expect(mockConsoleError).toHaveBeenCalledWith(
+        "Error: fetch failed (EHOSTUNREACH 192.168.86.28:443)");
+      expect(mockExit).toHaveBeenCalledWith(1);
+    });
+
+    it("leaves the message unchanged with no cause", () => {
+      handleError(fetchFailed());
+      expect(mockConsoleError).toHaveBeenCalledTimes(1);
+      expect(mockConsoleError).toHaveBeenCalledWith("Error: fetch failed");
+    });
+
+    it("does not repeat the detail when the message already names the code", () => {
+      const e = Object.assign(new Error("connect ECONNREFUSED 1.2.3.4:443"), {
+        cause: { code: "ECONNREFUSED", address: "1.2.3.4", port: 443 },
+      });
+      handleError(e);
+      expect(mockConsoleError).toHaveBeenCalledTimes(1);
+      expect(mockConsoleError).toHaveBeenCalledWith("Error: connect ECONNREFUSED 1.2.3.4:443");
+    });
+  });
 });

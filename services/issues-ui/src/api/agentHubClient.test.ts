@@ -563,10 +563,20 @@ describe("fetchAgentConfig", () => {
 });
 
 describe("fetchHubVersion", () => {
-  it("returns the hub version", async () => {
+  it("returns the hub version, with an empty commit time from older hubs", async () => {
     const fn = mockFetch({ json: () => Promise.resolve({ version: "adcac39" }) });
-    await expect(fetchHubVersion()).resolves.toBe("adcac39");
+    await expect(fetchHubVersion()).resolves.toEqual({ version: "adcac39", commitTime: "" });
     expect(fn.mock.calls[0][0]).toBe("/api/v1/version");
+  });
+
+  it("returns the hub commit time", async () => {
+    mockFetch({ json: () => Promise.resolve({ version: "adcac39", commit_time: "2026-12-03T12:27:20Z" }) });
+    await expect(fetchHubVersion()).resolves.toEqual({ version: "adcac39", commitTime: "2026-12-03T12:27:20Z" });
+  });
+
+  it("ignores a non-string commit time", async () => {
+    mockFetch({ json: () => Promise.resolve({ version: "adcac39", commit_time: 12 }) });
+    await expect(fetchHubVersion()).resolves.toEqual({ version: "adcac39", commitTime: "" });
   });
 
   it("rejects a payload without a version", async () => {

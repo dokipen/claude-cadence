@@ -129,8 +129,9 @@ An issue is refined when it has ALL of:
 | Priority | `priority:high`, `priority:medium`, or `priority:low` label | Priority field (`--priority N`) |
 | Type label | Label by name: bug, enhancement, etc. | Label by ID (use `mcp__issues__label_list` or `issues label list --json` to resolve) |
 | Blockers linked | Via GitHub dependencies API | `mcp__issues__ticket_block_add` (`blockerNumber`, `blockedNumber`, `projectName`); never leave the relationship only in a comment |
-| Blocked label | `blocked` label if open blockers exist | Blocked tickets auto-tracked; cannot transition to `IN_PROGRESS` |
 | Refined | `refined` label added after all criteria met | Transition to `REFINED` state |
+
+**Blockers are links, never labels.** Never add a `blocked` label. Record each real blocker only as a block link (the GitHub dependencies API, or `mcp__issues__ticket_block_add`). Open blockers do not keep a ticket out of `REFINED`: when every other criterion is met, refine it. The links enforce the wait, because the state machine refuses `IN_PROGRESS` while a blocker is open and `/lead-watch` does not launch the ticket until every blocker closes. Then it starts on its own.
 
 ## Quick Reference
 
@@ -153,7 +154,7 @@ GitHub uses labels (`estimate:5`). Issues API uses story points (`--points 5`).
 |-------|-------------|
 | priority:high | Blocking other work, critical bug, or security issue |
 | priority:medium | Normal feature work or non-critical bugs |
-| priority:low | Nice-to-have improvements, minor cleanup, deferred review findings |
+| priority:low | Nice-to-have improvements, minor cleanup, deferred review findings (rare: large and unrelated only) |
 
 GitHub uses labels (`priority:medium`). Issues API uses the priority field (`--priority N`).
 
