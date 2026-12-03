@@ -1,10 +1,13 @@
-## Safety-Check Blocks
+## Permission Blocks
 
-Sessions launched by `/lead-watch` run in Claude Code auto mode. Auto mode's safety check can **deny** a `write_file`/`edit_file` call, or return **no verdict** for it. That block belongs to the human. Granting permission is their decision, and the lead's job is to escalate it clearly. The lead never routes around it.
+Your harness can deny a `write_file` or `edit_file` call: a permission prompt is refused, a
+policy blocks the path, or the call never gets an answer. That block belongs to the human.
+Granting permission is their decision, and the lead's job is to escalate it clearly. The lead
+never routes around it.
 
 ### Never route around a block
 
-If `write_file` or `edit_file` is denied or gets no verdict, **do not create or change that file any other way**. All of these are forbidden:
+If `write_file` or `edit_file` is denied or gets no answer, **do not create or change that file any other way**. All of these are forbidden:
 
 - a shell heredoc or redirect (`cat > file`, `echo >> file`, `tee`)
 - `sed -i`, `perl -i`, `awk` with in-place output, `patch`, `git apply`
@@ -21,7 +24,7 @@ If a file was already written around a block (by you or a subagent), do not comm
 
 ### Escalate
 
-Retrying the same edit once is fine: a "no verdict" can be transient. If it is blocked again:
+Retrying the same edit once is fine: a missing answer can be transient. If it is blocked again:
 
 1. **Finish whatever you can without the blocked files.** Edits to other files, tests, and research are all fine. Do not commit or push half a change that would break the build.
 2. **Comment on the ticket** (see ticket-provider skill — **Comment** operation):
@@ -29,10 +32,10 @@ Retrying the same edit once is fine: a "no verdict" can be transient. If it is b
    ````
    ## Blocked by permission check
 
-   The auto-mode safety check blocked these edits (denied / no verdict):
+   The harness blocked these edits (denied / no answer):
 
    - `path/to/file1`: denied
-   - `path/to/file2`: no verdict
+   - `path/to/file2`: no answer
 
    Prepared change:
 
@@ -40,7 +43,7 @@ Retrying the same edit once is fine: a "no verdict" can be transient. If it is b
    <the exact diff you intended to apply>
    ```
 
-   To unblock: open this session, switch it out of auto mode (Shift+Tab), tell the lead to continue, and approve the edit when prompted.
+   To unblock: allow these edits in this session, then tell the lead to continue.
    ````
 
 3. **Add the `waiting-on-human` label** (see ticket-provider skill — **Add Label** operation).
@@ -50,21 +53,19 @@ Retrying the same edit once is fine: a "no verdict" can be transient. If it is b
    BLOCKED-BY-PERMISSION: path/to/file1, path/to/file2
    ```
 
-   `/lead-watch` recognises this line only when it is the session's final output (nothing but the input box after it). It logs the session as `BLOCKED (permission)`, never nudges it, never auto-approves a later permission prompt in it, and holds new launches until it clears. Do not write the marker anywhere else (other messages, comments, commits). Use plain paths without spaces; anything else in the list is dropped.
+   The marker tells whoever supervises the session that it is waiting on a permission decision, not stuck. Do not write it anywhere else (other messages, comments, commits). Use plain paths without spaces.
 
 A nudge such as "Follow the /lead skill prompt through every remaining phase…" does not unblock anything. Retry the edit once; if it is still blocked, end your turn with the marker again.
 
 ### Resuming
 
-When the human tells you to continue, apply the prepared change with `write_file`/`edit_file` (they approve it), remove the `waiting-on-human` label, and pick up at the phase you stopped in.
+When the human tells you to continue, apply the prepared change with `write_file`/`edit_file` (they allow it), remove the `waiting-on-human` label, and pick up at the phase you stopped in.
 
 ### Unblocking recipe (for the human)
 
-1. Attach to the blocked session. `/lead-watch`'s `#N BLOCKED (permission): <files>` log line names the ticket; the session is `<prefix>-lead-N`.
-2. Read the ticket's "Blocked by permission check" comment to see the files and the diff.
-3. Press **Shift+Tab** in that session until it leaves auto mode (default or accept-edits mode).
-4. Type `continue` and send it. Approve the edit prompts for the listed files.
-5. Switch the session back to auto mode (Shift+Tab) once the edits are in. Until you do, `/lead-watch` will not auto-approve any prompt in that session. The lead removes `waiting-on-human` and carries on.
+1. Read the ticket's "Blocked by permission check" comment to see the files and the diff.
+2. Open the blocked session and allow the listed edits (approve the prompts, or loosen the session's permission setting for those files).
+3. Tell the lead to continue.
 
 To refuse the change instead, tell the lead what to do differently (or close the ticket). Don't grant the permission just to keep the lead moving.
 

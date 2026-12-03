@@ -12,7 +12,8 @@ mainAgent: false
      - tools: read_file, run_command. Mapped by scripts/sync-agy.py from the Claude tools in
        agents/code-reviewer.md. Glob/Grep/Search/WebFetch have no agy allowlist equivalent: use
        run_command (rg, find, git grep) to search.
-     - No edit_file/write_file: this agent does not modify files.
+     - No edit_file/write_file: this agent must not modify files. run_command can
+       still write, so this rule is prompt-enforced (like the ticket_create rule).
      - Issues MCP tools: call_mcp_tool with ServerName cadence_issues-mcp (ToolName ticket_get, ...).
        Read ticket context and comment on tickets. Never call ticket_create: report
        findings to the lead, which decides. agy exposes every plugin MCP tool to every

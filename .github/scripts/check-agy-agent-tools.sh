@@ -6,10 +6,18 @@
 # See docs/spike-agy-plugin-runtime.md for the agy loader behavior below.
 #
 # Checks (each violation is printed to stderr and the script exits 1):
+#   0. Only known top-level keys: every unindented frontmatter line is one of
+#      name:, description:, tools:, model:, subagent:, mainAgent:. Anything
+#      else (mcpServers:, permissionMode:, allowed-tools:, a YAML merge key
+#      <<:, a quoted or complex key, a comment) fails, as does a ... document
+#      end line, an indented line anywhere but under tools:, and a top-level
+#      value starting with a YAML anchor, alias or tag (&, *, !).
 #   1. The frontmatter parses: the file starts with --- and the frontmatter is
 #      closed by a --- line. name: is a plain single-line scalar (optionally
-#      quoted, no comment, no flow/block/anchor/alias/tag value), appears at
-#      most once, and no two files declare the same agent name.
+#      quoted, no comment, no flow/block/anchor/alias/tag value, no backslash
+#      escape and no doubled '' quote, so an escaped spelling cannot dodge the
+#      read-only match), appears at most once, and no two files declare the
+#      same agent name.
 #   2. tools: is present exactly once, as the bare unindented key `tools:`
 #      with an empty value, followed by one or more block-list items of the
 #      form `  - <tool>` (two-space indent). agy skips an agent whose tools:
@@ -18,11 +26,13 @@
 #      empty list all fail.
 #   3. Each tool is a known agy built-in: read_file, edit_file, write_file,
 #      run_command, search_web. "*" or any entry containing "*" fails.
-#   4. The read-only agents (code-reviewer, security-engineer,
+#   4. The "read-only" agents (code-reviewer, security-engineer,
 #      performance-engineer, ticket-refiner) list neither edit_file nor
-#      write_file. An agent is matched by its frontmatter name: or its
-#      filename stem (case-insensitively), so a file named after one of them
-#      must parse and must have tools.
+#      write_file. That is all this checks: they keep run_command, which can
+#      still write files, so "does not modify files" is prompt-enforced in
+#      the agent bodies, not enforced here. An agent is matched by its
+#      frontmatter name: or its filename stem (case-insensitively), so a file
+#      named after one of them must parse and must have tools.
 #   5. search_web is listed only by agy-specialist.
 #   6. model: is present exactly once and is one of inherit, flash_lite,
 #      flash, pro (the only tiers agy accepts).
@@ -96,6 +106,28 @@ while IFS= read -r -d '' file; do
     continue
   fi
 
+  # 0. Known top-level keys only. awk prints one problem per bad line.
+  key_problems=$(awk '
+    /^[ \t]*$/ { next }
+    /^\.\.\.[ \t]*$/ { print "a ... document end line is not allowed"; next }
+    /^[ \t]/ {
+      if (key != "tools") print "indented line outside the tools: list: " $0
+      next
+    }
+    {
+      if (match($0, /^[A-Za-z]+:/) == 0) { key = ""; print "unsupported frontmatter line (not a plain key: value): " $0; next }
+      key = substr($0, 1, RLENGTH - 1)
+      if (key !~ /^(name|description|tools|model|subagent|mainAgent)$/) { print "unknown frontmatter key " key ": (allowed: name, description, tools, model, subagent, mainAgent)"; next }
+      value = substr($0, RLENGTH + 1)
+      sub(/^[ \t]+/, "", value)
+      if (value ~ /^[&*!]/) print "YAML anchor, alias or tag in the " key ": value: " $0
+    }
+  ' <<< "$frontmatter")
+  if [ -n "$key_problems" ]; then
+    while IFS= read -r kp; do problem "$file: $kp"; done <<< "$key_problems"
+    continue
+  fi
+
   # 1. name:
   name_keys=$(key_lines name)
   name_count=$(grep -c . <<< "$name_keys" || true)
@@ -115,9 +147,10 @@ while IFS= read -r -d '' file; do
     name_bad=0
     case "$name" in
       *"#"* | "["* | ">"* | "|"* | "{"* | "&"* | "*"* | "!"* | "") name_bad=1 ;;
+      *"\\"* | *"''"*) name_bad=1 ;;
     esac
     if [ "$name_bad" -eq 1 ]; then
-      problem "$file: unsupported name: value; only a plain single-line name (name: my-agent), optionally quoted, without comments, is supported"
+      problem "$file: unsupported name: value; only a plain single-line name (name: my-agent), optionally quoted, without comments or escapes, is supported"
       continue
     fi
   fi
@@ -248,7 +281,7 @@ while IFS= read -r -d '' file; do
 done < <(find "$AGENTS_DIR" -type f -iname '*.md' -print0 | sort -z)
 
 if [ "$status" -eq 0 ]; then
-  echo "OK: $checked agy agent tools: list(s) checked; block-list tools from the known set, read-only agents read-only, search_web only on $SEARCH_WEB_AGENT, valid model, subagent flags set, ticket_create only on $TICKET_CREATE_AGENT."
+  echo "OK: $checked agy agent tools: list(s) checked; known frontmatter keys only, block-list tools from the known set, no edit_file/write_file on the read-only agents, search_web only on $SEARCH_WEB_AGENT, valid model, subagent flags set, ticket_create only on $TICKET_CREATE_AGENT."
 else
   echo "Problems found. See the checks at the top of .github/scripts/check-agy-agent-tools.sh." >&2
 fi

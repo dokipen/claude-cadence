@@ -408,6 +408,9 @@ jobs:
       # .claude-plugin/plugin.json; fail if it is stale.
       - name: Check AGY plugin bundle is up to date
         run: python3 scripts/sync-agy.py --check
+      # Unit tests for the agy bundle generator (scripts/sync-agy.py).
+      - name: Test AGY bundle generator
+        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
       # The generated agy agents: block-list tools from agy's built-ins,
       # reviewers read-only, valid model tier, subagent flags set.
       - name: Check AGY agent tools allowlists

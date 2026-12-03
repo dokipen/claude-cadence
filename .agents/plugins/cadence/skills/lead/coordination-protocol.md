@@ -7,7 +7,7 @@ When delegating to any agent, include all of the following:
 1. **Working directory:** `cd [WORKING_DIR]` where `[WORKING_DIR]` is the actual working directory (`$PWD`) — do not assume `.worktrees/` paths (sub-agents do not inherit the lead's working directory)
 2. **Issue context:** Read issue #N for full context using the `ticket-provider` skill (detect the provider from `CLAUDE.md`, then use `call_mcp_tool cadence_issues-mcp/ticket_get` for issues-api or `gh issue view N` for GitHub)
 3. **Scope:** Which files, directories, or areas to focus on
-4. **Constraints:** What NOT to modify (other agents' files, out-of-scope areas). Always include: "If a Write/Edit call is denied by the permission/safety check or gets no verdict, do NOT write the file any other way (shell heredoc, `sed -i`, `cp` from a scratch file, a script, another agent). Stop and report TASK BLOCKED with the exact files and the diff you intended." See [Safety-Check Blocks](permission-blocks.md).
+4. **Constraints:** What NOT to modify (other agents' files, out-of-scope areas). Always include: "If a write_file/edit_file call is denied by the harness's permission check or gets no answer, do NOT write the file any other way (shell heredoc, `sed -i`, `cp` from a scratch file, a script, another agent). Stop and report TASK BLOCKED with the exact files and the diff you intended." See [Permission Blocks](permission-blocks.md).
 5. **Expected output:** What the lead needs back (findings list, code changes, test results)
 6. **Completion signal:** End with one of:
    - **TASK COMPLETE**: Summary of what was done

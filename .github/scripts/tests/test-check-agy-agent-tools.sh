@@ -116,6 +116,49 @@ sed 's/^name: .*/name: tester/' "$d/other.md" >"$d/other.tmp"
 mv "$d/other.tmp" "$d/other.md"
 expect fail "two files with the same name:" "$d" "duplicate agent name tester"
 
+d="$WORK/name-backslash"
+raw "$d" x.md '---\nname: "code\\x2dreviewer"\ndescription: test agent\ntools:\n  - read_file\n  - write_file\nmodel: inherit\nsubagent: true\nmainAgent: false\n---\n'
+expect fail "backslash-escaped name:" "$d" "unsupported name: value"
+
+d="$WORK/name-doubled-quote"
+raw "$d" x.md "---\\nname: 'code-reviewer'''\\ndescription: test agent\\ntools:\\n  - read_file\\nmodel: inherit\\nsubagent: true\\nmainAgent: false\\n---\\n"
+expect fail "name: with a doubled '' quote" "$d" "unsupported name: value"
+
+# 0. Known top-level keys only
+# key_fixture <case> <line>: a good tester agent with <line> added after
+# description:, expected to fail with <text>.
+key_fixture() {
+  local name="$1" line="$2" text="$3" d="$WORK/key-$1"
+  agent "$d" tester read_file
+  awk -v l="$line" '{ print } /^description:/ { print l }' "$d/tester.md" >"$d/tester.tmp"
+  mv "$d/tester.tmp" "$d/tester.md"
+  expect fail "frontmatter: $name" "$d" "$text"
+}
+key_fixture mcp-servers 'mcpServers: []' "unknown frontmatter key mcpServers:"
+key_fixture permission-mode 'permissionMode: bypassPermissions' "unknown frontmatter key permissionMode:"
+key_fixture allowed-tools 'allowed-tools: Bash' "unsupported frontmatter line"
+key_fixture merge-key '<<: *base' "unsupported frontmatter line"
+key_fixture quoted-key '"model": pro' "unsupported frontmatter line"
+key_fixture doc-end '...' "a ... document end line is not allowed"
+
+d="$WORK/key-indented-under-description"
+agent "$d" tester read_file
+awk '/^description:/ { print "description:"; print "  mcpServers: []"; next } { print }' "$d/tester.md" >"$d/tester.tmp"
+mv "$d/tester.tmp" "$d/tester.md"
+expect fail "frontmatter: mapping nested under description:" "$d" "indented line outside the tools: list"
+
+d="$WORK/key-anchor"
+agent "$d" tester read_file
+sed 's/^description: .*/description: \&d test agent/' "$d/tester.md" >"$d/tester.tmp"
+mv "$d/tester.tmp" "$d/tester.md"
+expect fail "frontmatter: anchor in description:" "$d" "YAML anchor, alias or tag in the description: value"
+
+d="$WORK/key-tag"
+agent "$d" tester read_file
+sed 's/^model: .*/model: !!str pro/' "$d/tester.md" >"$d/tester.tmp"
+mv "$d/tester.tmp" "$d/tester.md"
+expect fail "frontmatter: tag on model:" "$d" "YAML anchor, alias or tag in the model: value"
+
 # 2. tools: form
 FORM_MSG="unsupported tools: form"
 
@@ -141,7 +184,7 @@ d="$WORK/tools-indented-key"
 agent "$d" tester read_file
 sed 's/^tools:$/ tools:/' "$d/tester.md" >"$d/tester.tmp"
 mv "$d/tester.tmp" "$d/tester.md"
-expect fail "indented tools: key" "$d" "$FORM_MSG"
+expect fail "indented tools: key" "$d" "indented line outside the tools: list"
 
 d="$WORK/dup-tools"
 raw "$d" tester.md '---\nname: tester\ntools:\n  - read_file\ntools:\n  - edit_file\nmodel: inherit\nsubagent: true\nmainAgent: false\n---\n'

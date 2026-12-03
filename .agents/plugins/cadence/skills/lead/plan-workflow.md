@@ -2,7 +2,7 @@
 
 > This section applies **only** when the ticket has the `plan` label. The standard implementation phases (2–7) are skipped entirely. No source code is changed — the only output is a plan document and a set of implementation tickets.
 
-**Use `/effort max` for all agent delegations in this workflow** — planning work benefits from maximum depth and thoroughness.
+**Use the most capable model and effort available for all agent delegations in this workflow** — planning work benefits from maximum depth and thoroughness.
 
 ### Plan Phase 0: Worktree Setup
 
@@ -10,7 +10,7 @@ Same as the standard [Phase 0](phase-0-worktree.md). A worktree is required to c
 
 ### Plan Phase 1: Goal Analysis
 
-Delegate to a `self` subagent with `/effort max` to analyze the ticket goal:
+Delegate to a `self` subagent (most capable model and effort available) to analyze the ticket goal:
 
 - Read the full ticket description and acceptance criteria
 - Survey the existing codebase for relevant context (architecture, conventions, existing patterns)

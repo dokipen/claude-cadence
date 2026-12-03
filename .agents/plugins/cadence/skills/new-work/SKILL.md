@@ -44,10 +44,10 @@ If empty, resolve it:
 ```bash
 if [ -n "${PLUGIN_ROOT:-}" ] && [ -d "${PLUGIN_ROOT}/skills" ]; then
   CADENCE_ROOT="$PLUGIN_ROOT"
-elif [ -d ".agents/plugins/cadence" ]; then
-  CADENCE_ROOT="$(pwd)/.agents/plugins/cadence"
 elif [ -d "${HOME}/.gemini/config/plugins/cadence" ]; then
   CADENCE_ROOT="${HOME}/.gemini/config/plugins/cadence"
+elif [ -d ".agents/plugins/cadence" ]; then
+  CADENCE_ROOT="$(pwd)/.agents/plugins/cadence"
 else
   echo "ERROR: cadence plugin root not found. Set CADENCE_ROOT env var to the plugin directory." >&2
   exit 1

@@ -38,10 +38,10 @@ If empty, resolve it:
 ```bash
 if [ -n "${PLUGIN_ROOT:-}" ] && [ -d "${PLUGIN_ROOT}/skills" ]; then
   CADENCE_ROOT="$PLUGIN_ROOT"
-elif [ -d ".agents/plugins/cadence" ]; then
-  CADENCE_ROOT="$(pwd)/.agents/plugins/cadence"
 elif [ -d "${HOME}/.gemini/config/plugins/cadence" ]; then
   CADENCE_ROOT="${HOME}/.gemini/config/plugins/cadence"
+elif [ -d ".agents/plugins/cadence" ]; then
+  CADENCE_ROOT="$(pwd)/.agents/plugins/cadence"
 else
   echo "ERROR: cadence plugin root not found. Set CADENCE_ROOT env var to the plugin directory." >&2
   exit 1
@@ -235,7 +235,7 @@ EOF
 
 ### Claim Ticket (assign + transition to IN_PROGRESS)
 
-Claiming a ticket takes **both** steps: assign it to yourself, then move it to `IN_PROGRESS`. Do not skip the assign step: `/lead-watch` only skips tickets assigned to someone other than its own user, so an unassigned ticket looks free and can get a second session launched on the same ticket and branch.
+Claiming a ticket takes **both** steps: assign it to yourself, then move it to `IN_PROGRESS`. Do not skip the assign step: the Claude Code lead watcher only skips tickets assigned to someone other than its own user, so an unassigned ticket looks free and can get a second session launched on the same ticket and branch.
 
 1. **Assign** the ticket to the current user (always, even if it is already `IN_PROGRESS`). Check the assignee in the ticket view first: if it is already assigned to someone else, **stop and escalate** instead of reassigning it.
 2. **Transition** to `IN_PROGRESS`. Check the ticket's current state first, then go through the required intermediate states:

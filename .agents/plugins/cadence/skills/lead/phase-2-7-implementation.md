@@ -64,7 +64,7 @@ Some checks need macOS/iOS-only tooling (iOS Simulator, Xcode, `simctl`, Fastlan
    echo "$(dirname "$(git -C "$WORKTREE_DIR" rev-parse --path-format=absolute --git-common-dir)")/.worktrees/$BRANCH-scratch-$AGENT"
    ```
    Check that the printed path starts with `/` and contains `/.worktrees/` before putting it in a brief.
-   The scratch worktree is checked out from `HEAD`, so it holds committed state only: commit any fix the check must include before sending the brief. It is for checks the agent is allowed to run anyway; an edit the safety check denies is still reported as TASK BLOCKED, not routed around (see [Safety-Check Blocks](permission-blocks.md)).
+   The scratch worktree is checked out from `HEAD`, so it holds committed state only: commit any fix the check must include before sending the brief. It is for checks the agent is allowed to run anyway; an edit the permission check denies is still reported as TASK BLOCKED, not routed around (see [Permission Blocks](permission-blocks.md)).
 2. Collect all findings, then triage by severity (Critical/Warning block merge; Suggestions don't block, but are still fixed in this PR by default — see the convention below)
 3. Fix-review loop: assign fixes, push, re-review (max 3 cycles before escalation)
 4. Handle deferred findings using the convention below
