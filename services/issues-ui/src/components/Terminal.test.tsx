@@ -54,6 +54,7 @@ const loadOsc52Clipboard = vi.hoisted(() => vi.fn());
 vi.mock("../utils/osc52Clipboard", () => ({ loadOsc52Clipboard }));
 
 import { Terminal } from "./Terminal";
+import { getTerminalSize, terminalSizeKey } from "../utils/terminalSizes";
 
 // ---------------------------------------------------------------------------
 // MockWebSocket helper
@@ -389,6 +390,22 @@ describe("Terminal", () => {
     expect(typeof payload.rows).toBe("number");
     expect(payload.columns).toBeGreaterThan(0);
     expect(payload.rows).toBeGreaterThan(0);
+  });
+
+  it("publishes its cols/rows to the terminal size registry for hover previews (#821)", () => {
+    const { unmount } = render(<Terminal agentName="agent-1" sessionId="sess-1" />);
+    const key = terminalSizeKey("agent-1", "sess-1");
+    expect(getTerminalSize(key)).toEqual({ cols: 80, rows: 24 });
+
+    // Later resizes (fit on window drag) update the registry.
+    const term = xtermInstances[0] as unknown as { onResize: ReturnType<typeof vi.fn> };
+    const onResizeCb = term.onResize.mock.calls[0][0] as (d: { cols: number; rows: number }) => void;
+    act(() => { onResizeCb({ cols: 120, rows: 30 }); });
+    expect(getTerminalSize(key)).toEqual({ cols: 120, rows: 30 });
+
+    // Closing or minimizing the window unmounts it and clears the entry.
+    unmount();
+    expect(getTerminalSize(key)).toBeUndefined();
   });
 
   // 9. Right-click on terminal container must NOT suppress the browser native context menu.

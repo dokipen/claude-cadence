@@ -5,6 +5,12 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import type { ActiveSessionInfo } from "../types";
 import styles from "../styles/session-output-tooltip.module.css";
+import {
+  getTerminalSize,
+  subscribeTerminalSize,
+  terminalSizeKey,
+  type TerminalSize,
+} from "../utils/terminalSizes";
 
 interface SessionOutputTooltipProps {
   session: ActiveSessionInfo;
@@ -12,6 +18,25 @@ interface SessionOutputTooltipProps {
 }
 
 const CMD_RESIZE = "1";
+
+/**
+ * Shrink the xterm to fit its container with a CSS transform, so a preview
+ * rendered at an open window's (larger) cols/rows is clipped visually rather
+ * than re-wrapped. Never scales up.
+ */
+function scaleToFit(container: HTMLElement): void {
+  const xtermEl = container.querySelector<HTMLElement>(".xterm");
+  const screen = container.querySelector<HTMLElement>(".xterm-screen");
+  if (!xtermEl || !screen) return;
+  const sw = screen.offsetWidth;
+  const sh = screen.offsetHeight;
+  const cw = container.clientWidth;
+  const ch = container.clientHeight;
+  if (!(sw > 0 && sh > 0 && cw > 0 && ch > 0)) return;
+  const scale = Math.min(cw / sw, ch / sh, 1);
+  xtermEl.style.transformOrigin = "top left";
+  xtermEl.style.transform = scale < 1 ? `scale(${scale})` : "";
+}
 
 function buildWsUrl(agentName: string, sessionId: string): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -103,11 +128,39 @@ export function SessionOutputTooltip({ session, children }: SessionOutputTooltip
     term.loadAddon(fit);
     term.open(container);
 
+    // When the session already has an open terminal window, that window owns
+    // the PTY size. Render the preview at its cols/rows, scale it down to fit
+    // the tooltip, and never send CMD_RESIZE (#821). Once adopted, stay
+    // passive for the rest of the hover, even if the window closes.
+    const sizeKey = terminalSizeKey(session.agentName, session.sessionId);
+    let adoptedWindowSize = false;
+    let rafId: number | null = null;
+    const applyWindowSize = (size: TerminalSize) => {
+      adoptedWindowSize = true;
+      if (term.cols !== size.cols || term.rows !== size.rows) {
+        term.resize(size.cols, size.rows);
+      }
+      if (typeof requestAnimationFrame === "function") {
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        // Measure after xterm has re-rendered at the new size.
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          scaleToFit(container);
+        });
+      }
+    };
+    const initialSize = getTerminalSize(sizeKey);
+    if (initialSize) applyWindowSize(initialSize);
+    const unsubscribe = subscribeTerminalSize(sizeKey, (size) => {
+      if (size) applyWindowSize(size);
+    });
+
     const url = buildWsUrl(session.agentName, session.sessionId);
     const ws = new WebSocket(url, ["tty"]);
     ws.binaryType = "arraybuffer";
 
     ws.onopen = () => {
+      if (adoptedWindowSize) return;
       fit.fit();
       ws.send(CMD_RESIZE + JSON.stringify({ columns: term.cols, rows: term.rows }));
     };
@@ -128,6 +181,8 @@ export function SessionOutputTooltip({ session, children }: SessionOutputTooltip
     };
 
     return () => {
+      unsubscribe();
+      if (rafId !== null) cancelAnimationFrame(rafId);
       // Null handlers before close so stale callbacks don't fire if the socket
       // is still in CONNECTING state when the tooltip hides.
       ws.onopen = null;

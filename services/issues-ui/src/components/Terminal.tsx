@@ -1,6 +1,7 @@
 import { useRef, useEffect, useState, useCallback, useImperativeHandle, forwardRef } from "react";
 import { Terminal as XTerm, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { setTerminalSize, clearTerminalSize, terminalSizeKey } from "../utils/terminalSizes";
 import "@xterm/xterm/css/xterm.css";
 import styles from "../styles/agents.module.css";
 import { useDarkMode } from "../hooks/useDarkMode";
@@ -111,6 +112,10 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
   // set to true around programmatic scrollToLine calls to prevent onScroll from overwriting the user's tracked position
   const suppressScrollTrackingRef = useRef(false);
   const [connState, setConnState] = useState<ConnectionState>("connecting");
+  // Identifies this terminal in the shared size registry, which hover
+  // previews read so they never resize a PTY this window owns (#821).
+  const sizeOwnerRef = useRef(Symbol("terminal"));
+  const sizeKeyRef = useRef<string | null>(null);
 
   useImperativeHandle(ref, () => ({
     sendInput: (text: string) => {
@@ -154,6 +159,10 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
       termRef.current.dispose();
       termRef.current = null;
     }
+    if (sizeKeyRef.current) {
+      clearTerminalSize(sizeKeyRef.current, sizeOwnerRef.current);
+      sizeKeyRef.current = null;
+    }
 
     if (copyHandlerRef.current) {
       container.removeEventListener("copy", copyHandlerRef.current);
@@ -189,6 +198,15 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     loadOsc52Clipboard(term, container);
     term.open(container);
     fit.fit();
+
+    // Publish this window's size so hover previews of the same session render
+    // at it instead of sending their own CMD_RESIZE.
+    const sizeKey = terminalSizeKey(agentName, sessionId);
+    sizeKeyRef.current = sizeKey;
+    setTerminalSize(sizeKey, sizeOwnerRef.current, { cols: term.cols, rows: term.rows });
+    term.onResize(({ cols: c, rows: r }) => {
+      setTerminalSize(sizeKey, sizeOwnerRef.current, { cols: c, rows: r });
+    });
 
     // Track whether the user has scrolled up so we can preserve their position
     // when new output arrives instead of forcing a jump to the bottom.
@@ -408,6 +426,10 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
       termRef.current?.dispose();
       wsRef.current?.close();
       termRef.current = null;
+      if (sizeKeyRef.current) {
+        clearTerminalSize(sizeKeyRef.current, sizeOwnerRef.current);
+        sizeKeyRef.current = null;
+      }
       wsRef.current = null;
       fitRef.current = null;
       if (copyHandlerRef.current && containerRef.current) {
