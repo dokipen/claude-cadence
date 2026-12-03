@@ -83,7 +83,8 @@ class FakeIssues:
         self.auth_get = False
         self.auth_nums = set()  # get(n) raises AuthExpired for these
 
-    def set(self, n, state, blockers=(), assignee=None, priority=None):
+    def set(self, n, state, blockers=(), assignee=None, priority=None,
+            labels=()):
         bl = []
         for b in blockers:
             if isinstance(b, dict):
@@ -91,7 +92,8 @@ class FakeIssues:
             else:
                 bl.append({"number": b[0], "state": b[1]})
         self.tickets[n] = {"number": n, "state": state, "blockers": bl,
-                           "assignee": assignee, "priority": priority}
+                           "assignee": assignee, "priority": priority,
+                           "labels": list(labels)}
 
     def list_state(self, state):
         if self.auth:
@@ -108,6 +110,7 @@ class FakeHub:
     def __init__(self):
         self.sess = {}
         self.created, self.sent, self.deleted = [], [], []
+        self.create_calls = []  # (host, profile, name, prompt, flags) #822
         self.n = 0
         self.strict_error = None
         self.strict_override = None
@@ -130,6 +133,13 @@ class FakeHub:
     def sessions(self, host):
         return list(self.sess.values())
 
+    def agents(self):  # #822: hub /agents, for host:/profile: labels
+        if getattr(self, "agents_error", None):
+            raise self.agents_error
+        self.agents_calls = getattr(self, "agents_calls", 0) + 1
+        return getattr(self, "agents_list", [
+            {"name": "mac", "online": True, "profiles": {"p-claude": {}}}])
+
     def all_sessions(self):
         """This host's sessions plus `other` (other hosts, #762)."""
         if getattr(self, "all_error", None):
@@ -140,8 +150,9 @@ class FakeHub:
     def session(self, host, sid):
         return self.sess.get(sid)
 
-    def create(self, host, profile, name, prompt):
+    def create(self, host, profile, name, prompt, flags=None):
         self.created.append((name, prompt))
+        self.create_calls.append((host, profile, name, prompt, flags))
         return {"id": self.add(name)}
 
     def send(self, host, sid, text):
@@ -165,10 +176,12 @@ class FakePeek:
     def __init__(self):
         self.screens = {}
         self.calls = []
+        self.hosts = []  # host of each call (#822)
         self.unavailable = False
 
     def __call__(self, host, sid):
         self.calls.append(sid)
+        self.hosts.append(host)
         if self.unavailable:
             raise w.PeekUnavailable()
         return self.screens.get(sid, "")
@@ -179,7 +192,8 @@ def make(tmp_path, mode="refine", **kw):
     kw.setdefault("worked", lambda n: None)  # nor real git/gh for #719
     kw.setdefault("local_work", lambda n, ours: None)  # nor git/ps (#762)
     kw.setdefault("self_login", "me")
-    iss, hub, clk, logs = FakeIssues(), FakeHub(), Clock(), []
+    iss, hub, clk, logs = (FakeIssues(), kw.pop("hub_cls", FakeHub)(),
+                           Clock(), [])
     peek = FakePeek()
 
     def mk():
@@ -5848,6 +5862,8 @@ _CONV_RE = re.compile(r"%[-#0 +]*\d*(?:\.\d+)?[sdrgf]")
 ACTIONABLE = {
     # launches, approvals, prompts
     "launched #%d as %s (%s)",
+    "launched #%d as %s (%s) on %s, profile %s%s",
+    "#%d held: invalid session labels (%s)",
     "#%d approved: %s",
     "#%d needs human: %s",
     "#%d needs human: unsent text in input box: %s",
@@ -5930,6 +5946,11 @@ INFORMATIONAL = {
     "adopted untracked live session %s (%s) for #%d",
     "live session %s: profile %r is not %s, not adopted",
     "live session %s: #%d is not %s, not adopted",
+    "#%d is manual-only, not launching",
+    "#%d is manual-only, not relaunching",
+    "live session %s: #%d is manual-only, not adopted",
+    "live session %s: host %s is not %s, not adopted",
+    "orphan scan skipped for host %s (%s)",
     "startup adoption skipped (hub sessions: %r), retrying next tick",
     "#%d no longer being worked (%s cleared)",
     "#%d back in auto mode, auto-approve re-enabled",
@@ -6201,3 +6222,602 @@ def test_main_exits_on_preflight_before_hub(monkeypatch, tmp_path):
     msg = str(e.value.code)
     assert "`issues` CLI not found" in msg and "ISSUES_API_URL" in msg \
         and "CADENCE_API_URL" in msg
+
+
+# ----------------------------------------------- session labels (#822)
+
+@pytest.mark.parametrize("model", ["opus", "sonnet", "haiku", "fable",
+                                   "claude-opus-4-7", "claude-sonnet-4.5",
+                                   "claude-3-5-haiku-20241022"])
+def test_session_request_valid_models(model):
+    assert w.session_request(["model:" + model]) == ({"model": model}, [])
+
+
+@pytest.mark.parametrize("model", [
+    "opus 4", "opus;rm", "Opus", "OPUS", "opus --dangerously", "--model",
+    "claude-" + "a" * 60, "claude-", "claude--x", "gpt-4", ""])
+def test_session_request_bad_models(model):
+    req, reasons = w.session_request(["model:" + model])
+    assert "model" not in req and len(reasons) == 1
+    assert "model" in reasons[0]
+
+
+def test_session_request_model_length_boundary():
+    ok = "claude-" + "a" * 57  # 64 chars
+    assert len(ok) == 64
+    assert w.session_request(["model:" + ok])[1] == []
+    assert w.session_request(["model:" + ok + "a"])[1] != []
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
+def test_session_request_effort_values(effort):
+    assert w.session_request(["effort:" + effort]) == ({"effort": effort}, [])
+
+
+@pytest.mark.parametrize("effort", ["ultra", "High", "", "high;x"])
+def test_session_request_bad_effort(effort):
+    req, reasons = w.session_request(["effort:" + effort])
+    assert "effort" not in req and len(reasons) == 1
+
+
+@pytest.mark.parametrize("val", ["a b", "-x", "a;b", "", "a" * 65, "a/b"])
+def test_session_request_bad_profile_and_host(val):
+    for key in ("profile", "host"):
+        req, reasons = w.session_request([key + ":" + val])
+        assert key not in req and len(reasons) == 1
+
+
+def test_session_request_duplicate_key_invalid_once():
+    req, reasons = w.session_request(
+        ["model:opus", "model:haiku", "model:sonnet", "effort:low"])
+    assert "model" not in req and req["effort"] == "low"
+    assert len(reasons) == 1 and "more than once" in reasons[0]
+    # a duplicate is invalid even when the repeat has the same value
+    assert w.session_request(["host:a", "host:a"])[1]
+
+
+def test_session_request_keys_case_insensitive_values_kept():
+    req, reasons = w.session_request(
+        ["Model:opus", "EFFORT:high", "Profile:My-Prof", "HOST:Box1"])
+    assert reasons == []
+    assert req == {"model": "opus", "effort": "high",
+                   "profile": "My-Prof", "host": "Box1"}
+    assert w.session_request(["Manual-Only"])[0] == {"manual": True}
+
+
+def test_session_request_ignores_unrelated_labels():
+    assert w.session_request(
+        ["milestone:1-x", "enhancement", "model", "area:effort:high", "",
+         "manual", None, 5]) == ({}, [])
+    assert w.session_request(None) == ({}, [])
+
+
+def test_session_request_manual_only():
+    assert w.session_request(["manual-only", "enhancement"]) == \
+        ({"manual": True}, [])
+
+
+def test_session_flags_order_and_empty():
+    assert w.session_flags({}) == []
+    assert w.session_flags({"profile": "p", "host": "h"}) == []
+    assert w.session_flags({"effort": "high", "model": "opus"}) == \
+        ["--model", "opus", "--effort", "high"]
+
+
+_AGENTS = [{"name": "mac", "online": True, "profiles": {"p": {}, "x": {}}},
+           {"name": "box", "online": True, "profiles": {"p": {}, "q": {}}},
+           {"name": "off", "online": False, "profiles": {"q": {}, "z": {}}}]
+
+
+def test_pick_host_explicit():
+    assert w.pick_host(_AGENTS, "p", "box") == ("box", None)
+    h, why = w.pick_host(_AGENTS, "p", "nope")
+    assert h is None and "unknown" in why
+    h, why = w.pick_host(_AGENTS, "q", "off")
+    assert h is None and "offline" in why
+    h, why = w.pick_host(_AGENTS, "x", "box")
+    assert h is None and "no profile x" in why
+
+
+def test_pick_host_prefer_single_several_none():
+    assert w.pick_host(_AGENTS, "p", prefer="box") == ("box", None)
+    assert w.pick_host(_AGENTS, "p", prefer="mac") == ("mac", None)
+    # prefer is skipped when it lacks the profile: single candidate wins
+    assert w.pick_host(_AGENTS, "q", prefer="mac") == ("box", None)
+    assert w.pick_host(_AGENTS, "x") == ("mac", None)  # single
+    h, why = w.pick_host(_AGENTS, "p")  # several, nothing preferred
+    assert h is None and "several" in why and "mac" in why and "box" in why
+    h, why = w.pick_host(_AGENTS, "nope")
+    assert h is None and "unknown" in why
+    h, why = w.pick_host(_AGENTS, "z")  # only on an offline host
+    assert h is None and "no online host" in why
+    assert w.hosts_with(_AGENTS, "q") == ["box"]
+    assert w.hosts_with(_AGENTS, None) == ["mac", "box"]
+
+
+def test_resolve_host_unchanged_error_message(monkeypatch):
+    monkeypatch.delenv("AGENTD_SESSION_ID", raising=False)
+    hub = HostHub(_AGENTS)
+    with pytest.raises(SystemExit) as e:
+        w.resolve_host(hub, "p", None)
+    assert str(e.value.code) == \
+        "cannot determine host (2 candidates: ['mac', 'box']); pass --host"
+    with pytest.raises(SystemExit) as e:
+        w.resolve_host(hub, "nope", None)
+    assert str(e.value.code) == \
+        "cannot determine host (0 candidates: []); pass --host"
+    assert w.resolve_host(hub, "q", None) == "box"
+
+
+def test_norm_carries_label_names():
+    n = w._norm({"number": 3, "state": "REFINED",
+                 "labels": [{"name": "model:opus"}, {"name": ""}, {}, "x"]})
+    assert n["labels"] == ["model:opus"]
+    assert w._norm({"number": 3, "state": "REFINED"})["labels"] == []
+
+
+def test_hub_create_payload_unchanged_without_flags():
+    class H(w.Hub):
+        def __init__(self):
+            self.calls = []
+
+        def _req(self, method, path, body=None):
+            self.calls.append((method, path, body))
+            return {}
+    h = H()
+    h.create("mac", "p", "n", "/lead 1")
+    h.create("mac", "p", "n", "/lead 1", flags=None)
+    h.create("mac", "p", "n", "/lead 1", flags=[])
+    h.create("mac", "p", "n", "/lead 1", flags=["--model", "opus"])
+    base = {"agent_profile": "p", "session_name": "n",
+            "extra_args": ["/lead 1"]}
+    for c in h.calls[:3]:
+        assert c == ("POST", "/agents/mac/sessions", base)
+    assert h.calls[3][2]["extra_args"] == ["--model", "opus", "/lead 1"]
+
+
+class MultiHub(FakeHub):
+    """FakeHub with sessions per host: `sess` is host `mac`'s (the watcher's),
+    `hsess` maps every host to its own dict. Records (op, host)."""
+
+    def __init__(self):
+        super().__init__()
+        self.hsess = {"mac": self.sess, "box": {}}
+        self.ops = []
+        self.agents_list = [
+            {"name": "mac", "online": True, "profiles": {"p-claude": {}}},
+            {"name": "box", "online": True,
+             "profiles": {"p-claude": {}, "alt": {}}}]
+        self.sess_error = {}  # host -> exception for sessions_strict
+
+    def add_on(self, host, name, **kw):
+        self.n += 1
+        sid = "s%d" % self.n
+        self.hsess[host][sid] = dict(dict(
+            id=sid, name=name, state="running", waiting_for_input=False,
+            prompt_context="", agent_profile="p-claude"), **kw)
+        return sid
+
+    def sessions_strict(self, host):
+        self.ops.append(("sessions_strict", host))
+        if host in self.sess_error:
+            raise self.sess_error[host]
+        return list(self.hsess.get(host, {}).values())
+
+    def sessions(self, host):
+        self.ops.append(("sessions", host))
+        return list(self.hsess.get(host, {}).values())
+
+    def session(self, host, sid):
+        self.ops.append(("session", host))
+        return self.hsess.get(host, {}).get(sid)
+
+    def create(self, host, profile, name, prompt, flags=None):
+        self.create_calls.append((host, profile, name, prompt, flags))
+        self.created.append((name, prompt))
+        return {"id": self.add_on(host, name, agent_profile=profile)}
+
+    def send(self, host, sid, text):
+        self.ops.append(("send", host))
+        self.sent.append((sid, text))
+
+    def delete(self, host, sid):
+        self.ops.append(("delete", host))
+        self.deleted.append(sid)
+        self.hsess.get(host, {}).pop(sid, None)
+
+
+def _labeled(tmp_path, mode="refine", hub_cls=FakeHub, **kw):
+    """Watcher past its baseline tick; add tickets with iss.set(...)."""
+    mk, iss, hub, clk, logs = make(tmp_path, mode=mode, hub_cls=hub_cls, **kw)
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.tick()
+    return mk, wt, iss, hub, clk, logs
+
+
+_BACK = {"refine": "BACKLOG", "lead": "REFINED"}
+
+
+@pytest.mark.parametrize("mode", ["refine", "lead"])
+def test_untagged_launch_is_the_exact_old_call(tmp_path, mode):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, mode)
+    iss.set(2, _BACK[mode], labels=["enhancement", "milestone:1-x"])
+    wt.tick()
+    assert hub.create_calls == [("mac", "p-claude", "PID-%s-2" % mode,
+                                 "/%s 2" % mode, None)]
+    assert "launched #2 as PID-%s-2 (s1)" % mode in logs
+    assert not hasattr(hub, "agents_calls")  # no /agents lookup
+    assert wt.s["tracked"]["2"]["host"] == "mac"
+    assert wt.s["tracked"]["2"]["profile"] == "p-claude"
+
+
+@pytest.mark.parametrize("mode", ["refine", "lead"])
+def test_model_and_effort_flags_in_order_prompt_last(tmp_path, mode):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, mode)
+    iss.set(2, _BACK[mode], labels=["effort:high", "model:opus"])
+    wt.tick()
+    assert hub.create_calls == [("mac", "p-claude", "PID-%s-2" % mode,
+                                 "/%s 2" % mode,
+                                 ["--model", "opus", "--effort", "high"])]
+    assert "launched #2 as PID-%s-2 (s1) on mac, profile p-claude, " \
+        "model opus, effort high" % mode in logs
+
+
+def test_model_only_flag(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path)
+    iss.set(2, "BACKLOG", labels=["model:claude-opus-4-7"])
+    wt.tick()
+    assert hub.create_calls[0][4] == ["--model", "claude-opus-4-7"]
+
+
+@pytest.mark.parametrize("mode", ["refine", "lead"])
+def test_host_and_profile_labels_pick_target(tmp_path, mode):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, mode, hub_cls=MultiHub)
+    iss.set(2, _BACK[mode], labels=["host:box", "profile:alt"])
+    wt.tick()
+    assert hub.create_calls == [("box", "alt", "PID-%s-2" % mode,
+                                 "/%s 2" % mode, None)]
+    tr = wt.s["tracked"]["2"]
+    assert (tr["host"], tr["profile"]) == ("box", "alt")
+    assert any(m.startswith("launched #2 as PID-%s-2 (s1) on box, profile alt"
+                            % mode) for m in logs)
+    assert hub.agents_calls == 1
+
+
+def test_profile_label_alone_resolves_single_host(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, hub_cls=MultiHub)
+    iss.set(2, "BACKLOG", labels=["profile:alt"])
+    wt.tick()
+    assert hub.create_calls[0][:2] == ("box", "alt")
+
+
+def test_agents_cached_once_per_tick(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, hub_cls=MultiHub)
+    iss.set(2, "BACKLOG", labels=["host:box"])
+    iss.set(3, "BACKLOG", labels=["host:box"])
+    wt.tick()
+    assert len(hub.created) == 2 and hub.agents_calls == 1
+
+
+# ---- fail-closed hold
+
+def test_invalid_labels_hold_without_cap_slot(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, max_sessions=1)
+    iss.set(2, "BACKLOG", labels=["model:opus --dangerously"])
+    iss.set(3, "BACKLOG")
+    wt.tick()
+    assert hub.created == [("PID-refine-3", "/refine 3")]
+    assert 2 in wt.s["queue"]
+    assert hub.create_calls[0][4] is None
+    held = [m for m in logs if "#2 held: invalid session labels" in m]
+    assert len(held) == 1 and "model 'opus --dangerously' not allowed" \
+        in held[0]
+    assert not any("#2 queued: cap" in m for m in logs)
+
+
+def test_held_logged_once_again_on_change_and_launches_when_fixed(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path)
+    iss.set(2, "BACKLOG", labels=["effort:ultra"])
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == []
+    held = lambda: [m for m in logs if m.startswith("#2 held:")]  # noqa: E731
+    assert held() == ["#2 held: invalid session labels "
+                      "(effort 'ultra' not allowed)"]
+    iss.set(2, "BACKLOG", labels=["effort:ultra", "model:BAD"])
+    wt.tick()
+    wt.tick()
+    assert len(held()) == 2
+    assert "model 'BAD' not allowed" in held()[1]
+    iss.set(2, "BACKLOG", labels=["effort:low"])
+    wt.tick()
+    assert hub.create_calls[0][3:] == ("/refine 2", ["--effort", "low"])
+    assert 2 not in wt.s["queue"]
+
+
+def test_held_reasons_joined_with_semicolon(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path)
+    iss.set(2, "BACKLOG", labels=["effort:ultra", "model:BAD", "host:"])
+    wt.tick()
+    m = [m for m in logs if m.startswith("#2 held:")]
+    assert len(m) == 1 and m[0].count("; ") == 2
+
+
+@pytest.mark.parametrize("labels,why", [
+    (["host:ghost"], "unknown"), (["host:off"], "offline"),
+    (["host:box", "profile:zzz"], "no profile zzz"),
+    (["profile:zzz"], "unknown")])
+def test_unavailable_host_or_profile_holds(tmp_path, labels, why):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, hub_cls=MultiHub)
+    hub.agents_list.append({"name": "off", "online": False,
+                            "profiles": {"p-claude": {}}})
+    iss.set(2, "BACKLOG", labels=labels)
+    wt.tick()
+    assert hub.created == [] and 2 in wt.s["queue"]
+    assert any(m.startswith("#2 held: invalid session labels") and why in m
+               for m in logs)
+
+
+def test_agents_lookup_failure_holds_then_recovers(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, hub_cls=MultiHub)
+    hub.agents_error = RuntimeError("boom")
+    iss.set(2, "BACKLOG", labels=["host:box"])
+    iss.set(3, "BACKLOG")
+    wt.tick()
+    assert hub.created == [("PID-refine-3", "/refine 3")]  # not the default
+    assert any("#2 held: invalid session labels (hub agents lookup failed"
+               in m for m in logs)
+    hub.agents_error = None
+    wt.tick()
+    assert hub.create_calls[-1][0] == "box"
+
+
+# ---- manual-only
+
+def test_manual_only_never_launched_and_released_when_removed(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead", max_sessions=1)
+    iss.set(2, "REFINED", labels=["manual-only", "model:opus"])
+    iss.set(3, "REFINED")
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == [("PID-lead-3", "/lead 3")]  # no cap slot taken
+    assert logs.count("#2 is manual-only, not launching") == 1
+    assert 2 in wt.s["queue"]
+    wt.max = 2  # ticket 3's session is still live
+    iss.set(2, "REFINED", labels=["model:opus"])
+    wt.tick()
+    wt.tick()
+    assert ("PID-lead-2", "/lead 2") in hub.created
+    assert hub.create_calls[-1][4] == ["--model", "opus"]
+
+
+def test_manual_only_orphan_not_relaunched_no_hub_calls(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
+                                           hub_cls=MultiHub, orphan_grace=0)
+    dead = hub.add_on("mac", "PID-lead-5", state="stopped")
+    iss.set(5, "IN_PROGRESS", labels=["manual-only"])
+    hub.ops.clear()
+    for _ in range(4):
+        wt.tick()
+    assert hub.created == [] and hub.deleted == []
+    assert mk.peek.calls == []
+    assert logs.count("#5 is manual-only, not relaunching") == 1
+    assert dead in hub.sess
+
+
+def test_manual_only_orphan_released_relaunches(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead", orphan_grace=0)
+    iss.set(5, "IN_PROGRESS", labels=["manual-only"])
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == []
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+
+
+def test_manual_only_live_session_not_adopted(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    iss.set(7, "IN_PROGRESS", labels=["manual-only"])
+    iss.set(8, "IN_PROGRESS")
+    hub.add("PID-lead-7")
+    s8 = hub.add("PID-lead-8")
+    wt = mk()
+    wt.tick()
+    assert {k: v["sid"] for k, v in wt.s["tracked"].items()} == {"8": s8}
+    assert "live session PID-lead-7: #7 is manual-only, not adopted" in logs
+
+
+# ---- multi-host servicing
+
+def _on_box(tmp_path, mode="lead", **kw):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, mode, hub_cls=MultiHub,
+                                           **kw)
+    iss.set(1, _BACK[mode], labels=["host:box"])
+    wt.tick()
+    sid = wt.s["tracked"]["1"]["sid"]
+    assert sid in hub.hsess["box"] and sid not in hub.sess
+    hub.ops.clear()
+    return mk, wt, iss, hub, clk, logs, sid
+
+
+def test_launch_exists_check_uses_target_host(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
+                                           hub_cls=MultiHub)
+    hub.add_on("mac", "PID-lead-1")  # same name, but on the other host
+    iss.set(1, "REFINED", labels=["host:box"])
+    wt.tick()
+    assert [c[0] for c in hub.create_calls] == ["box"]
+    assert ("sessions_strict", "box") in hub.ops
+    iss.set(2, "REFINED", labels=["host:box"])
+    hub.add_on("box", "PID-lead-2")
+    wt.tick()
+    assert len(hub.create_calls) == 1
+    assert "#2: session PID-lead-2 already exists, dropping" in logs
+
+
+def test_session_lookup_and_approve_on_target_host(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _on_box(tmp_path)
+    hub.hsess["box"][sid].update(waiting_for_input=True, prompt_context=PERM)
+    wt.tick()
+    assert ("session", "box") in hub.ops and ("send", "box") in hub.ops
+    assert ("session", "mac") not in hub.ops
+    assert ("send", "mac") not in hub.ops
+    assert hub.sent == [(sid, "\r")]
+
+
+def test_peek_uses_target_host(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _on_box(tmp_path)
+    hub.hsess["box"][sid].update(waiting_for_input=True, prompt_context="")
+    mk.peek.screens[sid] = PERM
+    wt.tick()
+    assert mk.peek.hosts and set(mk.peek.hosts) == {"box"}
+
+
+def test_done_session_deleted_on_target_host(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _on_box(tmp_path, "refine")
+    iss.set(1, "REFINED")
+    hub.hsess["box"][sid].update(waiting_for_input=True,
+                                 prompt_context=IDLE_BOX)
+    wt.tick()
+    assert hub.deleted == [sid] and ("delete", "box") in hub.ops
+    assert ("delete", "mac") not in hub.ops
+    assert "1" not in wt.s["tracked"]
+
+
+def test_nudge_sent_to_target_host(tmp_path):
+    mk, wt, iss, hub, clk, logs, sid = _on_box(tmp_path)
+    hub.hsess["box"][sid].update(waiting_for_input=True,
+                                 prompt_context=IDLE_BOX)
+    wt.tick()
+    clk.t += 11 * 60
+    wt.tick()
+    assert [h for op, h in hub.ops if op == "send"] == ["box", "box"]
+    assert hub.sent[0] == (sid, w.NUDGE_TEXT)
+
+
+def test_state_without_host_services_on_watcher_host(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
+                                           hub_cls=MultiHub)
+    iss.set(1, "REFINED")
+    wt.tick()
+    key = wt.s["tracked"]["1"]
+    sid = key["sid"]
+    del key["host"], key["profile"]  # state file from before #822
+    wt.save()
+    wt2 = mk()
+    assert "host" not in wt2.s["tracked"]["1"]
+    hub.sess[sid].update(waiting_for_input=True, prompt_context=PERM)
+    hub.ops.clear()
+    wt2.tick()
+    assert hub.sent == [(sid, "\r")]
+    assert ("session", "mac") in hub.ops and ("send", "mac") in hub.ops
+    assert not [o for o in hub.ops if o[1] == "box"]
+
+
+# ---- orphan scan per host
+
+def test_orphan_scan_checks_labeled_host_and_relaunches_there(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
+                                           hub_cls=MultiHub, orphan_grace=0)
+    iss.set(5, "IN_PROGRESS", labels=["host:box"])
+    wt.tick()
+    wt.tick()
+    assert ("sessions_strict", "box") in hub.ops
+    assert hub.create_calls[-1][:4] == ("box", "p-claude", "PID-lead-5",
+                                        "/lead 5")
+
+
+def test_orphan_live_session_on_labeled_host_not_relaunched(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
+                                           hub_cls=MultiHub, orphan_grace=0)
+    hub.add_on("box", "PID-lead-5")
+    iss.set(5, "IN_PROGRESS", labels=["host:box"])
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == []
+    assert any("#5 has session PID-lead-5 (not ours)" in m for m in logs)
+
+
+def test_orphan_dead_session_deleted_on_labeled_host(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
+                                           hub_cls=MultiHub, orphan_grace=0)
+    sid = hub.add_on("box", "PID-lead-5", state="stopped")
+    mk.peek.screens[sid] = "user@box ~ $ "
+    iss.set(5, "IN_PROGRESS", labels=["host:box"])
+    for _ in range(4):
+        wt.tick()
+    assert ("delete", "box") in hub.ops and ("delete", "mac") not in hub.ops
+    assert mk.peek.hosts and set(mk.peek.hosts) == {"box"}
+    assert hub.create_calls and hub.create_calls[-1][0] == "box"
+
+
+def test_orphan_scan_fails_closed_for_that_host_only(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
+                                           hub_cls=MultiHub, orphan_grace=0)
+    hub.sess_error["box"] = RuntimeError("down")
+    iss.set(5, "IN_PROGRESS", labels=["host:box"])
+    iss.set(6, "IN_PROGRESS")
+    for _ in range(4):
+        wt.tick()
+    assert hub.created == [("PID-lead-6", "/lead 6")]  # mac still scanned
+    skipped = [m for m in logs if m.startswith("orphan scan skipped for host")]
+    assert len(skipped) == 1 and "box" in skipped[0]
+
+
+def test_orphan_invalid_labels_skipped_and_held(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
+                                           hub_cls=MultiHub, orphan_grace=0)
+    iss.set(5, "IN_PROGRESS", labels=["host:ghost"])
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == []
+    assert any(m.startswith("#5 held: invalid session labels") for m in logs)
+
+
+# ---- adoption per host/profile
+
+def _adopt(tmp_path, labels, host, profile="p-claude", n=7):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", hub_cls=MultiHub)
+    iss.set(n, "IN_PROGRESS", labels=labels)
+    sid = hub.add_on(host, "PID-lead-%d" % n, agent_profile=profile)
+    wt = mk()
+    wt.tick()
+    return wt, hub, logs, sid
+
+
+def test_adoption_adopts_requested_profile_on_requested_host(tmp_path):
+    wt, hub, logs, sid = _adopt(tmp_path, ["host:box", "profile:alt"],
+                                "box", "alt")
+    tr = wt.s["tracked"]["7"]
+    assert tr["sid"] == sid and (tr["host"], tr["profile"]) == ("box", "alt")
+    assert hub.created == []
+
+
+def test_adoption_rejects_wrong_host(tmp_path):
+    wt, hub, logs, sid = _adopt(tmp_path, ["host:box"], "mac")
+    assert wt.s["tracked"] == {}
+    assert "live session PID-lead-7: host mac is not box, not adopted" \
+        in logs
+
+
+def test_adoption_rejects_wrong_profile(tmp_path):
+    wt, hub, logs, sid = _adopt(tmp_path, ["host:box", "profile:alt"],
+                                "box", "p-claude")
+    assert wt.s["tracked"] == {}
+    assert any("not adopted" in m and "'p-claude' is not alt" in m
+               for m in logs)
+
+
+def test_adoption_rejects_default_profile_when_ticket_asks_other(tmp_path):
+    wt, hub, logs, sid = _adopt(tmp_path, ["profile:alt"], "mac")
+    assert wt.s["tracked"] == {}
+    assert any("profile 'p-claude' is not alt, not adopted" in m
+               for m in logs)
+
+
+def test_adoption_unlabeled_ticket_requires_default_host(tmp_path):
+    wt, hub, logs, sid = _adopt(tmp_path, [], "mac")
+    assert wt.s["tracked"]["7"]["host"] == "mac"

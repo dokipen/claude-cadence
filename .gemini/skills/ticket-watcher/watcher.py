@@ -15,6 +15,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -722,10 +723,12 @@ class Hub:
         r = self._req("GET", "/agents/%s/sessions/%s" % (_q(host), _q(sid)))
         return unwrap_session(r)
 
-    def create(self, host, profile, name, prompt):
+    def create(self, host, profile, name, prompt, flags=None):
+        """flags: extra CLI args before the prompt, e.g. ["--model", "opus"]
+        (#822). The prompt stays last."""
         return self._req("POST", "/agents/%s/sessions" % _q(host), {
             "agent_profile": profile, "session_name": name,
-            "extra_args": [prompt]})
+            "extra_args": list(flags or []) + [prompt]})
 
     def send(self, host, sid, text):
         return self._req("POST", "/agents/%s/sessions/%s/input"
@@ -1140,13 +1143,121 @@ def _norm(t):
             "assignee": (t.get("assignee") or {}).get("login"),
             "blockers": [{"number": b.get("number"), "state": b.get("state"),
                           "id": b.get("id"), "title": b.get("title")}
-                         for b in (t.get("blockedBy") or [])]}
+                         for b in (t.get("blockedBy") or [])],
+            "labels": [lb["name"] for lb in (t.get("labels") or [])
+                       if isinstance(lb, dict) and lb.get("name")]}
 
 
 def blocker_label(b):
     if b.get("number") is not None:
         return "#%s" % b["number"]
     return str(b.get("title") or b.get("id") or "?")
+
+
+# ---------------------------------------------------------------- session labels
+
+# Per-ticket session settings from ticket labels (#822).
+SESSION_MODELS = ("opus", "sonnet", "haiku", "fable")
+SESSION_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+SESSION_KEYS = ("model", "effort", "profile", "host")
+MANUAL_ONLY = "manual-only"
+_MODEL_ID_RE = re.compile(r"claude-[a-z0-9]+(?:[-.][a-z0-9]+)*")
+_SESSION_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def _session_value_ok(key, v):
+    if key == "model":
+        return v in SESSION_MODELS or (
+            len(v) <= 64 and _MODEL_ID_RE.fullmatch(v) is not None)
+    if key == "effort":
+        return v in SESSION_EFFORTS
+    return _SESSION_NAME_RE.fullmatch(v) is not None  # profile, host
+
+
+def session_request(labels):
+    """Parse a ticket's label names into session settings (#822). Returns
+    (req, reasons): req maps each of model/effort/profile/host found to its
+    value, plus "manual": True for `manual-only`; reasons lists what is
+    invalid (a key given twice, an empty or disallowed value). Keys match
+    case-insensitively; values are kept as-is (stripped). Other labels are
+    ignored. Host/profile availability is checked separately (pick_host)."""
+    req, reasons, seen = {}, [], set()
+    for raw in labels or ():
+        if not isinstance(raw, str):
+            continue
+        label = raw.strip()
+        if label.lower() == MANUAL_ONLY:
+            req["manual"] = True
+            continue
+        key, sep, v = label.partition(":")
+        key = key.strip().lower()
+        if not sep or key not in SESSION_KEYS:
+            continue
+        v = v.strip()
+        if key in seen:
+            reasons.append("%s label given more than once" % key)
+            req.pop(key, None)
+            continue
+        seen.add(key)
+        if not v:
+            reasons.append("empty %s value" % key)
+        elif not _session_value_ok(key, v):
+            reasons.append("%s %r not allowed" % (key, v))
+        else:
+            req[key] = v
+    # One line per key: a key repeated three times is reported once.
+    reasons = list(collections.OrderedDict.fromkeys(reasons))
+    return req, reasons
+
+
+def session_flags(req):
+    """CLI args for a session request: --model, then --effort (#822)."""
+    flags = []
+    for k in ("model", "effort"):
+        if req.get(k):
+            flags += ["--" + k, req[k]]
+    return flags
+
+
+def _agent_online(a):
+    return bool(a.get("online", True))
+
+
+def _agent_has(a, profile):
+    return not profile or profile in (a.get("profiles") or {})
+
+
+def hosts_with(agents, profile):
+    """Names of online agents having `profile` (any agent when None)."""
+    return [a["name"] for a in agents
+            if _agent_online(a) and _agent_has(a, profile)]
+
+
+def pick_host(agents, profile, explicit=None, prefer=None):
+    """Host for a session of `profile` (#822), never exiting. `explicit`
+    must be a known, online agent having the profile. Otherwise `prefer`
+    (the watcher's own host) when it is online with the profile, else the
+    single online agent having it. Returns (host, None) or (None, reason)."""
+    if explicit:
+        a = next((a for a in agents if a.get("name") == explicit), None)
+        if a is None:
+            return None, "host %s is unknown" % explicit
+        if not _agent_online(a):
+            return None, "host %s is offline" % explicit
+        if not _agent_has(a, profile):
+            return None, "host %s has no profile %s" % (explicit, profile)
+        return explicit, None
+    cands = hosts_with(agents, profile)
+    if prefer is not None and prefer in cands:
+        return prefer, None
+    if len(cands) == 1:
+        return cands[0], None
+    if not cands:
+        if any(_agent_has(a, profile) for a in agents):
+            return None, "profile %s is on no online host" % profile
+        return None, "profile %s is unknown" % profile
+    return None, ("profile %s is on several online hosts (%s); add a host "
+                  "label" % (profile, ", ".join(cands)))
 
 
 # ---------------------------------------------------------------- watcher
@@ -1311,6 +1422,7 @@ class Watcher:
         self.hold = [re.compile(p) for p in hold]
         self._worked_reason = {}  # n -> reason last logged (in memory)
         self._all_sessions = None  # hub.all_sessions(), cached per tick
+        self._agents = None  # hub.agents() (or its error), cached per tick
         self.sleep = sleep
         self.peek = peek  # peek(host, sid) -> raw screen; may raise PeekUnavailable
         self.state_dir = state_dir
@@ -1411,6 +1523,60 @@ class Watcher:
         m = self._own_re.match(name or "")
         return int(m.group(1)) if m else None
 
+    # -- per-ticket session settings (#822)
+    def _hub_agents(self):
+        """hub.agents(), fetched at most once per tick (an error too)."""
+        if self._agents is None:
+            try:
+                self._agents = self.hub.agents()
+            except Exception as e:
+                self._agents = e
+        if isinstance(self._agents, Exception):
+            raise self._agents
+        return self._agents
+
+    def _target(self, t):
+        """Where and how ticket t's session runs, from its labels (#822).
+        Returns (target, reasons). target has host, profile, flags, model,
+        effort, manual and labeled (any session label given); it is None
+        when the labels are invalid (reasons says why: fail closed, never
+        the default). A manual-only ticket gets a target with manual set and
+        nothing resolved. Unlabeled tickets get the watcher's host and
+        profile without any hub call."""
+        req, reasons = session_request((t or {}).get("labels"))
+        if req.get("manual"):
+            return {"manual": True, "labeled": True, "host": None,
+                    "profile": None, "flags": []}, []
+        if reasons:
+            return None, reasons
+        tgt = {"manual": False, "host": self.host,
+               "profile": req.get("profile") or self.profile,
+               "flags": session_flags(req), "model": req.get("model"),
+               "effort": req.get("effort"),
+               "labeled": any(k in req for k in SESSION_KEYS)}
+        if "host" in req or "profile" in req:
+            try:
+                agents = self._hub_agents()
+            except Exception as e:
+                self._note_net(e)
+                return None, ["hub agents lookup failed (%s)"
+                              % type(e).__name__]
+            host, why = pick_host(agents, tgt["profile"], req.get("host"),
+                                  prefer=self.host)
+            if why:
+                return None, [why]
+            tgt["host"] = host
+        return tgt, []
+
+    def _log_held(self, n, reasons):
+        self.log_once(("labels-held", n, tuple(reasons)),
+                      "#%d held: invalid session labels (%s)"
+                      % (n, "; ".join(reasons)))
+
+    def _host_of(self, tr):
+        """Host of a tracked session; entries from before #822 have none."""
+        return tr.get("host") or self.host
+
     # -- tick
     def tick(self):
         self._peeks = 0
@@ -1419,6 +1585,7 @@ class Watcher:
             if new_tick:
                 new_tick()
         self._all_sessions = None
+        self._agents = None
         self._live_untracked = set()
         self._auth_hit = False
         self._net_hit = False
@@ -1635,14 +1802,15 @@ class Watcher:
                           "orphan scan skipped (hub reports no sessions "
                           "but %d are tracked)" % len(self.s["tracked"]))
             return queued()
-        by_name = {}
-        for x in sessions:
-            by_name.setdefault(x.get("name"), []).append(x)
+        by_host = {self.host: self._by_name(sessions)}
         prev = self.s["orphan_candidates"]
         now = self.clock()
         cands = {}
         for n in eligible:
-            same = by_name.get(self.name(n)) or []
+            host = self._orphan_host(n, ip[n], by_host)
+            if host is None:
+                continue  # manual-only, invalid labels, host unreadable
+            same = by_host[host].get(self.name(n)) or []
             if any(x.get("state") not in ("stopped", "error") for x in same):
                 self.log_once(("notours", n),
                               "#%d has session %s (not ours), not relaunching"
@@ -1658,11 +1826,11 @@ class Watcher:
                 continue  # grace period (no peeks, no gh calls)
             if not self._orphan_not_merged(n):
                 continue
-            if self._worked_outside(n):
+            if self._worked_outside(n, host):
                 del cands[str(n)]  # worked: restart the grace
                 continue
             if same:
-                res = self._orphan_clear_dead(n, same, prev_dead, now)
+                res = self._orphan_clear_dead(n, same, prev_dead, now, host)
                 if res == "alive":
                     del cands[str(n)]  # not dead: restart the grace
                 if res != "free":
@@ -1675,6 +1843,50 @@ class Watcher:
             self._enqueue(n)
         self.s["orphan_candidates"] = cands
         return queued()
+
+    @staticmethod
+    def _by_name(sessions):
+        by_name = {}
+        for x in sessions:
+            by_name.setdefault(x.get("name"), []).append(x)
+        return by_name
+
+    def _orphan_host(self, n, t, by_host):
+        """Host an orphan candidate's session belongs on, from its labels
+        (#822), with that host's sessions loaded into by_host (fail closed
+        per host). None skips the ticket this tick: manual-only, invalid
+        labels, or the host's session list is unreadable."""
+        tgt, reasons = self._target(t)
+        if tgt is None:
+            self._log_held(n, reasons)
+            return None
+        if tgt["manual"]:
+            self.log_once(("manual-orphan", n),
+                          "#%d is manual-only, not relaunching" % n)
+            return None
+        host = tgt["host"]
+        if host not in by_host:
+            try:
+                sessions = self.hub.sessions_strict(host)
+            except AuthExpired:
+                raise
+            except Exception as e:
+                by_host[host] = None
+                self.log_once(("orphan-skip", "err", host),
+                              "orphan scan skipped for host %s (%s)"
+                              % (host, "hub sessions: %r" % (e,)))
+                return None
+            mine = [k for k, tr in self.s["tracked"].items()
+                    if self._host_of(tr) == host]
+            if not sessions and mine:
+                by_host[host] = None
+                self.log_once(("orphan-skip", "empty", host),
+                              "orphan scan skipped for host %s (%s)"
+                              % (host, "hub reports no sessions but %d are "
+                                 "tracked there" % len(mine)))
+                return None
+            by_host[host] = self._by_name(sessions)
+        return host if by_host[host] is not None else None
 
     def _orphan_not_merged(self, n):
         """True when ticket n has no merged PR. Unknown (gh error) = False."""
@@ -1697,7 +1909,7 @@ class Watcher:
             return False
         return True
 
-    def _worked_outside(self, n):
+    def _worked_outside(self, n, host=None):
         """True when orphan candidate n looks worked outside a
         watcher-launched session (#762): a live session on any host whose
         name or worktree references #n (other than our own `<prefix>-lead-N`
@@ -1706,7 +1918,7 @@ class Watcher:
         fails closed (True: no relaunch)."""
         ours = self.s["launches"].get(str(n), 0) > 0
         try:
-            reason = self._session_ref(n)
+            reason = self._session_ref(n, host)
             if reason is None and self.local_work:
                 reason = self.local_work(n, ours)
         except AuthExpired:
@@ -1725,17 +1937,19 @@ class Watcher:
                       "relaunching" % (n, reason))
         return True
 
-    def _session_ref(self, n):
+    def _session_ref(self, n, host=None):
         """Reason when a live (not stopped/error) session on any agentd host
-        references #n. Our own lead name on our host is the caller's job;
+        references #n. Our own lead name on the ticket's host (`host`, else
+        ours; #822) is the caller's job;
         other sessions with our `<prefix>-` names (refine sessions, other
         tickets' leads) are this watcher's own and never count. A live
         session blocks for as long as it is live."""
         if self._all_sessions is None:
             self._all_sessions = self.hub.all_sessions()
         own = self.name(n)
+        host = host or self.host
         for a in self._all_sessions:
-            here = (a.get("agent_name") or a.get("name")) == self.host
+            here = (a.get("agent_name") or a.get("name")) == host
             for s in a.get("sessions") or []:
                 nm = s.get("name") or ""
                 if nm == own and here:
@@ -1750,7 +1964,7 @@ class Watcher:
                         a.get("agent_name") or a.get("name") or "?")
         return None
 
-    def _orphan_clear_dead(self, n, same, prev_dead, now):
+    def _orphan_clear_dead(self, n, same, prev_dead, now, host=None):
         """Hub-stopped same-name sessions of an orphan (hub `stopped` is not
         trusted). Each is peeked; only a screen that is positively a shell
         prompt (screen_is_shell_prompt) on two consecutive ticks counts as
@@ -1764,7 +1978,8 @@ class Watcher:
                           "relaunching" % (n, self.name(n)))
             return "alive"
         for sid in sids:
-            screen = self._peek({"sid": sid, "name": self.name(n)})
+            screen = self._peek({"sid": sid, "name": self.name(n),
+                                 "host": host or self.host})
             if screen is None:
                 # Unknown (peek cap / no websockets / error): keep the
                 # candidate (no dead marks carried over), retry next tick.
@@ -1787,7 +2002,7 @@ class Watcher:
             return "wait"
         for sid in sids:
             try:
-                self.hub.delete(self.host, sid)
+                self.hub.delete(host or self.host, sid)
             except AuthExpired:
                 raise
             except Exception as e:
@@ -1859,9 +2074,11 @@ class Watcher:
                 r += 1
         return r
 
-    def _track(self, n, sid, name, launched=None):
+    def _track(self, n, sid, name, launched=None, host=None, profile=None):
         self.s["tracked"][str(n)] = {
             "sid": sid, "name": name,
+            # Where the session runs (#822): servicing uses this host.
+            "host": host or self.host, "profile": profile or self.profile,
             "launched": self.clock() if launched is None else launched,
             "last_approve": 0, "human_since": None, "human_logged": False,
             "done_since": None, "misses": 0, "idle_since": None,
@@ -1872,38 +2089,65 @@ class Watcher:
         that no tracked entry covers were most likely launched by an earlier
         watcher killed before it saved. Track them, so they are serviced
         (approvals, nudges, cleanup) and count toward --max. Only sessions
-        of our --profile whose ticket is in a state this mode works (lead: REFINED or
-        IN_PROGRESS; refine: BACKLOG) are adopted; others are left alone but
-        still count toward the cap. Tickets a human took over (renamed
-        sessions) are left alone."""
-        sessions = self.hub.sessions_strict(self.host)  # raises: retry later
+        of the ticket's expected profile on its expected host (our --profile
+        and host, or its session labels, #822) whose ticket is in a state
+        this mode works (lead: REFINED or IN_PROGRESS; refine: BACKLOG) are
+        adopted; others are left alone but still count toward the cap.
+        Tickets a human took over (renamed sessions) and manual-only tickets
+        are left alone. Besides our host, the hosts that workable tickets'
+        labels name are scanned; any session-list error retries later."""
+        states = ("REFINED", "IN_PROGRESS") if self.mode == "lead" \
+            else ("BACKLOG",)
+        workable = {t["number"]: t for st in states
+                    for t in self.issues.list_state(st)}
+        targets = {}
+        for n, t in workable.items():
+            if t.get("labels"):
+                targets[n] = self._target(t)
+        hosts = [self.host] + sorted(
+            {tg["host"] for tg, _ in targets.values()
+             if tg is not None and not tg["manual"]} - {self.host})
+        found = []
+        for host in hosts:
+            lst = self.hub.sessions_strict(host)  # raises: retry later
+            found += [(host, x) for x in
+                      sorted(lst, key=lambda x: str(x.get("name")))]
         sids = {t.get("sid") for t in self.s["tracked"].values()}
+        default = {"manual": False, "host": self.host,
+                   "profile": self.profile}
         cands = []
-        for x in sorted(sessions, key=lambda x: str(x.get("name"))):
+        for host, x in found:
             n = self.own_number(x.get("name"))
             if n is None or not is_live(x) or not x.get("id") \
                     or x["id"] in sids or str(n) in self.s["tracked"] \
                     or n in self.s["adopted"]:
                 continue
-            if x.get("agent_profile") != self.profile:  # fail closed
-                self.log("live session %s: profile %r is not %s, not adopted"
-                         % (x["name"], x.get("agent_profile"), self.profile))
+            tgt, reasons = targets.get(n) or (default, [])
+            if tgt is None:  # fail closed: labels invalid
+                self._log_held(n, reasons)
                 continue
-            cands.append((n, x))
-        if not cands:
-            return
-        states = ("REFINED", "IN_PROGRESS") if self.mode == "lead" \
-            else ("BACKLOG",)
-        workable = {t["number"] for st in states
-                    for t in self.issues.list_state(st)}
+            if tgt["manual"]:
+                self.log("live session %s: #%d is manual-only, not adopted"
+                         % (x["name"], n))
+                continue
+            if x.get("agent_profile") != tgt["profile"]:  # fail closed
+                self.log("live session %s: profile %r is not %s, not adopted"
+                         % (x["name"], x.get("agent_profile"), tgt["profile"]))
+                continue
+            if host != tgt["host"]:
+                self.log("live session %s: host %s is not %s, not adopted"
+                         % (x["name"], host, tgt["host"]))
+                continue
+            cands.append((n, x, host))
         adopted = []
-        for n, x in cands:
+        for n, x, host in cands:
             if n not in workable:
                 self.log("live session %s: #%d is not %s, not adopted"
                          % (x["name"], n, " or ".join(states)))
                 continue
             # launched=0: age unknown, never taken for an early stop (#704)
-            self._track(n, x["id"], x["name"], launched=0)
+            self._track(n, x["id"], x["name"], launched=0, host=host,
+                        profile=x.get("agent_profile"))
             if n in self.s["queue"]:
                 self.s["queue"].remove(n)
             self._drop_orphan(n)
@@ -1951,7 +2195,7 @@ class Watcher:
             return  # everything stays queued
         by_num = dict(extra or {})
         by_num.update({t["number"]: t for t in src})
-        existing = None
+        existing = None  # host -> session names, fetched once per tick
         for n in self._launch_order(by_num):
             try:
                 if existing is None:
@@ -1959,7 +2203,7 @@ class Watcher:
                         lst = self.hub.sessions_strict(self.host)  # fail closed
                     else:
                         lst = self.hub.sessions(self.host)
-                    existing = {x["name"] for x in lst}
+                    existing = {self.host: {x["name"] for x in lst}}
                     self._count_live_untracked(lst)
                 self._launch_one(n, by_num, existing)
             except AuthExpired:
@@ -1985,12 +2229,25 @@ class Watcher:
 
     def _launch_one(self, n, by_num, existing):
         name = self.name(n)
-        if name in existing:
+        t = by_num.get(n)
+        # Session labels (#822) pick host, profile and flags. Manual-only and
+        # invalid labels keep the ticket queued without taking a cap slot.
+        tgt, reasons = self._target(t)
+        if tgt is None:
+            self._log_held(n, reasons)
+            return
+        if tgt["manual"]:
+            self.log_once(("manual", n), "#%d is manual-only, not launching"
+                          % n)
+            return
+        host = tgt["host"]
+        if host not in existing:  # fail closed: another host's list
+            existing[host] = {x["name"] for x in self.hub.sessions_strict(host)}
+        if name in existing[host]:
             self.log("#%d: session %s already exists, dropping" % (n, name))
             self.s["queue"].remove(n)
             self._drop_orphan(n)
             return
-        t = by_num.get(n)
         if self.mode == "lead" and t is None:  # left REFINED
             self.log("#%d left REFINED, dropping" % n)
             self.s["queue"].remove(n)
@@ -2021,8 +2278,11 @@ class Watcher:
                 return
             if self._being_worked(n, t):
                 return  # stays queued; re-checked every tick
-        r = self.hub.create(self.host, self.profile, name,
-                            "/%s %d" % (self.mode, n))
+        args = (host, tgt["profile"], name, "/%s %d" % (self.mode, n))
+        if tgt["flags"]:
+            r = self.hub.create(*args, flags=tgt["flags"])
+        else:  # unlabeled: the exact pre-#822 call
+            r = self.hub.create(*args)
         sid = (r or {}).get("id") or ((r or {}).get("session") or {}).get("id")
         if not sid:
             self.log_once(("noid", n), "#%d: launch returned no id: %r" % (n, r))
@@ -2032,10 +2292,16 @@ class Watcher:
             self.log("orphan #%d (IN_PROGRESS, no session): relaunching" % n)
             self._drop_orphan(n)
         self.s["launches"][str(n)] = self.s["launches"].get(str(n), 0) + 1
-        self._track(n, sid, name)
-        existing.add(name)
+        self._track(n, sid, name, host=host, profile=tgt["profile"])
+        existing[host].add(name)
         self.persist()  # a kill later in this tick must not lose it (#772)
-        self.log("launched #%d as %s (%s)" % (n, name, sid))
+        if not tgt["labeled"]:
+            self.log("launched #%d as %s (%s)" % (n, name, sid))
+        else:
+            self.log("launched #%d as %s (%s) on %s, profile %s%s"
+                     % (n, name, sid, host, tgt["profile"],
+                        "".join(", %s %s" % (k, tgt[k])
+                                for k in ("model", "effort") if tgt[k])))
 
     def _being_worked(self, n, t):
         """True when ticket n is already being worked outside this watcher:
@@ -2113,7 +2379,8 @@ class Watcher:
         self._peeks += 1
         tr["peeked_at"] = self.clock()
         try:
-            return strip_ansi(drop_ghost(self.peek(self.host, tr["sid"])))
+            return strip_ansi(drop_ghost(self.peek(self._host_of(tr),
+                                                    tr["sid"])))
         except PeekUnavailable:
             self._no_peek_notice(tr)
         except Exception as e:
@@ -2153,7 +2420,7 @@ class Watcher:
     def _service_one(self, key, tr):
         now = self.clock()
         n = int(key)
-        sess = self.hub.session(self.host, tr["sid"])
+        sess = self.hub.session(self._host_of(tr), tr["sid"])
         if sess is None:
             tr["misses"] = tr.get("misses", 0) + 1
             if tr["misses"] >= 2:
@@ -2353,7 +2620,7 @@ class Watcher:
             tr["human_since"] = None
             tr["human_logged"] = False
             if now - tr["last_approve"] >= 20:
-                self.hub.send(self.host, tr["sid"], "\r")
+                self.hub.send(self._host_of(tr), tr["sid"], "\r")
                 tr["last_approve"] = now
                 self.log("#%d approved: %s" % (n, snippet(ctx)))
         elif files:
@@ -2372,7 +2639,7 @@ class Watcher:
                 if now - (tr.get("last_nudge") or 0) >= NUDGE_INTERVAL:
                     tr["last_nudge"] = now
                     try:
-                        self.hub.send(self.host, tr["sid"], "\r")
+                        self.hub.send(self._host_of(tr), tr["sid"], "\r")
                         self.log("#%d: re-sent Enter for unsent nudge" % n)
                     except AuthExpired:
                         raise
@@ -2410,7 +2677,7 @@ class Watcher:
             # never delete a hub-stopped/error session on timeout alone
             if idle_ok or (timed_out and state not in ("stopped", "error")) \
                     or (timed_out and kind == IDLE):
-                self.hub.delete(self.host, tr["sid"])
+                self.hub.delete(self._host_of(tr), tr["sid"])
                 self._untrack(key)
                 self.log("#%d done (%s), deleted %s" % (n, tstate, tr["name"]))
             elif timed_out and down:
@@ -2448,7 +2715,7 @@ class Watcher:
             return False
         if now - tr["idle_since"] < self.refine_idle_reap * 60:
             return False
-        self.hub.delete(self.host, tr["sid"])
+        self.hub.delete(self._host_of(tr), tr["sid"])
         self._untrack(key)
         self.log("#%d refine finished but ticket still BACKLOG: %s"
                  % (n, snippet(ctx)))
@@ -2466,7 +2733,7 @@ class Watcher:
         if last is not None and now - last < NUDGE_INTERVAL:
             return
         try:
-            self.send_message(self.host, tr["sid"], NUDGE_TEXT)
+            self.send_message(self._host_of(tr), tr["sid"], NUDGE_TEXT)
         except EnterUnsent as e:
             self.log_once(("nudge-unsent", n),
                           "nudge text left unsent in #%d input (%r)"
@@ -2489,7 +2756,7 @@ class Watcher:
         (shell prompt) screen; blank/unavailable peeks are unknown."""
         if self.mode == "refine":
             if dead:
-                self.hub.delete(self.host, tr["sid"])
+                self.hub.delete(self._host_of(tr), tr["sid"])
                 self._untrack(key)
                 self.log("#%d session %s and screen is dead, deleted and "
                          "untracked" % (n, state))
@@ -2499,7 +2766,7 @@ class Watcher:
             return False
         if state == "stopped" and now - tr["launched"] <= 120:
             if dead:
-                self.hub.delete(self.host, tr["sid"])
+                self.hub.delete(self._host_of(tr), tr["sid"])
                 if self.s["launches"].get(key, 0) < 3:
                     self.log("#%d stopped early (agentd #704), relaunching" % n)
                     self._enqueue(n)
@@ -2551,11 +2818,11 @@ def resolve_host(hub, profile, explicit):
         for a in hub.all_sessions():
             if any(s["id"] == sid for s in a.get("sessions", [])):
                 return a["agent_name"]
-    cands = [a["name"] for a in hub.agents()
-             if a.get("online", True)
-             and (not profile or profile in (a.get("profiles") or {}))]
-    if len(cands) == 1:
-        return cands[0]
+    agents = hub.agents()
+    host, _ = pick_host(agents, profile)
+    if host:
+        return host
+    cands = hosts_with(agents, profile)
     sys.exit("cannot determine host (%d candidates: %s); pass --host"
              % (len(cands), cands))
 
@@ -2929,6 +3196,50 @@ def issues_self_login(run=subprocess.run):
     return m.group(1) if m else None
 
 
+ISSUES_CLI_FIX = ("build services/issues-cli from current source (npm ci && "
+                  "npm run build) and put it on PATH: `npm link` there, or a "
+                  "shim running `node <repo>/services/issues-cli/dist/index.js"
+                  " \"$@\"` first on PATH")
+
+
+def issues_cli_api_url(env=None, home=None):
+    """The issues API URL the `issues` CLI will use, mirroring its getApiUrl
+    (services/issues-cli/src/config.ts): a non-empty ISSUES_API_URL, then a
+    truthy apiUrl in ~/.issues-cli/config.json. None when it would fall back
+    to its http://localhost:4000 default (#815)."""
+    env = os.environ if env is None else env
+    if env.get("ISSUES_API_URL"):
+        return env["ISSUES_API_URL"]
+    home = home or os.path.expanduser("~")
+    try:
+        with open(os.path.join(home, ".issues-cli", "config.json")) as f:
+            url = json.load(f).get("apiUrl")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return url or None
+
+
+def preflight(hub_url, env=None, which=shutil.which, home=None):
+    """Host prerequisites, checked once at startup so a missing one is one
+    clear line instead of an IssuesError on every tick (#815). Returns that
+    line, or None when all are present."""
+    missing = []
+    if not which("issues"):
+        missing.append("`issues` CLI not found on PATH (%s)" % ISSUES_CLI_FIX)
+    if not issues_cli_api_url(env, home):
+        missing.append("no issues API URL, so the CLI would use "
+                       "http://localhost:4000 (export ISSUES_API_URL=<graphql "
+                       "URL, e.g. https://cadence.example.com/graphql> or set "
+                       "apiUrl in ~/.issues-cli/config.json; for a local "
+                       "server, export ISSUES_API_URL=http://localhost:4000)")
+    if not hub_url:
+        missing.append("no agent-hub URL (export CADENCE_API_URL=<hub base "
+                       "URL, e.g. https://cadence.example.com> or pass --hub)")
+    if not missing:
+        return None
+    return "watcher prerequisites missing: " + "; ".join(missing)
+
+
 def cmd_peek(args):
     api = os.environ.get("CADENCE_API_URL", "").rstrip("/")
     hub_url = args.hub or (api + "/api/v1" if api else "")
@@ -3007,8 +3318,9 @@ def main(argv=None):
                      "in CLAUDE.md; this watcher only supports issues-api")
     api = os.environ.get("CADENCE_API_URL", "").rstrip("/")
     hub_url = args.hub or (api + "/api/v1" if api else "")
-    if not hub_url:
-        sys.exit("set CADENCE_API_URL or pass --hub")
+    problem = preflight(hub_url)
+    if problem:
+        sys.exit(problem)
     try:
         hub = Hub(hub_url)
     except ValueError as e:

@@ -134,6 +134,8 @@ An issue is refined when it has ALL of:
 
 **Blockers are links, never labels.** Never add a `blocked` label. Record each real blocker only as a block link (the GitHub dependencies API, or `mcp__issues__ticket_block_add`). Open blockers do not keep a ticket out of `REFINED`: when every other criterion is met, refine it. The links enforce the wait, because the state machine refuses `IN_PROGRESS` while a blocker is open and `/lead-watch` does not launch the ticket until every blocker closes. Then it starts on its own.
 
+**Session labels are launch controls.** `model:<name>`, `effort:<level>`, `profile:<name>`, `host:<name>` and `manual-only` tell `/lead-watch` and `/refine-watch` how to launch the ticket's session (allowed values: **Per-ticket session settings** in `skills/ticket-watcher/SKILL.md`; an invalid one holds the ticket). Keep any that are already on the ticket. You may suggest `model:`/`effort:` in the refinement comment when the work warrants it (e.g. `effort:high` or `model:opus` for a spike or a tricky design, `model:sonnet` for a trivial docs fix), but do not add `profile:`, `host:` or `manual-only` unless the ticket or a human asks for it. A label must exist before it can be applied; with the Issues API, create a missing one first (`issues label create --name <name> --color <hex>`, then `mcp__issues__label_list` to get its ID).
+
 ## Quick Reference
 
 ### Estimate Scale
