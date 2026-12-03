@@ -109,7 +109,8 @@ _INPUT_LINE = re.compile(r"^[ \t]*[❯>][ \t\xa0]?(.*)$", re.M)
 # turn (#831): `Auto mode: edits & safe commands auto-approved (shift+tab to
 # cycle)`. It is drawn grey, not dim, so drop_ghost keeps it.
 _AGY_MODE_HINT = re.compile(
-    r"[\w-]+(?: [\w-]+)? mode: .*\(shift\+tab to cycle\)", re.I)
+    r"(?:auto|plan|accept-edits|default) mode: [^\n]*"
+    r"\(shift\+tab to cycle\)", re.I)
 
 
 def idle_input_text(ctx):
@@ -699,6 +700,12 @@ _AGY_FILE_HEADERS = {"create file": "Create file", "pending edit": "Edit file",
                      "edit file": "Edit file", "write file": "Write file",
                      "overwrite file": "Overwrite file"}
 _AGY_TRUNCATED = re.compile(r"(?:\.\.\.|…)\s*$")
+# Headers a dialog top may have; any other line is never a top.
+_AGY_HEADERS = frozenset(["command"]) | frozenset(_AGY_FILE_HEADERS)
+# A file dialog's path line: `/repo/x.md  +1 -1` (the +/- counts optional).
+_AGY_PATH_LINE = re.compile(r"^[\w./@+~-]+(?:\s+\+\d+)?(?:\s+-\d+)?$")
+_AGY_REQUEST = re.compile(r"^\s*Requesting permission for:", re.I)
+_AGY_FORGE_SCAN = 12  # lines above a top searched for a forged one
 
 AgyMenu = collections.namedtuple(
     "AgyMenu", "question option1 selected nav q lines")
@@ -758,9 +765,12 @@ def is_agy_permission(ctx):
 
 def agy_prompt_dialog(ctx, max_lines=60):
     """Dialog for the agy approval dialog at the screen's tail, in the shape
-    prompt_dialog() returns, for the hold list. The top is the nearest line
-    right above a `────` rule within `max_lines` above the question (the
-    header, at column 0). A command dialog yields header, body and question;
+    prompt_dialog() returns, for the hold list. The top is the nearest
+    known header (`Command`, `Create file`, `Pending edit`, ...) at column 0
+    right above a `────` rule within `max_lines` above the question (none:
+    `top_found` is False and the caller holds the dialog), widened upward
+    past any other top or `Requesting permission for:` line close above it,
+    which only a command posing as a dialog can put there. A command dialog yields header, body and question;
     a file dialog yields its header mapped to Claude's (`Pending edit` ->
     `Edit file`, so the file patterns apply), the path line and the
     question, never the diff. A command whose last line ends in `...` was
@@ -769,20 +779,39 @@ def agy_prompt_dialog(ctx, max_lines=60):
     if m is None:
         return Dialog("", False, [])
     lines, q = m.lines, m.q
-    top = None
-    for i in range(q - 1, max(0, q - max_lines), -1):
-        h = lines[i - 1]
-        if _RULE.match(lines[i]) and h.strip() and not _RULE.match(h) \
-                and _indent(h) == 0:
-            top = i - 1
-            break
+    lo = max(0, q - max_lines)
+
+    def is_top(i):  # a known header at column 0 right above a rule
+        return lines[i].strip().lower() in _AGY_HEADERS \
+            and _indent(lines[i]) == 0 and i + 1 < q \
+            and _RULE.match(lines[i + 1]) is not None
+
+    # Nearest known header + rule above the question. Unknown headers are
+    # never a top, so an unknown dialog is held, not approved.
+    top = next((i for i in range(q - 2, lo - 1, -1) if is_top(i)), None)
     if top is None:
-        window = lines[max(0, q - max_lines):q + 1]
-        return _dialog([x.strip() for x in window], [], False)
+        return _dialog([x.strip() for x in lines[lo:q + 1]], [], False)
+    # agy draws a command's continuation lines at column 0, so a command can
+    # carry its own `Command` + `────` lines and pose as the top, hiding its
+    # real first lines (#923 review). A real top has no other top and no
+    # `Requesting permission for:` line within _AGY_FORGE_SCAN lines above
+    # it (a shown command is at most ~8 lines). If one is there, widen to
+    # it, repeatedly: the hold list then sees the whole command (only more
+    # text is matched, never less).
+    outer = top
+    while True:
+        hits = [i for i in range(max(lo, outer - _AGY_FORGE_SCAN), outer)
+                if is_top(i) or _AGY_REQUEST.match(lines[i])]
+        if not hits:
+            break
+        outer = min(hits)
     header = lines[top].strip()
     rest = [x for x in lines[top + 2:q] if x.strip()]
     file_header = _AGY_FILE_HEADERS.get(header.lower())
-    if file_header:
+    # A file dialog asks about a file and starts with a path line; anything
+    # else is matched in full, diff included (fails closed).
+    if outer == top and file_header and "file" in m.question.lower() \
+            and rest and _AGY_PATH_LINE.match(rest[0].strip()):
         extra = []
         if len(rest) >= 2:
             cont = rest[1].strip()
@@ -790,6 +819,9 @@ def agy_prompt_dialog(ctx, max_lines=60):
                 extra.append(file_header + " " + rest[0].strip() + cont)
         return _dialog([file_header] + [x.strip() for x in rest[:1]]
                        + [m.question], extra, True)
+    if outer != top:
+        header = lines[outer].strip()
+        rest = [x for x in lines[outer + 1:q] if x.strip()]
     truncated = bool(rest) and bool(_AGY_TRUNCATED.search(rest[-1]))
     return _dialog([header] + [x.strip() for x in rest] + [m.question], [],
                    True, truncated)
