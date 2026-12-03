@@ -1,6 +1,7 @@
 import { useState, useRef, useCallback, useEffect, forwardRef, useImperativeHandle } from "react";
 import { createSession } from "../api/agentHubClient";
 import { useAgents, useAgentProfiles } from "../hooks/useAgents";
+import { isClaudeProfile } from "../utils/claudeProfile";
 import type { Session } from "../types";
 import styles from "../styles/agents.module.css";
 
@@ -32,6 +33,9 @@ export const AgentLauncher = forwardRef<AgentLauncherHandle, AgentLauncherProps>
   const { agents, loading: agentsLoading, error: agentsError } = useAgents(repoUrl);
   const profiles = useAgentProfiles(repoUrl, agents);
   const singleMatch = profiles.length === 1;
+  // Launch commands are Claude Code slash commands, so default to a Claude
+  // profile rather than whichever sorts first (e.g. `<repo>-agy`, #832).
+  const defaultProfile = profiles.find((e) => isClaudeProfile(e.profileName, e.profile, repoUrl)) ?? profiles[0];
 
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
@@ -45,11 +49,11 @@ export const AgentLauncher = forwardRef<AgentLauncherHandle, AgentLauncherProps>
     if (profiles.length === 0) return;
     setSelectedKey((prev) => {
       const stillPresent = prev !== null && profiles.some((e) => `${e.agent}/${e.profileName}` === prev);
-      return stillPresent ? prev : `${profiles[0].agent}/${profiles[0].profileName}`;
+      return stillPresent ? prev : `${defaultProfile.agent}/${defaultProfile.profileName}`;
     });
-  }, [profiles]);
+  }, [profiles, defaultProfile]);
 
-  const selected = profiles.find((e) => `${e.agent}/${e.profileName}` === selectedKey) ?? profiles[0];
+  const selected = profiles.find((e) => `${e.agent}/${e.profileName}` === selectedKey) ?? defaultProfile;
 
   const handleLaunch = useCallback(async () => {
     if (!selected) return;
