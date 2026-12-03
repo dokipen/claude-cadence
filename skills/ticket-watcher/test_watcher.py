@@ -2133,6 +2133,21 @@ def _lead(tmp_path, **kw):
     return mk, wt, iss, hub, clk, logs
 
 
+def test_orphan_not_relaunched_when_own_login_unknown(tmp_path):
+    # Fail closed (#833): our own lead's orphan is assigned too, and with
+    # the login unknown it cannot be told apart from someone else's claim.
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, self_login=None)
+    assert sum("own issues login unknown" in m for m in logs) == 1  # startup
+    wt.s["launches"]["5"] = 1  # an orphan of our own lead
+    iss.set(5, "IN_PROGRESS", assignee="me")
+    for _ in range(3):
+        wt.tick()
+    assert hub.created == []
+    assert any("#5 already being worked: assigned to me (own login "
+               "unknown)" in m for m in logs)
+    assert sum("own issues login unknown" in m for m in logs) == 1
+
+
 def test_orphan_relaunched_once_and_logged(tmp_path):
     mk, wt, iss, hub, clk, logs = _lead(tmp_path)
     iss.set(5, "IN_PROGRESS")

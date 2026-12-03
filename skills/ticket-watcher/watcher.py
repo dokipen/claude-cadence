@@ -1541,6 +1541,10 @@ class Watcher:
                 self.log_once(("adopterr", repr(e)),
                               "startup adoption skipped (hub sessions: %r), "
                               "retrying next tick" % (e,))
+        if self.mode == "lead" and not self.self_login:
+            self.log_once(("noself",), "own issues login unknown: "
+                          "assigned tickets are not launched (pass "
+                          "--self-login)")
         src = self.issues.list_state(self.source)
         nums = sorted(t["number"] for t in src)
         seen = set(self.s["seen"])
