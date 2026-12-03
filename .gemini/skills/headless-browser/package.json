@@ -1,9 +1,0 @@
-{
-  "name": "agentd-browser-tools",
-  "version": "1.0.0",
-  "private": true,
-  "description": "Pinned Playwright MCP for the headless-browser skill. install-host.sh installs it with npm ci.",
-  "dependencies": {
-    "@playwright/mcp": "0.0.86"
-  }
-}

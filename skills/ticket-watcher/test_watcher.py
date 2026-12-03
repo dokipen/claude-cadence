@@ -6134,11 +6134,10 @@ WATCH_COMMANDS = ("commands/refine-watch/SKILL.md",
 
 
 def _repo_file(rel):
-    """`rel` under the repo; the .gemini mirror keeps commands in skills/."""
-    path = os.path.join(_REPO, rel)
-    if not os.path.exists(path) and rel.startswith("commands/"):
-        path = os.path.join(_REPO, "skills/" + rel[len("commands/"):])
-    return path
+    """`rel` under the repo root."""
+    return os.path.join(_REPO, rel)
+
+
 _CONV_RE = re.compile(r"%[-#0 +]*\d*(?:\.\d+)?[sdrgf]")
 
 # Lines a human or the monitoring agent must see (and act on, or pair with
