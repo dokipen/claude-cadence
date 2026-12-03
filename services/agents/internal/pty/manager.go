@@ -76,7 +76,7 @@ type session struct {
 	ioctlMu   sync.RWMutex // held for read around ioctls on master; held for write while closing it
 	closed    bool         // set under ioctlMu when master is closed; guards ioctls against fd teardown
 	slavePath string       // /dev/pts/N path of the slave side of the PTY
-	sizeMu    sync.Mutex   // serialises PTY resizes (client resizes and repaint) and size-frame sends across connections
+	sizeMu    sync.Mutex   // serialises PTY resizes (client resizes and repaint) and size-frame queueing across connections; never held across a network write
 	repaintMu sync.Mutex   // held for the whole of a forceRepaint (bump, gap, restore)
 	// repaintRestore is the size a running repaint will restore once its
 	// gap ends, or nil when no repaint bump is in effect. Guarded by sizeMu.
@@ -191,35 +191,41 @@ func (s *session) logicalSizeLocked() (*pty.Winsize, error) {
 // to every connected viewer, the sender included. A resize to the current
 // size sends nothing.
 //
-// sizeMu is held across the resize and the broadcast so concurrent resizes
-// reach every viewer in the order they were applied, and so a connection
-// registering in ServeTerminalTimeout (which takes sizeMu too) either sees
-// the new size in its initial frame or is in the broadcast list. s.mu is
-// held only to copy the writer list, as in emit.
+// No network write happens under sizeMu. Under sizeMu the new size is only
+// stored in each writer's latest-wins pendingSize slot (see connWriter);
+// the frames are sent afterwards, on one goroutine per writer that needs a
+// flush, so a viewer that stops reading delays neither this resize, the
+// sender's read loop, other viewers, nor new connections. Storing the slots
+// under sizeMu, in the order the resizes were applied, means each slot ends
+// up holding the latest size; a connection registering in
+// ServeTerminalTimeout (which takes sizeMu around addWriter) either has the
+// new size in its initial slot or is in the writer list here. s.mu is held
+// only to copy the writer list, as in emit.
 func (s *session) applyClientResize(cols, rows uint16) {
+	var toFlush []*connWriter
 	s.sizeMu.Lock()
-	defer s.sizeMu.Unlock()
 	before, beforeErr := s.logicalSizeLocked()
 	if err := s.setsize(&pty.Winsize{Rows: rows, Cols: cols}); err != nil {
+		s.sizeMu.Unlock()
 		return
 	}
 	// A client resize supersedes any repaint bump in progress.
 	s.repaintRestore = nil
 	after, err := s.getsize()
-	if err != nil {
-		return
-	}
-	if beforeErr == nil && before.Rows == after.Rows && before.Cols == after.Cols {
-		return
-	}
-	frame := sizeFrame(after)
-	s.mu.Lock()
-	writers := append([]io.Writer(nil), s.writers...)
-	s.mu.Unlock()
-	for _, w := range writers {
-		if sw, ok := w.(sizeFrameWriter); ok {
-			_ = sw.writeSizeFrame(frame)
+	if err == nil && (beforeErr != nil || before.Rows != after.Rows || before.Cols != after.Cols) {
+		frame := sizeFrame(after)
+		s.mu.Lock()
+		writers := append([]io.Writer(nil), s.writers...)
+		s.mu.Unlock()
+		for _, w := range writers {
+			if cw, ok := w.(*connWriter); ok && cw.setPendingSize(frame) {
+				toFlush = append(toFlush, cw)
+			}
 		}
+	}
+	s.sizeMu.Unlock()
+	for _, cw := range toFlush {
+		go cw.flushSize()
 	}
 }
 
@@ -654,26 +660,76 @@ func sizeFrame(ws *pty.Winsize) []byte {
 	return append(frame, payload...)
 }
 
-// sizeFrameWriter is implemented by session writers that can send a raw
-// size frame to their connection. Writers that do not implement it are
-// skipped when sizes are broadcast.
-type sizeFrameWriter interface {
-	writeSizeFrame(frame []byte) error
-}
-
-// connWriter sends PTY output to one terminal connection. It is used by
-// pointer so a connection can find and remove its own entry in
+// connWriter sends PTY output and size frames to one terminal connection. It
+// is used by pointer so a connection can find and remove its own entry in
 // session.writers.
+//
+// Locking. Size changes reach a connection through pendingSize, a
+// latest-wins slot guarded by wmu: setting it never writes to the network,
+// so it may be done while s.mu or sizeMu is held. Every frame this
+// connection sends (size frames, live output, the snapshot replay) is
+// written while holding sendMu, and a pending size is always swapped out
+// and written under sendMu before any other frame. sendMu may be held across
+// a network write, so it is per connection and is never acquired while s.mu
+// or sizeMu is held. The lock order is sendMu, then sizeMu, then s.mu, then
+// wmu. Together these mean that sizes reach the connection in the order they
+// were applied (superseded ones may be skipped), that a size change is never
+// overtaken by output written after it, and that a stalled connection only
+// blocks goroutines writing to that connection.
 type connWriter struct {
 	writeFrame func([]byte) error // sends '0' + data
 	writeRaw   func([]byte) error // sends data as-is (already framed)
+
+	sendMu sync.Mutex // held across each frame write to the connection
+
+	wmu         sync.Mutex // guards pendingSize; never held across a write
+	pendingSize []byte     // latest size frame not yet sent, or nil
 }
 
-func (w *connWriter) writeSizeFrame(frame []byte) error {
-	return w.writeRaw(frame)
+// setPendingSize stores frame as the size to send next, replacing any
+// older one not yet sent. It reports whether the slot was empty, in which
+// case the caller must arrange a flushSize; otherwise a flush is already due.
+func (w *connWriter) setPendingSize(frame []byte) bool {
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	wasEmpty := w.pendingSize == nil
+	w.pendingSize = frame
+	return wasEmpty
 }
 
+// takePendingSizeLocked swaps the pending size out. The caller holds sendMu,
+// so the frame it returns is written before any newer one can be taken.
+func (w *connWriter) takePendingSizeLocked() []byte {
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	frame := w.pendingSize
+	w.pendingSize = nil
+	return frame
+}
+
+// flushPendingLocked writes the pending size frame, if any. The caller
+// holds sendMu.
+func (w *connWriter) flushPendingLocked() error {
+	if frame := w.takePendingSizeLocked(); frame != nil {
+		return w.writeRaw(frame)
+	}
+	return nil
+}
+
+// flushSize writes the pending size frame, if any. It must not be called
+// with s.mu or sizeMu held.
+func (w *connWriter) flushSize() {
+	w.sendMu.Lock()
+	defer w.sendMu.Unlock()
+	_ = w.flushPendingLocked() // best-effort, like the output writes
+}
+
+// Write sends p as a '0' output frame, after any pending size frame. emit
+// calls it without holding s.mu.
 func (w *connWriter) Write(p []byte) (int, error) {
+	w.sendMu.Lock()
+	defer w.sendMu.Unlock()
+	_ = w.flushPendingLocked()
 	if err := w.writeFrame(p); err != nil {
 		return 0, err
 	}
@@ -682,10 +738,10 @@ func (w *connWriter) Write(p []byte) (int, error) {
 
 // addWriter registers w to receive PTY output and returns the ring buffer
 // snapshot taken at that instant. If initial is non-nil it is called just
-// before registering, under s.mu, so whatever it writes to the connection
-// precedes every live output chunk emit sends to w. Both happen under s.mu, which emit holds
-// while it writes the ring buffer and copies the writer list, so no output
-// is missed or duplicated between the snapshot and the first live write.
+// before registering, under s.mu; it must not write to the network. Both
+// happen under s.mu, which emit holds while it writes the ring buffer and
+// copies the writer list, so no output is missed or duplicated between the
+// snapshot and the first live write.
 func (s *session) addWriter(w io.Writer, initial func()) []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -722,7 +778,9 @@ func (s *session) removeWriter(w io.Writer) {
 //   - Server->Client text frame: byte '0' + raw terminal bytes
 //   - Server->Client text frame: byte '3' + JSON size {"columns":C,"rows":R}
 //     (sizeFramePrefix): sent first on connect and to every viewer whenever a
-//     client resize changes the PTY size
+//     client resize changes the PTY size. Sizes are latest-wins: a size
+//     superseded before it was sent may be skipped, but the last size frame
+//     a connection receives is always the PTY's current size
 //   - Client->Server text frame: byte '0' + input bytes (write to PTY)
 //   - Client->Server text frame: byte '1' + JSON resize {"columns":C,"rows":R}
 //
@@ -780,26 +838,34 @@ func (m *PTYManager) ServeTerminalTimeout(ctx context.Context, id string, conn *
 	// of the session keep receiving output (#806).
 	//
 	// emit releases sess.mu before calling w.Write, so the fan-out does not
-	// hold sess.mu while writing to the conn. Concurrent writes to the same
-	// *websocket.Conn from the PTY goroutine and the snapshot replay below are
-	// safe because coder/websocket serialises writes internally.
+	// hold sess.mu while writing to the conn. No websocket write happens
+	// under sess.mu or sizeMu (see connWriter for the locking rules).
 	//
-	// The PTY size goes out as this connection's first frame. It is written
-	// in addWriter's initial hook, under sess.mu before the writer is
-	// registered, so no live output can precede it; sizeMu is held around
-	// the whole registration so a concurrent client resize either lands
-	// before (and is reflected here) or after (and is broadcast to this
-	// writer). If the size cannot be read the frame is skipped. Holding
-	// sess.mu for that one small write briefly delays emit's fan-out to the
-	// other viewers; writeTimeout bounds it as it bounds every other write.
+	// The PTY size goes out as this connection's first frame. addWriter's
+	// initial hook only stores it in the writer's pendingSize slot; sizeMu is
+	// held around the registration so a concurrent client resize either lands
+	// before (and is reflected in that slot) or after (and replaces it, since
+	// the writer is then in the list). If the size cannot be read no frame is
+	// queued. wf.sendMu is held from before registration until the size frame
+	// and the snapshot replay are written, so a live emit write to this
+	// connection waits behind them: the size frame comes first, then the
+	// snapshot, then live output. A pending size is always written before
+	// any later frame (connWriter.Write flushes it first).
 	wf := &connWriter{writeFrame: writeFrame, writeRaw: writeRaw}
+	wf.sendMu.Lock()
 	sess.sizeMu.Lock()
 	snapshot := sess.addWriter(wf, func() {
 		if ws, sizeErr := sess.logicalSizeLocked(); sizeErr == nil {
-			_ = writeRaw(sizeFrame(ws)) // best-effort
+			wf.setPendingSize(sizeFrame(ws))
 		}
 	})
 	sess.sizeMu.Unlock()
+	_ = wf.flushPendingLocked() // best-effort
+	if !skipReplay && len(snapshot) > 0 {
+		// Shell sessions: replay buffered output to give the client recent context.
+		_ = writeFrame(snapshot) // best-effort
+	}
+	wf.sendMu.Unlock()
 	rctx, cancel := context.WithCancel(ctx)
 	defer func() {
 		cancel()
@@ -828,9 +894,6 @@ func (m *PTYManager) ServeTerminalTimeout(ctx context.Context, id string, conn *
 			}
 			sess.forceRepaint(rctx.Done(), gapDur)
 		}()
-	} else if len(snapshot) > 0 {
-		// Shell sessions: replay buffered output to give the client recent context.
-		_ = writeFrame(snapshot) // best-effort
 	}
 
 	// Read loop: process input and resize frames from the client.

@@ -21,7 +21,8 @@ const MSG_OUTPUT = "0";
 // '3' + JSON {"columns":C,"rows":R}: the PTY's current size, sent on connect
 // and whenever any client resizes the PTY (#834). Older servers never send it.
 const MSG_PTY_SIZE = "3";
-const MAX_DIMENSION = 1000;
+// Matches agentd's maxResizeDimension: the PTY can never be larger.
+const MAX_DIMENSION = 500;
 
 /**
  * Parse the JSON payload of a '3' size frame. Returns null for anything
@@ -193,6 +194,8 @@ export function SessionOutputTooltip({ session, children }: SessionOutputTooltip
     const observer = typeof ResizeObserver === "function" ? new ResizeObserver(scheduleScale) : null;
     if (observer) {
       observer.observe(container);
+      // xterm keeps the same .xterm-screen element for the terminal's
+      // lifetime, so observing it once here is enough.
       const screen = container.querySelector(".xterm-screen");
       if (screen) observer.observe(screen);
     }
@@ -219,14 +222,15 @@ export function SessionOutputTooltip({ session, children }: SessionOutputTooltip
     const ws = new WebSocket(url, ["tty"]);
     ws.binaryType = "arraybuffer";
 
+    const decoder = new TextDecoder();
     ws.onmessage = (ev) => {
       if (ev.data instanceof ArrayBuffer) {
         const view = new Uint8Array(ev.data);
         if (view.length < 1) return;
         if (view[0] === 0x30) {
-          term.write(view.slice(1));
+          term.write(view.subarray(1));
         } else if (view[0] === 0x33) {
-          handleSizeFrame(new TextDecoder().decode(view.slice(1)));
+          handleSizeFrame(decoder.decode(view.subarray(1)));
         }
       } else if (typeof ev.data === "string") {
         if (ev.data.length < 1) return;

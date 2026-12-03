@@ -422,19 +422,38 @@ func (a *ConnectedAgent) DeliverTerminalFrame(sessionID uuid.UUID, payload []byt
 }
 
 // cacheSizeFrameLocked stores frame as sessionID's latest PTY size frame.
-// When the cache is full and sessionID is new, an arbitrary other entry is
-// evicted. The caller must hold terminalMu and must not mutate frame.
+// When the cache is full and sessionID is new, one other entry is evicted,
+// preferring a session with no registered relay so a live session keeps its
+// size; an arbitrary entry goes only if every cached session has a relay.
+// The O(n) scan runs only on insert-when-full, never on updates.
+// The caller must hold terminalMu and must not mutate frame.
 func (a *ConnectedAgent) cacheSizeFrameLocked(sessionID uuid.UUID, frame []byte) {
 	if a.sizeFrames == nil {
 		a.sizeFrames = make(map[uuid.UUID][]byte)
 	}
 	if _, ok := a.sizeFrames[sessionID]; !ok && len(a.sizeFrames) >= maxCachedSizeFrames {
-		for id := range a.sizeFrames {
-			delete(a.sizeFrames, id)
-			break
-		}
+		a.evictSizeFrameLocked()
 	}
 	a.sizeFrames[sessionID] = frame
+}
+
+// evictSizeFrameLocked removes one cached size frame, preferring a session
+// with no registered relay. The caller must hold terminalMu.
+func (a *ConnectedAgent) evictSizeFrameLocked() {
+	var fallback uuid.UUID
+	haveFallback := false
+	for id := range a.sizeFrames {
+		if len(a.terminalChannels[id]) == 0 {
+			delete(a.sizeFrames, id)
+			return
+		}
+		if !haveFallback {
+			fallback, haveFallback = id, true
+		}
+	}
+	if haveFallback {
+		delete(a.sizeFrames, fallback)
+	}
 }
 
 // HasTerminalRelay reports whether a browser has sessionID's terminal open on

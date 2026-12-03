@@ -718,7 +718,7 @@ describe("SessionOutputTooltip", () => {
     it("clamps absurdly large sizes", async () => {
       await hoverAndOpen();
       await message('3{"columns":99999,"rows":5000}');
-      expect(xtermInstances[0].resize).toHaveBeenLastCalledWith(1000, 1000);
+      expect(xtermInstances[0].resize).toHaveBeenLastCalledWith(500, 500);
     });
 
     it("still writes output frames after a size frame", async () => {

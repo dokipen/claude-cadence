@@ -225,3 +225,70 @@ func TestSizeFrame_LazyMapInit(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+// When the cache is full, eviction prefers sessions with no registered relay,
+// so a live session's size frame survives.
+func TestSizeFrame_EvictionPrefersRelaylessSessions(t *testing.T) {
+	a := newSizeFrameAgent()
+	live := uuid.New()
+	ch, cleanup := a.RegisterTerminalRelay(live)
+	defer cleanup()
+	a.DeliverTerminalFrame(live, sizeFrame(120, 40))
+	recvOrFail(t, "live", ch)
+
+	idle := make([]uuid.UUID, maxCachedSizeFrames-1)
+	for i := range idle {
+		idle[i] = uuid.New()
+		a.DeliverTerminalFrame(idle[i], sizeFrame(80, 24))
+	}
+
+	// The cache is full. Each new session must evict a relay-less entry. An
+	// arbitrary pick would hit the live entry in most runs over this many
+	// inserts.
+	for i := 0; i < maxCachedSizeFrames; i++ {
+		a.DeliverTerminalFrame(uuid.New(), sizeFrame(80, 24))
+		if _, ok := cachedSizeFrame(a, live); !ok {
+			t.Fatalf("live session's size frame evicted after %d inserts", i+1)
+		}
+	}
+	// The cache stayed at its cap, so relay-less entries made the room.
+	stillCached := 0
+	for _, id := range idle {
+		if _, ok := cachedSizeFrame(a, id); ok {
+			stillCached++
+		}
+	}
+	if stillCached == len(idle) {
+		t.Fatal("no relay-less entries were evicted")
+	}
+	a.terminalMu.Lock()
+	n := len(a.sizeFrames)
+	a.terminalMu.Unlock()
+	if n != maxCachedSizeFrames {
+		t.Fatalf("cache holds %d entries, want %d", n, maxCachedSizeFrames)
+	}
+}
+
+// With every cached session holding a relay, eviction still makes room.
+func TestSizeFrame_EvictionFallsBackWhenAllHaveRelays(t *testing.T) {
+	a := newSizeFrameAgent()
+	for i := 0; i < maxCachedSizeFrames; i++ {
+		id := uuid.New()
+		_, cleanup := a.RegisterTerminalRelay(id)
+		defer cleanup()
+		a.terminalMu.Lock()
+		a.cacheSizeFrameLocked(id, sizeFrame(80, 24))
+		a.terminalMu.Unlock()
+	}
+	newID := uuid.New()
+	a.DeliverTerminalFrame(newID, sizeFrame(90, 30))
+	if _, ok := cachedSizeFrame(a, newID); !ok {
+		t.Fatal("new session not cached when every cached session has a relay")
+	}
+	a.terminalMu.Lock()
+	n := len(a.sizeFrames)
+	a.terminalMu.Unlock()
+	if n != maxCachedSizeFrames {
+		t.Fatalf("cache holds %d entries, want %d", n, maxCachedSizeFrames)
+	}
+}

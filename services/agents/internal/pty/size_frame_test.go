@@ -1,9 +1,12 @@
 package pty_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -35,6 +38,7 @@ func dialFrameClient(t *testing.T, wsURL string) *frameClient {
 		cancel()
 		t.Fatalf("dial failed: %v", err)
 	}
+	conn.SetReadLimit(4 << 20) // room for a full ring buffer snapshot replay
 	c := &frameClient{conn: conn, ctx: ctx}
 	go func() {
 		for {
@@ -95,6 +99,69 @@ func (c *frameClient) resize(t *testing.T, cols, rows int) {
 	msg, _ := json.Marshal(ptySize{Columns: cols, Rows: rows})
 	if err := c.conn.Write(c.ctx, websocket.MessageBinary, append([]byte{'1'}, msg...)); err != nil {
 		t.Fatalf("resize write: %v", err)
+	}
+}
+
+// input sends data to the PTY as a '0' input frame on this client's
+// connection. The server handles a connection's frames in order, so input
+// sent after a resize is written to the PTY after the resize is applied.
+func (c *frameClient) input(t *testing.T, data string) {
+	t.Helper()
+	if err := c.conn.Write(c.ctx, websocket.MessageBinary, append([]byte{'0'}, data...)); err != nil {
+		t.Fatalf("input write: %v", err)
+	}
+}
+
+// output returns the concatenated payloads of every '0' frame received.
+func (c *frameClient) output() string {
+	var b strings.Builder
+	for _, f := range c.snapshot() {
+		if len(f) > 0 && f[0] == '0' {
+			b.Write(f[1:])
+		}
+	}
+	return b.String()
+}
+
+// waitForOutput waits until the client's output contains marker and
+// returns the size frames received before the frame that completed it. A
+// size change queued before that output was written is always sent ahead of
+// it, so this is the exact list of sizes announced up to that point.
+func (c *frameClient) waitForOutput(t *testing.T, marker string) []ptySize {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		frames := c.snapshot()
+		var out strings.Builder
+		var sizes []ptySize
+		for _, f := range frames {
+			if len(f) == 0 {
+				continue
+			}
+			switch f[0] {
+			case '0':
+				out.Write(f[1:])
+				if strings.Contains(out.String(), marker) {
+					return sizes
+				}
+			case '3':
+				var s ptySize
+				if err := json.Unmarshal(f[1:], &s); err != nil {
+					t.Fatalf("bad size frame %q: %v", f, err)
+				}
+				sizes = append(sizes, s)
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("output marker %q not received; output %q", marker, c.output())
+	return nil
+}
+
+func assertSizes(t *testing.T, name string, got, want []ptySize) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Errorf("client %s: size frames = %v, want %v", name, got, want)
 	}
 }
 
@@ -176,21 +243,23 @@ func TestServeTerminal_SizeFrame_BroadcastOnResize(t *testing.T) {
 		}
 	}
 
-	// Same size again: no broadcast. Then an oversized resize, whose clamped
-	// size is broadcast; if the no-op had broadcast, it would show up as the
-	// third frame instead.
+	// Same size again: no broadcast. Input sent after it on the same
+	// connection is echoed only after the resize was handled, and any size
+	// it queued would be sent ahead of that echo, so the sizes seen before
+	// the echo are exactly those announced.
 	a.resize(t, 120, 40)
+	a.input(t, "NOOP_MARK\n")
+	initial := ptySize{Columns: 80, Rows: 24}
+	for name, c := range map[string]*frameClient{"a (sender)": a, "b": b} {
+		assertSizes(t, name, c.waitForOutput(t, "NOOP_MARK"), []ptySize{initial, want})
+	}
+
+	// An oversized resize is clamped and the clamped size broadcast.
 	a.resize(t, 9999, 9999)
+	a.input(t, "CLAMP_MARK\n")
 	clamped := ptySize{Columns: 500, Rows: 500}
 	for name, c := range map[string]*frameClient{"a (sender)": a, "b": b} {
-		s := c.waitForSizes(t, 3)
-		if s[2] != clamped {
-			t.Errorf("client %s: third size frame = %+v, want %+v (a same-size resize must not broadcast)", name, s[2], clamped)
-		}
-	}
-	time.Sleep(200 * time.Millisecond)
-	if n := len(b.sizes(t)); n != 3 {
-		t.Errorf("client b: got %d size frames, want 3: %v", n, b.sizes(t))
+		assertSizes(t, name, c.waitForOutput(t, "CLAMP_MARK"), []ptySize{initial, want, clamped})
 	}
 
 	// A client connecting now is told the current size.
@@ -202,7 +271,9 @@ func TestServeTerminal_SizeFrame_BroadcastOnResize(t *testing.T) {
 // temporary row bump and restore produce no size frames, and that a client
 // joining mid-bump is told the logical size, not the bump.
 func TestServeTerminal_SizeFrame_RepaintNotAnnounced(t *testing.T) {
-	t.Cleanup(internalpty.SetRepaintGapForTest(500 * time.Millisecond))
+	// The gap is long enough that client b's connection reliably lands
+	// inside it, even on a slow CI host; the test checks that it did.
+	t.Cleanup(internalpty.SetRepaintGapForTest(1500 * time.Millisecond))
 	t.Cleanup(internalpty.SetRepaintResizeWaitForTest(10 * time.Millisecond))
 	const id = "size-repaint"
 	m := internalpty.NewPTYManager(internalpty.PTYConfig{})
@@ -226,17 +297,21 @@ func TestServeTerminal_SizeFrame_RepaintNotAnnounced(t *testing.T) {
 	// Mid-gap the PTY is bumped to 25 rows.
 	waitForBufferMarker(t, m, id, "[25 80]")
 	b := dialFrameClient(t, wsURL)
-	assertFirstFrameSize(t, b, ptySize{Columns: 80, Rows: 24})
-	<-done
-	waitForBufferMarker(t, m, id, "[25 80][24 80]")
-	time.Sleep(100 * time.Millisecond)
+	logical := ptySize{Columns: 80, Rows: 24}
+	assertFirstFrameSize(t, b, logical)
+	// b's first frame arrived before the restore, so b connected mid-bump.
+	buf, _ := m.ReadBuffer(id)
+	if !strings.Contains(string(buf), "[25 80]") || strings.Contains(string(buf), "[25 80][24 80]") {
+		t.Fatalf("client b did not connect mid-bump; buffer %q", buf)
+	}
 
-	if s := a.sizes(t); len(s) != 1 {
-		t.Errorf("client a: repaint produced size frames: %v", s)
+	// The trap prints after each resize. A size frame queued for the bump or
+	// the restore would be sent ahead of that output, so the sizes each
+	// client saw before the restore's output are all it was announced.
+	for name, c := range map[string]*frameClient{"a": a, "b": b} {
+		assertSizes(t, name, c.waitForOutput(t, "[25 80][24 80]"), []ptySize{logical})
 	}
-	if s := b.sizes(t); len(s) != 1 {
-		t.Errorf("client b: repaint produced size frames: %v", s)
-	}
+	<-done
 }
 
 // TestServeTerminal_SizeFrame_HolderSession checks size frames on a
@@ -270,4 +345,82 @@ func TestServeTerminal_SizeFrame_HolderSession(t *testing.T) {
 			t.Errorf("client %s: broadcast size = %+v, want %+v", name, s[1], want)
 		}
 	}
+}
+
+// TestServeTerminal_SizeFrame_StalledViewerDoesNotBlock checks that a viewer
+// that stops reading does not block other viewers' resizes, their size
+// frames, or new connections. Size frames are never written while sizeMu or
+// the session lock is held; before that fix a resize wrote the frame to the
+// stalled viewer under sizeMu and hung.
+//
+// A websocket client that never calls Read leaves its TCP buffers to fill.
+// The session then writes more output than loopback buffering can absorb
+// (16 MB against at most a few MB of socket buffers), so emit blocks inside
+// a write to the stalled viewer. That is the pre-existing, documented cost of
+// ServeTerminal's unbounded writes (the hub relay path, used here); this test
+// is about everything else carrying on.
+func TestServeTerminal_SizeFrame_StalledViewerDoesNotBlock(t *testing.T) {
+	const id = "size-stalled"
+	m := internalpty.NewPTYManager(internalpty.PTYConfig{})
+	script := `echo READY_MARK; read x; head -c 16000000 /dev/zero; echo FLOOD_DONE; sleep 30`
+	if err := m.Create(id, t.TempDir(), []string{"sh", "-c", script}, nil, 80, 24); err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	t.Cleanup(func() { m.Destroy(id) })
+	waitForBufferMarker(t, m, id, "READY_MARK")
+	wsURL := startFanoutServer(t, m, id) // no write timeout: the unbounded case
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	stalled, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		cancel()
+		t.Fatalf("dial failed: %v", err)
+	}
+	// Closing the stalled conn first lets the blocked server write fail.
+	t.Cleanup(func() {
+		cancel()
+		stalled.CloseNow()
+	})
+	waitForWriters(t, m, id, 1)
+
+	a := dialFrameClient(t, wsURL)
+	waitForWriters(t, m, id, 2)
+	a.waitForSizes(t, 1)
+
+	// Flood the session and wait until the fan-out is stuck on the stalled
+	// viewer: the ring buffer stops changing before the flood is done.
+	if err := m.WriteInput(id, []byte("go\n")); err != nil {
+		t.Fatalf("WriteInput: %v", err)
+	}
+	var last []byte
+	stableSince := time.Now()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Since(stableSince) < 500*time.Millisecond {
+		if time.Now().After(deadline) {
+			t.Fatal("session output never settled")
+		}
+		cur, _ := m.ReadBuffer(id)
+		if !bytes.Equal(cur, last) {
+			last, stableSince = cur, time.Now()
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if bytes.Contains(last, []byte("FLOOD_DONE")) {
+		t.Skip("socket buffering absorbed the whole flood; could not stall a viewer")
+	}
+
+	// Client a resizes repeatedly; each resize must reach it promptly.
+	sizes := []ptySize{{100, 30}, {110, 35}, {120, 40}, {90, 28}, {130, 45}}
+	for i, sz := range sizes {
+		a.resize(t, sz.Columns, sz.Rows)
+		got := a.waitForSizes(t, i+2)
+		if got[len(got)-1] != sz {
+			t.Fatalf("client a: last size frame = %+v, want %+v (all %v)", got[len(got)-1], sz, got)
+		}
+	}
+
+	// A new connection is registered and told the current size promptly.
+	c := dialFrameClient(t, wsURL)
+	assertFirstFrameSize(t, c, sizes[len(sizes)-1])
+	waitForWriters(t, m, id, 3)
 }
