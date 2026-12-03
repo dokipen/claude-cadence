@@ -99,6 +99,7 @@ Run `claude plugin update cadence@claude-cadence` to update, then restart Claude
 | `skill-iterate` | Evaluate, benchmark, and iteratively improve an existing skill using [Anthropic's skill-creator](https://github.com/anthropics/skills/tree/main/skills/skill-creator) |
 | `project-ops` | Shared worktree management utilities |
 | `headless-browser` | Headless Chromium + Playwright MCP for Linux agentd hosts, with human takeover over an SSH tunnel |
+| `device-run` | Run the app on a simulator or attached phone through `mise run dev:device`, with screenshots |
 
 ### Agents (specialist delegation)
 
