@@ -161,6 +161,7 @@ run
 check "bad request exit" 1 "$rc"
 has "bad request status" '"state":"failed"' "$(status)"
 has "bad request status has no sha" '"sha":""' "$(status)"
+check "bad request status is valid JSON" ok "$(python3 -c 'import json,sys; json.load(sys.stdin); print("ok")' < "$SPOOL/status" 2>&1)"
 lacks "bad request content not echoed" "rm -rf" "$(status)$out"
 check "bad request: binary unchanged" "${SHA_OLD:0:12}" "$(installed)"
 lacks "bad request: no restart" "restart" "$(cat "$CALLS")"
@@ -212,6 +213,7 @@ reset; stage "$SHA_NEW" "${SHA_NEW:0:12}"; chmod 777 "$ROOT/bin"
 run
 check "writable bin dir exit" 1 "$rc"
 has "writable bin dir status" "binary directory is not root-only" "$(status)"
+has "writable bin dir: per-request result" '"state":"failed"' "$(result "$SHA_NEW" "$TOKEN")"
 chmod 755 "$ROOT/bin"
 
 # 10. Current hub unhealthy: .prev is not overwritten with it.

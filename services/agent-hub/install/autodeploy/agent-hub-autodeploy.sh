@@ -171,11 +171,6 @@ root_only() {
         [[ -n "$(find "$1" -maxdepth 0 -user "$TRUSTED_UID" ! \( -perm -002 -o -perm -020 \))" ]]
 }
 root_only "$SPOOL" || { log "spool $SPOOL missing or not root-only"; finished=true; exit 1; }
-bin_dir="$(dirname "$BINARY")"
-if [[ -L "$BINARY" ]] || ! root_only "$bin_dir"; then
-    fail "binary directory is not root-only"
-fi
-
 # --- Read and validate the request (as the runner) ---
 
 req="$(read_request)"
@@ -183,7 +178,12 @@ if [[ "$req" =~ ^([0-9a-f]{40})\ ([0-9]{1,20}-[0-9]{1,6})$ ]]; then
     sha="${BASH_REMATCH[1]}"
     token="${BASH_REMATCH[2]}"
 else
-    fail "request missing or not \"<40-character sha> <run_id>-<attempt>\""
+    fail "request missing or not <40-character sha> <run_id>-<attempt>"
+fi
+
+bin_dir="$(dirname "$BINARY")"
+if [[ -L "$BINARY" ]] || ! root_only "$bin_dir"; then
+    fail "binary directory is not root-only"
 fi
 log "deploying $sha (pass $PASS)"
 write_status deploying "installing release"
