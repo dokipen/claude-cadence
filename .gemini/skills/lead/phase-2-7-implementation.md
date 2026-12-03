@@ -55,11 +55,12 @@ For each task from the Phase 1 breakdown, delegate to an agent:
 
    Give `<SCRATCH_PATH>` as a literal absolute path, one per agent; the agent does not have your shell variables. Derive it from the main repo root, which works whether or not `$WORKTREE_DIR` is under `.worktrees/`. The suffix is the agent's name (`-scratch-tester`, `-scratch-code-reviewer`, ...):
    ```bash
+   AGENT=tester   # the agent this brief is for
    : "${WORKTREE_DIR:?}" "${BRANCH:?}"
-   echo "$(dirname "$(git -C "$WORKTREE_DIR" rev-parse --path-format=absolute --git-common-dir)")/.worktrees/$BRANCH-scratch-tester"
+   echo "$(dirname "$(git -C "$WORKTREE_DIR" rev-parse --path-format=absolute --git-common-dir)")/.worktrees/$BRANCH-scratch-$AGENT"
    ```
    Check that the printed path starts with `/` and contains `/.worktrees/` before putting it in a brief.
-   The scratch worktree is checked out from `HEAD`, so it holds committed state only: commit any fix the check must include before sending the brief. It is for checks the agent is allowed to run anyway; a denied write_file is still reported as TASK BLOCKED, not routed around (see [Safety-Check Blocks](permission-blocks.md)).
+   The scratch worktree is checked out from `HEAD`, so it holds committed state only: commit any fix the check must include before sending the brief. It is for checks the agent is allowed to run anyway; an edit the safety check denies is still reported as TASK BLOCKED, not routed around (see [Safety-Check Blocks](permission-blocks.md)).
 2. Collect all findings, then triage by severity (Critical/Warning block merge; Suggestions don't block, but are still fixed in this PR by default — see the convention below)
 3. Fix-review loop: assign fixes, push, re-review (max 3 cycles before escalation)
 4. Handle deferred findings using the convention below

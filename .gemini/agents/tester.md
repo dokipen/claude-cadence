@@ -78,7 +78,7 @@ When you review a PR (lead Phase 5), the PR worktree is read-only for you. The l
   ```bash
   git worktree remove --force <scratch-path>
   ```
-  First check that the path ends in `-scratch-tester` (or `-scratch-tester-<N>`, see below) and is not the PR worktree. `--force` discards uncommitted changes, so pointing it at the PR worktree destroys the lead's work.
+  First check that the path contains `/.worktrees/`, ends in `-scratch-tester` (or `-scratch-tester-<N>`, see below), and is not the PR worktree. `--force` discards uncommitted changes, so pointing it at the PR worktree destroys the lead's work.
 - If the scratch path already exists from an interrupted run, remove it the same way before creating it. If `git worktree remove` refuses because the path is not a worktree, don't `rm -rf` it: use a new suffix (`-scratch-tester-2`) and mention the leftover directory in your report.
 - Report what the scratch check showed. Don't apply changes back to the PR worktree; the lead decides on fixes.
 
