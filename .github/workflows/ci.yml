@@ -424,11 +424,17 @@ jobs:
         run: bash .github/scripts/check-plugin-mcp-servers.sh
       - name: Test plugin MCP server check
         run: bash .github/scripts/tests/test-check-plugin-mcp-servers.sh
+      # The agy bundle's MCP servers, both in-repo (agy --add-dir <clone>) and
+      # as staged by scripts/install-agy.sh for `agy plugin install`.
+      - name: Check AGY MCP servers start, in-repo and staged
+        run: bash .github/scripts/check-agy-mcp-servers.sh
+      - name: Test AGY MCP server check
+        run: bash .github/scripts/tests/test-check-agy-mcp-servers.sh
       - name: Run script test suites
         run: |
           shopt -s globstar nullglob
           status=0
-          for t in commands/**/scripts/tests/test-*.sh skills/**/scripts/tests/test-*.sh; do
+          for t in commands/**/scripts/tests/test-*.sh skills/**/scripts/tests/test-*.sh scripts/tests/test-*.sh; do
             echo "::group::$t"
             bash "$t" || status=1
             echo "::endgroup::"
