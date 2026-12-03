@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +16,8 @@ import (
 
 	internalpty "github.com/dokipen/claude-cadence/services/agents/internal/pty"
 )
+
+var chunkRe = regexp.MustCompile(`CHUNK_(\d+)`)
 
 // ptySize is the JSON payload of a '3' size frame.
 type ptySize struct {
@@ -355,14 +358,15 @@ func TestServeTerminal_SizeFrame_HolderSession(t *testing.T) {
 //
 // A websocket client that never calls Read leaves its TCP buffers to fill.
 // The session then writes more output than loopback buffering can absorb
-// (16 MB against at most a few MB of socket buffers), so emit blocks inside
+// (64 MB against at most a few MB of socket buffers, with a CHUNK_n marker
+// after each 100 KB so the test can see how far the flood got), so emit blocks inside
 // a write to the stalled viewer. That is the pre-existing, documented cost of
 // ServeTerminal's unbounded writes (the hub relay path, used here); this test
 // is about everything else carrying on.
 func TestServeTerminal_SizeFrame_StalledViewerDoesNotBlock(t *testing.T) {
 	const id = "size-stalled"
 	m := internalpty.NewPTYManager(internalpty.PTYConfig{})
-	script := `echo READY_MARK; read x; head -c 16000000 /dev/zero; echo FLOOD_DONE; sleep 30`
+	script := `echo READY_MARK; read x; i=0; while [ $i -lt 640 ]; do head -c 100000 /dev/zero; i=$((i+1)); echo CHUNK_$i; done; echo FLOOD_DONE; sleep 30`
 	if err := m.Create(id, t.TempDir(), []string{"sh", "-c", script}, nil, 80, 24); err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
@@ -395,7 +399,7 @@ func TestServeTerminal_SizeFrame_StalledViewerDoesNotBlock(t *testing.T) {
 	var last []byte
 	stableSince := time.Now()
 	deadline := time.Now().Add(20 * time.Second)
-	for time.Since(stableSince) < 500*time.Millisecond {
+	for time.Since(stableSince) < 1500*time.Millisecond {
 		if time.Now().After(deadline) {
 			t.Fatal("session output never settled")
 		}
@@ -406,8 +410,17 @@ func TestServeTerminal_SizeFrame_StalledViewerDoesNotBlock(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if bytes.Contains(last, []byte("FLOOD_DONE")) {
-		t.Skip("socket buffering absorbed the whole flood; could not stall a viewer")
+		t.Logf("socket buffering absorbed the whole 64 MB flood")
+		t.Skip("could not stall a viewer")
 	}
+	// A stalled fan-out stops partway: a shell that is merely slow would also
+	// leave the buffer unchanged, so require that the flood demonstrably got
+	// going (at least one full chunk emitted) and then stopped short of done.
+	chunks := chunkRe.FindAllSubmatch(last, -1)
+	if len(chunks) == 0 {
+		t.Skip("no CHUNK marker in the buffer; flood did not start, cannot tell a stall from a slow shell")
+	}
+	t.Logf("fan-out stalled after %s", chunks[len(chunks)-1][0])
 
 	// Client a resizes repeatedly; each resize must reach it promptly.
 	sizes := []ptySize{{100, 30}, {110, 35}, {120, 40}, {90, 28}, {130, 45}}

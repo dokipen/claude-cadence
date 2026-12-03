@@ -676,6 +676,10 @@ func sizeFrame(ws *pty.Winsize) []byte {
 // were applied (superseded ones may be skipped), that a size change is never
 // overtaken by output written after it, and that a stalled connection only
 // blocks goroutines writing to that connection.
+//
+// Write errors from flushSize and Write are dropped on purpose: a failed
+// write means the connection is dead, and its read loop sees the same error
+// and tears the connection down.
 type connWriter struct {
 	writeFrame func([]byte) error // sends '0' + data
 	writeRaw   func([]byte) error // sends data as-is (already framed)
