@@ -265,7 +265,7 @@ Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `proj
 | Status | Meaning |
 |--------|---------|
 | 400 | Empty text, self-send, bad JSON, invalid session id, or invalid `ticket` filter |
-| 401 | Missing/invalid `HUB_API_TOKEN` (when hub auth is enabled), or missing/malformed `X-Agent-Session-Token` |
+| 401 | Missing/invalid `HUB_API_TOKEN` (when hub auth is enabled), or missing/malformed `X-Agent-Session-Token`. `missing or invalid authorization header` with no `HUB_API_TOKEN` set usually means `AGENT_HUB_URL` reaches the hub directly instead of through the proxy that adds the token: see Configuration |
 | 403 | Target is not an agent session (e.g. a shell) or its type cannot be determined; the session token is not valid for the session it names or names an unknown session; or `from` does not match the token |
 | 404 | Unknown session (every agent answered) |
 | 409 | Target session is not `running`; more than one agent reports the target's session id; or an agent other than the target's pinned owner reports it |
@@ -278,6 +278,7 @@ Each session entry: `session_id`, `agent_name`, `session_name`, `profile`, `proj
 
 - `AGENT_HUB_URL` (e.g. `https://<HUB_URL>/api/v1`), or `CADENCE_API_URL` (`/api/v1` is appended). agentd injects `AGENT_HUB_URL` into sessions when it has a hub configured (from `hub.api_url`, or derived from `hub.url`).
 - `HUB_API_TOKEN`: optional bearer token (see Authentication above).
+- **An agentd on the hub's own host** (e.g. bootsy, with `hub.url: ws://127.0.0.1:4200/ws/agent`) derives `AGENT_HUB_URL=http://127.0.0.1:4200/api/v1`, which skips the Caddy proxy that adds the hub's REST token. Its sessions then get HTTP 401 on every find and send. The host admin sets `hub.api_url: "https://<HUB_URL>/api/v1"` under `hub:` in `/etc/agentd/config.yaml` and restarts agentd (remote config writes cannot change it). Sessions started earlier keep the old URL. Going through the proxy gives them the same REST authority as sessions on other hosts, without putting the token in their environment. See `services/agents/docs/INSTALL.md`, "Session environment: `AGENT_HUB_URL`".
 - `AGENTD_TOKEN_SOCKET`: injected by agentd when it has a hub configured. The MCP tool fetches the session token from it before every send and sends it as `X-Agent-Session-Token` to prove the sender, with the token's session id as `from`. Required to send. agentd no longer sets `AGENTD_SESSION_TOKEN` and strips any inherited value.
 - agentd does not inject `HUB_API_TOKEN` (secrets stay out of session env). If the hub's REST API needs a token, provide it to sessions yourself (Vault secret or agentd's service environment).
 - Build: `cd services/agent-hub-mcp && npm ci && npm run build`.

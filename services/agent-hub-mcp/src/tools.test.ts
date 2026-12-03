@@ -304,6 +304,44 @@ describe("error mapping", () => {
     expect(text(result)).toMatch(pattern);
   });
 
+  it("explains a 401 sent without a bearer token (hub reached directly, not via its proxy, #842)", async () => {
+    process.env.AGENT_HUB_URL = "http://hubuser:Zq9-secret-pw@127.0.0.1:4200/api/v1?k=qsecret#frag";
+    fetchMock.mockResolvedValue(
+      new Response("missing or invalid authorization header\n", { status: 401 })
+    );
+    const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    expect(result.isError).toBe(true);
+    const out = text(result);
+    expect(out).toMatch(/HTTP 401/);
+    expect(out).toMatch(/sent without a bearer token/);
+    expect(out).toContain("http://127.0.0.1:4200/api/v1");
+    expect(out).toMatch(/hub\.api_url/);
+    expect(out).toMatch(/missing or invalid authorization header/);
+    expect(out).not.toContain("Zq9-secret-pw");
+    expect(out).not.toContain("hubuser");
+    expect(out).not.toContain("qsecret");
+  });
+
+  it("keeps the generic 401 hint for a session-token 401 without a bearer token", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(401, { error: "missing X-Agent-Session-Token: messages must be sent from an agentd session" })
+    );
+    const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    const out = text(result);
+    expect(out).toMatch(/HTTP 401 \(unauthenticated.*HUB_API_TOKEN.*\): missing X-Agent-Session-Token/);
+    expect(out).not.toMatch(/sent without a bearer token/);
+    expect(out).not.toMatch(/hub\.api_url/);
+  });
+
+  it("keeps the generic 401 hint when a bearer token was sent", async () => {
+    process.env.HUB_API_TOKEN = "secret-token";
+    fetchMock.mockResolvedValue(new Response("invalid token\n", { status: 401 }));
+    const result = await callTool("agent_session_send", { session_id: "s1", text: "hi" });
+    const out = text(result);
+    expect(out).toMatch(/HTTP 401 \(unauthenticated.*HUB_API_TOKEN.*\): invalid token/);
+    expect(out).not.toMatch(/sent without a bearer token/);
+  });
+
   it("refuses to follow redirects", async () => {
     fetchMock.mockResolvedValue(jsonResponse(200, { sessions: [], errors: [] }));
     await callTool("agent_session_find", {});
