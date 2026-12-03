@@ -208,6 +208,81 @@ describe("WatcherLauncher", () => {
     expect(onLaunched).not.toHaveBeenCalled();
   });
 
+  it("disables the other mode while a launch is pending", async () => {
+    let resolve: (s: Session) => void = () => {};
+    mockCreateSession.mockReturnValueOnce(new Promise<Session>((r) => { resolve = r; }));
+    const { getByTestId } = renderLauncher();
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });
+    act(() => {
+      fireEvent.click(getByTestId("launch-lead-watch"));
+    });
+    const b = buttons(getByTestId);
+    expect(b.refine.disabled).toBe(true);
+    expect(b.refine.textContent).toBe("Launch refine-watch");
+    await act(async () => {
+      resolve(create(SessionSchema, { id: "s4" }) as Session);
+    });
+    expect(buttons(getByTestId).refine.disabled).toBe(false);
+  });
+
+  it("re-enables the button after a failure and clears the error on a later success", async () => {
+    mockCreateSession.mockRejectedValueOnce(new Error("hub unreachable"));
+    const { getByTestId, queryByTestId, onLaunched } = renderLauncher();
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });
+    await act(async () => {
+      fireEvent.click(getByTestId("launch-lead-watch"));
+    });
+    const b = buttons(getByTestId);
+    expect(b.lead.textContent).toBe("Launch lead-watch");
+    expect(b.lead.disabled).toBe(false);
+    expect(getByTestId("watcher-error").textContent).toBe("hub unreachable");
+
+    const session = create(SessionSchema, { id: "s5", name: `${PID}-lead-watcher` }) as Session;
+    mockCreateSession.mockResolvedValueOnce(session);
+    await act(async () => {
+      fireEvent.click(getByTestId("launch-lead-watch"));
+    });
+    expect(queryByTestId("watcher-error")).toBeNull();
+    expect(onLaunched).toHaveBeenCalledWith(session, "host-a");
+  });
+
+  it("shows a generic message for a non-Error rejection", async () => {
+    mockCreateSession.mockRejectedValueOnce("boom");
+    const { getByTestId } = renderLauncher();
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });
+    await act(async () => {
+      fireEvent.click(getByTestId("launch-lead-watch"));
+    });
+    expect(getByTestId("watcher-error").textContent).toBe("Failed to launch watcher");
+  });
+
+  it("starts only one launch on a double click", async () => {
+    let resolve: (s: Session) => void = () => {};
+    mockCreateSession.mockReturnValueOnce(new Promise<Session>((r) => { resolve = r; }));
+    const { getByTestId } = renderLauncher();
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });
+    const lead = getByTestId("launch-lead-watch");
+    act(() => {
+      fireEvent.click(lead);
+      fireEvent.click(lead);
+    });
+    expect(mockCreateSession).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolve(create(SessionSchema, { id: "s6" }) as Session);
+    });
+    expect(mockCreateSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("sets a title only on the running label", () => {
+    const { getByTestId } = renderLauncher({
+      sessions: [makeSession("w1", `${PID}-lead-watcher`, "running", "host-b")],
+    });
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });
+    const b = buttons(getByTestId);
+    expect(b.lead.getAttribute("title")).toBe("lead-watch running on host-b");
+    expect(b.refine.hasAttribute("title")).toBe(false);
+  });
+
   it("treats a selected host that goes offline as unselected", () => {
     const { getByTestId, rerender } = renderLauncher();
     fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });

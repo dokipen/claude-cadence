@@ -387,7 +387,9 @@ export function AgentManager({ sessions, sessionsLoaded, selectedProject }: Agen
           isCollapsed={isCollapsed}
           onToggle={toggleSidebar}
         >
+          {/* Keyed by project so host selection and errors reset on project switch. */}
           <WatcherLauncher
+            key={selectedProject?.id ?? "none"}
             agents={agents}
             sessions={sessions}
             projectId={selectedProject?.id}

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useRef, useCallback } from "react";
 import { createSession } from "../api/agentHubClient";
 import { normalizeRepo } from "../hooks/useAgents";
 import type { Agent, Session } from "../types";
@@ -53,15 +53,17 @@ interface WatcherLauncherProps {
   onLaunched: (session: Session, agentName: string) => void;
 }
 
+/**
+ * Per-project state (selected host, error) is not reset on project change:
+ * the parent remounts this component with `key` set to the project id.
+ */
 export function WatcherLauncher({ agents, sessions, projectId, repoUrl, onLaunched }: WatcherLauncherProps) {
   const [selectedHost, setSelectedHost] = useState("");
   const [launching, setLaunching] = useState<WatcherMode | null>(null);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setSelectedHost("");
-    setError(null);
-  }, [projectId]);
+  // Synchronous in-flight guard: `launching` state only updates on re-render,
+  // so two quick clicks could otherwise both start a launch.
+  const inFlightRef = useRef(false);
 
   const onlineAgents = agents.filter((a) => a.status === "online");
   // A host that went offline or disappeared counts as unselected.
@@ -70,7 +72,8 @@ export function WatcherLauncher({ agents, sessions, projectId, repoUrl, onLaunch
 
   const handleLaunch = useCallback(
     async (mode: WatcherMode) => {
-      if (!projectId || !selectedAgent || !profileKey) return;
+      if (!projectId || !selectedAgent || !profileKey || inFlightRef.current) return;
+      inFlightRef.current = true;
       const host = selectedAgent.name;
       setLaunching(mode);
       setError(null);
@@ -82,6 +85,7 @@ export function WatcherLauncher({ agents, sessions, projectId, repoUrl, onLaunch
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to launch watcher");
       } finally {
+        inFlightRef.current = false;
         setLaunching(null);
       }
     },
@@ -133,7 +137,8 @@ export function WatcherLauncher({ agents, sessions, projectId, repoUrl, onLaunch
               disabled={!profileKey || !!running || launching !== null}
               onClick={() => void handleLaunch(mode)}
               data-testid={`launch-${mode}-watch`}
-              title={label}
+              // Only the running label is long enough to be cut off.
+              title={running ? label : undefined}
             >
               {label}
             </button>
