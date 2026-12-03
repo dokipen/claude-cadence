@@ -1,0 +1,16 @@
+{
+  "description": "Two real Ticket Provider sections in one file, and a key repeated in the first: the first section and the first occurrence win.",
+  "ticket_provider": {
+    "file": "CLAUDE.md",
+    "provider": "issues-api",
+    "project_id": "first",
+    "api_url": "http://localhost:4010"
+  },
+  "verification": null,
+  "remote_test": null,
+  "issues_mcp": {
+    "source": "claude-md",
+    "file": "CLAUDE.md",
+    "url": "http://localhost:4010/graphql"
+  }
+}

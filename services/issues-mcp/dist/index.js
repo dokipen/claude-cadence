@@ -34872,6 +34872,7 @@ function setResolvedAuthToken(token) {
 function setResolvedRefreshToken(token) {
   _resolvedRefreshToken = token;
 }
+var REPO_CONFIG_FILES = ["CLAUDE.md", "AGENTS.md", "GEMINI.md"];
 function readFileOrUndefined(path) {
   try {
     return readFileSync(path, "utf8");
@@ -34915,35 +34916,62 @@ function readCliConfigApiUrl(home) {
   }
   return void 0;
 }
-function readClaudeMdApiUrl(cwd) {
-  const text = readFileOrUndefined(join(cwd, "CLAUDE.md"));
-  if (text === void 0) return void 0;
-  let inFence = false;
-  let inSection = false;
-  let provider;
-  let apiUrl;
+var FENCE_RE = /^ *(`{3,}|~{3,})/;
+var HEADING_RE = /^#+(\s|$)/;
+function configSectionLines(text, section) {
+  const want = `## ${section}`;
+  let inCode = false;
+  let openFence = "";
+  let body;
   for (const rawLine of text.split("\n")) {
     const line = rawLine.replace(/\r/g, "");
-    if (line.startsWith("```")) {
-      inFence = !inFence;
+    const m = FENCE_RE.exec(line);
+    if (inCode) {
+      if (m && m[1][0] === openFence[0] && m[1].length >= openFence.length && line.slice(m[0].length).trim() === "") {
+        inCode = false;
+        openFence = "";
+      }
       continue;
     }
-    if (inFence) continue;
-    if (/^## Ticket Provider\s*$/.test(line)) {
-      inSection = true;
+    if (m) {
+      inCode = true;
+      openFence = m[1];
       continue;
     }
-    if (!inSection) continue;
-    if (line.startsWith("## ")) {
-      inSection = false;
+    if (body === void 0) {
+      if (line.trimEnd() === want) body = [];
       continue;
     }
-    const value = (key) => line.slice(key.length).trim().split(/\s+/)[0] || void 0;
-    if (line.startsWith("provider:")) provider = value("provider:");
-    else if (line.startsWith("api_url:")) apiUrl = value("api_url:");
+    if (HEADING_RE.test(line)) break;
+    body.push(line);
   }
+  return body;
+}
+function configKey(lines, key) {
+  const prefix = `${key}:`;
+  for (const line of lines) {
+    if (!line.startsWith(prefix)) continue;
+    const value = line.slice(prefix.length).trim().split(/\s+/)[0];
+    if (value) return value;
+  }
+  return void 0;
+}
+function readRepoConfigSection(dir, section) {
+  for (const file of REPO_CONFIG_FILES) {
+    const text = readFileOrUndefined(join(dir, file));
+    if (text === void 0) continue;
+    const lines = configSectionLines(text, section);
+    if (lines !== void 0) return { file, lines };
+  }
+  return void 0;
+}
+function readRepoConfigApiUrl(cwd) {
+  const section = readRepoConfigSection(cwd, "Ticket Provider");
+  if (section === void 0) return void 0;
+  const provider = configKey(section.lines, "provider");
   if (provider !== void 0 && provider !== "issues-api") return void 0;
-  return apiUrl;
+  const url = configKey(section.lines, "api_url");
+  return url === void 0 ? void 0 : { url, file: section.file };
 }
 function resolveApiUrl(opts = {}) {
   const envUrl = process.env.ISSUES_API_URL;
@@ -34956,10 +34984,14 @@ function resolveApiUrl(opts = {}) {
   if (cliNormalized) return { url: cliNormalized, source: "cli-config" };
   const projectDir = process.env.CLAUDE_PROJECT_DIR;
   const cwd = opts.cwd ?? (projectDir && projectDir.trim() !== "" ? projectDir : process.cwd());
-  const mdUrl = readClaudeMdApiUrl(cwd);
-  const mdNormalized = mdUrl === void 0 ? void 0 : normalizeConfiguredUrl(mdUrl);
-  if (mdNormalized) {
-    return { url: mdNormalized, source: isLoopbackUrl(mdNormalized) ? "claude-md" : "claude-md-untrusted" };
+  const md = readRepoConfigApiUrl(cwd);
+  const mdNormalized = md === void 0 ? void 0 : normalizeConfiguredUrl(md.url);
+  if (md && mdNormalized) {
+    return {
+      url: mdNormalized,
+      source: isLoopbackUrl(mdNormalized) ? "claude-md" : "claude-md-untrusted",
+      file: md.file
+    };
   }
   return { url: DEFAULT_API_URL, source: "default" };
 }
@@ -35107,7 +35139,7 @@ function displayUrl(url) {
   }
   return redactUrl(url).replace(/[?#].*$/s, "");
 }
-function describeApiUrlSource(source) {
+function describeApiUrlSource(source, file) {
   switch (source) {
     case "env":
       return "ISSUES_API_URL";
@@ -35115,14 +35147,15 @@ function describeApiUrlSource(source) {
       return "~/.issues-cli/config.json apiUrl";
     case "claude-md":
     case "claude-md-untrusted":
-      return "CLAUDE.md api_url";
+      return `${file ?? "CLAUDE.md"} api_url`;
     case "default":
       return "built-in default";
   }
 }
-function describeServer(url, source) {
-  return `${displayUrl(url)} (from ${describeApiUrlSource(source)})`;
+function describeServer(url, source, file) {
+  return `${displayUrl(url)} (from ${describeApiUrlSource(source, file)})`;
 }
+var URL_SOURCES_HINT = "ISSUES_API_URL, ~/.issues-cli/config.json apiUrl, or the Ticket Provider api_url in CLAUDE.md, AGENTS.md or GEMINI.md.";
 var NOT_WRONG_SERVER_4XX = /* @__PURE__ */ new Set([401, 403, 408, 429]);
 function isRefusedRedirect(error2) {
   if (typeof error2 !== "object" || error2 === null) return false;
@@ -35130,15 +35163,15 @@ function isRefusedRedirect(error2) {
   const cause = error2.cause;
   return cause instanceof Error && cause.message === "unexpected redirect";
 }
-function toRedirectRefusedError(error2, url, source) {
+function toRedirectRefusedError(error2, url, source, file) {
   if (!isRefusedRedirect(error2)) return null;
   return new Error(
-    `Issues server at ${describeServer(url, source)} answered with an HTTP redirect, which issues-mcp does not follow (so credentials are never forwarded to another host). Set the URL to the final GraphQL endpoint: check ISSUES_API_URL, ~/.issues-cli/config.json apiUrl, or the CLAUDE.md Ticket Provider api_url.`,
+    `Issues server at ${describeServer(url, source, file)} answered with an HTTP redirect, which issues-mcp does not follow (so credentials are never forwarded to another host). Set the URL to the final GraphQL endpoint: check ${URL_SOURCES_HINT}`,
     { cause: error2 }
   );
 }
-function toNotIssuesApiError(error2, url, source) {
-  const redirectRefused = toRedirectRefusedError(error2, url, source);
+function toNotIssuesApiError(error2, url, source, file) {
+  const redirectRefused = toRedirectRefusedError(error2, url, source, file);
   if (redirectRefused) return redirectRefused;
   if (typeof error2 !== "object" || error2 === null) return null;
   const response = error2.response;
@@ -35150,7 +35183,7 @@ function toNotIssuesApiError(error2, url, source) {
   const clientError = status >= 400 && status < 500 && !NOT_WRONG_SERVER_4XX.has(status);
   if (!redirect && !clientError) return null;
   return new Error(
-    `Issues server at ${describeServer(url, source)} did not answer as an issues API (HTTP ${status}). Check ISSUES_API_URL, ~/.issues-cli/config.json apiUrl, or the CLAUDE.md Ticket Provider api_url.`,
+    `Issues server at ${describeServer(url, source, file)} did not answer as an issues API (HTTP ${status}). Check ${URL_SOURCES_HINT}`,
     { cause: error2 }
   );
 }
@@ -35168,9 +35201,9 @@ function toNetworkError(error2, url) {
   );
 }
 var UntrustedServerError = class extends Error {
-  constructor(url) {
+  constructor(url, file = "CLAUDE.md") {
     super(
-      `issues-mcp will not send credentials to ${displayUrl(url)} (from CLAUDE.md api_url): it is not a loopback address. To use it, set apiUrl in ~/.issues-cli/config.json or set ISSUES_API_URL.`
+      `issues-mcp will not send credentials to ${displayUrl(url)} (from ${file} api_url): it is not a loopback address. To use it, set apiUrl in ~/.issues-cli/config.json or set ISSUES_API_URL.`
     );
     this.name = "UntrustedServerError";
   }
@@ -35182,7 +35215,7 @@ function getServer() {
 }
 function getTrustedServer() {
   const server2 = getServer();
-  if (server2.source === "claude-md-untrusted") throw new UntrustedServerError(server2.url);
+  if (server2.source === "claude-md-untrusted") throw new UntrustedServerError(server2.url, server2.file);
   return server2;
 }
 var RefreshFailedError = class extends Error {
@@ -35329,7 +35362,7 @@ async function exchangeGhPat(server2) {
     redactSecret(error2, ghPat);
     const networkError = toNetworkError(error2, server2.url);
     if (networkError) throw networkError;
-    const notIssuesApi = toNotIssuesApiError(error2, server2.url, server2.source);
+    const notIssuesApi = toNotIssuesApiError(error2, server2.url, server2.source, server2.file);
     if (notIssuesApi) throw notIssuesApi;
     if (process.env.DEBUG) {
       process.stderr.write(`PAT exchange failed: ${describeRequestFailure(error2)}
@@ -35358,7 +35391,7 @@ async function tryAuth(server2) {
       redactSecret(error2, refreshToken);
       const networkError = toNetworkError(error2, server2.url);
       if (networkError) throw networkError;
-      refreshNotIssuesApi = toNotIssuesApiError(error2, server2.url, server2.source);
+      refreshNotIssuesApi = toNotIssuesApiError(error2, server2.url, server2.source, server2.file);
       if (process.env.DEBUG) {
         process.stderr.write(`Auth refresh failed: ${describeRequestFailure(error2)}
 `);
@@ -35369,7 +35402,7 @@ async function tryAuth(server2) {
           rejection = reason;
         } else {
           refreshFailure = new RefreshFailedError(
-            `refresh failed against issues server ${describeServer(server2.url, server2.source)}: ${describeRequestFailure(error2)}`,
+            `refresh failed against issues server ${describeServer(server2.url, server2.source, server2.file)}: ${describeRequestFailure(error2)}`,
             error2
           );
         }
@@ -35391,7 +35424,7 @@ async function bootstrapAuth() {
 }
 function reauthFailedError(server2, rejection) {
   return new Error(
-    `Authentication failed against issues server ${describeServer(server2.url, server2.source)}: token expired and automatic re-authentication failed. Run \`gh auth login\` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token.` + (rejection ? ` Refresh token rejected: ${rejection}` : "")
+    `Authentication failed against issues server ${describeServer(server2.url, server2.source, server2.file)}: token expired and automatic re-authentication failed. Run \`gh auth login\` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token.` + (rejection ? ` Refresh token rejected: ${rejection}` : "")
   );
 }
 function getClient() {
@@ -35399,7 +35432,7 @@ function getClient() {
   if (server2.source === "claude-md-untrusted") {
     const refused = createRawClient(server2.url);
     const refuse = async () => {
-      throw new UntrustedServerError(server2.url);
+      throw new UntrustedServerError(server2.url, server2.file);
     };
     for (const method of ["request", "rawRequest", "batchRequests"]) {
       refused[method] = refuse;
@@ -35432,7 +35465,7 @@ function getClient() {
           continue;
         }
         if (!isAuthError(error2)) {
-          throw toNetworkError(error2, url) ?? toRedirectRefusedError(error2, url, server2.source) ?? error2;
+          throw toNetworkError(error2, url) ?? toRedirectRefusedError(error2, url, server2.source, server2.file) ?? error2;
         }
         if (authRetried) {
           throw reauthFailedError(server2);
@@ -35477,13 +35510,13 @@ async function resolveProjectName(name) {
 var initPromise = null;
 var serverAnnounced = false;
 async function runInit() {
-  const { url, source } = getServer();
+  const { url, source, file } = getServer();
   if (source === "claude-md-untrusted") {
-    throw new UntrustedServerError(url);
+    throw new UntrustedServerError(url, file);
   }
   if (!serverAnnounced) {
     serverAnnounced = true;
-    process.stderr.write(`issues-mcp: using issues server ${describeServer(url, source)}
+    process.stderr.write(`issues-mcp: using issues server ${describeServer(url, source, file)}
 `);
   }
   if (!getAuthToken()) {
@@ -35491,7 +35524,7 @@ async function runInit() {
     const ok5 = await bootstrapAuth();
     if (!ok5) {
       throw new Error(
-        `Authentication failed against issues server ${describeServer(url, source)}. Set ISSUES_AUTH_TOKEN or ensure \`gh auth token\` returns a valid token.`
+        `Authentication failed against issues server ${describeServer(url, source, file)}. Set ISSUES_AUTH_TOKEN or ensure \`gh auth token\` returns a valid token.`
       );
     }
     process.stderr.write("Auto-authentication successful.\n");

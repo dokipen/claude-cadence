@@ -1,0 +1,23 @@
+{
+  "description": "Everything in CLAUDE.md; no AGENTS.md or GEMINI.md.",
+  "ticket_provider": {
+    "file": "CLAUDE.md",
+    "provider": "issues-api",
+    "project_id": "claude-proj",
+    "api_url": "http://localhost:4000"
+  },
+  "verification": {
+    "file": "CLAUDE.md",
+    "command": "make test"
+  },
+  "remote_test": {
+    "file": "CLAUDE.md",
+    "ios_host": "mac-a",
+    "android_host": "mac-b"
+  },
+  "issues_mcp": {
+    "source": "claude-md",
+    "file": "CLAUDE.md",
+    "url": "http://localhost:4000/graphql"
+  }
+}

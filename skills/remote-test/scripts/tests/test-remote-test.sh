@@ -290,6 +290,44 @@ expect_rc "android_host" 0
 check "android_host: uses pixel-mac" test "$(out_field .host)" = "pixel-mac"
 check "android_host: device in output" test "$(out_field .device)" = "android-device"
 
+# --- AGENTS.md supplies Remote Test when CLAUDE.md has none
+new_case agents-host
+set_agents "$(agent mac-a darwin online)" "$(agent pixel-mac darwin online)"
+printf '# Agents\n\n## Remote Test\nandroid_host: pixel-mac\n' > "$STUB_DIR/repo/AGENTS.md"
+run_rt "${START[@]}" --device android-device
+expect_rc "AGENTS.md android_host" 0
+check "AGENTS.md android_host: uses pixel-mac" test "$(out_field .host)" = "pixel-mac"
+check "AGENTS.md android_host: note names AGENTS.md" grep -q "android_host in AGENTS.md" "$STUB_DIR/err"
+
+# --- shared fixtures (tests/fixtures/repo-config/<case>/expected.json
+# .remote_test): the device's host comes from the file the shared precedence
+# picks; with none, the auto-picked host (auto-mac) is used.
+FIXTURES="$SCRIPT_DIR/../../../../tests/fixtures/repo-config"
+if [[ ! -d "$FIXTURES" ]]; then
+  fail "shared fixtures not found at $FIXTURES"
+else
+  for case_dir in "$FIXTURES"/*/; do
+    case_dir="${case_dir%/}"
+    fx="$(basename "$case_dir")"
+    for dev in ios-simulator android-device; do
+      key=ios_host
+      [[ "$dev" == android-device ]] && key=android_host
+      want="$(jq -r ".remote_test.$key // \"auto-mac\"" "$case_dir/expected.json")"
+      new_case "fixture-$fx-$dev"
+      rm -f "$STUB_DIR/repo/CLAUDE.md"
+      for f in CLAUDE.md AGENTS.md GEMINI.md; do
+        [[ -f "$case_dir/$f" ]] && cp "$case_dir/$f" "$STUB_DIR/repo/$f"
+      done
+      set_agents "$(agent auto-mac darwin online)" "$(agent "$want" darwin online)"
+      echo '{"sessions":[]}' > "$STUB_DIR/r/GET__agents_auto-mac_sessions"
+      echo '{"sessions":[]}' > "$STUB_DIR/r/GET__agents_${want}_sessions"
+      run_rt "${START[@]}" --device "$dev" --dry-run
+      expect_rc "fixture $fx $dev" 0
+      check "fixture $fx $dev: host $want" test "$(out_field .host)" = "$want"
+    done
+  done
+fi
+
 # --- no matching host
 new_case nohost
 set_agents "$(agent linux-1 linux online)" "$(agent mac-a darwin offline)"

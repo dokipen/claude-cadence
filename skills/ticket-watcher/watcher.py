@@ -2516,19 +2516,79 @@ class Watcher:
 
 # ---------------------------------------------------------------- startup
 
-def read_claude_md_project(path="CLAUDE.md"):
-    with open(path) as f:
-        text = f.read()
-    # Last block wins: docs may show a sample block earlier in a code fence.
-    ms = re.findall(r"^##\s*Ticket Provider\s*\n(.*?)(?=^##\s|\Z)", text,
-                    re.S | re.M)
-    if not ms:
+# Agent config files, in precedence order. Port of
+# skills/project-ops/scripts/repo-config.sh; the rules are in
+# docs/repo-config.md and tests/fixtures/repo-config/ holds the shared cases.
+CONFIG_FILES = ("CLAUDE.md", "AGENTS.md", "GEMINI.md")
+_FENCE_RE = re.compile(r"^ *(`{3,}|~{3,})")
+_HEADING_RE = re.compile(r"^#+(\s|$)")
+
+
+def config_section_lines(text, section):
+    """Body lines of the first real (non-fenced) "## <section>" in text, or
+    None if there is none. A fence opens on optional spaces then 3+ backticks
+    or tildes, and closes only on the same character, at least as long, with
+    nothing after it. The section ends at the next heading of any level."""
+    want = "## " + section
+    in_code, open_fence, body = False, "", None
+    for raw in text.split("\n"):
+        line = raw.replace("\r", "")
+        m = _FENCE_RE.match(line)
+        if in_code:
+            if (m and m.group(1)[0] == open_fence[0]
+                    and len(m.group(1)) >= len(open_fence)
+                    and not line[m.end():].strip()):
+                in_code, open_fence = False, ""
+            continue
+        if m:
+            in_code, open_fence = True, m.group(1)
+            continue
+        if body is None:
+            if line.rstrip() == want:
+                body = []
+            continue
+        if _HEADING_RE.match(line):
+            break
+        body.append(line)
+    return body
+
+
+def config_key(lines, key):
+    """Value of a column-0 "key:" line (its first token); first one wins."""
+    prefix = key + ":"
+    for line in lines:
+        if line.startswith(prefix):
+            parts = line[len(prefix):].split()
+            if parts:
+                return parts[0]
+    return None
+
+
+def read_repo_config_section(section, directory="."):
+    """(file name, body lines) of the first of CLAUDE.md, AGENTS.md,
+    GEMINI.md in directory holding a real "## <section>", else (None, None)."""
+    for name in CONFIG_FILES:
+        try:
+            with open(os.path.join(directory, name), encoding="utf-8",
+                      errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        lines = config_section_lines(text, section)
+        if lines is not None:
+            return name, lines
+    return None, None
+
+
+def read_claude_md_project(directory="."):
+    """(provider, project_id) from the Ticket Provider section of the repo's
+    config files; provider defaults to github. (None, None) if no file has
+    the section."""
+    _, lines = read_repo_config_section("Ticket Provider", directory)
+    if lines is None:
         return None, None
-    blk = ms[-1]
-    prov = re.search(r"^provider:\s*(\S+)", blk, re.M)
-    proj = re.search(r"^project_id:\s*(\S+)", blk, re.M)
-    return (prov.group(1) if prov else "github",
-            proj.group(1) if proj else None)
+    return (config_key(lines, "provider") or "github",
+            config_key(lines, "project_id"))
 
 
 def repo_name():
@@ -3049,7 +3109,8 @@ def main(argv=None):
         prov, project = read_claude_md_project()
         if prov != "issues-api" or not project:
             sys.exit("ticket provider is not issues-api (or project_id missing) "
-                     "in CLAUDE.md; this watcher only supports issues-api")
+                     "in CLAUDE.md/AGENTS.md/GEMINI.md; this watcher only "
+                     "supports issues-api")
     api = os.environ.get("CADENCE_API_URL", "").rstrip("/")
     hub_url = args.hub or (api + "/api/v1" if api else "")
     problem = preflight(hub_url)

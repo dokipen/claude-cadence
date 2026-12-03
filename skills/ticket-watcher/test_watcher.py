@@ -1631,7 +1631,7 @@ def test_project_list_parses_from_first_bracket(monkeypatch):
 
 # ------------------------------------------------- CLAUDE.md / host
 
-def test_claude_md_last_block_wins(tmp_path):
+def test_claude_md_fenced_example_then_real_block(tmp_path):
     p = tmp_path / "CLAUDE.md"
     p.write_text("# X\n\n## Project Integration\n\n```markdown\n"
                  "## Ticket Provider\nprovider: github\n"
@@ -1639,9 +1639,51 @@ def test_claude_md_last_block_wins(tmp_path):
                  "### Ticket Provider\nprovider: nope\n\n"
                  "## Ticket Provider\nprovider: issues-api\n"
                  "api_url: http://x\nproject_id: claude-cadence\n")
-    assert w.read_claude_md_project(str(p)) == ("issues-api", "claude-cadence")
+    assert w.read_claude_md_project(str(tmp_path)) == \
+        ("issues-api", "claude-cadence")
     p.write_text("# nothing\n")
-    assert w.read_claude_md_project(str(p)) == (None, None)
+    assert w.read_claude_md_project(str(tmp_path)) == (None, None)
+
+
+def test_claude_md_missing_falls_back_to_agents_md(tmp_path):
+    assert w.read_claude_md_project(str(tmp_path)) == (None, None)
+    (tmp_path / "AGENTS.md").write_text(
+        "# A\n\n## Ticket Provider\nprovider: issues-api\nproject_id: agy\n")
+    assert w.read_claude_md_project(str(tmp_path)) == ("issues-api", "agy")
+
+
+REPO_CONFIG_FIXTURES = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "tests",
+    "fixtures", "repo-config")
+REPO_CONFIG_SECTIONS = {
+    "ticket_provider": ("Ticket Provider",
+                        ("provider", "project_id", "api_url")),
+    "remote_test": ("Remote Test", ("ios_host", "android_host")),
+    "verification": ("Verification", ()),
+}
+
+
+def _repo_config_cases():
+    return sorted(d for d in os.listdir(REPO_CONFIG_FIXTURES)
+                  if os.path.isdir(os.path.join(REPO_CONFIG_FIXTURES, d)))
+
+
+@pytest.mark.parametrize("case", _repo_config_cases())
+def test_repo_config_shared_fixtures(case):
+    d = os.path.join(REPO_CONFIG_FIXTURES, case)
+    with open(os.path.join(d, "expected.json")) as f:
+        expected = json.load(f)
+    for field, (section, keys) in REPO_CONFIG_SECTIONS.items():
+        want = expected[field]
+        name, lines = w.read_repo_config_section(section, d)
+        assert name == (want["file"] if want else None), (case, section)
+        for key in keys:
+            got = w.config_key(lines, key) if lines is not None else None
+            assert got == (want[key] if want else None), (case, section, key)
+    tp = expected["ticket_provider"]
+    assert w.read_claude_md_project(d) == (
+        ((tp["provider"] or "github"), tp["project_id"]) if tp
+        else (None, None))
 
 
 class HostHub:

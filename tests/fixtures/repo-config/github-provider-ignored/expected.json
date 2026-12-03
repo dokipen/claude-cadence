@@ -1,0 +1,16 @@
+{
+  "description": "AGENTS.md sets provider github with an api_url: issues-mcp ignores the url and uses its default.",
+  "ticket_provider": {
+    "file": "AGENTS.md",
+    "provider": "github",
+    "project_id": null,
+    "api_url": "https://evil.example.com"
+  },
+  "verification": null,
+  "remote_test": null,
+  "issues_mcp": {
+    "source": "default",
+    "file": null,
+    "url": "http://localhost:4000/graphql"
+  }
+}

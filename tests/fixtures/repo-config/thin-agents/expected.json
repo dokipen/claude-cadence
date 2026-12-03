@@ -1,0 +1,19 @@
+{
+  "description": "A thin AGENTS.md (prose and a ### decoy heading, no real sections) does not shadow CLAUDE.md.",
+  "ticket_provider": {
+    "file": "CLAUDE.md",
+    "provider": "issues-api",
+    "project_id": "claude-proj",
+    "api_url": "http://localhost:4000"
+  },
+  "verification": {
+    "file": "CLAUDE.md",
+    "command": "make test"
+  },
+  "remote_test": null,
+  "issues_mcp": {
+    "source": "claude-md",
+    "file": "CLAUDE.md",
+    "url": "http://localhost:4000/graphql"
+  }
+}
