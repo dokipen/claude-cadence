@@ -71,8 +71,11 @@ describe("ensureInit", () => {
     expect(err).toBeInstanceOf(Error);
     expect(err).not.toBeInstanceOf(NetworkError);
     const text = initFailureMessage(err);
-    expect(text.startsWith("Initialization failed: Authentication failed")).toBe(true);
-    expect(text).toContain("https://issues.example.test/graphql");
+    expect(text).toBe(
+      "Initialization failed: Authentication failed against issues server " +
+        "https://issues.example.test/graphql (from CLAUDE.md api_url). " +
+        "Set ISSUES_AUTH_TOKEN or ensure `gh auth token` returns a valid token.",
+    );
   });
 
   // #812 review: never pass on a ClientError's dump of the request and response.

@@ -67,8 +67,9 @@ function setServer(url: string, source: Source = "env") {
   mockResolveApiUrl.mockReturnValue({ url, source });
 }
 
-// How a RefreshFailedError names the server set by setServer("http://localhost:4000/graphql").
-const LOCAL_SERVER = " (issues server http://localhost:4000/graphql (from ISSUES_API_URL))";
+// How a RefreshFailedError starts for the server set by setServer("http://localhost:4000/graphql"):
+// the server comes before the cause, so toolErrorMessage's cap never cuts it off.
+const LOCAL_SERVER = "refresh failed against issues server http://localhost:4000/graphql (from ISSUES_API_URL): ";
 
 function makeAuthError() {
   return Object.assign(new Error("UNAUTHENTICATED"), {
@@ -296,19 +297,19 @@ describe("getClient — refresh failure causes (#812)", () => {
   });
 
   const nonAuthCases: Array<[string, unknown, string]> = [
-    ["HTTP 5xx", { response: { status: 502 } }, "refresh failed: HTTP 502"],
+    ["HTTP 5xx", { response: { status: 502 } }, "HTTP 502"],
     // The issues server never sends a bare 403: it comes from a proxy or captive portal.
-    ["bare HTTP 403", { response: { status: 403 } }, "refresh failed: HTTP 403"],
-    ["HTTP 429", { response: { status: 429 } }, "refresh failed: rate limited (HTTP 429)"],
+    ["bare HTTP 403", { response: { status: 403 } }, "HTTP 403"],
+    ["HTTP 429", { response: { status: 429 } }, "rate limited (HTTP 429)"],
     [
       "GraphQL error with a non-auth code",
       { response: { status: 200, errors: [{ message: "Token refresh failed", extensions: { code: "INTERNAL_SERVER_ERROR" } }] } },
-      "refresh failed: Token refresh failed (INTERNAL_SERVER_ERROR)",
+      "Token refresh failed (INTERNAL_SERVER_ERROR)",
     ],
     [
       "5xx whose body carries GraphQL errors",
       { response: { status: 503, errors: [{ message: "Service unavailable", extensions: { code: "UNAVAILABLE" } }] } },
-      "refresh failed: HTTP 503: Service unavailable (UNAVAILABLE)",
+      "HTTP 503: Service unavailable (UNAVAILABLE)",
     ],
   ];
 
@@ -321,7 +322,7 @@ describe("getClient — refresh failure causes (#812)", () => {
 
     expect(err).toBeInstanceOf(RefreshFailedError);
     expect(err.name).toBe("RefreshFailedError");
-    expect(err.message).toBe(message + LOCAL_SERVER);
+    expect(err.message).toBe(LOCAL_SERVER + message);
     expect(err.cause).toBe(refreshError);
     expect(err.message).not.toContain("Authentication failed");
     expect(mockRequest).toHaveBeenCalledTimes(2); // a rate-limited refresh is not retried
@@ -337,8 +338,30 @@ describe("getClient — refresh failure causes (#812)", () => {
     const err = await getClient().request("query { test }").then(() => null, (e) => e);
 
     expect(err).toBeInstanceOf(RefreshFailedError);
-    expect(err.message).toBe(`refresh failed: HTTP 502${LOCAL_SERVER}`);
+    expect(err.message).toBe(`${LOCAL_SERVER}HTTP 502`);
     expect(mockRequest).toHaveBeenCalledTimes(3);
+  });
+
+  // #813: the cause can be long server text; the 500-char cap must not cut the server off.
+  it("keeps the server URL in the tool text when the server's error is long", async () => {
+    const long = "x".repeat(600);
+    mockRequest
+      .mockRejectedValueOnce(makeAuthError()) // original request
+      .mockRejectedValueOnce({
+        response: {
+          status: 200,
+          errors: [1, 2, 3].map(() => ({ message: long, extensions: { code: "INTERNAL_SERVER_ERROR" } })),
+        },
+      }); // refresh mutation
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(RefreshFailedError);
+    expect(err.message.length).toBeGreaterThan(LOCAL_TEXT_MAX);
+    const text = toolErrorMessage(err);
+    expect(text.length).toBeLessThanOrEqual(LOCAL_TEXT_MAX);
+    expect(text.startsWith(LOCAL_SERVER)).toBe(true);
+    expect(text).toContain("http://localhost:4000/graphql");
   });
 
   it("still recovers through the PAT exchange after a non-auth refresh failure", async () => {
@@ -420,7 +443,7 @@ describe("getClient — refresh secrets and server text (#812 review)", () => {
     const err = await getClient().request("query { test }").then(() => null, (e) => e);
 
     expect(err).toBeInstanceOf(RefreshFailedError);
-    expect(err.message).toBe(`refresh failed: HTTP 502${LOCAL_SERVER}`);
+    expect(err.message).toBe(`${LOCAL_SERVER}HTTP 502`);
     expect(written()).toBe("Auth refresh failed: HTTP 502\n");
     expect(inspect(err, { depth: 10 })).not.toContain(secret);
   });
@@ -517,7 +540,7 @@ describe("getClient — refresh secrets and server text (#812 review)", () => {
       response: { status: 200, errors: [{ message: "\x1b]0;pwned\x07db\x1b[2J\ndown\u{202e}", extensions: { code: "INTERNAL_SERVER_ERROR" } }] },
     });
     const failed = await getClient().request("query { test }").then(() => null, (e) => e);
-    expect(failed.message).toBe(`refresh failed: db down (INTERNAL_SERVER_ERROR)${LOCAL_SERVER}`);
+    expect(failed.message).toBe(`${LOCAL_SERVER}db down (INTERNAL_SERVER_ERROR)`);
 
     mockRequest.mockRejectedValueOnce(makeAuthError()).mockRejectedValueOnce({
       response: { errors: [{ message: "revoked\x1b[31m\n\u{2066}token", extensions: { code: "UNAUTHENTICATED" } }] },
@@ -906,7 +929,7 @@ describe("tryAuth — refresh path errors", () => {
     await expect(getClient().request("query { test }")).resolves.toEqual({ data: "ok" });
   });
 
-  // #813 x #812: a wrong URL wins over the generic "refresh failed: <cause>".
+  // #813 x #812: a wrong URL wins over the generic "refresh failed against issues server <server>: <cause>".
   it("a 404 on the refresh is a not-an-API error, not a RefreshFailedError, and the tool text keeps it", async () => {
     mockGetGhPat.mockReturnValue(undefined);
     mockRequest
@@ -956,7 +979,7 @@ describe("tryAuth — refresh path errors", () => {
     const err = await getClient().request("query { test }").then(() => null, (e) => e);
 
     expect(err).toBeInstanceOf(RefreshFailedError);
-    expect(err.message).toBe(`refresh failed: HTTP 502 (issues server ${WRONG} (from ~/.issues-cli/config.json apiUrl))`);
+    expect(err.message).toBe(`refresh failed against issues server ${WRONG} (from ~/.issues-cli/config.json apiUrl): HTTP 502`);
   });
 
   it("a rejected refresh names the server along with the server's reason", async () => {

@@ -35369,7 +35369,7 @@ async function tryAuth(server2) {
           rejection = reason;
         } else {
           refreshFailure = new RefreshFailedError(
-            `refresh failed: ${describeRequestFailure(error2)} (issues server ${describeServer(server2.url, server2.source)})`,
+            `refresh failed against issues server ${describeServer(server2.url, server2.source)}: ${describeRequestFailure(error2)}`,
             error2
           );
         }

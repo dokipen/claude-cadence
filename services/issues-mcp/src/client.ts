@@ -521,7 +521,7 @@ export function describeUnexpectedResponse(error: unknown): string | null {
 }
 
 /**
- * What went wrong with a request, for "refresh failed: <cause>", DEBUG lines
+ * What went wrong with a request, for "refresh failed against ...: <cause>", DEBUG lines
  * and tool errors: "rate limited (HTTP 429)", the sanitized GraphQL messages
  * and codes (prefixed "HTTP <status>: " for an error status), "HTTP <status>",
  * an unexpected response, or the network cause. Never a ClientError's message,
@@ -625,7 +625,7 @@ async function tryAuth(server: ResolvedApiUrl): Promise<{ token: string | null; 
   let rejection: string | undefined;
   let refreshFailure: RefreshFailedError | undefined;
   // A wrong URL (3xx, 404, HTML page...) is reported as such, ahead of the
-  // generic "refresh failed: <cause>" and never as an expired login.
+  // generic "refresh failed against issues server <server>: <cause>" and never as an expired login.
   let refreshNotIssuesApi: Error | null = null;
 
   // Try refresh token first
@@ -658,7 +658,7 @@ async function tryAuth(server: ResolvedApiUrl): Promise<{ token: string | null; 
           rejection = reason;
         } else {
           refreshFailure = new RefreshFailedError(
-            `refresh failed: ${describeRequestFailure(error)} (issues server ${describeServer(server.url, server.source)})`,
+            `refresh failed against issues server ${describeServer(server.url, server.source)}: ${describeRequestFailure(error)}`,
             error,
           );
         }
