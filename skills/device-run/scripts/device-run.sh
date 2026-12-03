@@ -654,10 +654,10 @@ cmd_wait() {
   while :; do
     if [ -f "$R_LOG" ]; then
       rc=0
-      grep -Eq -- "$PATTERN" "$R_LOG" || rc=$?
+      grep -aEq -- "$PATTERN" "$R_LOG" || rc=$?
       case "$rc" in
         0)
-          echo "matched: $(grep -E -m 1 -- "$PATTERN" "$R_LOG" | sanitize)"
+          echo "matched: $(grep -aE -m 1 -- "$PATTERN" "$R_LOG" | sanitize)"
           return 0 ;;
         1) ;;
         *) die "grep failed on $R_LOG (exit $rc)" ;;
