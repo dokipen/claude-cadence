@@ -2770,7 +2770,7 @@ def _refine_launched(tmp_path, **kw):
 def test_refine_idle_backlog_reaped_after_5min_not_relaunched(tmp_path):
     mk, iss, hub, clk, logs, wt, sid = _refine_launched(tmp_path)
     hub.sess[sid].update(waiting_for_input=True,
-                         prompt_context="added blocked label\n" + IDLE_BOX)
+                         prompt_context="acceptance criteria need a human decision\n" + IDLE_BOX)
     wt.tick()  # first seen idle
     clk.t += 4 * 60
     wt.tick()
@@ -2781,7 +2781,7 @@ def test_refine_idle_backlog_reaped_after_5min_not_relaunched(tmp_path):
     assert "1" not in wt.s["tracked"]
     fin = [m for m in logs if "refine finished but ticket still BACKLOG" in m]
     assert len(fin) == 1 and fin[0].startswith("#1 ")
-    assert "added blocked label" in fin[0]
+    assert "acceptance criteria need a human decision" in fin[0]
     for _ in range(3):
         clk.t += 60
         wt.tick()

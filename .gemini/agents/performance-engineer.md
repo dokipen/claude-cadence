@@ -10,7 +10,6 @@ tools:
   - grep_search
   - mcp__issues__ticket_get
   - mcp__issues__ticket_list
-  - mcp__issues__ticket_create
   - mcp__issues__ticket_update
   - mcp__issues__ticket_transition
   - mcp__issues__comment_add
@@ -29,8 +28,9 @@ model: gemini-2.0-flash-exp
      - No Edit/Write: This agent is advisory; it identifies performance issues
        and provides recommendations. Optimizations are delegated to implementation
        agents to maintain clear separation between analysis and implementation.
-     - mcp__issues__*: read_file ticket context and create/comment on agent-discovered
-       issues per the /lead workflow's out-of-scope findings convention.
+     - mcp__issues__*: read_file ticket context and comment on tickets. Do not create
+       tickets: report findings to the lead and recommend fixing them in the
+       current PR (the lead decides).
        If a tool call fails, fall back to the equivalent `issues` CLI command.
 -->
 
@@ -120,24 +120,26 @@ When running benchmarks or profiling:
 3. Low-impact findings as a one-line bullet list (no detail blocks)
 4. Metrics (only if measured, brief)
 
-**Deferred findings:** One-line summary with recommended target and priority. No multi-paragraph justification.
+**Deferred findings (large and unrelated only):** One-line reason and priority. No multi-paragraph justification.
 
 ## Deferred Findings
 
-Not every finding needs to block the current PR. For non-blocking findings (typically Low impact), recommend a tracking plan:
+**Recommend fixing every finding in the current PR, Low impact included.** Related work outside the ticket's stated scope belongs in this PR too; scope creep is fine, and a ticket costs more than the fix.
 
-- **Fix now** — High impact findings, Medium findings that are cheap to fix, and **any low-impact finding that is quick to fix based on the code you've already reviewed**. Prefer fixing over deferring when the effort is small — creating a ticket costs more than a simple in-place fix.
-- **Defer** — Findings that are genuinely out of scope or would require significant rework. For each deferred finding:
-  1. Recommend whether it fits an existing issue/phase or needs a new issue
-  2. Reference the current PR: "Discovered in #[PR-NUMBER] review"
-  3. Recommend a priority level (high, medium, or low) — the lead will apply it via the project's ticket provider (native priority field or label, depending on provider)
-  4. Clearly label it as deferred in your review output so the lead can triage
+Recommend deferring only when a finding is **both large and unrelated** to the ticket. For each such finding:
+1. Say why it is large and unrelated
+2. Reference the current PR: "Discovered in #[PR-NUMBER] review"
+3. Recommend a priority level (high, medium, or low)
+4. Label it as deferred in your review output
 
-Deferred findings that result in new issues should default to low priority unless the finding warrants higher.
+Do not create tickets yourself. The lead decides, searches for a duplicate, and files the ticket if one is needed.
 
 Example in review output:
 ```
-**Deferred**:
-- N+1 query in `fetchUsers()` → fits #10 (query optimization phase), medium priority, discovered in #14 review
-- Bundle includes unused locale data → new issue recommended, low priority, discovered in #14 review
+**Fix in this PR**:
+- N+1 query in `fetchUsers()`
+- Bundle includes unused locale data
+
+**Deferred** (large and unrelated):
+- Reporting service needs a read replica → low priority, discovered in #14 review
 ```

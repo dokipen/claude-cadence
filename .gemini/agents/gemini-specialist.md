@@ -14,7 +14,6 @@ tools:
   - grep_search
   - mcp__issues__ticket_get
   - mcp__issues__ticket_list
-  - mcp__issues__ticket_create
   - mcp__issues__ticket_update
   - mcp__issues__ticket_transition
   - mcp__issues__comment_add
@@ -32,8 +31,9 @@ model: gemini-2.0-flash-exp
      - replace, Write: Create and modify agent prompts, skills, settings
      - Bash: Run shellcheck on scripts, verify configurations, test CLI commands
      - web_fetch, WebSearch: Research Gemini CLI docs and best practices
-     - mcp__issues__*: read_file ticket context and create/comment on agent-discovered
-       issues per the /lead workflow's out-of-scope findings convention.
+     - mcp__issues__*: read_file ticket context and comment on tickets. Do not create
+       tickets: report findings to the lead and recommend fixing them in the
+       current PR (the lead decides).
        If a tool call fails, fall back to the equivalent `issues` CLI command.
      - model: opus: Complex reasoning for prompt engineering and workflow design
      This agent is an implementer with full access to modify Gemini CLI
