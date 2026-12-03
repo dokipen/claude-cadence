@@ -189,19 +189,18 @@ docker compose -p <PROJECT_NAME> down
    - If timeout is exceeded: report the timeout and the still-pending check(s) to the user
 2. Close the ticket (see ticket-provider skill — **Close Ticket** operation):
    - **GitHub:** The PR's `Fixes #N` auto-closes it; remove the `in-progress` label: `gh issue edit [NUMBER] --remove-label "in-progress"`
-3. Sync blocked labels using the `update-blocked-labels.sh` script in this command's `scripts/` directory
-4. Return to default branch and pull latest (skip if `WORKTREE_PREEXISTING` — the worktree is not ours to clean up):
+3. Return to default branch and pull latest (skip if `WORKTREE_PREEXISTING` — the worktree is not ours to clean up):
    ```bash
    _COMMON_DIR="$(git rev-parse --git-common-dir)"
    cd "${_COMMON_DIR}/.."
    DEFAULT_BRANCH="$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||')"
    git checkout "${DEFAULT_BRANCH:-main}" && git pull
    ```
-5. Clean up worktree using the `project-ops` skill's `cleanup-worktree.sh` script (skip if `WORKTREE_PREEXISTING`):
+4. Clean up worktree using the `project-ops` skill's `cleanup-worktree.sh` script (skip if `WORKTREE_PREEXISTING`):
    ```bash
    bash "$CADENCE_ROOT/skills/project-ops/scripts/cleanup-worktree.sh" "$BRANCH"
    ```
-6. **Post completion to issue** (see ticket-provider skill — **Comment** operation):
+5. **Post completion to issue** (see ticket-provider skill — **Comment** operation):
 
    Include the session ID if `$AGENTD_SESSION_ID` is set:
 
@@ -210,6 +209,6 @@ docker compose -p <PROJECT_NAME> down
 
    **Session ID:** `[AGENTD_SESSION_ID]`
    ```
-7. Report completion to the user, including the ticket number, title, and PR link (e.g., "Completed #42: Add user authentication. Merged via PR #[PR-NUMBER].")
+6. Report completion to the user, including the ticket number, title, and PR link (e.g., "Completed #42: Add user authentication. Merged via PR #[PR-NUMBER].")
 
 > **Note:** If this phase is skipped (e.g., conversation ends early), cleanup happens automatically the next time `/new-work` creates a worktree — the `cleanup-merged-worktrees.sh` pre-flight detects merged PRs and cleans up their worktrees, branches, and labels.

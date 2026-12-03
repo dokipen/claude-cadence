@@ -2241,7 +2241,7 @@ class Watcher:
     def _maybe_reap_idle_refine(self, n, key, tr, now, kind, unsent, tstate,
                                 ctx):
         """A refine can legitimately finish leaving its ticket in BACKLOG
-        (e.g. blocked). Once the session has sat at an empty idle input box
+        (e.g. the criteria need a human decision). Once the session has sat at an empty idle input box
         for `refine_idle_reap` minutes with the ticket still BACKLOG, delete
         and untrack it. It is never relaunched: the ticket is already in
         `seen` and `launches`. Question menus / free-text prompts (HUMAN) and

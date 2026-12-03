@@ -48,27 +48,26 @@ For each task from the Phase 1 breakdown, delegate to an agent:
    - `security-engineer` — always for PRs that add or modify code, scripts, agent definitions, or workflow instructions; skip for purely informational doc changes
    - `performance-engineer` — when the PR touches DB queries, HTTP handlers, file I/O, memory allocation, resource lifecycle, async patterns, or loop-heavy algorithms; **skip** for docs-only, config-only, or agent/skill definition changes
    - `tester` — when the PR adds or modifies tests (validate test quality and coverage)
-2. Collect all findings, then triage by severity (Critical/Warning block merge, Suggestions don't)
+2. Collect all findings, then triage by severity (Critical/Warning block merge; Suggestions don't block, but are still fixed in this PR by default — see the convention below)
 3. Fix-review loop: assign fixes, push, re-review (max 3 cycles before escalation)
 4. Handle deferred findings using the convention below
 5. Once all blocking findings are resolved, proceed directly to Phase 7 (skip Phase 6 unless the PR touches paths listed in the project's `## QA Triggers` CLAUDE.md section)
 
 #### Deferred Findings Convention
 
-Before deferring a finding, ask: **is this quick to fix right now?** If a finding is low priority and low effort (a few lines of code, based on context the reviewer already has), fix it in the current PR rather than creating a ticket. Creating and tracking an issue costs more than a simple in-place fix.
+**The default is to fix every finding in this PR, Suggestions included.** Scope creep is fine: a ticket costs more than the fix, because every ticket filed is refined and worked by the watchers. These extra fixes go through the same fix-review loop as any other finding: re-review them (with `security-engineer` when a fix touches auth, permissions, scripts or agent definitions), and if the 3-cycle cap is hit, escalate instead of merging. Phase 6 QA Triggers are checked against the final PR diff, so scope creep into a trigger path still gets manual QA.
 
-When a finding genuinely needs to be deferred (not blocking the current PR and not trivial to fix), decide where to track it:
+Deferring is the exception. Defer a finding only when it is **both large and unrelated** to this ticket (see [Discovering New Issues](coordination-protocol.md#discovering-new-issues)). Then:
 
-- **Add to an existing issue** when the finding naturally fits within a planned phase's scope (e.g., a missing validation that belongs in the API hardening ticket). Add it as a new acceptance criterion on that issue.
-- **Create a new issue** when the finding is independent work that doesn't fit any existing ticket. Label it `agent-discovered` and assign a priority using the project's ticket provider:
+- **Search for a duplicate first** (see ticket-provider skill — **Search / List Tickets** operation). If an existing issue covers it, or the finding fits a planned phase's scope, add it there (a comment or a new acceptance criterion) instead of creating a ticket.
+- **Create a new issue** only when nothing fits. Label it `agent-discovered` and assign a priority using the project's ticket provider:
   - **GitHub:** Add a priority label (`priority:high`, `priority:medium`, or `priority:low`)
   - **Issues API:** Set the native priority field (`--priority HIGH`, `MEDIUM`, or `LOW`)
 
   Deferred findings default to low priority unless the reviewer indicates higher severity.
+- Link back to the originating review: include "Discovered in #[PR-NUMBER] review" in the finding description.
 
-In both cases:
-- Link back to the originating review: include "Discovered in #[PR-NUMBER] review" in the finding description
-- Review agents should recommend a target (existing ticket or new issue) and a priority in their review output — the lead makes the final call
+Review agents recommend fixing in the PR and do not create tickets themselves; the lead makes the final call. Fix everything before merging: after the merge the ticket is closed and the lead watcher deletes the session, so do not start new work after the merge (see [Discovering New Issues](coordination-protocol.md#discovering-new-issues)).
 
 ### Phase 6: Manual QA (visual changes or agent-service changes)
 
@@ -132,6 +131,14 @@ Run **both** applicable sub-sections below. A PR that touches both agent-service
    - **Restart or crash behaviour:** stop or kill only the QA pids, which `qa-agent-services.sh status` prints.
    - **Hub outage or sleep/wake:** freeze the QA hub with `kill -STOP <hub pid>` and resume it with `kill -CONT`; don't kill it. A killed hub frees its port, another session's `up` can take it, and your `restart` then fails with "port already in use". To simulate a laptop sleep, freeze agentd the same way.
    - **Config:** edit `.qa-agents/agentd.yaml` or `.qa-agents/hub.yaml`, then run `qa-agent-services.sh restart "$WORKTREE_DIR"`. `restart` rebuilds both binaries and keeps the configs, tokens and sessions dir. `up` always starts from fresh state.
+   - **Config writes and audit** (agent-hub `config_write`/`audit`, agentd `hub.allow_config_write`): start the pair with `qa-agent-services.sh up --config-write "$WORKTREE_DIR"`. The hub gets a `qa-writer` principal with its own generated token, and the config audit log goes in `.qa-agents/audit/`. agentd gets `hub.allow_config_write: true`. The write token is in `.qa-agents/write.cfg` (mode 600), so pass it with `curl -K` as you do with `curl.cfg`. `restart` keeps writes enabled. Don't relaunch the hub by hand to add tokens.
+     ```bash
+     (umask 077; curl -K "$QA/curl.cfg" "$QA_HUB_URL/api/v1/agents/$QA_AGENT_NAME/config" | jq '{config: .config}' > "$QA/cfg.json")
+     # edit $QA/cfg.json, then:
+     curl -K "$QA/write.cfg" -X PUT -H 'Content-Type: application/json' \
+       --data @"$QA/cfg.json" "$QA_HUB_URL/api/v1/agents/$QA_AGENT_NAME/config"
+     ```
+     A written config takes effect at the next agentd start, so run `restart`. While QA sessions are live, writes return 409 unless you pass `?force=true`.
    - **UI:** if the UI needs to talk to the pair, point the `start-qa-env.sh` stack (below) at `$QA_HUB_URL` and the QA token. Never give it the production hub URL or production tokens.
 
 3. **Install/deploy-script changes** (`services/agents/install/`, `deploy-agent`/`deploy-hub` make targets) are QA'd with PATH stubs, never with a real deploy. Follow the pattern in [`services/agents/install/test-deploy.sh`](../../services/agents/install/test-deploy.sh):
@@ -167,6 +174,8 @@ docker compose -p <PROJECT_NAME> down
 
 ### Phase 7: Merge and Cleanup
 
+> **Merging ends the session's useful life.** The ticket closes on the merge (GitHub `Fixes #N`) or at step 2 (issues-api), and the lead watcher then deletes the session of a lead whose ticket is closed, so the steps after the close are best-effort and may be cut off. All work, follow-ups included, must be in the PR before step 1. Do not start anything new after the merge.
+
 1. Wait for PR checks to pass, then merge. The script waits at most 10 minutes so stuck checks cannot block it, and returns at once if the checks are already green:
    ```bash
    bash "$CADENCE_ROOT/commands/lead/scripts/wait-for-checks-and-merge.sh"
@@ -180,19 +189,18 @@ docker compose -p <PROJECT_NAME> down
    - If timeout is exceeded: report the timeout and the still-pending check(s) to the user
 2. Close the ticket (see ticket-provider skill — **Close Ticket** operation):
    - **GitHub:** The PR's `Fixes #N` auto-closes it; remove the `in-progress` label: `gh issue edit [NUMBER] --remove-label "in-progress"`
-3. Sync blocked labels using the `update-blocked-labels.sh` script in this command's `scripts/` directory
-4. Return to default branch and pull latest (skip if `WORKTREE_PREEXISTING` — the worktree is not ours to clean up):
+3. Return to default branch and pull latest (skip if `WORKTREE_PREEXISTING` — the worktree is not ours to clean up):
    ```bash
    _COMMON_DIR="$(git rev-parse --git-common-dir)"
    cd "${_COMMON_DIR}/.."
    DEFAULT_BRANCH="$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||')"
    git checkout "${DEFAULT_BRANCH:-main}" && git pull
    ```
-5. Clean up worktree using the `project-ops` skill's `cleanup-worktree.sh` script (skip if `WORKTREE_PREEXISTING`):
+4. Clean up worktree using the `project-ops` skill's `cleanup-worktree.sh` script (skip if `WORKTREE_PREEXISTING`):
    ```bash
    bash "$CADENCE_ROOT/skills/project-ops/scripts/cleanup-worktree.sh" "$BRANCH"
    ```
-6. **Post completion to issue** (see ticket-provider skill — **Comment** operation):
+5. **Post completion to issue** (see ticket-provider skill — **Comment** operation):
 
    Include the session ID if `$AGENTD_SESSION_ID` is set:
 
@@ -201,6 +209,6 @@ docker compose -p <PROJECT_NAME> down
 
    **Session ID:** `[AGENTD_SESSION_ID]`
    ```
-7. Report completion to the user, including the ticket number, title, and PR link (e.g., "Completed #42: Add user authentication. Merged via PR #[PR-NUMBER].")
+6. Report completion to the user, including the ticket number, title, and PR link (e.g., "Completed #42: Add user authentication. Merged via PR #[PR-NUMBER].")
 
 > **Note:** If this phase is skipped (e.g., conversation ends early), cleanup happens automatically the next time `/new-work` creates a worktree — the `cleanup-merged-worktrees.sh` pre-flight detects merged PRs and cleans up their worktrees, branches, and labels.
