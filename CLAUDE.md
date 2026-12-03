@@ -18,6 +18,7 @@ An issue-driven, multi-agent development workflow plugin for Claude Code.
 - `issues-api` — MCP tools for the issues microservice backend
 - `agent-service` — Interacting with the agentd service via agent-hub WebSocket API
 - `project-ops` — Shared worktree management scripts
+- `headless-browser` — Per-session headless Chromium and Playwright MCP for Linux agentd hosts, with human takeover over an SSH tunnel
 
 ### Agents (6 core specialists)
 - `code-reviewer` — PR reviews, code quality, best practices
