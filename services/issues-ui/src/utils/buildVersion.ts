@@ -43,7 +43,10 @@ export function uiBuild(): BuildStamp {
  * - match: same commit as the UI build.
  * - older: a different commit, committed before the UI build's commit, or one
  *   that reports no commit time while the UI build has one (it predates
- *   commit-time stamping, #809).
+ *   commit-time stamping, #809). Trade-off: a newer build stamped with a sha
+ *   but no commit time (e.g. a hand-run `go build -ldflags -X ...Version=`)
+ *   is also called older. Such a warning is a false alarm that a stamped
+ *   rebuild clears; the alternative would hide every pre-#809 component.
  * - newer: a different commit, committed after the UI build's. Normal when
  *   components deploy independently: the UI only redeploys when its own files
  *   change.

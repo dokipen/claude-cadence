@@ -33,7 +33,6 @@ function hostLabel(a: Agent): string {
   return [a.hostname, platform].filter(Boolean).join(" · ") || "—";
 }
 
-/** Render text in a <pre>, highlighting every occurrence of `marker` as redacted. */
 /** An agentd's version, marked when it is behind the UI build (a newer one is not, #809). */
 function AgentdVersion({ version, commitTime }: { version: string; commitTime: string }) {
   const comparison = compareToUi(version, commitTime);
@@ -46,6 +45,7 @@ function AgentdVersion({ version, commitTime }: { version: string; commitTime: s
   );
 }
 
+/** Render text in a <pre>, highlighting every occurrence of `marker` as redacted. */
 function RedactedText({ text, marker, testId }: { text: string; marker: string; testId: string }) {
   const parts = text.split(marker);
   return (
