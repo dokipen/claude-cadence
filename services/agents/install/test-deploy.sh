@@ -1527,7 +1527,11 @@ has "lost LAN (darwin, live): says recreate" "recreate them" "$out"
 has "lost LAN (darwin, live): names the badge" '"lost LAN"' "$out"
 tail_out="${out#*lost node\'s Local Network access}"
 has "lost LAN (darwin, live): lists the held session" "lead-835 (held-835, holder $FAKE_H3, pid $$)" "$tail_out"
-lacks "lost LAN (darwin, live): no-holder session not listed (it died)" "nohold-835" "$tail_out"
+# Negative case: nohold_session is a live session (running agent_pid) with no
+# holder, so its line has no ", holder N" part; it must be absent from the
+# warning block by both id and name.
+lacks "lost LAN (darwin, live): no-holder session id not listed (it died)" "nohold-835" "$tail_out"
+lacks "lost LAN (darwin, live): no-holder session name not listed" "old-835" "$tail_out"
 check "lost LAN (darwin, live): printed after Deploy complete!" yes "$(before "Deploy complete!" "lost node's Local Network access" "$out")"
 
 reset
@@ -1538,7 +1542,7 @@ lacks "lost LAN (darwin, none live): no warning" "Local Network access" "$out"
 reset; held_session
 run AGENTD_DEPLOY_OS=Darwin AGENTD_DEPLOY_HUB_TOKEN=tok-123 -- --force
 check "lost LAN (darwin, not restarted): exit" 0 "$rc"
-lacks "lost LAN (darwin, agentd has no pid): no warning" "Local Network access" "$out"
+lacks "lost LAN (darwin, not restarted): no warning" "Local Network access" "$out"
 
 reset; held_session
 run AGENTD_DEPLOY_OS=Linux AGENTD_DEPLOY_HUB_TOKEN=tok-123 STUB_AGENTD_PRINT="$RUNNING" -- --force

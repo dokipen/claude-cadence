@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -237,6 +238,94 @@ func TestDispatcher_StaleNetworkFlag(t *testing.T) {
 		}
 		if _, present := get["stale_network"]; present {
 			t.Errorf("GetSession must not have stale_network off darwin, got %v", get["stale_network"])
+		}
+	})
+}
+
+// TestDispatcher_StaleNetworkFlag_DiagnosticsAndCreate covers the two other
+// callers of toSessionInfo: getDiagnostics must flag a pre-start running
+// session on darwin, and the createSession response (built by
+// toSessionInfo(d.manager, sess, true) on a session stamped CreatedAt=now by
+// Manager.Create) must never flag a newly created session. CreateSession
+// itself needs a pty/git-backed manager, so the create case builds the
+// response the same way the handler does.
+func TestDispatcher_StaleNetworkFlag_DiagnosticsAndCreate(t *testing.T) {
+	const oldID = "550e8400-e29b-41d4-a716-446655440030"
+	const newID = "550e8400-e29b-41d4-a716-446655440031"
+
+	run := func(t *testing.T, darwin bool) (diag map[string]any, created map[string]any) {
+		t.Helper()
+		orig := session.StaleNetworkPlatform
+		t.Cleanup(func() { session.StaleNetworkPlatform = orig })
+		session.StaleNetworkPlatform = func() bool { return darwin }
+
+		store := session.NewStore()
+		store.Add(&session.Session{
+			ID:           oldID,
+			Name:         "pre-restart",
+			AgentProfile: "default",
+			State:        session.StateRunning,
+			CreatedAt:    time.Now().Add(-time.Hour),
+			AgentPID:     os.Getpid(),
+		})
+		mgr := session.NewManager(store, nil, nil, nil, map[string]config.Profile{}, 0)
+		d := NewDispatcher(mgr, "127.0.0.1", "ws", "", nil)
+
+		raw, rpcErr := d.GetDiagnostics(context.Background(), json.RawMessage(`{"since_minutes": 60}`))
+		if rpcErr != nil {
+			t.Fatalf("GetDiagnostics: unexpected error: %v", rpcErr)
+		}
+		var dr struct {
+			Sessions struct {
+				Running []map[string]any `json:"running"`
+			} `json:"sessions"`
+		}
+		if err := json.Unmarshal(raw, &dr); err != nil {
+			t.Fatalf("unmarshal diagnostics: %v", err)
+		}
+		if len(dr.Sessions.Running) != 1 {
+			t.Fatalf("expected 1 running session in diagnostics, got: %s", raw)
+		}
+		diag = dr.Sessions.Running[0]
+
+		// A session as Manager.Create stamps it: created after the manager started.
+		fresh := &session.Session{
+			ID:           newID,
+			Name:         "just-created",
+			AgentProfile: "default",
+			State:        session.StateRunning,
+			CreatedAt:    time.Now().Add(time.Second),
+		}
+		createdRaw, rpcErr := marshalResult(sessionJSON{Session: toSessionInfo(mgr, fresh, true)})
+		if rpcErr != nil {
+			t.Fatalf("marshal create response: %v", rpcErr)
+		}
+		var cr struct {
+			Session map[string]any `json:"session"`
+		}
+		if err := json.Unmarshal(createdRaw, &cr); err != nil {
+			t.Fatalf("unmarshal create response: %v", err)
+		}
+		return diag, cr.Session
+	}
+
+	t.Run("darwin", func(t *testing.T) {
+		diag, created := run(t, true)
+		if v, ok := diag["stale_network"].(bool); !ok || !v {
+			t.Errorf("getDiagnostics pre-start session stale_network = %v, want true", diag["stale_network"])
+		}
+		if _, present := created["stale_network"]; present {
+			t.Errorf("createSession response must not have stale_network, got %v", created["stale_network"])
+		}
+	})
+
+	t.Run("linux", func(t *testing.T) {
+		diag, created := run(t, false)
+		if _, present := diag["stale_network"]; present {
+			t.Errorf("getDiagnostics must not have stale_network off darwin, got %v", diag["stale_network"])
+		}
+		if _, present := created["stale_network"]; present {
+			t.Errorf("createSession response must not have stale_network off darwin, got %v", created["stale_network"])
 		}
 	})
 }
