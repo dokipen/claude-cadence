@@ -17,6 +17,19 @@ import { buildChildEnv } from "./childEnv.js";
  *
  * Uses an in-test fake GraphQL server so the test controls when the refresh
  * response is sent.
+ *
+ * Which window each test covers:
+ * - Test A signals while the refresh is in flight: the server has rotated
+ *   (old-refresh is already revoked) and the response is held. This is the
+ *   window a kill strands auth.json in.
+ * - Test B signals during an ordinary query, outside any refresh.
+ * - The window between the refresh response arriving and the save cannot take
+ *   a signal: Node runs signal handlers as event-loop callbacks, and the save is
+ *   a synchronous write in the same microtask chain as the response, with no
+ *   await in between. A subprocess test cannot aim a signal at that gap, so
+ *   src/client.test.ts proves the ordering instead ("saves the rotated pair
+ *   before any other work once the refresh response resolves").
+ * - SIGKILL cannot be deferred at all; the ticket watcher sends SIGTERM first.
  */
 
 const CLI_DIR = fileURLToPath(new URL("../..", import.meta.url));
@@ -215,8 +228,13 @@ describe("signals during token refresh (#812)", () => {
 
     await withTimeout(fake.refreshArrived, 60_000, "the refresh request to reach the server");
     run.child.kill("SIGTERM");
-    await sleep(300);
-    // The CLI must still be alive: the refresh is in flight.
+    // The CLI must stay alive the whole time the refresh is in flight.
+    const watchUntil = Date.now() + 300;
+    while (Date.now() < watchUntil) {
+      expect(run.child.exitCode).toBeNull();
+      expect(run.child.signalCode).toBeNull();
+      await sleep(20);
+    }
     expect(run.child.exitCode).toBeNull();
     expect(run.child.signalCode).toBeNull();
     fake.releaseRefresh();
@@ -224,6 +242,7 @@ describe("signals during token refresh (#812)", () => {
     const { code } = await withTimeout(run.exited, 30_000, "the CLI to exit");
     expect(code).toBe(143);
     expect(run.stderr()).toContain("issues: received SIGTERM during token refresh");
+    expect(run.stderr()).toContain("issues: received SIGTERM during token refresh (the new tokens were saved); exiting");
 
     const stored = JSON.parse(readFileSync(authFile, "utf-8"));
     expect(stored.token).toBe("new-access");
@@ -252,7 +271,8 @@ describe("signals during token refresh (#812)", () => {
     run.child.kill("SIGTERM");
     const { code, signal } = await withTimeout(run.exited, 10_000, "the CLI to exit");
 
-    expect(Date.now() - sentAt).toBeLessThan(2_000);
+    // Well under the 10 s deferral grace, with room for a loaded host.
+    expect(Date.now() - sentAt).toBeLessThan(5_000);
     expect(code === 143 || signal === "SIGTERM").toBe(true);
     expect(run.stderr()).not.toContain("during token refresh");
     expect(fake.refreshCount()).toBe(0);

@@ -12,6 +12,8 @@ import {
   linkSync,
   utimesSync,
   chmodSync,
+  readdirSync,
+  lstatSync,
 } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -95,6 +97,35 @@ export function getRefreshToken(): string | undefined {
   return auth?.refreshToken ?? undefined;
 }
 
+/** A temp auth file this old was left by a writer that died before its rename. */
+export const STALE_AUTH_TMP_MS = 60_000;
+// The names setAuthTokens gives its temp files: auth.json.<pid>.<8 hex>.tmp.
+const AUTH_TMP_NAME = /^auth\.json\.\d+\.[0-9a-f]{8}\.tmp$/;
+
+/**
+ * Best effort: remove temp files that a killed writer (SIGKILL between write
+ * and rename) left behind (#812). Only old ones, so another process's write in
+ * progress is never touched.
+ */
+function sweepStaleAuthTmpFiles(): void {
+  let names: string[];
+  try {
+    names = readdirSync(CONFIG_DIR);
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  for (const name of names) {
+    if (!AUTH_TMP_NAME.test(name)) continue;
+    const path = join(CONFIG_DIR, name);
+    try {
+      if (now - lstatSync(path).mtimeMs > STALE_AUTH_TMP_MS) rmSync(path, { force: true });
+    } catch {
+      // Gone already, or not ours to remove.
+    }
+  }
+}
+
 export function setAuthTokens(token: string, refreshToken: string): void {
   ensureConfigDir();
   const auth: AuthFile = { token, refreshToken };
@@ -109,6 +140,7 @@ export function setAuthTokens(token: string, refreshToken: string): void {
     rmSync(tmp, { force: true });
     throw err;
   }
+  sweepStaleAuthTmpFiles();
 }
 
 const LOCK_FILE = join(CONFIG_DIR, "auth.lock");

@@ -1,6 +1,6 @@
 import { gql } from "graphql-request";
 import { type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { getClient } from "../client.js";
+import { getClient, stripTerminalControls, toolErrorMessage } from "../client.js";
 
 // --- GraphQL Documents ---
 
@@ -24,7 +24,7 @@ function ok(data: unknown): CallToolResult {
 
 function err(message: string): CallToolResult {
   return {
-    content: [{ type: "text", text: `Error: ${message}` }],
+    content: [{ type: "text", text: `Error: ${stripTerminalControls(message, true)}` }],
     isError: true,
   };
 }
@@ -49,6 +49,6 @@ export async function commentAdd(params: CommentAddParams): Promise<CallToolResu
     }>(ADD_COMMENT, { ticketId: params.ticketId, body: params.body });
     return ok(data.addComment);
   } catch (error) {
-    return err(error instanceof Error ? error.message : String(error));
+    return err(toolErrorMessage(error));
   }
 }

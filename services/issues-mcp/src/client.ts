@@ -216,9 +216,83 @@ export class RefreshFailedError extends Error {
   }
 }
 
-// Keep refreshRejectionReason and describeRefreshFailure in sync with
-// services/issues-cli/src/client.ts (#812): the MCP server ships a
-// self-contained bundle, so it has its own copy.
+// Keep stripTerminalControls, sanitizeServerText and redactSecret in sync with
+// services/issues-cli/src/sanitize.ts, and isRequestError, graphQLErrorsOf,
+// refreshRejectionReason, describeUnexpectedResponse and describeRequestFailure
+// with services/issues-cli/src/request-errors.ts (#812): the MCP server ships
+// a self-contained bundle, so it has its own copy.
+
+/** Longest server-supplied text passed on in one piece. */
+export const SERVER_TEXT_MAX = 200;
+
+// Escape sequences: CSI (ESC [ ... final byte), OSC (ESC ] ... BEL or ST),
+// DCS/SOS/PM/APC strings (ESC P/X/^/_ ... ST), any other escape (ESC, optional
+// intermediates, final byte: ESC c, ESC 7, ESC ( B ...), and 8-bit CSI.
+// An unterminated OSC or DCS string swallows the rest: dropping text is safer.
+const ESCAPE_SEQUENCE_RE =
+  /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[PX^_][^\x1b]*(?:\x1b\\)?|\x1b[ -/]*[0-~]|\x9b[0-?]*[ -/]*[@-~]/g;
+// C0 controls, DEL and C1 controls.
+const CONTROL_RE = /[\x00-\x1f\x7f-\x9f]/g;
+// The same, except line feed and tab.
+const CONTROL_KEEP_LINES_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+// Bidi marks, embeddings, overrides and isolates, which can reorder what is displayed.
+const BIDI_RE = /[؜‎‏‪-‮⁦-⁩]/g;
+
+/**
+ * Strip escape sequences, control characters and bidi controls. Each control
+ * becomes a space; with `keepLineBreaks`, line feeds and tabs are kept.
+ */
+export function stripTerminalControls(text: string, keepLineBreaks = false): string {
+  return text
+    .replace(ESCAPE_SEQUENCE_RE, "")
+    .replace(keepLineBreaks ? CONTROL_KEEP_LINES_RE : CONTROL_RE, " ")
+    .replace(BIDI_RE, "");
+}
+
+/**
+ * Make text that came from the server safe to pass to a terminal, a log or an
+ * agent as one line: strips escape sequences, control characters and bidi
+ * controls, collapses whitespace (line breaks included), and caps the length.
+ */
+export function sanitizeServerText(text: string, max: number = SERVER_TEXT_MAX): string {
+  const clean = stripTerminalControls(text).replace(/\s+/g, " ").trim();
+  const chars = Array.from(clean); // By code point, so the cut never splits a surrogate pair.
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : clean;
+}
+
+/**
+ * Replace `secret` in a request error, in place, with "[redacted]".
+ *
+ * A graphql-request ClientError embeds the request variables in its message
+ * (and so its stack) and keeps them in `request.variables`. When such an error
+ * is kept as a `cause`, Node prints all of that if the error is ever logged
+ * or goes uncaught.
+ */
+export function redactSecret(error: unknown, secret: string): void {
+  if (typeof error !== "object" || error === null || !secret) return;
+  const scrub = (holder: unknown, key: string): void => {
+    if (typeof holder !== "object" || holder === null) return;
+    const value = (holder as Record<string, unknown>)[key];
+    if (typeof value === "string" && value.includes(secret)) {
+      (holder as Record<string, unknown>)[key] = value.split(secret).join("[redacted]");
+    }
+  };
+  const e = error as { request?: { variables?: unknown }; response?: { errors?: unknown } };
+  try {
+    scrub(e, "message");
+    scrub(e, "stack");
+    const variables = e.request?.variables;
+    if (typeof variables === "object" && variables !== null) {
+      for (const key of Object.keys(variables)) scrub(variables, key);
+    }
+    const errors = e.response?.errors;
+    if (Array.isArray(errors)) {
+      for (const entry of errors) scrub(entry, "message");
+    }
+  } catch {
+    // A frozen or exotic error object: nothing more we can do.
+  }
+}
 
 interface GraphQLErrorShape {
   response?: {
@@ -231,50 +305,123 @@ function responseOf(error: unknown): GraphQLErrorShape["response"] {
   return typeof error === "object" && error !== null ? (error as GraphQLErrorShape).response : undefined;
 }
 
+/** Longest error code passed on; real codes are short. */
+const CODE_MAX = 64;
+/** GraphQL errors listed in one description; the rest are counted. */
+const ERRORS_LISTED = 3;
+/** Longest piece of an unexpected response body passed on. */
+const BODY_SNIPPET_MAX = 80;
+
+/** Whether `error` carries a server response, as graphql-request's ClientError does. */
+export function isRequestError(error: unknown): boolean {
+  const response = responseOf(error);
+  return typeof response === "object" && response !== null;
+}
+
+function graphQLErrorsOf(response: GraphQLErrorShape["response"]) {
+  return (Array.isArray(response?.errors) ? response.errors : []).filter(
+    (e): e is { message?: unknown; extensions?: { code?: unknown } } => e !== null && typeof e === "object",
+  );
+}
+
 /**
- * The server's reason when it rejected the refresh itself (UNAUTHENTICATED or
- * FORBIDDEN, which the allowlist uses, or HTTP 401/403), else null.
+ * The server's reason when it rejected the refresh itself, else null: a
+ * GraphQL UNAUTHENTICATED or FORBIDDEN error (the issues server answers a bad
+ * refresh token with UNAUTHENTICATED and an allowlist removal with FORBIDDEN,
+ * both as HTTP 200), or a 401. A bare 403 is not a rejection: the issues
+ * server never sends one, so it comes from a proxy or captive portal in
+ * between, and the stored session may be fine.
  */
 export function refreshRejectionReason(error: unknown): string | null {
   const response = responseOf(error);
   if (!response) return null;
-  const errors = (response.errors ?? []).filter((e) => e !== null && typeof e === "object");
+  const errors = graphQLErrorsOf(response);
   const rejected = errors.find(
-    (e) => e?.extensions?.code === "UNAUTHENTICATED" || e?.extensions?.code === "FORBIDDEN",
+    (e) => e.extensions?.code === "UNAUTHENTICATED" || e.extensions?.code === "FORBIDDEN",
   );
   if (rejected) {
-    return typeof rejected.message === "string" && rejected.message ? rejected.message : String(rejected.extensions?.code);
+    const text = typeof rejected.message === "string" && rejected.message ? rejected.message : String(rejected.extensions?.code);
+    return sanitizeServerText(text);
   }
-  if (response.status === 401 || response.status === 403) {
+  if (response.status === 401) {
     const first = errors[0]?.message;
-    return typeof first === "string" && first ? first : `HTTP ${response.status}`;
+    return typeof first === "string" && first ? sanitizeServerText(first) : "HTTP 401";
   }
   return null;
 }
 
-/** What went wrong with a refresh that was not rejected, for "refresh failed: <cause>". */
-export function describeRefreshFailure(error: unknown): string {
+/**
+ * graphql-request's errors for a 2xx response that is not a GraphQL result (a
+ * captive portal's HTML page, say): "Invalid execution result: ... Got: <body>",
+ * or a SyntaxError from parsing a JSON content type. Returns a short
+ * description with at most a sanitized snippet of the body, or null for any
+ * other error.
+ */
+export function describeUnexpectedResponse(error: unknown): string | null {
+  if (!(error instanceof Error)) return null;
+  if (error.message.startsWith("Invalid execution result")) {
+    const at = error.message.indexOf("Got:");
+    const snippet = at >= 0 ? sanitizeServerText(error.message.slice(at + "Got:".length), BODY_SNIPPET_MAX) : "";
+    return `unexpected response from the server (not a GraphQL result)${snippet ? `: ${snippet}` : ""}`;
+  }
+  if (error instanceof SyntaxError && error.message.includes("JSON")) {
+    return "unexpected response from the server (not valid JSON)";
+  }
+  return null;
+}
+
+/**
+ * What went wrong with a request, for "refresh failed: <cause>", DEBUG lines
+ * and tool errors: "rate limited (HTTP 429)", the sanitized GraphQL messages
+ * and codes (prefixed "HTTP <status>: " for an error status), "HTTP <status>",
+ * an unexpected response, or the network cause. Never a ClientError's message,
+ * which embeds the request (query and variables) and the raw response.
+ */
+export function describeRequestFailure(error: unknown): string {
   if (is429Error(error)) return "rate limited (HTTP 429)";
   const response = responseOf(error);
-  const errors = (response?.errors ?? []).filter((e) => e !== null && typeof e === "object");
+  const errors = graphQLErrorsOf(response);
   const status = typeof response?.status === "number" ? response.status : undefined;
   if (errors.length > 0) {
-    const messages = errors
-      .map((e) => {
-        const message = typeof e?.message === "string" && e.message ? e.message : "unknown error";
-        const code = e?.extensions?.code;
-        return typeof code === "string" && code ? `${message} (${code})` : message;
-      })
-      .join("; ");
+    const listed = errors.slice(0, ERRORS_LISTED).map((e) => {
+      const message = typeof e.message === "string" && e.message ? sanitizeServerText(e.message) : "unknown error";
+      const code = typeof e.extensions?.code === "string" ? sanitizeServerText(e.extensions.code, CODE_MAX) : "";
+      return code ? `${message} (${code})` : message;
+    });
+    if (errors.length > ERRORS_LISTED) listed.push(`and ${errors.length - ERRORS_LISTED} more`);
+    const messages = listed.join("; ");
     return status !== undefined && status >= 400 ? `HTTP ${status}: ${messages}` : messages;
   }
-  if (status !== undefined) return `HTTP ${status}`;
+  if (isRequestError(error)) return status !== undefined ? `HTTP ${status}` : "unexpected response from the server";
+  const unexpected = describeUnexpectedResponse(error);
+  if (unexpected) return unexpected;
   if (error instanceof Error) {
     const detail = describeNetworkError(error);
     const code = detail?.split(" ")[0];
-    return detail && code && !error.message.includes(code) ? `${error.message} (${detail})` : error.message;
+    return sanitizeServerText(
+      detail && code && !error.message.includes(code) ? `${error.message} (${detail})` : error.message,
+    );
   }
-  return String(error);
+  return sanitizeServerText(String(error));
+}
+
+/**
+ * The text a tool returns for an error it caught. A request error is described
+ * from its parts (describeRequestFailure): a ClientError's own message is a
+ * JSON dump of the request (query and variables) and the raw response, so it
+ * is never passed on. Errors built in this server (validation messages,
+ * NetworkError, RefreshFailedError...) keep their text, line breaks included,
+ * stripped of escape and control characters.
+ */
+export function toolErrorMessage(error: unknown): string {
+  if (error instanceof NetworkError || error instanceof RefreshFailedError) {
+    return stripTerminalControls(error.message, true);
+  }
+  if (isRequestError(error) || describeUnexpectedResponse(error) !== null || describeNetworkError(error) !== null) {
+    return describeRequestFailure(error);
+  }
+  if (error instanceof Error) return stripTerminalControls(error.message, true);
+  return stripTerminalControls(String(error), true);
 }
 
 const AUTH_FAILED_MESSAGE =
@@ -301,10 +448,12 @@ async function exchangeGhPat(url: string): Promise<string | null> {
     setResolvedRefreshToken(result.authenticateWithGitHubPAT.refreshToken);
     return newToken;
   } catch (error) {
+    // The error's message and variables hold the GitHub PAT.
+    redactSecret(error, ghPat);
     const networkError = toNetworkError(error, url);
     if (networkError) throw networkError;
     if (process.env.DEBUG) {
-      process.stderr.write(`Auth refresh failed: ${error instanceof Error ? error.message : String(error)}\n`);
+      process.stderr.write(`PAT exchange failed: ${describeRequestFailure(error)}\n`);
     }
     return null;
   }
@@ -335,18 +484,20 @@ async function tryAuth(url: string): Promise<{ token: string | null; rejection?:
       setResolvedRefreshToken(result.refreshToken.refreshToken);
       return { token: newToken };
     } catch (error) {
+      // The error's message and variables hold the refresh token.
+      redactSecret(error, refreshToken);
       // An unreachable server will not be reachable for the PAT exchange either;
       // surface the network failure instead of a misleading auth error.
       const networkError = toNetworkError(error, url);
       if (networkError) throw networkError;
       if (process.env.DEBUG) {
-        process.stderr.write(`Auth refresh failed: ${error instanceof Error ? error.message : String(error)}\n`);
+        process.stderr.write(`Auth refresh failed: ${describeRequestFailure(error)}\n`);
       }
       const reason = refreshRejectionReason(error);
       if (reason !== null) {
         rejection = reason;
       } else {
-        refreshFailure = new RefreshFailedError(`refresh failed: ${describeRefreshFailure(error)}`, error);
+        refreshFailure = new RefreshFailedError(`refresh failed: ${describeRequestFailure(error)}`, error);
       }
       // Fall through to gh auth token
     }

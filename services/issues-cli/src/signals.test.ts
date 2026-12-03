@@ -78,7 +78,7 @@ describe("deferSignals (#812)", () => {
     gate.resolve();
     await run;
 
-    expect(written()).toBe("issues: received SIGTERM during token refresh; the new tokens were saved; exiting\n");
+    expect(written()).toBe("issues: received SIGTERM during token refresh (the new tokens were saved); exiting\n");
     expect(exit).toHaveBeenCalledTimes(1);
     expect(exit).toHaveBeenCalledWith(143);
     expect(counts()).toEqual(SIGNALS.map((s) => before[s].length));
@@ -106,10 +106,11 @@ describe("deferSignals (#812)", () => {
 
   it("exits at once on a second signal", async () => {
     const gate = deferred();
-    const run = deferSignals(() => gate.promise, "token refresh");
+    const run = deferSignals(() => gate.promise, "token refresh", () => "in flight");
     addedListener("SIGTERM", before.SIGTERM)("SIGTERM");
     addedListener("SIGINT", before.SIGINT)("SIGINT");
     expect(exit).toHaveBeenCalledWith(130);
+    expect(written()).toBe("issues: received SIGINT after SIGTERM during token refresh (in flight); exiting now\n");
     gate.resolve();
     await run;
   });
@@ -117,15 +118,24 @@ describe("deferSignals (#812)", () => {
   it("exits when fn is still running after the grace period", async () => {
     vi.useFakeTimers();
     const gate = deferred();
-    const run = deferSignals(() => gate.promise, "token refresh");
+    const run = deferSignals(() => gate.promise, "token refresh", () => "in flight");
     addedListener("SIGTERM", before.SIGTERM)("SIGTERM");
     vi.advanceTimersByTime(SIGNAL_GRACE_MS - 1);
     expect(exit).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
     expect(exit).toHaveBeenCalledWith(143);
-    expect(written()).toContain("token refresh still running 10s after SIGTERM");
+    expect(written()).toBe("issues: token refresh still running 10s after SIGTERM (in flight); exiting now\n");
     gate.resolve();
     await run;
+  });
+
+  it("leaves out the parentheses when there is no outcome to report", async () => {
+    const gate = deferred();
+    const run = deferSignals(() => gate.promise, "token refresh");
+    addedListener("SIGTERM", before.SIGTERM)("SIGTERM");
+    gate.resolve();
+    await run;
+    expect(written()).toBe("issues: received SIGTERM during token refresh; exiting\n");
   });
 
   it("clears the grace timer when fn settles", async () => {

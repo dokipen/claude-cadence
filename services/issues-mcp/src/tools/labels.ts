@@ -1,6 +1,6 @@
 import { gql } from "graphql-request";
 import { type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { getClient } from "../client.js";
+import { getClient, stripTerminalControls, toolErrorMessage } from "../client.js";
 
 // --- GraphQL Documents ---
 
@@ -49,7 +49,7 @@ function ok(data: unknown): CallToolResult {
 
 function err(message: string): CallToolResult {
   return {
-    content: [{ type: "text", text: `Error: ${message}` }],
+    content: [{ type: "text", text: `Error: ${stripTerminalControls(message, true)}` }],
     isError: true,
   };
 }
@@ -64,7 +64,7 @@ export async function labelList(): Promise<CallToolResult> {
     }>(LIST_LABELS);
     return ok(data.labels);
   } catch (error) {
-    return err(error instanceof Error ? error.message : String(error));
+    return err(toolErrorMessage(error));
   }
 }
 
@@ -82,7 +82,7 @@ export async function labelAdd(params: LabelAddParams): Promise<CallToolResult> 
     });
     return ok(data.addLabel);
   } catch (error) {
-    return err(error instanceof Error ? error.message : String(error));
+    return err(toolErrorMessage(error));
   }
 }
 
@@ -100,6 +100,6 @@ export async function labelRemove(params: LabelRemoveParams): Promise<CallToolRe
     });
     return ok(data.removeLabel);
   } catch (error) {
-    return err(error instanceof Error ? error.message : String(error));
+    return err(toolErrorMessage(error));
   }
 }

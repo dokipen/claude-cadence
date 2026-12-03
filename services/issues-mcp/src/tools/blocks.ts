@@ -1,6 +1,6 @@
 import { gql } from "graphql-request";
 import { type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { getClient } from "../client.js";
+import { getClient, stripTerminalControls, toolErrorMessage } from "../client.js";
 import { getDefaultProjectId } from "../config.js";
 import { resolveProjectName } from "../projects.js";
 
@@ -64,7 +64,7 @@ function ok(data: unknown): CallToolResult {
 
 function err(message: string): CallToolResult {
   return {
-    content: [{ type: "text", text: `Error: ${message}` }],
+    content: [{ type: "text", text: `Error: ${stripTerminalControls(message, true)}` }],
     isError: true,
   };
 }
@@ -137,7 +137,7 @@ async function mutateBlock(
     const data = await getClient().request<Record<string, unknown>>(document, { blockerId, blockedId });
     return ok(data[field]);
   } catch (error) {
-    return err(error instanceof Error ? error.message : String(error));
+    return err(toolErrorMessage(error));
   }
 }
 

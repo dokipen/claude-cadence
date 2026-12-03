@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from "vitest";
+import { inspect } from "node:util";
 
 // Mock graphql-request before importing the module under test
 const mockRequest = vi.fn();
@@ -30,8 +31,20 @@ vi.mock("./config.js", () => ({
   setResolvedRefreshToken: (token: string) => mockSetResolvedRefreshToken(token),
 }));
 
-const { bootstrapAuth, getClient, NetworkError, RefreshFailedError, describeNetworkError, redactUrl, toNetworkError } =
-  await import("./client.js");
+const {
+  bootstrapAuth,
+  getClient,
+  NetworkError,
+  RefreshFailedError,
+  describeNetworkError,
+  redactUrl,
+  toNetworkError,
+  sanitizeServerText,
+  redactSecret,
+  SERVER_TEXT_MAX,
+  stripTerminalControls,
+  toolErrorMessage,
+} = await import("./client.js");
 
 function makeAuthError() {
   return Object.assign(new Error("UNAUTHENTICATED"), {
@@ -247,6 +260,8 @@ describe("getClient — refresh failure causes (#812)", () => {
 
   const nonAuthCases: Array<[string, unknown, string]> = [
     ["HTTP 5xx", { response: { status: 502 } }, "refresh failed: HTTP 502"],
+    // The issues server never sends a bare 403: it comes from a proxy or captive portal.
+    ["bare HTTP 403", { response: { status: 403 } }, "refresh failed: HTTP 403"],
     ["HTTP 429", { response: { status: 429 } }, "refresh failed: rate limited (HTTP 429)"],
     [
       "GraphQL error with a non-auth code",
@@ -323,6 +338,167 @@ describe("getClient — refresh failure causes (#812)", () => {
     expect(err).not.toBeInstanceOf(RefreshFailedError);
     expect(err.message).toContain("Run `gh auth login` to re-authenticate");
     expect(err.message).toContain(`Refresh token rejected: ${reason}`);
+  });
+});
+
+// PR #896 review: credentials never reach DEBUG output or errors, and server text is sanitized.
+describe("getClient — refresh secrets and server text (#812 review)", () => {
+  const savedDebug = process.env.DEBUG;
+  let stderr: MockInstance<typeof process.stderr.write>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockRequest.mockReset();
+    mockGetApiUrl.mockReturnValue("http://localhost:4000/graphql");
+    mockGetAuthToken.mockReturnValue("expired-token");
+    mockGetGhPat.mockReturnValue(undefined);
+    process.env.DEBUG = "1";
+    stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  });
+
+  afterEach(() => {
+    stderr.mockRestore();
+    if (savedDebug === undefined) delete process.env.DEBUG;
+    else process.env.DEBUG = savedDebug;
+  });
+
+  const written = () => stderr.mock.calls.map(([s]) => String(s)).join("");
+
+  /** graphql-request's ClientError for a proxy's 502 page: the message embeds the variables. */
+  function clientError502(variables: Record<string, string>) {
+    const response = { status: 502, body: "<html>Bad Gateway</html>" };
+    const request = { query: "mutation", variables };
+    return Object.assign(new Error(`GraphQL Error (Code: 502): ${JSON.stringify({ response, request })}`), {
+      response,
+      request,
+    });
+  }
+
+  it("keeps the refresh token out of DEBUG output and the thrown error", async () => {
+    const secret = "rt-SECRET-9d1e";
+    mockGetRefreshToken.mockReturnValue(secret);
+    const refreshError = clientError502({ refreshToken: secret });
+    mockRequest.mockRejectedValueOnce(makeAuthError()).mockRejectedValueOnce(refreshError);
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err).toBeInstanceOf(RefreshFailedError);
+    expect(err.message).toBe("refresh failed: HTTP 502");
+    expect(written()).toBe("Auth refresh failed: HTTP 502\n");
+    expect(inspect(err, { depth: 10 })).not.toContain(secret);
+  });
+
+  it("keeps the GitHub PAT out of DEBUG output when the PAT exchange fails", async () => {
+    const pat = "ghp_SECRETpat1234";
+    mockGetRefreshToken.mockReturnValue(undefined);
+    mockGetGhPat.mockReturnValue(pat);
+    mockRequest.mockRejectedValueOnce(makeAuthError()).mockRejectedValueOnce(clientError502({ token: pat }));
+
+    const err = await getClient().request("query { test }").then(() => null, (e) => e);
+
+    expect(err.message).toContain("Run `gh auth login` to re-authenticate");
+    expect(written()).toBe("PAT exchange failed: HTTP 502\n");
+    expect(written()).not.toContain(pat);
+  });
+
+  it("sanitizes server text in a refresh failure and a rejection reason", async () => {
+    mockGetRefreshToken.mockReturnValue("refresh-token");
+    mockRequest.mockRejectedValueOnce(makeAuthError()).mockRejectedValueOnce({
+      response: { status: 200, errors: [{ message: "\x1b]0;pwned\x07db\x1b[2J\ndown‮", extensions: { code: "INTERNAL_SERVER_ERROR" } }] },
+    });
+    const failed = await getClient().request("query { test }").then(() => null, (e) => e);
+    expect(failed.message).toBe("refresh failed: db down (INTERNAL_SERVER_ERROR)");
+
+    mockRequest.mockRejectedValueOnce(makeAuthError()).mockRejectedValueOnce({
+      response: { errors: [{ message: "revoked\x1b[31m\n⁦token", extensions: { code: "UNAUTHENTICATED" } }] },
+    });
+    const rejected = await getClient().request("query { test }").then(() => null, (e) => e);
+    expect(rejected.message).toContain("Refresh token rejected: revoked token");
+  });
+});
+
+// #812 review: tools return a structured description of a request error, never a ClientError's dump.
+describe("toolErrorMessage (#812)", () => {
+  /** What graphql-request throws: the message embeds the request (query, variables) and the raw response. */
+  function clientError(response: Record<string, unknown>) {
+    const request = { query: "mutation CreateTicket($title: String!)", variables: { title: "secret plans" } };
+    return Object.assign(new Error(`GraphQL Error: ${JSON.stringify({ response, request })}`), { response, request });
+  }
+
+  it("lists sanitized GraphQL messages and codes, with the status for an error status", () => {
+    expect(toolErrorMessage(clientError({ status: 200, errors: [{ message: "Ticket\x1b[2J not found", extensions: { code: "NOT_FOUND" } }] })))
+      .toBe("Ticket not found (NOT_FOUND)");
+    expect(toolErrorMessage(clientError({ status: 400, errors: [{ message: "Bad input", extensions: { code: "BAD_USER_INPUT" } }] })))
+      .toBe("HTTP 400: Bad input (BAD_USER_INPUT)");
+  });
+
+  it("gives only the status for a request error without GraphQL errors", () => {
+    const message = toolErrorMessage(clientError({ status: 502, body: "<html>Bad Gateway</html>" }));
+    expect(message).toBe("HTTP 502");
+  });
+
+  it("never passes on the query, the variables or the raw body", () => {
+    for (const response of [
+      { status: 200, errors: [{ message: "x" }] },
+      { status: 500, body: "<html>oops</html>" },
+      {},
+    ]) {
+      const message = toolErrorMessage(clientError(response));
+      expect(message).not.toContain("CreateTicket");
+      expect(message).not.toContain("secret plans");
+      expect(message).not.toContain("<html>");
+    }
+  });
+
+  it("reduces a non-GraphQL 2xx body to a short sanitized snippet, and invalid JSON to a note", () => {
+    expect(toolErrorMessage(new Error(`Invalid execution result: result is not object or array. \nGot:\n<html>\x1b[2JPortal ${"p".repeat(300)}`)))
+      .toMatch(/^unexpected response from the server \(not a GraphQL result\): <html>Portal p+…$/);
+    expect(toolErrorMessage(new SyntaxError(`Unexpected token '<', "<html>"... is not valid JSON`)))
+      .toBe("unexpected response from the server (not valid JSON)");
+  });
+
+  it("gives the network cause of a raw fetch failure, and a NetworkError's own message", () => {
+    expect(toolErrorMessage(makeFetchFailed(EHOSTUNREACH()))).toBe("fetch failed (EHOSTUNREACH 192.168.86.28:443)");
+    const net = new NetworkError("Cannot reach issues server at http://x/graphql: fetch failed");
+    expect(toolErrorMessage(net)).toBe("Cannot reach issues server at http://x/graphql: fetch failed");
+  });
+
+  it("keeps a tool-built message as is, line breaks included, minus escape and control characters", () => {
+    expect(toolErrorMessage(new Error("Label not found: \"x\"\x1b]0;t\x07\nRun label_list‮."))).toBe(
+      "Label not found: \"x\"\nRun label_list.",
+    );
+    expect(toolErrorMessage("plain\x07 string")).toBe("plain  string");
+  });
+});
+
+// Mirrors services/issues-cli/src/sanitize.test.ts; keep the two in sync.
+describe("sanitizeServerText / redactSecret (#812)", () => {
+  it("strips escape sequences, controls and bidi controls, collapses whitespace", () => {
+    expect(sanitizeServerText("\x1b[31mred\x1b[0m \x1b]0;t\x07\x1bcok\x9b31m")).toBe("red ok");
+    expect(sanitizeServerText("a\nb\r\nc\td \x07\x00\x7f\x85!")).toBe("a b c d !");
+    expect(sanitizeServerText("⁦x⁩‮y‏؜")).toBe("xy");
+  });
+
+  it("keeps line feeds and tabs in stripTerminalControls when asked", () => {
+    expect(stripTerminalControls("a\x1b[31m\nb‮\tc\x07")).toBe("a b c ");
+    expect(stripTerminalControls("line1\x1b[2J\nline2\r\n\tx\x85", true)).toBe("line1\nline2 \n\tx ");
+  });
+
+  it("caps the length by code point, with an ellipsis", () => {
+    expect(Array.from(sanitizeServerText("y".repeat(500)))).toHaveLength(SERVER_TEXT_MAX);
+    expect(sanitizeServerText("😀".repeat(300), 10)).toBe(`${"😀".repeat(9)}…`);
+  });
+
+  it("redacts a secret from a ClientError in place and leaves other objects alone", () => {
+    const secret = "rt-SECRET";
+    const err = Object.assign(new Error(`{"variables":{"refreshToken":"${secret}"}}`), {
+      request: { variables: { refreshToken: secret } },
+    });
+    redactSecret(err, secret);
+    expect(inspect(err, { depth: 10 })).not.toContain(secret);
+    const plain = { response: { status: 502 } };
+    redactSecret(plain, secret);
+    expect(plain).toEqual({ response: { status: 502 } });
   });
 });
 

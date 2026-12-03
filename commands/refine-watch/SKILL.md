@@ -51,7 +51,7 @@ Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project
   kill "$(cat "$BACKLOG/pid")" && rm "$BACKLOG/pid"
   ```
 
-  State persists, so nothing is relaunched.
+  State persists, so nothing is relaunched. With an `issues` call in flight, the old watcher takes up to 18 s to exit (the call gets to save a token refresh). Relaunch only once the old PID is gone, or its final save overwrites the new watcher's state.
 - A restart does not fix a host-level outage. If agentd loses its macOS Local Network permission (e.g. after a redeploy), every process it runs gets `EHOSTUNREACH` to private addresses, and the watcher logs `NETWORK DOWN (EHOSTUNREACH <private addr>): … Local Network …`. See the `deploy-agentd` skill (#805).
 
 ## Monitor (required after starting)

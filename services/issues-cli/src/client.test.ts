@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { inspect } from "node:util";
 
 // Mock graphql-request before importing the module under test
 const mockRequest = vi.fn();
@@ -506,6 +507,9 @@ describe("getClient refresh failure causes (#812)", () => {
       "refresh failed: connect ECONNREFUSED 1.2.3.4:443",
     ],
     ["HTTP 5xx", { response: { status: 502 } }, "refresh failed: HTTP 502"],
+    // The issues server never sends a bare 403 (it answers with GraphQL errors),
+    // so one comes from a proxy or captive portal: not a verdict on the session.
+    ["bare HTTP 403", { response: { status: 403 } }, "refresh failed: HTTP 403"],
     ["HTTP 429", { response: { status: 429 } }, "refresh failed: rate limited (HTTP 429)"],
     [
       "TOO_MANY_REQUESTS code",
@@ -557,15 +561,15 @@ describe("getClient refresh failure causes (#812)", () => {
     expect(mockSetAuthTokens).not.toHaveBeenCalled();
   });
 
-  it.each([401, 403])("rethrows the original auth error when the refresh gets a bare HTTP %d", async (status) => {
+  it("rethrows the original auth error when the refresh gets a bare HTTP 401", async () => {
     const authError = makeAuthError();
-    failRefreshWith({ response: { status } }, authError);
+    failRefreshWith({ response: { status: 401 } }, authError);
 
     const client = getClient();
     const err = await client.request("query { me { id } }").catch((e: unknown) => e);
     expect(err).toBe(authError);
     expect(isAuthError(err)).toBe(true);
-    expect((err as { refreshRejection?: string }).refreshRejection).toBe(`HTTP ${status}`);
+    expect((err as { refreshRejection?: string }).refreshRejection).toBe("HTTP 401");
   });
 
   it("uses the token another process stored when its own refresh failed with a network error", async () => {
@@ -798,9 +802,9 @@ describe("getClient refresh outcomes beyond the basic causes (#812)", () => {
     expect((err as Error).message).toBe("refresh failed: HTTP 503: Service unavailable (UNAVAILABLE)");
   });
 
-  it("still finishes the request with the new token when saving it fails, and warns", async () => {
+  it("still finishes the request with the new token when saving it fails, and warns what that means", async () => {
     mockSetAuthTokens.mockImplementation(() => {
-      throw new Error("EACCES: permission denied");
+      throw new Error("EACCES: permission denied\x1b[2J\n, open '/x/auth.json.tmp'");
     });
     mockRequest.mockImplementation(async (doc: unknown) => {
       if (isRefreshDoc(doc)) return refreshOk;
@@ -811,9 +815,15 @@ describe("getClient refresh outcomes beyond the basic causes (#812)", () => {
 
     try {
       await expect(getClient().request("query { me { id } }")).resolves.toEqual({ data: "ok" });
-      expect(stderr).toHaveBeenCalledWith(
-        "issues: warning: could not save the refreshed tokens: EACCES: permission denied\n",
+      expect(stderr).toHaveBeenCalledTimes(1);
+      const line = String(stderr.mock.calls[0][0]);
+      expect(line).toMatch(
+        /^issues: warning: could not save the refreshed tokens \(EACCES: permission denied , open '\/x\/auth\.json\.tmp'\)\. /,
       );
+      expect(line).toContain("the stored refresh token is now revoked");
+      expect(line).toContain("run `issues auth login`");
+      expect(line).not.toContain("\x1b");
+      expect(line.indexOf("\n")).toBe(line.length - 1);
     } finally {
       stderr.mockRestore();
     }
@@ -829,5 +839,262 @@ describe("getClient refresh outcomes beyond the basic causes (#812)", () => {
     expect(tokenExpiryMs("a.!!!.c")).toBeNull();
     expect(tokenExpiryMs(`a.${Buffer.from('{"exp":"soon"}').toString("base64url")}.c`)).toBeNull();
     expect(tokenExpiryMs(`a.${Buffer.from("null").toString("base64url")}.c`)).toBeNull();
+  });
+});
+
+// PR #896 review: server text is sanitized, the refresh token never reaches
+// any output, and the save happens before anything else once the response is in.
+describe("getClient refresh hardening (#812 review)", () => {
+  const savedDebug = process.env.DEBUG;
+  const savedEnvToken = process.env.ISSUES_AUTH_TOKEN;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockRequest.mockReset();
+    mockGetAuthToken.mockReset();
+    mockGetRefreshToken.mockReset();
+    mockSetAuthTokens.mockReset();
+    mockGetStoredAuthToken.mockReset();
+    mockGetStoredAuthToken.mockImplementation(() => mockGetAuthToken());
+    mockGetApiUrl.mockReturnValue("http://localhost:4000");
+    sentWith.length = 0;
+    delete process.env.DEBUG;
+    delete process.env.ISSUES_AUTH_TOKEN;
+  });
+
+  afterEach(() => {
+    if (savedDebug === undefined) delete process.env.DEBUG;
+    else process.env.DEBUG = savedDebug;
+    if (savedEnvToken === undefined) delete process.env.ISSUES_AUTH_TOKEN;
+    else process.env.ISSUES_AUTH_TOKEN = savedEnvToken;
+  });
+
+  const apiCalls = () => sentWith.filter((c) => !isRefreshDoc(c.doc));
+  const refreshCalls = () => sentWith.filter((c) => isRefreshDoc(c.doc));
+
+  /** Refresh mutation throws `refreshError`; API requests answer per `api`. */
+  function serve(refreshError: unknown, api: (auth: string | undefined) => unknown = () => { throw makeAuthError(); }) {
+    mockRequest.mockImplementation(async (doc: unknown) => {
+      if (isRefreshDoc(doc)) throw refreshError;
+      return api(sentWith[sentWith.length - 1].auth);
+    });
+  }
+
+  describe("server text", () => {
+    beforeEach(() => {
+      mockGetAuthToken.mockReturnValue("expired-token");
+      mockGetRefreshToken.mockReturnValue("some-refresh");
+    });
+
+    it("sanitizes a rejection reason", async () => {
+      const authError = makeAuthError();
+      serve(
+        {
+          response: {
+            errors: [{ message: "\x1b[31mrevoked\x1b[0m\n‮evil\x07  token", extensions: { code: "UNAUTHENTICATED" } }],
+          },
+        },
+        () => { throw authError; },
+      );
+
+      const err = await getClient().request("query { me { id } }").catch((e: unknown) => e);
+      expect(err).toBe(authError);
+      expect((err as { refreshRejection?: string }).refreshRejection).toBe("revoked evil token");
+    });
+
+    it("sanitizes and caps a refresh failure", async () => {
+      const long = "x".repeat(500);
+      serve({
+        response: {
+          status: 200,
+          errors: [{ message: `\x1b]8;;http://evil\x07click\x1b]8;;\x07 ${long}`, extensions: { code: "BOOM\x1b[2J" } }],
+        },
+      });
+
+      const err = (await getClient().request("query { me { id } }").catch((e: unknown) => e)) as Error;
+      expect(err).toBeInstanceOf(RefreshFailedError);
+      expect(err.message).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+      expect(err.message).toMatch(/^refresh failed: click x+… \(BOOM\)$/);
+      expect(Array.from(err.message).length).toBeLessThan(300);
+    });
+
+    it("reduces a non-JSON 2xx body that graphql-request put in the error message to a sanitized snippet", async () => {
+      serve(new Error(`Invalid execution result: result is not object or array. \nGot:\n<html>\x1b[2J portal ${"z".repeat(300)}</html>`));
+
+      const err = (await getClient().request("query { me { id } }").catch((e: unknown) => e)) as Error;
+      expect(err.message).toMatch(
+        /^refresh failed: unexpected response from the server \(not a GraphQL result\): <html> portal z+…$/,
+      );
+      expect(Array.from(err.message).length).toBeLessThan(170);
+    });
+  });
+
+  it("never lets the refresh token reach the error, its cause, its stack or its inspection", async () => {
+    const secret = "rt-SECRET-4f9c";
+    mockGetAuthToken.mockReturnValue("expired-token");
+    mockGetRefreshToken.mockReturnValue(secret);
+    // What graphql-request throws for a proxy's 502 page: the message embeds the variables.
+    const clientError = Object.assign(
+      new Error(
+        `GraphQL Error (Code: 502): ${JSON.stringify({
+          response: { status: 502, body: "<html>Bad Gateway</html>" },
+          request: { query: "mutation RefreshToken", variables: { refreshToken: secret } },
+        })}`,
+      ),
+      {
+        response: { status: 502, body: "<html>Bad Gateway</html>" },
+        request: { query: "mutation RefreshToken", variables: { refreshToken: secret } },
+      },
+    );
+    serve(clientError);
+
+    const err = (await getClient().request("query { me { id } }").catch((e: unknown) => e)) as Error;
+
+    expect(err).toBeInstanceOf(RefreshFailedError);
+    expect(err.message).toBe("refresh failed: HTTP 502");
+    expect(err.cause).toBe(clientError);
+    // What Node prints for an uncaught or logged error, cause included.
+    expect(inspect(err, { depth: 10 })).not.toContain(secret);
+    expect(String(err.stack)).not.toContain(secret);
+    expect(JSON.stringify(clientError.request)).not.toContain(secret);
+  });
+
+  describe("reusing the early refresh's outcome", () => {
+    const old = makeJwt(-120);
+
+    beforeEach(() => {
+      mockGetAuthToken.mockReturnValue(old);
+      mockGetRefreshToken.mockReturnValue("valid-refresh");
+    });
+
+    it("does not refresh again with a refresh token the early refresh saw rejected", async () => {
+      const authError = makeAuthError();
+      serve(
+        { response: { errors: [{ message: "Invalid or revoked refresh token", extensions: { code: "UNAUTHENTICATED" } }] } },
+        () => { throw authError; },
+      );
+
+      const err = await getClient().request("query { me { id } }").catch((e: unknown) => e);
+
+      expect(err).toBe(authError);
+      expect((err as { refreshRejection?: string }).refreshRejection).toBe("Invalid or revoked refresh token");
+      expect(refreshCalls()).toHaveLength(1);
+      expect(apiCalls()).toHaveLength(1);
+    });
+
+    it("rethrows the early refresh's failure instead of refreshing again at once", async () => {
+      serve({ response: { status: 502 } });
+
+      const err = (await getClient().request("query { me { id } }").catch((e: unknown) => e)) as Error;
+
+      expect(err).toBeInstanceOf(RefreshFailedError);
+      expect(err.message).toBe("refresh failed: HTTP 502");
+      expect(refreshCalls()).toHaveLength(1);
+      expect(apiCalls()).toHaveLength(1);
+    });
+
+    it("uses a token another process stored after the early refresh failed", async () => {
+      const file = { token: old };
+      mockGetStoredAuthToken.mockImplementation(() => file.token);
+      serve({ response: { status: 502 } }, (auth) => {
+        if (auth === "Bearer rotated-access") return { data: "ok" };
+        file.token = "rotated-access"; // another process refreshes meanwhile
+        throw makeAuthError();
+      });
+
+      await expect(getClient().request("query { me { id } }")).resolves.toEqual({ data: "ok" });
+      expect(refreshCalls()).toHaveLength(1);
+      expect(apiCalls().map((c) => c.auth)).toEqual([`Bearer ${old}`, "Bearer rotated-access"]);
+    });
+
+    it("prints one sanitized line with DEBUG set, and nothing without it", async () => {
+      serve({ response: { status: 200, errors: [{ message: "db\x1b[2J down", extensions: { code: "INTERNAL_SERVER_ERROR" } }] } }, () => ({ data: "ok" }));
+      const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      try {
+        await getClient().request("query { me { id } }");
+        expect(stderr).not.toHaveBeenCalled();
+
+        process.env.DEBUG = "1";
+        await getClient().request("query { me { id } }");
+        expect(stderr.mock.calls.map(([s]) => String(s))).toEqual([
+          "issues: early token refresh: refresh failed: db down (INTERNAL_SERVER_ERROR); sending with the current token\n",
+        ]);
+      } finally {
+        stderr.mockRestore();
+      }
+    });
+  });
+
+  describe("auth.json reads", () => {
+    it("reads the refresh token once and auth.json's access token once for an early refresh", async () => {
+      const tok = makeJwt(30);
+      mockGetAuthToken.mockReturnValue(tok);
+      mockGetStoredAuthToken.mockReturnValue(tok);
+      mockGetRefreshToken.mockReturnValue("valid-refresh");
+      mockRequest.mockImplementation(async (doc: unknown) => (isRefreshDoc(doc) ? refreshOk : { data: "ok" }));
+
+      const client = getClient();
+      await client.request("query { me { id } }");
+      await client.request("query { me { id } }");
+
+      expect(refreshCalls()).toHaveLength(1);
+      expect(mockGetRefreshToken).toHaveBeenCalledTimes(1);
+      expect(mockGetStoredAuthToken).toHaveBeenCalledTimes(1);
+      expect(mockGetAuthToken).toHaveBeenCalledTimes(1); // getClient's own read
+    });
+
+    it("does not read the refresh token for a token far from expiry", async () => {
+      mockGetAuthToken.mockReturnValue(makeJwt(600));
+      mockRequest.mockResolvedValue({ data: "ok" });
+
+      const client = getClient();
+      for (let i = 0; i < 3; i++) await client.request("query { me { id } }");
+
+      expect(mockGetRefreshToken).not.toHaveBeenCalled();
+      expect(mockGetStoredAuthToken).not.toHaveBeenCalled();
+    });
+  });
+
+  // AC: "a test kills the CLI right after the refresh response". A signal can
+  // only be handled between event-loop callbacks (macrotasks). This proves the
+  // save runs in the same microtask chain as the response: before any
+  // macrotask, before the lock is released and before the retried request.
+  it("saves the rotated pair before any other work once the refresh response resolves", async () => {
+    mockGetAuthToken.mockReturnValue("expired-token");
+    mockGetRefreshToken.mockReturnValue("valid-refresh");
+    let releaseRefresh!: () => void;
+    const refreshHeld = new Promise<void>((r) => (releaseRefresh = r));
+    let lockReleased = false;
+    mockWithAuthLock.mockImplementationOnce(async <T>(fn: () => Promise<T>) => {
+      try {
+        return await fn();
+      } finally {
+        lockReleased = true;
+      }
+    });
+    mockRequest.mockImplementation(async (doc: unknown) => {
+      if (isRefreshDoc(doc)) {
+        await refreshHeld;
+        return refreshOk;
+      }
+      if (sentWith[sentWith.length - 1].auth === "Bearer new-access") return { data: "ok" };
+      throw makeAuthError();
+    });
+    let macrotaskRan = false;
+    const atSave: Array<{ macrotaskRan: boolean; lockReleased: boolean; requestsSent: number }> = [];
+    mockSetAuthTokens.mockImplementation(() => {
+      atSave.push({ macrotaskRan, lockReleased, requestsSent: sentWith.length });
+    });
+
+    const result = getClient().request("query { me { id } }");
+    await vi.waitFor(() => expect(refreshCalls()).toHaveLength(1));
+    // Queued as the response arrives, like a signal handler would be.
+    setImmediate(() => {
+      macrotaskRan = true;
+    });
+    releaseRefresh();
+
+    await expect(result).resolves.toEqual({ data: "ok" });
+    expect(atSave).toEqual([{ macrotaskRan: false, lockReleased: false, requestsSent: 2 }]);
   });
 });

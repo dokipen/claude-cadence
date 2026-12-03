@@ -26,32 +26,39 @@ export function signalExitCode(signal: NodeJS.Signals): number {
  * arrived, one stderr line names it and `outcome()`, then the process exits
  * with 128+signo. Outside `fn` no handlers are installed, so signals keep
  * their default behaviour.
+ *
+ * Every line has the shape `issues: <what happened> (<outcome>); exiting[ now]`:
+ *   issues: received SIGTERM during token refresh (the new tokens were saved); exiting
+ *   issues: received SIGINT after SIGTERM during token refresh (<outcome>); exiting now
+ *   issues: token refresh still running 10s after SIGTERM (<outcome>); exiting now
  */
 export async function deferSignals<T>(
   fn: () => Promise<T>,
   label: string,
-  outcome: () => string = () => "done",
+  outcome: () => string = () => "",
 ): Promise<T> {
   let received: NodeJS.Signals | undefined;
   let grace: NodeJS.Timeout | undefined;
 
-  const exitNow = (signal: NodeJS.Signals, why: string): void => {
-    process.stderr.write(`issues: ${why} during ${label}; exiting now, ${outcome()}\n`);
-    process.exit(signalExitCode(signal));
+  const report = (what: string, exiting: string): void => {
+    const detail = outcome();
+    process.stderr.write(`issues: ${what}${detail ? ` (${detail})` : ""}; ${exiting}\n`);
   };
 
   const onSignal = (signal: NodeJS.Signals): void => {
     if (received) {
-      exitNow(signal, `received ${signal} after ${received}`);
+      report(`received ${signal} after ${received} during ${label}`, "exiting now");
+      process.exit(signalExitCode(signal));
       return;
     }
-    received = signal;
+    const first = signal;
+    received = first;
     // Not unref'd: if `fn` hangs with nothing else keeping the event loop
     // alive, the process must still exit with 128+signo, not 0.
-    grace = setTimeout(
-      () => exitNow(signal, `${label} still running ${SIGNAL_GRACE_MS / 1000}s after ${signal}`),
-      SIGNAL_GRACE_MS,
-    );
+    grace = setTimeout(() => {
+      report(`${label} still running ${SIGNAL_GRACE_MS / 1000}s after ${first}`, "exiting now");
+      process.exit(signalExitCode(first));
+    }, SIGNAL_GRACE_MS);
   };
 
   // Bind the name: ora's stdin discarder turns Ctrl-C into process.emit("SIGINT"),
@@ -64,7 +71,7 @@ export async function deferSignals<T>(
     for (const [signal, handler] of handlers) process.off(signal, handler);
     if (grace) clearTimeout(grace);
     if (received) {
-      process.stderr.write(`issues: received ${received} during ${label}; ${outcome()}; exiting\n`);
+      report(`received ${received} during ${label}`, "exiting");
       process.exit(signalExitCode(received));
     }
   }

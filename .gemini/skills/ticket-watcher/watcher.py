@@ -779,8 +779,13 @@ class IssuesError(RuntimeError):
 AUTH_MSG = 'AUTH EXPIRED: run "gh auth token | issues auth login --pat -"'
 AUTH_REPEAT_TICKS = 20  # while auth stays expired, repeat it every N ticks
 AUTH_RESTORED_MSG = "auth restored"
-ISSUES_TIMEOUT = 60  # seconds an `issues` call may run before it is stopped
-ISSUES_TERM_GRACE = 15  # seconds from its SIGTERM to SIGKILL (#812)
+# A slow `issues` call (#812): SIGTERM to its process group after
+# ISSUES_TIMEOUT, SIGKILL ISSUES_TERM_GRACE later if it is still running,
+# then at most ISSUES_REAP_WAIT to collect its output. Worst case for one
+# call: 60 + 15 + 3 = 78 s. A watcher stopped mid-call waits up to 18 s.
+ISSUES_TIMEOUT = 60
+ISSUES_TERM_GRACE = 15
+ISSUES_REAP_WAIT = 3
 ISSUES_STDERR_MAX = 200  # chars of a killed call's stderr that are logged
 
 
@@ -818,11 +823,29 @@ def _clean_cause(cause):
     return cause or None
 
 
+# Characters a log line must not carry: C0/C1 controls (ESC, the 8-bit CSI
+# \x9b, ...) and bidi marks, overrides and isolates, which make text read
+# differently than it is. Whitespace controls are left to split().
+_LOG_UNSAFE_RE = re.compile(
+    r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f"
+    r"‎‏‪-‮⁦-⁩]")
+_JWT_RE = re.compile(r"\beyJ[\w-]*\.[\w-]+\.[\w-]*", re.A)
+_BEARER_RE = re.compile(r"\b(bearer) \S+", re.I)
+# Monitor events (#812): CLI text must not pass for the watcher's own.
+_EVENT_WORDS_RE = re.compile(r"\b(?:auth expired|network down)\b", re.I)
+
+
 def _log_tail(text, limit):
-    """The end of `text` as one log-safe line: no ANSI or control
-    characters, whitespace (line breaks too) collapsed, at most `limit`
-    chars. CLI output must not forge log lines."""
-    text = " ".join(_CTRL_RE.sub("", strip_ansi(text)).split())
+    """The end of `text` as one log-safe line of at most `limit` chars:
+    no ANSI, control or bidi characters, whitespace (line breaks too)
+    collapsed, JWTs and bearer tokens redacted, and the Monitor's
+    `AUTH EXPIRED` / `NETWORK DOWN` defused (`auth-expired`). CLI output
+    must not forge log lines or Monitor events, nor leak a token."""
+    text = " ".join(_LOG_UNSAFE_RE.sub("", strip_ansi(text)).split())
+    text = _JWT_RE.sub("<redacted>", text)
+    text = _BEARER_RE.sub(r"\1 <redacted>", text)
+    text = _EVENT_WORDS_RE.sub(
+        lambda m: m.group(0).lower().replace(" ", "-"), text)
     if len(text) > limit:
         text = "..." + text[-(limit - 3):]
     return text
@@ -935,32 +958,79 @@ def _issues_kill_line(args, sigkill, stderr):
     return line + "; stderr: " + tail if tail else line
 
 
-def _reap_killed(p, stderr):
-    """Reap a SIGKILLed `issues` call; return its stderr. A child of the
-    CLI that still holds the pipes must not hang the watcher: after
-    ISSUES_TERM_GRACE seconds the pipes are closed unread."""
+def _signal_group(p, sig):
+    """Send `sig` to the call's process group: the CLI and any children
+    it started (start_new_session). Never after the CLI is reaped (its
+    pid may be reused)."""
+    if p.returncode is not None:
+        return
     try:
-        return p.communicate(timeout=ISSUES_TERM_GRACE)[1]
+        os.killpg(p.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        # Gone, or (macOS: EPERM) only the exited CLI is left: signal it
+        # alone; send_signal skips a process that has exited.
+        p.send_signal(sig)
+
+
+def _latest(stderr, older):
+    """TimeoutExpired.stderr holds all stderr so far, or None."""
+    return stderr if stderr is not None else older
+
+
+def _close_pipes(p):
+    for f in (p.stdout, p.stderr):
+        if f is not None:
+            f.close()
+
+
+def _reap(p, stderr):
+    """Reap a SIGKILLed call; return its stderr. Output still open after
+    ISSUES_REAP_WAIT seconds (a process outside the group holds the
+    pipes) is dropped unread. Always reaps, whatever is raised."""
+    try:
+        return p.communicate(timeout=ISSUES_REAP_WAIT)[1]
     except subprocess.TimeoutExpired as e:
-        p.stdout.close()
-        p.stderr.close()
+        return _latest(e.stderr, stderr)
+    finally:
+        _close_pipes(p)
         p.wait()
-        return e.stderr if e.stderr is not None else stderr
+
+
+def _stop_issues(p, stderr):
+    """Stop a running `issues` call; return (sigkill, stderr).
+
+    SIGTERM to its process group first: the call may be refreshing the
+    auth token, and on SIGTERM the CLI saves the new tokens before it
+    exits, while SIGKILL can lose them after the old refresh token is
+    already revoked (#812). SIGKILL only if it is still running
+    ISSUES_TERM_GRACE seconds later. Always reaped, pipes closed."""
+    _signal_group(p, signal.SIGTERM)
+    try:
+        # communicate, not wait: the pipes keep draining, so a CLI that
+        # writes while it saves its tokens cannot block on a full pipe.
+        return False, p.communicate(timeout=ISSUES_TERM_GRACE)[1]
+    except subprocess.TimeoutExpired as e:
+        stderr = _latest(e.stderr, stderr)
+    except BaseException:  # e.g. undecodable output: kill now, still reap
+        _signal_group(p, signal.SIGKILL)
+        _reap(p, stderr)
+        raise
+    _signal_group(p, signal.SIGKILL)
+    return True, _reap(p, stderr)
 
 
 def _issues_run(args, log=None):
     """Run `issues args`; return (returncode, stdout, stderr).
 
-    A call still running after ISSUES_TIMEOUT seconds gets SIGTERM, and
-    SIGKILL only if it is still running ISSUES_TERM_GRACE seconds later.
-    It may be refreshing the auth token: on SIGTERM the CLI saves the new
-    tokens before it exits, while SIGKILL can lose them after the old
-    refresh token is already revoked (#812). The kill is logged through
-    `log` (one line) and raised as IssuesError (a network error). The
-    process is always reaped."""
+    The CLI runs in its own session (process group), stdin /dev/null. A
+    call still running after ISSUES_TIMEOUT seconds is stopped by
+    _stop_issues; the kill is logged through `log` (one line) and raised
+    as IssuesError (a network error). A watcher stopped mid-call stops
+    the call the same way, unlogged, before it exits."""
     try:
-        p = subprocess.Popen(["issues", *args], stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True)
+        p = subprocess.Popen(["issues", *args], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, start_new_session=True)
     except OSError as e:
         raise IssuesError("issues %s: %s" % (args[0], e))
     try:
@@ -969,19 +1039,14 @@ def _issues_run(args, log=None):
     except subprocess.TimeoutExpired as e:
         err = e.stderr
     except BaseException:
-        p.kill()
-        p.wait()
+        # SIGTERM/SIGINT make the watcher raise SystemExit: a bare SIGKILL
+        # here is the mid-refresh kill #812 is about.
+        if p.poll() is None:
+            _stop_issues(p, None)
+        else:
+            _close_pipes(p)
         raise
-    p.terminate()
-    sigkill = False
-    try:
-        # communicate, not wait: the pipes keep draining, so a CLI that
-        # writes while it saves its tokens cannot block on a full pipe.
-        err = p.communicate(timeout=ISSUES_TERM_GRACE)[1]
-    except subprocess.TimeoutExpired as e:
-        sigkill = True
-        p.kill()
-        err = _reap_killed(p, e.stderr if e.stderr is not None else err)
+    sigkill, err = _stop_issues(p, err)
     if log:
         log(_issues_kill_line(args, sigkill, err))
     raise IssuesError("issues %s: timed out after %s seconds"

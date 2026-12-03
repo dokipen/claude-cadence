@@ -52,6 +52,26 @@ describe("setAuthTokens (#766)", () => {
     config.setAuthTokens("access-3", "refresh-3");
     expect(statSync(configDir).mode & 0o777).toBe(0o700);
   });
+
+  // #812: a writer killed between write and rename leaves its temp file behind.
+  it("removes stale temp files a killed writer left, but not fresh ones or other files", () => {
+    const old = (Date.now() - config.STALE_AUTH_TMP_MS - 5_000) / 1000;
+    const stale = join(configDir, "auth.json.4242.deadbeef.tmp");
+    const fresh = join(configDir, "auth.json.4243.cafef00d.tmp"); // another process mid-write
+    const unrelated = join(configDir, "auth.json.backup.tmp");
+    for (const f of [stale, fresh, unrelated]) writeFileSync(f, "{}", { mode: 0o600 });
+    utimesSync(stale, old, old);
+    utimesSync(unrelated, old, old);
+
+    config.setAuthTokens("access-4", "refresh-4");
+
+    expect(existsSync(stale)).toBe(false);
+    expect(existsSync(fresh)).toBe(true);
+    expect(existsSync(unrelated)).toBe(true);
+    expect(config.getAuthToken()).toBe("access-4");
+    rmSync(fresh);
+    rmSync(unrelated);
+  });
 });
 
 describe("withAuthLock (#766)", () => {

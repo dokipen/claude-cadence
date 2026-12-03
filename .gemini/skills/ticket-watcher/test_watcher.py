@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -46,7 +47,9 @@ def test_empty_not_permission():
 @pytest.fixture(autouse=True)
 def _block_real_issues_cli(tmp_path_factory, monkeypatch):
     """No test may reach the real `issues` CLI (prod credentials). Tests
-    that install their own fake prepend their dir, so theirs wins."""
+    that install their own fake prepend their dir, so theirs wins. Should
+    one still reach a real CLI, it finds no token, no config (HOME) and
+    an API URL where nothing listens."""
     d = tmp_path_factory.mktemp("noissues")
     f = d / "issues"
     f.write_text("#!/bin/sh\n"
@@ -54,6 +57,23 @@ def _block_real_issues_cli(tmp_path_factory, monkeypatch):
                  "exit 97\n")
     f.chmod(0o755)
     monkeypatch.setenv("PATH", "%s:%s" % (d, os.environ["PATH"]))
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    monkeypatch.setenv("ISSUES_API_URL", "http://127.0.0.1:9")
+    monkeypatch.delenv("ISSUES_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("ISSUES_REFRESH_TOKEN", raising=False)
+
+
+def test_block_real_issues_cli_fixture():
+    exe = shutil.which("issues")
+    assert exe and os.path.basename(os.path.dirname(exe)).startswith(
+        "noissues")
+    r = subprocess.run(["issues", "project", "list", "--json"],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 97 and "blocked" in r.stderr
+    assert os.environ["ISSUES_API_URL"] == "http://127.0.0.1:9"
+    assert "ISSUES_AUTH_TOKEN" not in os.environ
+    assert "ISSUES_REFRESH_TOKEN" not in os.environ
+    assert os.path.basename(os.environ["HOME"]).startswith("home")
 
 
 class FakeIssues:
@@ -5327,35 +5347,86 @@ STILL_FMT = ('AUTH EXPIRED (still, %d ticks): run "gh auth token | '
              'issues auth login --pat -"')
 
 
-def _fake_issues(tmp_path, monkeypatch, stderr_text="", ignore_term=False):
-    """Put a slow fake `issues` on PATH; it writes stderr, then hangs."""
+_FAKE_ISSUES = """\
+#!{python}
+import os, signal, subprocess, sys, time
+def on_term(*_):
+    open({term!r}, "w").close()
+    if not {ignore_term!r}:
+        os._exit(143)
+signal.signal(signal.SIGTERM, on_term)
+sys.stderr.write({stderr!r})
+sys.stderr.flush()
+if {child!r}:
+    c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                         start_new_session={child!r} == "escape")
+    open({child_file!r}, "w").write(str(c.pid))
+open({ready!r}, "w").close()
+while True:
+    time.sleep(0.05)
+"""
+
+
+def _fake_issues(tmp_path, monkeypatch, stderr_text="", ignore_term=False,
+                 child=None, after_ready=None):
+    """Put a slow fake `issues` on PATH. On SIGTERM it touches `term` and
+    exits 143 (unless ignore_term). It writes stderr, optionally starts a
+    child holding the pipes (child="group": in its process group;
+    "escape": its own session; pid in `child`), touches `ready`, then
+    hangs. Popen returns only once `ready` exists, so a slow interpreter
+    start cannot race the 1 s timeout; then `after_ready()` runs. Returns
+    the list of Popen objects started."""
     script = tmp_path / "issues"
-    script.write_text(
-        "#!%s\n"
-        "import signal, sys, time\n"
-        "%s\n"
-        "sys.stderr.write(%r)\n"
-        "sys.stderr.flush()\n"
-        "while True:\n"
-        "    time.sleep(0.05)\n" % (
-            sys.executable,
-            "signal.signal(signal.SIGTERM, signal.SIG_IGN)"
-            if ignore_term else "", stderr_text))
+    script.write_text(_FAKE_ISSUES.format(
+        python=sys.executable, term=str(tmp_path / "term"),
+        ignore_term=ignore_term, stderr=stderr_text, child=child,
+        child_file=str(tmp_path / "child"), ready=str(tmp_path / "ready")))
     script.chmod(0o755)
     monkeypatch.setenv("PATH", "%s:%s" % (tmp_path, os.environ["PATH"]))
     monkeypatch.setattr(w, "ISSUES_TIMEOUT", 1.0)
     monkeypatch.setattr(w, "ISSUES_TERM_GRACE", 1.0)
+    monkeypatch.setattr(w, "ISSUES_REAP_WAIT", 1.0)
+    started, real = [], subprocess.Popen
+
+    class ReadyPopen(real):
+        def __init__(self, cmd, *a, **k):
+            super().__init__(cmd, *a, **k)
+            if list(cmd[:1]) != ["issues"]:
+                return
+            started.append(self)
+            deadline = time.time() + 30
+            while not (tmp_path / "ready").exists():
+                assert self.poll() is None, "fake issues died early"
+                assert time.time() < deadline, "fake issues never ready"
+                time.sleep(0.01)
+            if after_ready:
+                after_ready()
+    monkeypatch.setattr(w.subprocess, "Popen", ReadyPopen)
+    return started
+
+
+def _gone(pid, within=10):
+    """True once `pid` no longer exists (reaped by init)."""
+    deadline = time.time() + within
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
 
 
 def test_issues_timeout_constants():
     assert w.ISSUES_TIMEOUT == 60
     assert w.ISSUES_TERM_GRACE == 15
+    assert w.ISSUES_REAP_WAIT == 3
     assert w.AUTH_REPEAT_TICKS == 20
 
 
 def test_issues_json_sigterm_enough_logs_without_sigkill(
         tmp_path, monkeypatch):
-    _fake_issues(tmp_path, monkeypatch, "token refresh started\n")
+    started = _fake_issues(tmp_path, monkeypatch, "token refresh started\n")
     lines = []
     with pytest.raises(w.IssuesError) as ei:
         w.issues_json(["ticket", "list", "--json"], log=lines.append)
@@ -5369,10 +5440,13 @@ def test_issues_json_sigterm_enough_logs_without_sigkill(
     assert "refreshing the auth token" in line
     assert line.endswith("; stderr: token refresh started")
     assert "\n" not in line
+    p, = started
+    assert (tmp_path / "term").exists() and p.returncode == 143
+    assert p.stdout.closed and p.stderr.closed
 
 
 def test_issues_json_sigkill_when_sigterm_ignored(tmp_path, monkeypatch):
-    _fake_issues(tmp_path, monkeypatch, ignore_term=True)
+    started = _fake_issues(tmp_path, monkeypatch, ignore_term=True)
     lines = []
     t0 = time.time()
     with pytest.raises(w.IssuesError) as ei:
@@ -5386,10 +5460,15 @@ def test_issues_json_sigkill_when_sigterm_ignored(tmp_path, monkeypatch):
     assert "refreshing the auth token" in line
     assert "; stderr:" not in line  # nothing on stderr
     assert "\n" not in line
+    p, = started
+    assert (tmp_path / "term").exists()  # SIGTERM came first
+    assert p.returncode == -signal.SIGKILL
+    assert p.stdout.closed and p.stderr.closed
 
 
 def test_issues_json_kill_line_sanitises_stderr(tmp_path, monkeypatch):
-    noisy = "first\r\n\x1b[31mred\x1b[0m\tx\x07\n" + "z" * 500 + "TAILEND\n"
+    noisy = ("first\r\n\x1b[31mred\x1b[0m\tx\x07\n" + "z" * 500
+             + "\x1b[1;31mRED\x1b[0m TAILEND\n")
     _fake_issues(tmp_path, monkeypatch, noisy)
     lines = []
     with pytest.raises(w.IssuesError):
@@ -5397,9 +5476,10 @@ def test_issues_json_kill_line_sanitises_stderr(tmp_path, monkeypatch):
     line = lines[0]
     assert "\n" not in line and "\r" not in line
     assert not any(ord(c) < 32 or ord(c) == 127 for c in line)
+    assert "[31m" not in line and "[1;31m" not in line and "[0m" not in line
     tail = line.split("; stderr: ", 1)[1]
     assert 0 < len(tail) <= 200
-    assert tail.endswith("TAILEND")
+    assert tail.endswith("RED TAILEND")  # the coloured text survives
     assert "first" not in tail
 
 
@@ -5410,42 +5490,178 @@ def test_issues_json_timeout_without_log_still_raises(tmp_path, monkeypatch):
     assert "timed out after" in str(ei.value)
 
 
-def test_issues_json_uses_popen_terminate_then_kill(monkeypatch):
-    calls = []
-
+def _slow_popen(calls, timeouts=2):
+    """A fake Popen whose first `timeouts` communicate() calls time out."""
     class P:
+        pid = 4242
         returncode = None
+        stdout = stderr = None
 
-        def __init__(self, *a, **k):
+        def __init__(self, cmd, **kw):
+            calls.append(("popen", kw))
             self.n = 0
 
         def communicate(self, input=None, timeout=None):
             self.n += 1
             calls.append(("communicate", timeout))
-            if self.n <= 2:
+            if self.n <= timeouts:
                 raise subprocess.TimeoutExpired("issues", timeout, output="",
                                                 stderr="boom")
             return ("", "boom")
-
-        def terminate(self):
-            calls.append("terminate")
-
-        def kill(self):
-            calls.append("kill")
 
         def wait(self, timeout=None):
             calls.append(("wait", timeout))
             return -9
 
-    monkeypatch.setattr(w.subprocess, "Popen", P)
+        def send_signal(self, sig):
+            calls.append(("send_signal", sig))
+    return P
+
+
+def test_issues_json_popen_signals_group_term_then_kill(monkeypatch):
+    calls = []
+    monkeypatch.setattr(w.subprocess, "Popen", _slow_popen(calls))
+    monkeypatch.setattr(w.os, "killpg",
+                        lambda pid, sig: calls.append(("killpg", pid, sig)))
     lines = []
     with pytest.raises(w.IssuesError) as ei:
         w.issues_json(["ticket", "list"], log=lines.append)
     assert "timed out after %s seconds" % w.ISSUES_TIMEOUT in str(ei.value)
-    assert "terminate" in calls
-    assert ("communicate", w.ISSUES_TIMEOUT) in calls
-    assert calls.index("terminate") < calls.index("kill")
-    assert "SIGKILL" in lines[0]
+    kw = calls[0][1]
+    assert kw["start_new_session"] is True
+    assert kw["stdin"] == subprocess.DEVNULL
+    assert [c for c in calls if c[0] == "killpg"] == [
+        ("killpg", 4242, signal.SIGTERM), ("killpg", 4242, signal.SIGKILL)]
+    assert [c[1] for c in calls if c[0] == "communicate"] == [
+        w.ISSUES_TIMEOUT, w.ISSUES_TERM_GRACE, w.ISSUES_REAP_WAIT]
+    assert calls[-1] == ("wait", None)  # always reaped
+    assert "SIGKILL" in lines[0] and lines[0].endswith("; stderr: boom")
+
+
+@pytest.mark.parametrize("err", [ProcessLookupError, PermissionError])
+def test_issues_json_group_signal_falls_back_to_the_cli(monkeypatch, err):
+    # Group gone (ESRCH), or macOS EPERM when only the exited CLI is left.
+    calls = []
+    monkeypatch.setattr(w.subprocess, "Popen", _slow_popen(calls, 1))
+
+    def fail(pid, sig):
+        calls.append(("killpg", pid, sig))
+        raise err()
+    monkeypatch.setattr(w.os, "killpg", fail)
+    lines = []
+    with pytest.raises(w.IssuesError):
+        w.issues_json(["ticket", "get", "1"], log=lines.append)
+    assert [c for c in calls if c[0] in ("killpg", "send_signal")] == [
+        ("killpg", 4242, signal.SIGTERM), ("send_signal", signal.SIGTERM)]
+    assert len(lines) == 1 and "SIGKILL" not in lines[0]
+
+
+def test_signal_group_skips_a_reaped_cli(monkeypatch):
+    calls = []
+    monkeypatch.setattr(w.os, "killpg", lambda *a: calls.append(a))
+
+    class P:
+        pid, returncode = 4242, 0
+    w._signal_group(P(), signal.SIGKILL)
+    assert calls == []
+
+
+def test_issues_json_kill_reaches_the_clis_children(tmp_path, monkeypatch):
+    # A child of the CLI holds the pipes; SIGTERM to the whole group ends
+    # it too, so the call does not sit out the grace (#812 review).
+    started = _fake_issues(tmp_path, monkeypatch, "x\n", child="group")
+    monkeypatch.setattr(w, "ISSUES_TERM_GRACE", 10.0)
+    lines = []
+    t0 = time.time()
+    with pytest.raises(w.IssuesError):
+        w.issues_json(["ticket", "list"], log=lines.append)
+    assert time.time() - t0 < w.ISSUES_TIMEOUT + 5
+    assert "SIGKILL" not in lines[0]
+    assert started[0].returncode == 143
+    assert _gone(int((tmp_path / "child").read_text()))
+
+
+def test_issues_json_reap_is_bounded_when_pipes_stay_open(
+        tmp_path, monkeypatch):
+    # A process outside the group keeps the pipes open: after SIGKILL the
+    # call waits ISSUES_REAP_WAIT at most, then closes the pipes unread.
+    started = _fake_issues(tmp_path, monkeypatch, "x\n", child="escape")
+    try:
+        t0 = time.time()
+        with pytest.raises(w.IssuesError):
+            w.issues_json(["ticket", "list"])
+        took = time.time() - t0
+    finally:
+        os.kill(int((tmp_path / "child").read_text()), signal.SIGKILL)
+    assert took < (w.ISSUES_TIMEOUT + w.ISSUES_TERM_GRACE
+                   + w.ISSUES_REAP_WAIT + 5)
+    p, = started
+    assert p.returncode == 143  # the CLI itself exited on SIGTERM
+    assert p.stdout.closed and p.stderr.closed
+
+
+@pytest.mark.parametrize("ignore_term,code", [
+    (False, 143), (True, -signal.SIGKILL)])
+def test_issues_json_watcher_stop_stops_the_call_gently(
+        tmp_path, monkeypatch, ignore_term, code):
+    # The watcher's SIGTERM/SIGINT raise SystemExit mid-call: the CLI gets
+    # SIGTERM and the grace like a slow call, never a bare SIGKILL.
+    def stop(*_):
+        raise SystemExit(143)
+    old = signal.signal(signal.SIGALRM, stop)
+    try:
+        started = _fake_issues(
+            tmp_path, monkeypatch, "saving\n", ignore_term=ignore_term,
+            after_ready=lambda: signal.setitimer(signal.ITIMER_REAL, 0.2))
+        monkeypatch.setattr(w, "ISSUES_TIMEOUT", 30)
+        lines = []
+        with pytest.raises(SystemExit):
+            w.issues_json(["ticket", "list"], log=lines.append)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+    p, = started
+    assert (tmp_path / "term").exists()  # SIGTERM came first
+    assert p.returncode == code
+    assert p.stdout.closed and p.stderr.closed
+    assert lines == []  # a stop is not a slow call
+
+
+def test_log_tail_drops_c1_and_bidi_characters():
+    t = w._log_tail("a\x9b31mb\x85c ‮evil‬ ⁦x⁩ "
+                    "‎y‏ ‪‫‭z⁧⁨", 200)
+    assert t == "a31mb c evil x y z"
+
+
+def test_log_tail_redacts_tokens():
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl_-x"
+    t = w._log_tail("refresh failed for %s; Authorization: Bearer "
+                    "abc.DEF-123/+= done, bearer xyz" % jwt, 200)
+    assert "eyJ" not in t and "c2lnbmF0dXJl" not in t
+    assert "abc.DEF" not in t and "xyz" not in t
+    assert t == ("refresh failed for <redacted>; Authorization: Bearer "
+                 "<redacted> done, bearer <redacted>")
+
+
+@pytest.mark.parametrize("text,want", [
+    ("AUTH EXPIRED: run x", "auth-expired: run x"),
+    ("Error: auth  expired", "Error: auth-expired"),
+    ("Auth\nExpired", "auth-expired"),
+    ("NETWORK DOWN (EHOSTUNREACH 10.0.0.1:443)",
+     "network-down (EHOSTUNREACH 10.0.0.1:443)"),
+    ("network down", "network-down"),
+])
+def test_log_tail_defuses_monitor_events(text, want):
+    assert w._log_tail(text, 200) == want
+
+
+def test_kill_line_cannot_fake_events_or_leak_tokens():
+    line = w._issues_kill_line(["ticket", "list"], False,
+                               "AUTH EXPIRED\nNETWORK DOWN\nBearer s3cret\n")
+    assert "AUTH EXPIRED" not in line and "NETWORK DOWN" not in line
+    assert "s3cret" not in line
+    assert line.endswith(
+        "; stderr: auth-expired network-down Bearer <redacted>")
 
 
 def test_issues_wrapper_stores_and_passes_log(tmp_path, monkeypatch):

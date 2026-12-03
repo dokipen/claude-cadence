@@ -213,4 +213,105 @@ describe("handleError", () => {
       expect(mockConsoleError).toHaveBeenCalledWith("Error: connect ECONNREFUSED 1.2.3.4:443");
     });
   });
+
+  // PR #896 review: never print secrets from a request error, and sanitize server text.
+  describe("secrets and server text (#812 review)", () => {
+    function output(): string {
+      return mockConsoleError.mock.calls.map(([msg]) => msg).join("\n");
+    }
+
+    beforeEach(() => {
+      mockIsAuthError.mockReturnValue(false);
+    });
+
+    it("prints only the HTTP status for a request error without GraphQL errors, never its message", () => {
+      // graphql-request's ClientError for a proxy's 502 page, e.g. during `auth login --pat`.
+      const pat = "ghp_SECRETsecret123";
+      const err = Object.assign(
+        new Error(`GraphQL Error (Code: 502): {"response":{"status":502},"request":{"variables":{"token":"${pat}"}}}`),
+        { response: { status: 502, body: "<html>Bad Gateway</html>" }, request: { variables: { token: pat } } },
+      );
+
+      handleError(err);
+
+      expect(output()).toBe("Error: HTTP 502");
+      expect(output()).not.toContain(pat);
+    });
+
+    it("never prints a RefreshFailedError's cause", async () => {
+      const { RefreshFailedError } = (await import("./client.js")) as any;
+      const secret = "rt-SECRET-77";
+      const cause = Object.assign(new Error(`GraphQL Error (Code: 502): {"variables":{"refreshToken":"${secret}"}}`), {
+        response: { status: 502 },
+        request: { variables: { refreshToken: secret } },
+      });
+
+      handleError(new RefreshFailedError("refresh failed: HTTP 502", cause));
+
+      expect(output()).toContain("Error: refresh failed: HTTP 502");
+      expect(output()).not.toContain(secret);
+    });
+
+    it("sanitizes GraphQL error messages", () => {
+      const err = Object.assign(new Error("x"), {
+        response: { errors: [{ message: "\x1b[2J\x1b]0;pwned\x07Not\nfound‮" }] },
+      });
+
+      handleError(err);
+
+      expect(output()).toBe("Error: Not found");
+    });
+
+    it("reduces a non-GraphQL 2xx body (captive portal) to a short sanitized snippet", () => {
+      handleError(
+        new Error(`Invalid execution result: result is not object or array. \nGot:\n<html>\x1b]0;x\x07Hotel WiFi ${"w".repeat(400)}`),
+      );
+
+      expect(mockConsoleError).toHaveBeenCalledTimes(1);
+      expect(output()).toMatch(
+        /^Error: unexpected response from the server \(not a GraphQL result\): <html>Hotel WiFi w+…$/,
+      );
+      expect(Array.from(output()).length).toBeLessThan(170);
+    });
+
+    it("does not echo a body that failed to parse as JSON", () => {
+      handleError(new SyntaxError(`Unexpected token '<', "<html>\x1b[2Jsecret"... is not valid JSON`));
+
+      expect(output()).toBe("Error: unexpected response from the server (not valid JSON)");
+    });
+
+    it("describes a request error without status or GraphQL errors without its message", () => {
+      handleError(Object.assign(new Error('GraphQL Error: {"request":{"variables":{"token":"ghp_x"}}}'), { response: {} }));
+
+      expect(output()).toBe("Error: unexpected response from the server");
+    });
+
+    it("strips escape and control characters from the CLI's own messages and keeps them on one line", () => {
+      handleError(
+        new Error('Multiple projects match repository "o/r":\n  - \x1b[2Jevil‮ (p1)\n  - b (p2)\nPass --project <name-or-id> to select one.'),
+      );
+
+      expect(output()).toBe(
+        'Error: Multiple projects match repository "o/r": - evil (p1) - b (p2) Pass --project <name-or-id> to select one.',
+      );
+    });
+
+    it("caps the CLI's own messages at 500 characters", () => {
+      handleError(new Error("m".repeat(2000)));
+
+      expect(Array.from(output())).toHaveLength("Error: ".length + 500);
+    });
+
+    it("sanitizes the refresh rejection reason", () => {
+      mockIsAuthError.mockReturnValue(true);
+      handleError(
+        Object.assign(new Error("x"), {
+          response: { errors: [{ message: "Authentication required", extensions: { code: "UNAUTHENTICATED" } }] },
+          refreshRejection: "revoked\x1b[31m\n⁦token",
+        }),
+      );
+
+      expect(output()).toContain("Refresh token rejected: revoked token");
+    });
+  });
 });

@@ -8,7 +8,8 @@ import {
   setAuthTokens,
   withAuthLock,
 } from "./config.js";
-import { messageWithNetworkDetail } from "./network.js";
+import { describeRequestFailure, is429Error, refreshRejectionReason } from "./request-errors.js";
+import { redactSecret, sanitizeServerText } from "./sanitize.js";
 import { deferSignals } from "./signals.js";
 
 const REFRESH_TOKEN_MUTATION = gql`
@@ -61,63 +62,6 @@ export class RefreshFailedError extends Error {
   }
 }
 
-// Keep refreshRejectionReason and describeRefreshFailure in sync with
-// services/issues-mcp/src/client.ts (#812): the MCP server ships a
-// self-contained bundle, so it has its own copy.
-
-interface GraphQLErrorShape {
-  response?: {
-    status?: unknown;
-    errors?: Array<{ message?: unknown; extensions?: { code?: unknown } } | null>;
-  };
-}
-
-function responseOf(error: unknown): GraphQLErrorShape["response"] {
-  return typeof error === "object" && error !== null ? (error as GraphQLErrorShape).response : undefined;
-}
-
-/**
- * The server's reason when it rejected the refresh itself (UNAUTHENTICATED or
- * FORBIDDEN, which the allowlist uses, or HTTP 401/403), else null.
- */
-function refreshRejectionReason(error: unknown): string | null {
-  const response = responseOf(error);
-  if (!response) return null;
-  const errors = (response.errors ?? []).filter((e) => e !== null && typeof e === "object");
-  const rejected = errors.find(
-    (e) => e?.extensions?.code === "UNAUTHENTICATED" || e?.extensions?.code === "FORBIDDEN",
-  );
-  if (rejected) {
-    return typeof rejected.message === "string" && rejected.message ? rejected.message : String(rejected.extensions?.code);
-  }
-  if (response.status === 401 || response.status === 403) {
-    const first = errors[0]?.message;
-    return typeof first === "string" && first ? first : `HTTP ${response.status}`;
-  }
-  return null;
-}
-
-/** What went wrong with a refresh that was not rejected, for "refresh failed: <cause>". */
-function describeRefreshFailure(error: unknown): string {
-  if (is429Error(error)) return "rate limited (HTTP 429)";
-  const response = responseOf(error);
-  const errors = (response?.errors ?? []).filter((e) => e !== null && typeof e === "object");
-  const status = typeof response?.status === "number" ? response.status : undefined;
-  if (errors.length > 0) {
-    const messages = errors
-      .map((e) => {
-        const message = typeof e?.message === "string" && e.message ? e.message : "unknown error";
-        const code = e?.extensions?.code;
-        return typeof code === "string" && code ? `${message} (${code})` : message;
-      })
-      .join("; ");
-    return status !== undefined && status >= 400 ? `HTTP ${status}: ${messages}` : messages;
-  }
-  if (status !== undefined) return `HTTP ${status}`;
-  if (error instanceof Error) return messageWithNetworkDetail(error);
-  return String(error);
-}
-
 type RefreshOutcome =
   | { kind: "refreshed"; token: string }
   | { kind: "rejected"; reason: string }
@@ -137,8 +81,17 @@ type RefreshOutcome =
  * A refresh the server rejects resolves to `rejected` with its reason. Any
  * other failure throws RefreshFailedError (#812). SIGTERM, SIGINT and SIGHUP
  * are deferred for the whole call, so a killed CLI still saves a rotated pair.
+ *
+ * `refreshTokenHint` is the refresh token the caller just read. It is used
+ * only if auth.json still holds `staleToken` under the lock: every writer
+ * stores the pair together, so an unchanged access token means an unchanged
+ * refresh token, and auth.json need not be read a third time.
  */
-async function tryRefresh(url: string, staleToken: string | undefined): Promise<RefreshOutcome> {
+async function tryRefresh(
+  url: string,
+  staleToken: string | undefined,
+  refreshTokenHint?: string,
+): Promise<RefreshOutcome> {
   // Not getAuthToken(): with ISSUES_AUTH_TOKEN set it keeps returning the env
   // token that was just rejected. getStoredAuthToken() is undefined then.
   const rotatedByOther = (): string | null => {
@@ -158,7 +111,7 @@ async function tryRefresh(url: string, staleToken: string | undefined): Promise<
           return { kind: "refreshed", token: already };
         }
 
-        const refreshTokenValue = getRefreshToken();
+        const refreshTokenValue = refreshTokenHint ?? getRefreshToken();
         if (!refreshTokenValue) {
           return { kind: "no-refresh-token" };
         }
@@ -167,11 +120,18 @@ async function tryRefresh(url: string, staleToken: string | undefined): Promise<
         state = "the refresh was in flight, so a rotated token pair may be lost";
         try {
           const refreshClient = createRawClient(url);
+          // Deliberately no timeout (#812). Once the server has rotated the pair,
+          // aborting here loses it and strands auth.json with a revoked refresh
+          // token, the very failure deferSignals exists to prevent. A slow refresh
+          // that succeeds (166 s was seen in #812) should be allowed to finish.
+          // The caller bounds it: SIGTERM, then deferSignals' grace period.
           result = await refreshClient.request<RefreshResult>(
             REFRESH_TOKEN_MUTATION,
             { refreshToken: refreshTokenValue }
           );
         } catch (error) {
+          // The error keeps the request variables; it must never print the token.
+          redactSecret(error, refreshTokenValue);
           // Lost a race with a process that did not take the lock (e.g. an older CLI).
           const winner = rotatedByOther();
           if (winner) {
@@ -183,23 +143,29 @@ async function tryRefresh(url: string, staleToken: string | undefined): Promise<
           if (reason !== null) {
             return { kind: "rejected", reason };
           }
-          throw new RefreshFailedError(`refresh failed: ${describeRefreshFailure(error)}`, error);
+          throw new RefreshFailedError(`refresh failed: ${describeRequestFailure(error)}`, error);
         }
 
         const newToken = result.refreshToken.token;
-        // Save the pair before doing anything else (#812). The server revoked the
-        // old refresh token when it rotated it, so if this process dies before the
-        // write, auth.json keeps a dead refresh token and every later refresh fails
-        // until someone logs in again. setAuthTokens writes a temp file and renames
-        // it into place, so a crash mid-write cannot leave a torn auth.json.
+        // Save the pair before doing anything else (#812): no await between the
+        // response and this synchronous write, so no signal handler (they run as
+        // event-loop callbacks) can land in between. The server revoked the old
+        // refresh token when it rotated it, so if this process dies before the
+        // write, auth.json keeps a dead refresh token and every later refresh
+        // fails until someone logs in again. setAuthTokens writes a temp file and
+        // renames it into place, so a crash mid-write cannot leave a torn auth.json.
         try {
           setAuthTokens(newToken, result.refreshToken.refreshToken);
           state = "the new tokens were saved";
         } catch (error) {
-          // This command can still finish with the new token; later ones will not.
           state = "the new tokens could not be saved";
-          const why = error instanceof Error ? error.message : String(error);
-          process.stderr.write(`issues: warning: could not save the refreshed tokens: ${why}\n`);
+          const why = sanitizeServerText(error instanceof Error ? error.message : String(error));
+          process.stderr.write(
+            `issues: warning: could not save the refreshed tokens (${why}). ` +
+              "The server has already rotated them, so the stored refresh token is now revoked: " +
+              "this command goes on with the new access token, but once the stored one expires, " +
+              "run `issues auth login`.\n",
+          );
         }
         return { kind: "refreshed", token: newToken };
       }),
@@ -227,16 +193,16 @@ export function tokenExpiryMs(token: string): number | null {
   }
 }
 
-/**
- * Whether to refresh before sending with `token`: it expires within
- * EARLY_REFRESH_WINDOW_MS (or has expired), it is not pinned by
- * ISSUES_AUTH_TOKEN, and a refresh token exists.
- */
-function shouldRefreshEarly(token: string | undefined): boolean {
-  if (process.env.ISSUES_AUTH_TOKEN || !token) return false;
-  const expiry = tokenExpiryMs(token);
-  if (expiry === null || expiry - Date.now() > EARLY_REFRESH_WINDOW_MS) return false;
-  return getRefreshToken() !== undefined;
+/** How an early refresh for `token` went, when it did not produce a new token. */
+type EarlyOutcome =
+  | { token: string; kind: "rejected"; reason: string }
+  | { token: string; kind: "failed"; error: RefreshFailedError };
+
+/** One stderr line under DEBUG; the CLI otherwise stays quiet about an early refresh. */
+function debugEarlyRefresh(what: string): void {
+  if (process.env.DEBUG) {
+    process.stderr.write(`issues: early token refresh: ${what}; sending with the current token\n`);
+  }
 }
 
 /**
@@ -253,23 +219,7 @@ export function isAuthError(error: unknown): boolean {
   ) ?? false;
 }
 
-export function is429Error(error: unknown): boolean {
-  if (error === null || error === undefined) {
-    return false;
-  }
-  const err = error as {
-    response?: {
-      status?: number;
-      errors?: Array<{ extensions?: { code?: string } }>;
-    };
-  };
-  if (err?.response?.status === 429) {
-    return true;
-  }
-  return err?.response?.errors?.some(
-    (e) => e?.extensions?.code === "TOO_MANY_REQUESTS"
-  ) ?? false;
-}
+export { is429Error };
 
 export function getRetryAfterMs(error: unknown): number | null {
   const err = error as {
@@ -314,24 +264,56 @@ export function getClient(): GraphQLClient {
     originalRequest = refreshedClient.request.bind(refreshedClient) as typeof originalRequest;
   };
 
+  // The decoded `exp` of the current token, so requests do not decode it again.
+  let expiry: { token: string; ms: number | null } | undefined;
+  const expiryOf = (token: string): number | null => {
+    if (expiry?.token !== token) expiry = { token, ms: tokenExpiryMs(token) };
+    return expiry.ms;
+  };
+
+  /**
+   * The refresh token to refresh early with, or undefined to send as is: the
+   * token expires within EARLY_REFRESH_WINDOW_MS (or has expired), it is not
+   * pinned by ISSUES_AUTH_TOKEN, and a refresh token exists. auth.json is only
+   * read once the token is close to expiry.
+   */
+  const earlyRefreshToken = (token: string | undefined): string | undefined => {
+    if (process.env.ISSUES_AUTH_TOKEN || !token) return undefined;
+    const ms = expiryOf(token);
+    if (ms === null || ms - Date.now() > EARLY_REFRESH_WINDOW_MS) return undefined;
+    return getRefreshToken();
+  };
+
   // Set once the early refresh has been tried; concurrent requests wait for it.
   let earlyRefresh: Promise<void> | undefined;
+  // Set when that refresh did not produce a token, for the reactive path below.
+  let earlyOutcome: EarlyOutcome | undefined;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (client as any).request = async (documentOrOptions: any, variables?: any, requestHeaders?: any) => {
     let attempt = 0;
     let authRecoveries = 0;
 
-    if (!earlyRefresh && shouldRefreshEarly(currentToken)) {
+    const hint = earlyRefresh ? undefined : earlyRefreshToken(currentToken);
+    if (!earlyRefresh && hint && currentToken) {
+      const token = currentToken;
       earlyRefresh = (async () => {
         try {
-          const outcome = await tryRefresh(url, currentToken);
+          const outcome = await tryRefresh(url, token, hint);
           if (outcome.kind === "refreshed") {
             switchToken(outcome.token);
+          } else if (outcome.kind === "rejected") {
+            earlyOutcome = { token, kind: "rejected", reason: outcome.reason };
+            debugEarlyRefresh(`refresh token rejected: ${outcome.reason}`);
           }
-        } catch {
-          // Send with the current token anyway: it may still be valid, and if it
-          // is not, the reactive refresh below reports the real cause.
+        } catch (error) {
+          // Send with the current token anyway: it may still be valid.
+          if (error instanceof RefreshFailedError) {
+            earlyOutcome = { token, kind: "failed", error };
+            debugEarlyRefresh(error.message);
+          } else {
+            debugEarlyRefresh(sanitizeServerText(String(error)));
+          }
         }
       })();
     }
@@ -363,15 +345,27 @@ export function getClient(): GraphQLClient {
         }
         authRecoveries++;
 
+        // Keep the original auth error (callers and the ticket watcher key on
+        // it), and say why the server refused the refresh.
+        const rejectWith = (reason: string): never => {
+          if (typeof error === "object" && error !== null) {
+            (error as { refreshRejection?: string }).refreshRejection = reason;
+          }
+          throw error;
+        };
+
+        // The early refresh already tried this token's refresh and it did not
+        // work. Unless another process has stored a new pair since, refreshing
+        // again would only repeat it (#812).
+        if (earlyOutcome && earlyOutcome.token === currentToken && getStoredAuthToken() === currentToken) {
+          if (earlyOutcome.kind === "rejected") rejectWith(earlyOutcome.reason);
+          if (earlyOutcome.kind === "failed") throw earlyOutcome.error;
+        }
+
         // Throws RefreshFailedError when the refresh fails for a non-auth reason.
         const outcome = await tryRefresh(url, currentToken);
         if (outcome.kind === "rejected") {
-          // Keep the original auth error (callers and the ticket watcher key on
-          // it), and say why the server refused the refresh.
-          if (typeof error === "object" && error !== null) {
-            (error as { refreshRejection?: string }).refreshRejection = outcome.reason;
-          }
-          throw error;
+          return rejectWith(outcome.reason);
         }
         if (outcome.kind === "no-refresh-token") {
           throw error;
