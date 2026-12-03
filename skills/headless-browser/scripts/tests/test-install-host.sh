@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests for install-host.sh. uname, id, stat, ls, find, node, npx, npm, install
-# and chmod are stubbed on PATH (a canary checks this first), so nothing is installed for real.
+# Tests for install-host.sh. uname, id, stat, ls, find, node, npx, npm, install,
+# apt-get and chmod are stubbed on PATH (a canary checks this first), so nothing is installed for real.
 # Run: bash skills/headless-browser/scripts/tests/test-install-host.sh
 set -euo pipefail
 
@@ -67,11 +67,16 @@ for c in node npx npm install chmod; do
 echo "PLAYWRIGHT_BROWSERS_PATH=\${PLAYWRIGHT_BROWSERS_PATH:-} $c \$*" >> "\$CALLS"
 EOF
 done
+# apt-get also records DEBIAN_FRONTEND, which install-host.sh sets inline.
+cat > "$STUBS/apt-get" <<'EOF'
+#!/usr/bin/env bash
+echo "DEBIAN_FRONTEND=${DEBIAN_FRONTEND:-} apt-get $*" >> "$CALLS"
+EOF
 chmod +x "$STUBS"/*
 
 # Canary: every command that could touch the real system resolves to a stub.
 hash -r
-for c in uname id stat ls find node npx npm install chmod; do
+for c in uname id stat ls find node npx npm install chmod apt-get; do
     resolved="$(PATH="$STUBS:$PATH" command -v "$c")"
     if [[ "$resolved" != "$STUBS/$c" ]]; then
         echo "ABORT - stub for $c not first on PATH ($resolved)"; exit 1
@@ -88,6 +93,22 @@ run() { # [env options/assignments...] [-- script args...]
     out="$(env -u SUDO_USER "${envargs[@]+"${envargs[@]}"}" PATH="$STUBS:$PATH" bash "$INSTALL" "$@" 2>&1)" || rc=$?
 }
 calls() { cat "$CALLS"; }
+
+# run_noapt [env...]: like run, but with no apt-get anywhere on PATH. PATH is
+# the stubs (minus apt-get) plus a dir of symlinks to the few real tools the
+# script itself needs.
+NOAPT="$TMP/noapt-stubs"; REALBIN="$TMP/realbin"
+mkdir -p "$NOAPT" "$REALBIN"
+for c in "$STUBS"/*; do [[ "${c##*/}" == apt-get ]] || ln -s "$c" "$NOAPT/"; done
+for c in bash env dirname sed grep cat; do
+    ln -sf "$(command -v "$c")" "$REALBIN/$c"
+done
+run_noapt() {
+    local envargs=("$@")
+    : > "$CALLS"
+    rc=0
+    out="$(env -u SUDO_USER "${envargs[@]+"${envargs[@]}"}" PATH="$NOAPT:$REALBIN" "$BASH" "$INSTALL" 2>&1)" || rc=$?
+}
 
 # 1. macOS: nothing to do.
 run STUB_OS=Darwin
@@ -120,9 +141,21 @@ has "chmod browsers path" "chmod -R a+rX /opt/ms-playwright" "$c"
 has "chmod tools dir" "chmod -R a+rX /opt/agentd-browser" "$c"
 has "state root 0700 owned by agentd" "install -d -m 0700 -o agentd -g agentdgrp /var/lib/agentd/browsers" "$c"
 has "state root marker" "install -m 0600 -o agentd -g agentdgrp /dev/null /var/lib/agentd/browsers/.hb-root" "$c"
+has "headed packages installed" "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb xauth x11vnc novnc websockify" "$c"
+check "headed packages come after the chromium install" "playwright-core install" "$(grep -E -o 'playwright-core install|apt-get install' "$CALLS" | head -n 1)"
+has "headed packages announced" "==> headed-mode packages: xvfb xauth x11vnc novnc websockify" "$out"
 lacks "SUDO_USER ignored" "-o admin" "$c"
 lacks "no state-root note for the default" "NOTE:" "$out"
 has "prints profile wiring" '"args":["{{.PluginDir}}/skills/headless-browser/scripts/mcp-server.sh"],"env":{"AGENTD_SESSION_ID":"{{.SessionID}}"}' "$out"
+
+# 3b. No apt-get: the install still succeeds and prints a manual fallback.
+run_noapt
+check "no apt-get: exits 0" 0 "$rc"
+c="$(calls)"
+lacks "no apt-get: nothing apt-installed" "apt-get" "$c"
+has "no apt-get: chromium still installed" "playwright-core install --with-deps chromium" "$c"
+has "no apt-get: fallback message" "apt-get not found. For headed mode (HB_HEADED=1), install with your package manager: xvfb xauth x11vnc novnc websockify" "$out"
+has "headed mode documented in the closing notes" '"HB_HEADED":"1"' "$out"
 
 # 4. Options.
 run -- --user svc --browsers-path /usr/local/pw --tools-dir /opt/x/tools --state-root /var/lib/hb/state
