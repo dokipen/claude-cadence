@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { parse } from "graphql";
-import { RateLimitStore, rateLimitPlugin, loadConfig } from "./rate-limit-plugin.js";
+import { RateLimitStore, rateLimitPlugin, loadConfig, parsePositiveInt } from "./rate-limit-plugin.js";
 
 process.env.JWT_SECRET = "test-secret-for-unit-tests";
 
@@ -120,6 +120,33 @@ describe("loadConfig", () => {
     expect(config.authMaxRequests).toBe(20);
     expect(config.generalMaxRequests).toBe(200);
     expect(config.windowMs).toBe(120000);
+  });
+
+  it("falls back to defaults for invalid values instead of NaN", () => {
+    process.env.RATE_LIMIT_AUTH_MAX = "abc";
+    process.env.RATE_LIMIT_GENERAL_MAX = "-5";
+    process.env.RATE_LIMIT_WINDOW_MS = "";
+    const config = loadConfig();
+    expect(config.authMaxRequests).toBe(10);
+    expect(config.generalMaxRequests).toBe(100);
+    expect(config.windowMs).toBe(60000);
+  });
+});
+
+describe("parsePositiveInt", () => {
+  it.each([
+    [undefined, 7],
+    ["", 7],
+    ["  ", 7],
+    ["abc", 7],
+    ["0", 7],
+    ["-1", 7],
+    ["1.5", 7],
+    ["10abc", 7],
+    ["1000", 1000],
+    [" 42 ", 42],
+  ])("parsePositiveInt(%j, 7) -> %d", (value, expected) => {
+    expect(parsePositiveInt(value, 7)).toBe(expected);
   });
 });
 

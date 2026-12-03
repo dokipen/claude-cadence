@@ -24,6 +24,11 @@ services:
       - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID:-}
       - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET:?GITHUB_CLIENT_SECRET must be set. Run ./install.sh or create a .env file.}
       - PORT=4000
+      # Per-IP GraphQL rate limit (requests per RATE_LIMIT_WINDOW_MS, default
+      # 60s). Behind Caddy every client shares the docker gateway IP, so the
+      # browser UI and all agent sessions draw from one bucket — the service
+      # default of 100/min is far too low for that.
+      - RATE_LIMIT_GENERAL_MAX=${RATE_LIMIT_GENERAL_MAX:-1000}
 
 volumes:
   issues-data:

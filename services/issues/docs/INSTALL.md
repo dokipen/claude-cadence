@@ -75,6 +75,9 @@ npx tsx src/index.ts --help
 | `GITHUB_CLIENT_ID` | GitHub OAuth app client ID | _(empty)_ |
 | `GITHUB_CLIENT_SECRET` | GitHub OAuth app client secret | _(empty)_ |
 | `PORT` | Server listen port | `4000` |
+| `RATE_LIMIT_GENERAL_MAX` | Per-IP general GraphQL requests per window. Behind Caddy all clients share one IP, so this must cover the browser UI plus every agent session | `1000` in `docker-compose.yml` (service default `100`) |
+| `RATE_LIMIT_AUTH_MAX` | Per-IP auth mutation requests per window (GitHub login, token refresh) | `10` |
+| `RATE_LIMIT_WINDOW_MS` | Rate-limit window in milliseconds | `60000` |
 
 ## npm Scripts
 
