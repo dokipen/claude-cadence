@@ -1,4 +1,4 @@
-import { bootstrapAuth, toNetworkError } from "./client.js";
+import { bootstrapAuth, toNetworkError, toolErrorMessage } from "./client.js";
 import {
   getApiUrl,
   getAuthToken,
@@ -41,7 +41,7 @@ export async function runInit(): Promise<void> {
     } catch (error) {
       const err = toNetworkError(error, getApiUrl()) ?? error;
       process.stderr.write(
-        `Warning: Could not resolve project name "${projectName}": ${err instanceof Error ? err.message : String(err)}\n` +
+        `Warning: Could not resolve project name "${projectName}": ${toolErrorMessage(err)}\n` +
         `Warning: Project-scoped tools will fail until ISSUES_PROJECT_ID or a resolvable ISSUES_PROJECT_NAME is set.\n`
       );
       // Non-fatal: tools that don't need a default project will still work.
@@ -51,7 +51,7 @@ export async function runInit(): Promise<void> {
 
 /** The tool-call error text shown when ensureInit() rejects. */
 export function initFailureMessage(error: unknown): string {
-  return `Initialization failed: ${error instanceof Error ? error.message : String(error)}`;
+  return `Initialization failed: ${toolErrorMessage(error)}`;
 }
 
 export function ensureInit(): Promise<void> {

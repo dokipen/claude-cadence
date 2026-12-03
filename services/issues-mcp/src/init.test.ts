@@ -26,7 +26,7 @@ vi.mock("./projects.js", () => ({
   resolveProjectName: (name: string) => mockResolveProjectName(name),
 }));
 
-const { ensureInit, initFailureMessage } = await import("./init.js");
+const { ensureInit, initFailureMessage, runInit } = await import("./init.js");
 const { NetworkError } = await import("./client.js");
 
 function networkError() {
@@ -68,6 +68,37 @@ describe("ensureInit", () => {
     expect(initFailureMessage(err)).toBe(
       "Initialization failed: Authentication failed. Set ISSUES_AUTH_TOKEN or ensure `gh auth token` returns a valid token.",
     );
+  });
+
+  // #812 review: never pass on a ClientError's dump of the request and response.
+  it("describes a request error during init from its parts", () => {
+    const response = { status: 502, body: "<html>Bad Gateway</html>" };
+    const request = { query: "mutation AuthenticateWithGitHubPAT", variables: { token: "ghp_SECRET" } };
+    const err = Object.assign(new Error(`GraphQL Error (Code: 502): ${JSON.stringify({ response, request })}`), {
+      response,
+      request,
+    });
+
+    expect(initFailureMessage(err)).toBe("Initialization failed: HTTP 502");
+  });
+
+  it("warns about an unresolvable project name without the request dump", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    mockGetAuthToken.mockReturnValue("tok");
+    mockGetDefaultProjectName.mockReturnValue("proj");
+    const response = { status: 200, errors: [{ message: "Project\x1b[2J lookup failed", extensions: { code: "INTERNAL_SERVER_ERROR" } }] };
+    const request = { query: "query GetProjectByName($name: String!)", variables: { name: "proj" } };
+    mockResolveProjectName.mockRejectedValueOnce(
+      Object.assign(new Error(`Project lookup failed: ${JSON.stringify({ response, request })}`), { response, request }),
+    );
+
+    await runInit(); // Directly: ensureInit would cache the success for the tests below.
+
+    const written = stderr.mock.calls.map(([s]) => String(s)).join("");
+    expect(written).toContain(
+      'Warning: Could not resolve project name "proj": Project lookup failed (INTERNAL_SERVER_ERROR)\n',
+    );
+    expect(written).not.toContain("GetProjectByName");
   });
 
   // Runs last: a successful init stays cached for the rest of this module.

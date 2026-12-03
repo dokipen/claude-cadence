@@ -56,7 +56,7 @@ Optional `$ARGS`: `--host`, `--profile`, `--max N`, `--poll SECONDS`, `--project
   kill "$(cat "$REFINED/pid")" && rm "$REFINED/pid"
   ```
 
-  State persists, so nothing is relaunched.
+  State persists, so nothing is relaunched. With an `issues` call in flight, the old watcher takes up to 18 s to exit (the call gets to save a token refresh). Relaunch only once the old PID is gone, or its final save overwrites the new watcher's state.
 - A restart does not fix a host-level outage. If agentd loses its macOS Local Network permission (e.g. after a redeploy), every process it runs gets `EHOSTUNREACH` to private addresses, and the watcher logs `NETWORK DOWN (EHOSTUNREACH <private addr>): … Local Network …`. See the `deploy-agentd` skill (#805).
 
 ## Monitor (required after starting)
@@ -80,7 +80,7 @@ Starting the watcher is not the end of the command. Immediately arm a `Monitor` 
     else stale=0; fi
     sleep 120
   done ) &
-tail -n 0 -F "$STATE/watcher.log" | awk '/launched|approved|needs human|HELD|done|deleted|AUTH|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored|orphan|nudged|being worked|BLOCKED|unblocked|on hold|launches resumed|CODE UPDATED|CWD GONE|adopted/ { gsub(/[[:cntrl:]]/, " "); print substr($0, 1, 300); fflush() }'
+tail -n 0 -F "$STATE/watcher.log" | awk '/launched|approved|needs human|HELD|done|deleted|AUTH|auth restored|killed with SIG|error|Traceback|stopped|giving up|waiting on blockers|NOT launched|cannot see|NETWORK DOWN|network restored|orphan|nudged|being worked|BLOCKED|unblocked|on hold|launches resumed|CODE UPDATED|CWD GONE|adopted/ { gsub(/[[:cntrl:]]/, " "); print substr($0, 1, 300); fflush() }'
 ```
 
 Every stage must flush per line: do not add `cut`, `head`, or `sed` without `-u` to this pipeline, since they buffer when writing to a pipe and the Monitor then receives nothing. `awk` qualifies because it calls `fflush()` after each match (it also strips control characters and truncates to 300 chars). This works as-is with BSD awk (macOS) and gawk. **mawk** (the default `awk` on Debian/Ubuntu) also buffers its *input*, so there use `mawk -W interactive` or install gawk.
@@ -96,7 +96,9 @@ React to events:
 - `launches on hold: N session(s) BLOCKED (permission)` / `launches still on hold: …` (every 30 min) / `launches resumed` — while any lead is blocked the watcher launches nothing (every new lead would stall at its first edit during an auto-mode outage). Queued tickets launch once all blocks clear. Mention the hold when you report blocked sessions.
 - `#N HELD (sensitive): <command>` — a permission prompt matched the hold list (`sudo`, `rm -rf`, `--force`/force push, recursive `chmod`/`chown` outside the repo, `.claude/settings*.json`/`settings.local.json`, `launchctl`/`systemctl`, `kill`/`pkill`); the watcher will never approve it. Peek the session (`watcher.py peek <sid>`) and judge the full command. Approve it yourself (`{"text":"\r"}`) only when it is plainly harmless and within the ticket's scope (e.g. `sudo -n true` as a probe, `kill` of a process the lead itself started in its worktree). Otherwise reject it (`{"text":"\x1b"}`, or option 3 with a reason) or tell the user what it wants to run and wait. Never approve anything that touches the prod hub, installed agentd, real sessions, credentials, or force-pushes a shared branch without the user.
 - `#N HELD (dialog top not found): <visible text>` — the watcher could not read the whole command (too long for the hub's 15-line context and no full-screen peek), so it did not approve. Peek the session and treat it like any other `HELD` prompt.
-- `AUTH EXPIRED` — tell the user to run `gh auth token | issues auth login --pat -`; the watcher keeps polling. Routine 15-minute access-token expiry does not produce this line: the `issues` CLI refreshes the token on its own and coordinates refreshes across processes, so a watcher stays logged in for the 30-day life of the refresh token. The line means that refresh token is gone (logged out, older than 30 days, or the login was removed from the allowlist). The watcher does not log in again by itself.
+- `AUTH EXPIRED` — tell the user to run `gh auth token | issues auth login --pat -`; the watcher keeps polling. Routine 15-minute access-token expiry does not produce this line: the `issues` CLI refreshes the token on its own and coordinates refreshes across processes, so a watcher stays logged in for the 30-day life of the refresh token. The line means that refresh token is gone (logged out, older than 30 days, or the login was removed from the allowlist). The watcher does not log in again by itself. While it lasts, `AUTH EXPIRED (still, N ticks): …` repeats every 20 ticks.
+- `auth restored after N tick(s)` — the watcher's `issues` calls work again; no action needed.
+- `issues <command> killed with SIGTERM …` — a slow `issues` call was stopped and may have interrupted a token refresh. No action needed unless `AUTH EXPIRED` follows; then, when you tell the user to log in again, say the kill is the likely cause.
 - `NETWORK DOWN (<cause>): …` — the watcher has failed 3 ticks in a row on connection errors (`fetch failed`, connection refused, …). read_file the logged cause:
   - `EHOSTUNREACH` to a private address, or the line names Local Network: do **not** restart (it will not help). Tell the user agentd has likely lost its macOS Local Network permission (see the `deploy-agentd` skill, #805).
   - Anything else, or no cause: usually the session that launched the watcher is gone (#715). Restart it from this live session: kill the saved PID and relaunch with the same `--state-dir` (see Warnings). Tell the user if a restart does not log `network restored` or new events.

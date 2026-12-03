@@ -172,6 +172,31 @@ describe("ticketBlockAdd", () => {
     expect(result.isError).toBe(true);
     expect(text(result)).toContain("boom");
   });
+
+  // #812 review: a ClientError's message dumps the request (query, variables) and the raw response.
+  it("returns a structured, sanitized description of a request error, never its dump", async () => {
+    const response = {
+      status: 400,
+      errors: [{ message: "Cannot block a closed\x1b[2J ticket\u{202e}", extensions: { code: "BAD_USER_INPUT" } }],
+    };
+    const request = { query: "mutation AddBlockRelation($blockerId: ID!)", variables: { blockerId: "a", blockedId: "b" } };
+    mockRequest.mockRejectedValue(
+      Object.assign(new Error(`Cannot block: ${JSON.stringify({ response, request })}`), { response, request }),
+    );
+
+    const result = await ticketBlockAdd({ blockerId: "a", blockedId: "b" });
+
+    expect(result.isError).toBe(true);
+    expect(text(result)).toBe("Error: HTTP 400: Cannot block a closed ticket (BAD_USER_INPUT)");
+  });
+
+  it("keeps a tool-built message's line breaks but strips escape and control characters", async () => {
+    mockRequest.mockRejectedValue(new Error("Blocker ticket #7 not found\x1b]0;x\x07\nCheck the number\x00."));
+
+    const result = await ticketBlockAdd({ blockerId: "a", blockedId: "b" });
+
+    expect(text(result)).toBe("Error: Blocker ticket #7 not found\nCheck the number .");
+  });
 });
 
 describe("ticketBlockRemove", () => {

@@ -35018,6 +35018,134 @@ function toNetworkError(error2, url) {
     { cause: error2 }
   );
 }
+var RefreshFailedError = class extends Error {
+  constructor(message, cause) {
+    super(message, { cause });
+    this.name = "RefreshFailedError";
+  }
+};
+var SERVER_TEXT_MAX = 200;
+var ESCAPE_SEQUENCE_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[PX^_][^\x1b]*(?:\x1b\\)?|\x1b[ -/]*[0-~]|\x9b[0-?]*[ -/]*[@-~]/g;
+var CONTROL_RE = /[\x00-\x1f\x7f-\x9f]/g;
+var CONTROL_KEEP_LINES_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+var INVISIBLE_RE = /[\u{61c}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}\u{2066}-\u{2069}\u{feff}\u{e0000}-\u{e007f}]/gu;
+function stripTerminalControls(text, keepLineBreaks = false) {
+  return text.replace(ESCAPE_SEQUENCE_RE, "").replace(keepLineBreaks ? CONTROL_KEEP_LINES_RE : CONTROL_RE, " ").replace(INVISIBLE_RE, "");
+}
+function sanitizeServerText(text, max = SERVER_TEXT_MAX) {
+  return capText(stripTerminalControls(text).replace(/\s+/g, " ").trim(), max);
+}
+function capText(text, max) {
+  const chars = Array.from(text);
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}\u2026` : text;
+}
+function redactSecret(error2, secret) {
+  if (typeof error2 !== "object" || error2 === null || !secret) return;
+  const scrub = (holder, key) => {
+    if (typeof holder !== "object" || holder === null) return;
+    const value = holder[key];
+    if (typeof value === "string" && value.includes(secret)) {
+      holder[key] = value.split(secret).join("[redacted]");
+    }
+  };
+  const e = error2;
+  try {
+    scrub(e, "message");
+    scrub(e, "stack");
+    const variables = e.request?.variables;
+    if (typeof variables === "object" && variables !== null) {
+      for (const key of Object.keys(variables)) scrub(variables, key);
+    }
+    const errors = e.response?.errors;
+    if (Array.isArray(errors)) {
+      for (const entry of errors) scrub(entry, "message");
+    }
+  } catch {
+  }
+}
+function responseOf(error2) {
+  return typeof error2 === "object" && error2 !== null ? error2.response : void 0;
+}
+var CODE_MAX = 64;
+var ERRORS_LISTED = 3;
+var BODY_SNIPPET_MAX = 80;
+function isRequestError(error2) {
+  const response = responseOf(error2);
+  return typeof response === "object" && response !== null;
+}
+function graphQLErrorsOf(response) {
+  return (Array.isArray(response?.errors) ? response.errors : []).filter(
+    (e) => e !== null && typeof e === "object"
+  );
+}
+function refreshRejectionReason(error2) {
+  const response = responseOf(error2);
+  if (!response) return null;
+  const errors = graphQLErrorsOf(response);
+  const rejected = errors.find(
+    (e) => e.extensions?.code === "UNAUTHENTICATED" || e.extensions?.code === "FORBIDDEN"
+  );
+  if (rejected) {
+    const text = typeof rejected.message === "string" && rejected.message ? rejected.message : String(rejected.extensions?.code);
+    return sanitizeServerText(text);
+  }
+  if (response.status === 401) {
+    const first = errors[0]?.message;
+    return typeof first === "string" && first ? sanitizeServerText(first) : "HTTP 401";
+  }
+  return null;
+}
+function describeUnexpectedResponse(error2) {
+  if (!(error2 instanceof Error)) return null;
+  if (error2.message.startsWith("Invalid execution result")) {
+    const at = error2.message.indexOf("Got:");
+    const snippet = at >= 0 ? sanitizeServerText(error2.message.slice(at + "Got:".length), BODY_SNIPPET_MAX) : "";
+    return `unexpected response from the server (not a GraphQL result)${snippet ? `: ${snippet}` : ""}`;
+  }
+  if (error2 instanceof SyntaxError && error2.message.includes("JSON")) {
+    return "unexpected response from the server (not valid JSON)";
+  }
+  return null;
+}
+function describeRequestFailure(error2) {
+  if (is429Error(error2)) return "rate limited (HTTP 429)";
+  const response = responseOf(error2);
+  const errors = graphQLErrorsOf(response);
+  const status = typeof response?.status === "number" ? response.status : void 0;
+  if (errors.length > 0) {
+    const listed = errors.slice(0, ERRORS_LISTED).map((e) => {
+      const message = typeof e.message === "string" && e.message ? sanitizeServerText(e.message) : "unknown error";
+      const code = typeof e.extensions?.code === "string" ? sanitizeServerText(e.extensions.code, CODE_MAX) : "";
+      return code ? `${message} (${code})` : message;
+    });
+    if (errors.length > ERRORS_LISTED) listed.push(`and ${errors.length - ERRORS_LISTED} more`);
+    const messages = listed.join("; ");
+    return status !== void 0 && status >= 400 ? `HTTP ${status}: ${messages}` : messages;
+  }
+  if (isRequestError(error2)) return status !== void 0 ? `HTTP ${status}` : "unexpected response from the server";
+  const unexpected = describeUnexpectedResponse(error2);
+  if (unexpected) return unexpected;
+  if (error2 instanceof Error) {
+    const detail = describeNetworkError(error2);
+    const code = detail?.split(" ")[0];
+    return sanitizeServerText(
+      detail && code && !error2.message.includes(code) ? `${error2.message} (${detail})` : error2.message
+    );
+  }
+  return sanitizeServerText(String(error2));
+}
+var LOCAL_TEXT_MAX = 500;
+function toolErrorMessage(error2) {
+  if (error2 instanceof NetworkError || error2 instanceof RefreshFailedError) {
+    return capText(stripTerminalControls(error2.message, true), LOCAL_TEXT_MAX);
+  }
+  if (isRequestError(error2) || describeUnexpectedResponse(error2) !== null || describeNetworkError(error2) !== null) {
+    return describeRequestFailure(error2);
+  }
+  const text = error2 instanceof Error ? error2.message : String(error2);
+  return capText(stripTerminalControls(text, true), LOCAL_TEXT_MAX);
+}
+var AUTH_FAILED_MESSAGE = "Authentication failed: token expired and automatic re-authentication failed. Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token.";
 async function exchangeGhPat(url) {
   const ghPat = getGhPat();
   if (!ghPat) return null;
@@ -35032,16 +35160,19 @@ async function exchangeGhPat(url) {
     setResolvedRefreshToken(result.authenticateWithGitHubPAT.refreshToken);
     return newToken;
   } catch (error2) {
+    redactSecret(error2, ghPat);
     const networkError = toNetworkError(error2, url);
     if (networkError) throw networkError;
     if (process.env.DEBUG) {
-      process.stderr.write(`Auth refresh failed: ${error2 instanceof Error ? error2.message : String(error2)}
+      process.stderr.write(`PAT exchange failed: ${describeRequestFailure(error2)}
 `);
     }
     return null;
   }
 }
 async function tryAuth(url) {
+  let rejection;
+  let refreshFailure;
   const refreshToken = getRefreshToken();
   if (refreshToken) {
     try {
@@ -35053,17 +35184,28 @@ async function tryAuth(url) {
       const newToken = result.refreshToken.token;
       setResolvedAuthToken(newToken);
       setResolvedRefreshToken(result.refreshToken.refreshToken);
-      return newToken;
+      return { token: newToken };
     } catch (error2) {
+      redactSecret(error2, refreshToken);
       const networkError = toNetworkError(error2, url);
       if (networkError) throw networkError;
       if (process.env.DEBUG) {
-        process.stderr.write(`Auth refresh failed: ${error2 instanceof Error ? error2.message : String(error2)}
+        process.stderr.write(`Auth refresh failed: ${describeRequestFailure(error2)}
 `);
+      }
+      const reason = refreshRejectionReason(error2);
+      if (reason !== null) {
+        rejection = reason;
+      } else {
+        refreshFailure = new RefreshFailedError(`refresh failed: ${describeRequestFailure(error2)}`, error2);
       }
     }
   }
-  return exchangeGhPat(url);
+  const token = await exchangeGhPat(url);
+  if (token === null && refreshFailure) {
+    throw refreshFailure;
+  }
+  return { token, rejection };
 }
 async function bootstrapAuth() {
   if (getAuthToken()) return true;
@@ -35101,16 +35243,12 @@ function getClient() {
           throw toNetworkError(error2, url) ?? error2;
         }
         if (authRetried) {
-          throw new Error(
-            "Authentication failed: token expired and automatic re-authentication failed. Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token."
-          );
+          throw new Error(AUTH_FAILED_MESSAGE);
         }
         authRetried = true;
-        const newToken = await tryAuth(url);
+        const { token: newToken, rejection } = await tryAuth(url);
         if (!newToken) {
-          throw new Error(
-            "Authentication failed: token expired and automatic re-authentication failed. Run `gh auth login` to re-authenticate, or set ISSUES_AUTH_TOKEN to a valid token."
-          );
+          throw new Error(rejection ? `${AUTH_FAILED_MESSAGE} Refresh token rejected: ${rejection}` : AUTH_FAILED_MESSAGE);
         }
         const retryClient = createRawClient(url, newToken);
         currentRequest = retryClient.request.bind(retryClient);
@@ -35167,7 +35305,7 @@ async function runInit() {
     } catch (error2) {
       const err5 = toNetworkError(error2, getApiUrl()) ?? error2;
       process.stderr.write(
-        `Warning: Could not resolve project name "${projectName}": ${err5 instanceof Error ? err5.message : String(err5)}
+        `Warning: Could not resolve project name "${projectName}": ${toolErrorMessage(err5)}
 Warning: Project-scoped tools will fail until ISSUES_PROJECT_ID or a resolvable ISSUES_PROJECT_NAME is set.
 `
       );
@@ -35175,7 +35313,7 @@ Warning: Project-scoped tools will fail until ISSUES_PROJECT_ID or a resolvable 
   }
 }
 function initFailureMessage(error2) {
-  return `Initialization failed: ${error2 instanceof Error ? error2.message : String(error2)}`;
+  return `Initialization failed: ${toolErrorMessage(error2)}`;
 }
 function ensureInit() {
   if (!initPromise) {
@@ -35463,7 +35601,7 @@ function ok(data) {
 }
 function err(message) {
   return {
-    content: [{ type: "text", text: `Error: ${message}` }],
+    content: [{ type: "text", text: `Error: ${stripTerminalControls(message, true)}` }],
     isError: true
   };
 }
@@ -35496,7 +35634,7 @@ async function ticketCreate(params) {
     const data = await client.request(CREATE_TICKET, { input });
     return ok(data.createTicket);
   } catch (error2) {
-    return err(error2 instanceof Error ? error2.message : String(error2));
+    return err(toolErrorMessage(error2));
   }
 }
 async function ticketGet(params) {
@@ -35527,7 +35665,7 @@ async function ticketGet(params) {
     }
     return err("Either id or number is required");
   } catch (error2) {
-    return err(error2 instanceof Error ? error2.message : String(error2));
+    return err(toolErrorMessage(error2));
   }
 }
 async function ticketList(params) {
@@ -35550,7 +35688,7 @@ async function ticketList(params) {
     };
     return ok(result);
   } catch (error2) {
-    return err(error2 instanceof Error ? error2.message : String(error2));
+    return err(toolErrorMessage(error2));
   }
 }
 async function ticketUpdate(params) {
@@ -35572,7 +35710,7 @@ async function ticketUpdate(params) {
     const data = await client.request(UPDATE_TICKET, { id: params.id, input });
     return ok(data.updateTicket);
   } catch (error2) {
-    return err(error2 instanceof Error ? error2.message : String(error2));
+    return err(toolErrorMessage(error2));
   }
 }
 var VALID_TICKET_STATES = ["BACKLOG", "REFINED", "IN_PROGRESS", "CLOSED"];
@@ -35595,7 +35733,7 @@ async function ticketTransition(params) {
     );
     return ok(data.transitionTicket);
   } catch (error2) {
-    const message = error2 instanceof Error ? error2.message : String(error2);
+    const message = toolErrorMessage(error2);
     if (message.includes("does not exist in")) {
       return err(`${message} Valid states: ${VALID_TICKET_STATES.join(", ")}`);
     }
@@ -35611,7 +35749,7 @@ async function ticketAssign(params) {
     );
     return ok(data.assignTicket);
   } catch (error2) {
-    return err(error2 instanceof Error ? error2.message : String(error2));
+    return err(toolErrorMessage(error2));
   }
 }
 async function ticketUnassign(params) {
@@ -35623,7 +35761,7 @@ async function ticketUnassign(params) {
     );
     return ok(data.unassignTicket);
   } catch (error2) {
-    return err(error2 instanceof Error ? error2.message : String(error2));
+    return err(toolErrorMessage(error2));
   }
 }
 
@@ -35669,7 +35807,7 @@ function ok2(data) {
 }
 function err2(message) {
   return {
-    content: [{ type: "text", text: `Error: ${message}` }],
+    content: [{ type: "text", text: `Error: ${stripTerminalControls(message, true)}` }],
     isError: true
   };
 }
@@ -35679,7 +35817,7 @@ async function labelList() {
     const data = await client.request(LIST_LABELS);
     return ok2(data.labels);
   } catch (error2) {
-    return err2(error2 instanceof Error ? error2.message : String(error2));
+    return err2(toolErrorMessage(error2));
   }
 }
 async function labelAdd(params) {
@@ -35691,7 +35829,7 @@ async function labelAdd(params) {
     });
     return ok2(data.addLabel);
   } catch (error2) {
-    return err2(error2 instanceof Error ? error2.message : String(error2));
+    return err2(toolErrorMessage(error2));
   }
 }
 async function labelRemove(params) {
@@ -35703,7 +35841,7 @@ async function labelRemove(params) {
     });
     return ok2(data.removeLabel);
   } catch (error2) {
-    return err2(error2 instanceof Error ? error2.message : String(error2));
+    return err2(toolErrorMessage(error2));
   }
 }
 
@@ -35726,7 +35864,7 @@ function ok3(data) {
 }
 function err3(message) {
   return {
-    content: [{ type: "text", text: `Error: ${message}` }],
+    content: [{ type: "text", text: `Error: ${stripTerminalControls(message, true)}` }],
     isError: true
   };
 }
@@ -35736,7 +35874,7 @@ async function commentAdd(params) {
     const data = await client.request(ADD_COMMENT, { ticketId: params.ticketId, body: params.body });
     return ok3(data.addComment);
   } catch (error2) {
-    return err3(error2 instanceof Error ? error2.message : String(error2));
+    return err3(toolErrorMessage(error2));
   }
 }
 
@@ -35795,7 +35933,7 @@ function ok4(data) {
 }
 function err4(message) {
   return {
-    content: [{ type: "text", text: `Error: ${message}` }],
+    content: [{ type: "text", text: `Error: ${stripTerminalControls(message, true)}` }],
     isError: true
   };
 }
@@ -35840,7 +35978,7 @@ async function mutateBlock(params, document, field) {
     const data = await getClient().request(document, { blockerId, blockedId });
     return ok4(data[field]);
   } catch (error2) {
-    return err4(error2 instanceof Error ? error2.message : String(error2));
+    return err4(toolErrorMessage(error2));
   }
 }
 function ticketBlockAdd(params) {

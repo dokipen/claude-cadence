@@ -1,6 +1,6 @@
 import { gql } from "graphql-request";
 import { type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { getClient } from "../client.js";
+import { getClient, stripTerminalControls, toolErrorMessage } from "../client.js";
 import { getDefaultProjectId } from "../config.js";
 import { resolveProjectName } from "../projects.js";
 
@@ -308,7 +308,7 @@ function ok(data: unknown): CallToolResult {
 
 function err(message: string): CallToolResult {
   return {
-    content: [{ type: "text", text: `Error: ${message}` }],
+    content: [{ type: "text", text: `Error: ${stripTerminalControls(message, true)}` }],
     isError: true,
   };
 }
@@ -361,7 +361,7 @@ export async function ticketCreate(params: TicketCreateParams): Promise<CallTool
     const data = await client.request<{ createTicket: unknown }>(CREATE_TICKET, { input });
     return ok(data.createTicket);
   } catch (error) {
-    return err(error instanceof Error ? error.message : String(error));
+    return err(toolErrorMessage(error));
   }
 }
 
@@ -403,7 +403,7 @@ export async function ticketGet(params: TicketGetParams): Promise<CallToolResult
 
     return err("Either id or number is required");
   } catch (error) {
-    return err(error instanceof Error ? error.message : String(error));
+    return err(toolErrorMessage(error));
   }
 }
 
@@ -446,7 +446,7 @@ export async function ticketList(params: TicketListParams): Promise<CallToolResu
     };
     return ok(result);
   } catch (error) {
-    return err(error instanceof Error ? error.message : String(error));
+    return err(toolErrorMessage(error));
   }
 }
 
@@ -480,7 +480,7 @@ export async function ticketUpdate(params: TicketUpdateParams): Promise<CallTool
     const data = await client.request<{ updateTicket: unknown }>(UPDATE_TICKET, { id: params.id, input });
     return ok(data.updateTicket);
   } catch (error) {
-    return err(error instanceof Error ? error.message : String(error));
+    return err(toolErrorMessage(error));
   }
 }
 
@@ -512,7 +512,7 @@ export async function ticketTransition(params: TicketTransitionParams): Promise<
     );
     return ok(data.transitionTicket);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = toolErrorMessage(error);
     // Augment enum-related errors with the list of valid states so callers can self-correct.
     if (message.includes("does not exist in")) {
       return err(`${message} Valid states: ${VALID_TICKET_STATES.join(", ")}`);
@@ -535,7 +535,7 @@ export async function ticketAssign(params: TicketAssignParams): Promise<CallTool
     );
     return ok(data.assignTicket);
   } catch (error) {
-    return err(error instanceof Error ? error.message : String(error));
+    return err(toolErrorMessage(error));
   }
 }
 
@@ -552,6 +552,6 @@ export async function ticketUnassign(params: TicketUnassignParams): Promise<Call
     );
     return ok(data.unassignTicket);
   } catch (error) {
-    return err(error instanceof Error ? error.message : String(error));
+    return err(toolErrorMessage(error));
   }
 }
