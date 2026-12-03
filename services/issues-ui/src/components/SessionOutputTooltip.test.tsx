@@ -11,6 +11,7 @@ const xtermInstances = vi.hoisted(() => [] as Array<{
   dispose: ReturnType<typeof vi.fn>;
   write: ReturnType<typeof vi.fn>;
   onData: ReturnType<typeof vi.fn>;
+  resize: ReturnType<typeof vi.fn>;
   cols: number;
   rows: number;
 }>);
@@ -19,12 +20,19 @@ const fitAddonInstances = vi.hoisted(() => [] as Array<{ fit: ReturnType<typeof 
 vi.mock("@xterm/xterm", () => ({
   Terminal: class MockXTerm {
     loadAddon = vi.fn();
-    open = vi.fn();
+    // Mimic the DOM xterm.js v6 creates so scaleToFit has elements to measure.
+    open = vi.fn((el: HTMLElement) => {
+      el.innerHTML = '<div class="xterm"><div class="xterm-screen"></div></div>';
+    });
     dispose = vi.fn();
     write = vi.fn();
     onData = vi.fn();
     cols = 80;
     rows = 24;
+    resize = vi.fn((c: number, r: number) => {
+      this.cols = c;
+      this.rows = r;
+    });
     constructor() {
       xtermInstances.push(this as unknown as typeof xtermInstances[number]);
     }
@@ -45,6 +53,12 @@ vi.mock("../styles/session-output-tooltip.module.css", () => ({ default: {} }));
 vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 
 import { SessionOutputTooltip } from "./SessionOutputTooltip";
+import {
+  setTerminalSize,
+  clearTerminalSize,
+  terminalSizeKey,
+  resetTerminalSizes,
+} from "../utils/terminalSizes";
 
 // ---------------------------------------------------------------------------
 // MockWebSocket helper
@@ -112,6 +126,7 @@ describe("SessionOutputTooltip", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     cleanup();
+    resetTerminalSizes();
   });
 
   it("renders only children on touch-only devices (no pointer)", () => {
@@ -446,5 +461,120 @@ describe("SessionOutputTooltip", () => {
 
     expect(ws.close).toHaveBeenCalled();
     expect(term.dispose).toHaveBeenCalled();
+  });
+
+  describe("session with an open terminal window (#821)", () => {
+    const owner = Symbol("window");
+    const key = terminalSizeKey("my-agent", "session-abc");
+
+    const hoverAndOpen = async () => {
+      const { container } = render(
+        <SessionOutputTooltip session={makeSession()}>
+          <span>icon</span>
+        </SessionOutputTooltip>,
+      );
+      await act(async () => {
+        fireEvent.mouseEnter(container.firstChild as Element);
+      });
+      await act(async () => {
+        MockWebSocket.instances[0].simulateOpen();
+      });
+      return { container };
+    };
+
+    it("sends no CMD_RESIZE and does not fit when a window is open", async () => {
+      setTerminalSize(key, owner, { cols: 132, rows: 40 });
+      await hoverAndOpen();
+      expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
+      expect(fitAddonInstances[0].fit).not.toHaveBeenCalled();
+    });
+
+    it("renders the preview at the open window's cols/rows", async () => {
+      setTerminalSize(key, owner, { cols: 132, rows: 40 });
+      await hoverAndOpen();
+      expect(xtermInstances[0].resize).toHaveBeenCalledWith(132, 40);
+      expect(xtermInstances[0].cols).toBe(132);
+      expect(xtermInstances[0].rows).toBe(40);
+    });
+
+    it("follows the window's size while hovering, still without CMD_RESIZE", async () => {
+      setTerminalSize(key, owner, { cols: 132, rows: 40 });
+      await hoverAndOpen();
+      await act(async () => {
+        setTerminalSize(key, owner, { cols: 100, rows: 30 });
+      });
+      expect(xtermInstances[0].resize).toHaveBeenLastCalledWith(100, 30);
+      expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
+    });
+
+    it("does not resize the PTY when the window closes mid-hover", async () => {
+      setTerminalSize(key, owner, { cols: 132, rows: 40 });
+      await hoverAndOpen();
+      await act(async () => {
+        clearTerminalSize(key, owner);
+      });
+      expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
+    });
+
+    it("adopts a window opened mid-hover without sending another resize", async () => {
+      await hoverAndOpen();
+      // No window yet: today's behavior, one resize.
+      expect(MockWebSocket.instances[0].send).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        setTerminalSize(key, owner, { cols: 132, rows: 40 });
+      });
+      expect(xtermInstances[0].resize).toHaveBeenCalledWith(132, 40);
+      expect(MockWebSocket.instances[0].send).toHaveBeenCalledTimes(1);
+    });
+
+    describe("scaling", () => {
+      const sizeEl = (el: Element, props: Record<string, number>) => {
+        for (const [k, v] of Object.entries(props)) {
+          Object.defineProperty(el, k, { configurable: true, value: v });
+        }
+      };
+
+      beforeEach(() => {
+        vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+          cb(0);
+          return 1;
+        });
+        vi.stubGlobal("cancelAnimationFrame", vi.fn());
+      });
+
+      const hoverAndMeasure = async (screen: { w: number; h: number }) => {
+        await hoverAndOpen();
+        const content = document.querySelector('[data-testid="session-output-content"]')!;
+        sizeEl(content, { clientWidth: 600, clientHeight: 400 });
+        sizeEl(content.querySelector(".xterm-screen")!, { offsetWidth: screen.w, offsetHeight: screen.h });
+        await act(async () => {
+          setTerminalSize(key, owner, { cols: 132, rows: 40 });
+        });
+        return content.querySelector<HTMLElement>(".xterm")!;
+      };
+
+      it("scales a larger window's preview down to fit the tooltip", async () => {
+        const xtermEl = await hoverAndMeasure({ w: 1200, h: 600 });
+        // min(600/1200, 400/600) = 0.5
+        expect(xtermEl.style.transform).toBe("scale(0.5)");
+        expect(xtermEl.style.transformOrigin).toBe("top left");
+        expect(xtermEl.style.width).toBe("1200px");
+        expect(xtermEl.style.height).toBe("600px");
+      });
+
+      it("does not scale up a preview that already fits", async () => {
+        const xtermEl = await hoverAndMeasure({ w: 300, h: 200 });
+        expect(xtermEl.style.transform).toBe("");
+      });
+    });
+
+    it("keeps fit-and-resize for a session whose window is for another session", async () => {
+      setTerminalSize(terminalSizeKey("my-agent", "other-session"), owner, { cols: 132, rows: 40 });
+      await hoverAndOpen();
+      expect(fitAddonInstances[0].fit).toHaveBeenCalled();
+      expect(MockWebSocket.instances[0].send).toHaveBeenCalledTimes(1);
+      const sent = MockWebSocket.instances[0].send.mock.calls[0][0] as string;
+      expect(sent.startsWith("1")).toBe(true);
+    });
   });
 });
