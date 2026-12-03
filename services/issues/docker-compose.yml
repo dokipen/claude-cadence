@@ -26,9 +26,9 @@ services:
       - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET:?GITHUB_CLIENT_SECRET must be set. Run ./install.sh or create a .env file.}
       - PORT=4000
       # Per-IP GraphQL rate limit (requests per RATE_LIMIT_WINDOW_MS, default
-      # 60s). With TRUST_PROXY below, each client behind Caddy gets its own
-      # bucket; without it, every client shares the docker gateway IP and the
-      # browser UI and all agent sessions draw from one bucket.
+      # 60s). With TRUST_PROXY below, each client IP gets its own bucket, but
+      # every agent session on one agent host still shares that host's IP, so
+      # keep this well above the service default of 100/min.
       - RATE_LIMIT_GENERAL_MAX=${RATE_LIMIT_GENERAL_MAX:-1000}
       # Use the first X-Forwarded-For entry as the client IP for rate limiting.
       # Safe because port 4000 is loopback-only, so only Caddy and host-local

@@ -75,7 +75,7 @@ npx tsx src/index.ts --help
 | `GITHUB_CLIENT_ID` | GitHub OAuth app client ID | _(empty)_ |
 | `GITHUB_CLIENT_SECRET` | GitHub OAuth app client secret | _(empty)_ |
 | `PORT` | Server listen port | `4000` |
-| `RATE_LIMIT_GENERAL_MAX` | Per-IP general GraphQL requests per window. Without `TRUST_PROXY`, all clients behind Caddy share one IP, so this must cover the browser UI plus every agent session | `1000` in `docker-compose.yml` (service default `100`) |
+| `RATE_LIMIT_GENERAL_MAX` | Per-IP general GraphQL requests per window. All agent sessions on one agent host share that host's IP (and without `TRUST_PROXY`, every client behind Caddy shares one IP), so this must cover every session on the busiest host | `1000` in `docker-compose.yml` (service default `100`) |
 | `RATE_LIMIT_AUTH_MAX` | Per-IP auth mutation requests per window (GitHub login, token refresh) | `10` |
 | `RATE_LIMIT_WINDOW_MS` | Rate-limit window in milliseconds | `60000` |
 | `TRUST_PROXY` | Use the first `X-Forwarded-For` entry as the client IP for rate limiting. Enable only behind a reverse proxy that sets the header (e.g. Caddy) | `false` (`true` in `docker-compose.yml`) |
