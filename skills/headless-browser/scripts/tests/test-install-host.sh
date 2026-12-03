@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tests for install-host.sh. uname, id, stat, ls, find, node, npx, npm, install
-# and chmod are stubbed on PATH (a canary checks this first), so nothing is installed for real.
+# Tests for install-host.sh. uname, id, stat, ls, find, node, npx, npm, install,
+# apt-get, systemctl and chmod are stubbed on PATH (a canary checks this
+# first), so nothing is installed or changed for real.
 # Run: bash skills/headless-browser/scripts/tests/test-install-host.sh
 set -euo pipefail
 
@@ -67,11 +68,31 @@ for c in node npx npm install chmod; do
 echo "PLAYWRIGHT_BROWSERS_PATH=\${PLAYWRIGHT_BROWSERS_PATH:-} $c \$*" >> "\$CALLS"
 EOF
 done
+# apt-get also records DEBIAN_FRONTEND, which install-host.sh sets inline.
+#   STUB_APT_FAIL=update|install   that subcommand exits 100
+cat > "$STUBS/apt-get" <<'EOF'
+#!/usr/bin/env bash
+echo "DEBIAN_FRONTEND=${DEBIAN_FRONTEND:-} apt-get $*" >> "$CALLS"
+[[ "${1:-}" != "${STUB_APT_FAIL:-}" ]] || exit 100
+EOF
+# systemctl list-unit-files novnc.service: lists the unit with state
+# STUB_NOVNC_STATE (unset: no such unit). Other calls are recorded;
+# STUB_SYSTEMCTL_FAIL=1 makes them fail.
+cat > "$STUBS/systemctl" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == list-unit-files ]]; then
+    echo "UNIT FILE STATE PRESET"
+    [[ -z "${STUB_NOVNC_STATE:-}" ]] || echo "novnc.service $STUB_NOVNC_STATE enabled"
+    exit 0
+fi
+echo "systemctl $*" >> "$CALLS"
+[[ -z "${STUB_SYSTEMCTL_FAIL:-}" ]] || exit 1
+EOF
 chmod +x "$STUBS"/*
 
 # Canary: every command that could touch the real system resolves to a stub.
 hash -r
-for c in uname id stat ls find node npx npm install chmod; do
+for c in uname id stat ls find node npx npm install chmod apt-get systemctl; do
     resolved="$(PATH="$STUBS:$PATH" command -v "$c")"
     if [[ "$resolved" != "$STUBS/$c" ]]; then
         echo "ABORT - stub for $c not first on PATH ($resolved)"; exit 1
@@ -88,6 +109,37 @@ run() { # [env options/assignments...] [-- script args...]
     out="$(env -u SUDO_USER "${envargs[@]+"${envargs[@]}"}" PATH="$STUBS:$PATH" bash "$INSTALL" "$@" 2>&1)" || rc=$?
 }
 calls() { cat "$CALLS"; }
+
+# run_noapt [env...]: like run, but with no apt-get anywhere on PATH. PATH is
+# the stubs (minus apt-get) plus a dir of symlinks to the few real tools the
+# script itself needs:
+#   bash, env  run the script (env -u SUDO_USER)
+#   dirname    HERE and SKILL_DIR at the top of install-host.sh
+#   sed        check_tree's sample of bad files (and -h)
+#   grep       check_state_root's marker match
+#   cat        the closing notes (heredoc)
+#   awk        the novnc.service state from systemctl list-unit-files
+NOAPT="$TMP/noapt-stubs"; REALBIN="$TMP/realbin"
+mkdir -p "$NOAPT" "$REALBIN"
+for c in "$STUBS"/*; do [[ "${c##*/}" == apt-get ]] || ln -s "$c" "$NOAPT/"; done
+for c in bash env dirname sed grep cat awk; do
+    ln -sf "$(command -v "$c")" "$REALBIN/$c"
+done
+# Canary: apt-get is nowhere on that PATH, and the stubs still come first.
+if PATH="$NOAPT:$REALBIN" command -v apt-get >/dev/null 2>&1; then
+    echo "ABORT - apt-get resolves on the run_noapt PATH"; exit 1
+fi
+for c in uname id stat ls find node npm install chmod systemctl; do
+    if [[ "$(PATH="$NOAPT:$REALBIN" command -v "$c")" != "$NOAPT/$c" ]]; then
+        echo "ABORT - run_noapt stub for $c not first"; exit 1
+    fi
+done
+echo "ok   - canary: run_noapt PATH has no apt-get"
+run_noapt() {
+    : > "$CALLS"
+    rc=0
+    out="$(env -u SUDO_USER PATH="$NOAPT:$REALBIN" "$BASH" "$INSTALL" 2>&1)" || rc=$?
+}
 
 # 1. macOS: nothing to do.
 run STUB_OS=Darwin
@@ -120,9 +172,52 @@ has "chmod browsers path" "chmod -R a+rX /opt/ms-playwright" "$c"
 has "chmod tools dir" "chmod -R a+rX /opt/agentd-browser" "$c"
 has "state root 0700 owned by agentd" "install -d -m 0700 -o agentd -g agentdgrp /var/lib/agentd/browsers" "$c"
 has "state root marker" "install -m 0600 -o agentd -g agentdgrp /dev/null /var/lib/agentd/browsers/.hb-root" "$c"
+has "headed packages installed" "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb xauth openbox x11-utils x11vnc novnc websockify" "$c"
+has "apt-get update is noninteractive" "DEBIAN_FRONTEND=noninteractive apt-get update" "$c"
+check "apt-get update before install" "apt-get update apt-get install" "$(grep -E -o 'apt-get (update|install)' "$CALLS" | tr '\n' ' ' | sed 's/ $//')"
+lacks "no novnc.service: no systemctl call" "systemctl" "$c"
+check "headed packages come after the chromium install" "playwright-core install" "$(grep -E -o 'playwright-core install|apt-get install' "$CALLS" | head -n 1)"
+has "headed packages announced" "==> headed-mode packages: xvfb xauth openbox x11-utils x11vnc novnc websockify" "$out"
 lacks "SUDO_USER ignored" "-o admin" "$c"
 lacks "no state-root note for the default" "NOTE:" "$out"
 has "prints profile wiring" '"args":["{{.PluginDir}}/skills/headless-browser/scripts/mcp-server.sh"],"env":{"AGENTD_SESSION_ID":"{{.SessionID}}"}' "$out"
+
+# 3b. No apt-get: the install still succeeds and prints a manual fallback.
+run_noapt
+check "no apt-get: exits 0" 0 "$rc"
+c="$(calls)"
+lacks "no apt-get: nothing apt-installed" "apt-get" "$c"
+has "no apt-get: chromium still installed" "playwright-core install --with-deps chromium" "$c"
+has "no apt-get: fallback message" "apt-get not found. For headed mode (HB_HEADED=1), install with your package manager: Xvfb, xauth, openbox, xprop, x11vnc, noVNC (vnc.html) and websockify (Debian names: xvfb xauth openbox x11-utils x11vnc novnc websockify)." "$out"
+has "headed mode documented in the closing notes" '"HB_HEADED":"1"' "$out"
+
+# 3c. apt-get failures warn, and the install goes on to the checks and the state root.
+for step in update install; do
+    run STUB_APT_FAIL="$step"
+    check "apt-get $step failure: exits 0" 0 "$rc"
+    has "apt-get $step failure: warning" "WARNING: apt-get could not install xvfb xauth openbox x11-utils x11vnc novnc websockify; headed mode (HB_HEADED=1) will be unavailable" "$out"
+    c="$(calls)"
+    has "apt-get $step failure: chmod still runs" "chmod -R go-w /opt/ms-playwright /opt/agentd-browser" "$c"
+    has "apt-get $step failure: tree check still runs" "find /opt/agentd-browser ! -type l" "$c"
+    has "apt-get $step failure: state root still made" "install -d -m 0700 -o agentd -g agentdgrp /var/lib/agentd/browsers" "$c"
+    if [[ "$step" == update ]]; then lacks "apt-get update failure: no install attempted" "apt-get install" "$c"; fi
+done
+
+# 3d. The distro's novnc.service is disabled and masked so it never holds 6080.
+run STUB_NOVNC_STATE=enabled
+check "novnc.service: exits 0" 0 "$rc"
+c="$(calls)"
+has "novnc.service disabled and stopped" "systemctl disable --now novnc.service" "$c"
+has "novnc.service masked" "systemctl mask novnc.service" "$c"
+check "disable before mask" "disable mask" "$(grep -E -o 'systemctl (disable|mask)' "$CALLS" | awk '{print $2}' | tr '\n' ' ' | sed 's/ $//')"
+has "novnc.service: announced" "disabling and masking novnc.service" "$out"
+run STUB_NOVNC_STATE=masked
+lacks "masked novnc.service: no systemctl change" "systemctl" "$(calls)"
+has "masked novnc.service: noted" "novnc.service is already masked" "$out"
+run STUB_NOVNC_STATE=disabled STUB_SYSTEMCTL_FAIL=1
+check "systemctl failure: exits 0" 0 "$rc"
+has "systemctl failure: warns" "WARNING: could not mask novnc.service" "$out"
+has "systemctl failure: state root still made" "install -d -m 0700 -o agentd" "$(calls)"
 
 # 4. Options.
 run -- --user svc --browsers-path /usr/local/pw --tools-dir /opt/x/tools --state-root /var/lib/hb/state
