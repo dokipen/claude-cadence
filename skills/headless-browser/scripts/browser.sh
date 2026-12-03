@@ -14,7 +14,9 @@
 #      PLAYWRIGHT_BROWSERS_PATH, HB_OWNER_PID, HB_SSH_HOST, HB_LOCAL_PORT,
 #      HB_NO_SANDBOX, HB_START_TIMEOUT, HB_WATCHDOG_INTERVAL.
 # Test-only: HB_FORCE_SS_CHECK=1 runs the ss loopback check on any OS when ss
-#      is on PATH (the tests stub ss on macOS).
+#      is on PATH (the tests stub ss on macOS). HB_LOCK_GRACE (default 15) is
+#      how many seconds past HB_START_TIMEOUT start waits for the session lock;
+#      the tests shorten it.
 # See ../SKILL.md.
 set -euo pipefail
 
@@ -40,9 +42,10 @@ valid_name() {
     [[ "$1" =~ $SESSION_RE && "$1" != *..* && "$1" != "." ]]
 }
 
-# alive PID: the process exists and is not a zombie. A process of another
-# uid counts as alive: kill -0 fails with EPERM there, so a failed kill -0
-# still means "exists" when ps can see the pid. Linux checks /proc first.
+# alive PID: the process exists and is not a zombie. On Linux, /proc/PID
+# existing is enough. Otherwise kill -0 must succeed, or, when it fails (EPERM
+# for another uid's process), ps -p must still list the pid. Under
+# hidepid=2 another uid's process is in neither /proc nor ps, so it looks dead.
 alive() {
     local p="$1" st
     is_uint "$p" || return 1
@@ -248,17 +251,23 @@ release_lock() { if [[ -n "$LOCK" ]]; then rmdir "$LOCK" 2>/dev/null || true; fi
 
 # lock_session TIMEOUT: serialise start per session with a mkdir lock. A lock
 # older than TIMEOUT+10s is stale: it is renamed away (atomic, so only one
-# waiter steals it) and removed. Gives up after TIMEOUT+15s.
+# waiter steals it) and removed. Gives up after TIMEOUT+HB_LOCK_GRACE seconds.
 lock_session() {
-    local l="$STATE_ROOT/.$SESSION.lock" stale=$(( $1 + 10 )) deadline m said=""
-    deadline=$(( $(date +%s) + $1 + 15 ))
+    local l="$STATE_ROOT/.$SESSION.lock" stale=$(( $1 + 10 )) grace="${HB_LOCK_GRACE:-15}" deadline m said=""
+    is_uint "$grace" || die "HB_LOCK_GRACE must be a positive integer"
+    deadline=$(( $(date +%s) + $1 + grace ))
     while ! mkdir "$l" 2>/dev/null; do
-        [[ -e "$l" ]] || die "cannot create lock $l (permissions, read-only or full disk?)"
+        if [[ ! -e "$l" ]]; then
+            # The holder may have released it between our mkdir and the check.
+            # Retry once; only a lock that still cannot be made is fatal.
+            mkdir "$l" 2>/dev/null && break
+            [[ -e "$l" ]] || die "cannot create lock $l (permissions, read-only or full disk?)"
+        fi
         if [[ -z "$said" ]]; then
             echo "browser.sh: waiting for lock $l (another start of $SESSION is running)" >&2
             said=1
         fi
-        (( $(date +%s) < deadline )) || die "timed out after $(( $1 + 15 ))s waiting for lock $l"
+        (( $(date +%s) < deadline )) || die "timed out after $(( $1 + grace ))s waiting for lock $l"
         if m="$(mtime "$l" 2>/dev/null)" && (( $(date +%s) - m > stale )); then
             # Re-check just before stealing, then rename it away atomically.
             if m="$(mtime "$l" 2>/dev/null)" && (( $(date +%s) - m > stale )) \

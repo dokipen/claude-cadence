@@ -71,8 +71,9 @@ check_state_root() {
     local d="$1" entries
     [[ "$d" =~ ^/(var/lib|opt)/[A-Za-z0-9._-][A-Za-z0-9._/-]*$ ]] || die "--state-root '$d' must be a path under /var/lib/ or /opt/"
     plain_path --state-root "$d"
+    [[ -z "$(find "$d" -maxdepth 0 -type l -print 2>/dev/null)" ]] || die "--state-root $d is a symlink; refusing"
     if entries="$(ls -A "$d" 2>/dev/null)" && [[ -n "$entries" ]]; then
-        grep -qx '.hb-root' <<< "$entries" || die "--state-root $d is not empty and has no .hb-root marker; refusing"
+        grep -qxF '.hb-root' <<< "$entries" || die "--state-root $d is not empty and has no .hb-root marker; refusing"
     fi
 }
 
@@ -80,9 +81,9 @@ check_state_root() {
 # is owned by anyone but root or is group- or other-writable.
 check_tree() {
     local bad
-    bad="$(find "$1" ! -type l \( ! -user root -o -perm -0002 -o -perm -0020 \) -print 2>/dev/null | head -n 5)"
+    bad="$(find "$1" ! -type l \( ! -user root -o -perm -0002 -o -perm -0020 \) -print 2>/dev/null)" || true
     [[ -z "$bad" ]] || die "$1 has files not owned by root or writable by group/other, e.g.:
-$bad"
+$(sed -n '1,5p' <<< "$bad")"
 }
 
 browsers_path="${browsers_path%/}"
@@ -111,6 +112,8 @@ PLAYWRIGHT_BROWSERS_PATH="$browsers_path" node "$tools_dir/node_modules/.bin/pla
 
 chmod -R a+rX "$browsers_path"
 chmod -R a+rX "$tools_dir"
+# Archive entries can carry group-write bits; strip them before the check.
+chmod -R go-w "$browsers_path" "$tools_dir"
 check_tree "$browsers_path"
 check_tree "$tools_dir"
 

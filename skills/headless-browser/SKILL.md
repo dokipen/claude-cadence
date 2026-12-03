@@ -106,7 +106,7 @@ Chromium never outlives its session. Its state dir can, briefly:
 
 1. **agentd reap.** Chromium runs in the agent's process group (no setsid). agentd's Destroy SIGKILLs that group, Chromium and watchdog together. Nothing deletes the session dir on this path.
 2. **Owner watchdog.** A watchdog checks the session leader every 5s. When the leader is gone but the watchdog survives, it kills Chromium and deletes the session dir.
-3. **stop / sweep.** `browser.sh stop` ends this session's browser and deletes its dir. `browser.sh sweep` removes every session dir whose owner is dead. Every `start` runs a sweep first. Sweep is also safe from cron.
+3. **stop / sweep.** `browser.sh stop` ends this session's browser and deletes its dir. `browser.sh sweep` removes every session dir whose owner is dead. Every `start` runs a sweep first. Sweep is also safe from cron, but run it as the agentd user, not root: `browser.sh` only touches a state root owned by the calling uid, so a root cron job is refused.
 
 So the process dies at session end. The directory goes at the next sweep, or earlier through the watchdog or `stop`. Until then `chromium.log` and `profile/` can hold page data (cookies, cache, history of the test session).
 
@@ -149,6 +149,7 @@ Not implemented. The DevTools screencast cannot show popups, file pickers or nat
 - **Missing shared libraries, or "no Chromium found".** Re-run `install-host.sh`.
 - **Snap Chromium.** On Ubuntu, `chromium` / `chromium-browser` from apt is often a snap shim. Snap confinement cannot use a profile under `/var/lib/agentd`. Use the Playwright build from `install-host.sh`; `browser.sh` searches it first.
 - **"has no .hb-root marker".** The state root is non-empty and was not made by this skill. Point `HB_STATE_ROOT` elsewhere, or re-run `install-host.sh` for the default root.
+- **Sessions of another uid swept as dead.** With `/proc` mounted `hidepid=2`, a process of another uid is hidden from both `/proc` and `ps`, so an owner of another uid looks dead to the watchdog and sweep. bootsy is not affected: the owner is always the agentd user, the same uid as the browser.
 - **Anything else.** Check `/var/lib/agentd/browsers/<session>/chromium.log`.
 
-Other knobs: `HB_CHROMIUM` (explicit binary), `HB_START_TIMEOUT` (default 20s), `HB_WATCHDOG_INTERVAL` (default 5s), `HB_STATE_ROOT`, `HB_OWNER_PID`, `HB_MCP_BIN`, `HB_TOOLS_DIR`. `HB_FORCE_SS_CHECK` is for tests only.
+Other knobs: `HB_CHROMIUM` (explicit binary), `HB_START_TIMEOUT` (default 20s), `HB_WATCHDOG_INTERVAL` (default 5s), `HB_STATE_ROOT`, `HB_OWNER_PID`, `HB_MCP_BIN`, `HB_TOOLS_DIR`. `HB_FORCE_SS_CHECK` and `HB_LOCK_GRACE` are for tests only.

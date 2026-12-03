@@ -420,6 +420,66 @@ has "stale lock reported" "removed stale lock" "$out"
 check "stale lock gone" no "$(exists "$ROOT/.stale.lock")"
 HB_SESSION=stale bash "$BROWSER" stop > /dev/null
 
+# 10e. A fresh lock held past the deadline (HB_START_TIMEOUT+HB_LOCK_GRACE)
+# makes start give up. The lock is dated in the future so it never turns stale.
+mkdir "$ROOT/.held.lock"; touch -t 209901010000 "$ROOT/.held.lock"
+rc=0; out="$(HB_START_TIMEOUT=1 HB_LOCK_GRACE=1 HB_SESSION=held HB_OWNER_PID=$O1 bash "$BROWSER" start 2>&1)" || rc=$?
+check "held lock: start times out" 1 "$rc"
+has "held lock: deadline message" "timed out after 2s waiting for lock" "$out"
+check "held lock: no launch dir" no "$(exists "$ROOT/held")"
+rmdir "$ROOT/.held.lock"
+
+# 10f. sweep removes old start locks and stolen ones, keeps fresh ones.
+mkdir "$ROOT/.oldlock.lock" "$ROOT/.freshlock.lock" "$ROOT/.x.lock.stale.123"
+touch -t 202001010000 "$ROOT/.oldlock.lock"
+out="$(bash "$BROWSER" sweep)"
+has "sweep removes old lock" "removed lock .oldlock.lock" "$out"
+has "sweep removes stolen lock" "removed lock .x.lock.stale.123" "$out"
+check "sweep keeps fresh lock" yes "$(exists "$ROOT/.freshlock.lock")"
+rmdir "$ROOT/.freshlock.lock"
+
+# 10g. Unwritable state root: start fails at once instead of waiting.
+# Root ignores directory permissions, so this case cannot fail as root.
+if [[ "$(id -u)" == 0 ]]; then
+    echo "ok   - unwritable root: skipped (running as root)"
+else
+    UW="$TMP/unwritable"
+    mkdir -p "$UW"; : > "$UW/.hb-root"; chmod 500 "$UW"
+    rc=0; out="$(HB_STATE_ROOT="$UW" HB_SESSION=uw HB_OWNER_PID=$O1 bash "$BROWSER" start 2>&1)" || rc=$?
+    chmod 700 "$UW"
+    check "unwritable root: start fails" 1 "$rc"
+    has "unwritable root: lock message" "cannot create lock" "$out"
+    lacks "unwritable root: did not wait" "waiting for lock" "$out"
+fi
+
+# 10h. Lock released between a failed mkdir and the existence check: start
+# retries instead of dying. A mkdir stub makes the first mkdir of a .lock path
+# fail with no lock left behind, which is exactly that window. In "always"
+# mode every .lock mkdir fails, so start must still die.
+MK="$TMP/mkdir-stub"
+mkdir -p "$MK"
+cat > "$MK/mkdir" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${*: -1}" == *.lock ]]; then
+    case "${STUB_MKDIR_MODE:-}" in
+        always) exit 1 ;;
+        once) if [[ ! -e "$STUB_MKDIR_SEEN" ]]; then : > "$STUB_MKDIR_SEEN"; exit 1; fi ;;
+    esac
+fi
+exec /bin/mkdir "$@"
+EOF
+chmod +x "$MK/mkdir"
+check "mkdir stub resolves first" "$MK/mkdir" "$(PATH="$MK:$PATH" bash -c 'command -v mkdir')"
+rc=0; out="$(PATH="$MK:$PATH" STUB_MKDIR_MODE=once STUB_MKDIR_SEEN="$TMP/mkdir-seen" \
+    HB_SESSION=retry HB_OWNER_PID=$O1 bash "$BROWSER" start 2>&1)" || rc=$?
+check "released lock: stub failed the first mkdir" yes "$(exists "$TMP/mkdir-seen")"
+check "released lock: start retries and succeeds" 0 "$rc"
+lacks "released lock: no lock error" "cannot create lock" "$out"
+HB_SESSION=retry bash "$BROWSER" stop > /dev/null
+rc=0; out="$(PATH="$MK:$PATH" STUB_MKDIR_MODE=always HB_SESSION=retry2 HB_OWNER_PID=$O1 bash "$BROWSER" start 2>&1)" || rc=$?
+check "lock never creatable: start fails" 1 "$rc"
+has "lock never creatable: message" "cannot create lock" "$out"
+
 # 11. stop never kills an unrelated process named in the pid file.
 sleep 300 & UNREL=$!; PIDS+=("$UNREL")
 mkdir -p "$ROOT/imposter/profile"
@@ -443,33 +503,6 @@ check "profile2 process is not live for the session" 1 "$rc"
 HB_SESSION=prefix bash "$BROWSER" stop > /dev/null
 sleep 0.3
 check "profile2 process survives stop" yes "$(alive "$PFX")"
-
-# 10e. A fresh lock held past the deadline (HB_START_TIMEOUT+15s) makes start
-# give up. The lock is dated in the future so it never turns stale.
-mkdir "$ROOT/.held.lock"; touch -t 209901010000 "$ROOT/.held.lock"
-rc=0; out="$(HB_START_TIMEOUT=1 HB_SESSION=held HB_OWNER_PID=$O1 bash "$BROWSER" start 2>&1)" || rc=$?
-check "held lock: start times out" 1 "$rc"
-has "held lock: deadline message" "timed out after 16s waiting for lock" "$out"
-check "held lock: no launch dir" no "$(exists "$ROOT/held")"
-rmdir "$ROOT/.held.lock"
-
-# 10f. sweep removes old start locks and stolen ones, keeps fresh ones.
-mkdir "$ROOT/.oldlock.lock" "$ROOT/.freshlock.lock" "$ROOT/.x.lock.stale.123"
-touch -t 202001010000 "$ROOT/.oldlock.lock"
-out="$(bash "$BROWSER" sweep)"
-has "sweep removes old lock" "removed lock .oldlock.lock" "$out"
-has "sweep removes stolen lock" "removed lock .x.lock.stale.123" "$out"
-check "sweep keeps fresh lock" yes "$(exists "$ROOT/.freshlock.lock")"
-rmdir "$ROOT/.freshlock.lock"
-
-# 10g. Unwritable state root: start fails at once instead of waiting.
-UW="$TMP/unwritable"
-mkdir -p "$UW"; : > "$UW/.hb-root"; chmod 500 "$UW"
-rc=0; out="$(HB_STATE_ROOT="$UW" HB_SESSION=uw HB_OWNER_PID=$O1 bash "$BROWSER" start 2>&1)" || rc=$?
-chmod 700 "$UW"
-check "unwritable root: start fails" 1 "$rc"
-has "unwritable root: lock message" "cannot create lock" "$out"
-lacks "unwritable root: did not wait" "waiting for lock" "$out"
 
 # 12. State root marker.
 FOREIGN="$TMP/foreign"

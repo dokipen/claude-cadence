@@ -52,11 +52,13 @@ cat > "$STUBS/ls" <<'EOF'
 if [[ -n "${STUB_LS_PATH:-}" && "${*: -1}" == "$STUB_LS_PATH" ]]; then printf '%s\n' "$STUB_LS"; exit 0; fi
 exit 2
 EOF
-# find DIR ...: records the call; prints STUB_FIND_BAD when DIR is STUB_FIND_DIR.
+# find DIR ...: records the call; prints STUB_FIND_BAD when DIR is
+# STUB_FIND_DIR, and DIR itself for `-type l` when DIR is STUB_FIND_LINK.
 cat > "$STUBS/find" <<'EOF'
 #!/usr/bin/env bash
 echo "find $*" >> "$CALLS"
-if [[ -n "${STUB_FIND_DIR:-}" && "$1" == "$STUB_FIND_DIR" ]]; then echo "$STUB_FIND_BAD"; fi
+if [[ -n "${STUB_FIND_LINK:-}" && "$1" == "$STUB_FIND_LINK" && " $* " == *" -maxdepth 0 -type l "* ]]; then echo "$1"; exit 0; fi
+if [[ -n "${STUB_FIND_DIR:-}" && "$1" == "$STUB_FIND_DIR" && " $* " != *" -maxdepth 0 "* ]]; then echo "$STUB_FIND_BAD"; fi
 exit 0
 EOF
 for c in node npx npm install chmod; do
@@ -106,6 +108,8 @@ c="$(calls)"
 has "lockfile playwright-core installs chromium with deps" "PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright node /opt/agentd-browser/node_modules/.bin/playwright-core install --with-deps chromium" "$c"
 lacks "never npx" "npx" "$c"
 check "npm ci before chromium install" "npm ci" "$(grep -E -o 'npm ci|playwright-core install' "$CALLS" | head -n 1)"
+has "strip group/other write before the tree check" "chmod -R go-w /opt/ms-playwright /opt/agentd-browser" "$c"
+check "go-w before tree check" "chmod -R go-w" "$(grep -E -o 'chmod -R go-w|find /opt/ms-playwright !' "$CALLS" | head -n 1)"
 has "tree check browsers path" "find /opt/ms-playwright ! -type l ( ! -user root -o -perm -0002 -o -perm -0020 ) -print" "$c"
 has "tree check tools dir" "find /opt/agentd-browser ! -type l" "$c"
 has "tools dir created root-owned" "install -d -m 0755 -o root -g root /opt/agentd-browser" "$c"
@@ -158,6 +162,12 @@ has "unmarked state root message" "not empty and has no .hb-root marker" "$out"
 lacks "unmarked state root: nothing installed" "npm" "$(calls)"
 run STUB_LS_PATH=/var/lib/agentd/browsers STUB_LS=$'.hb-root\ns1'
 check "marked state root accepted" 0 "$rc"
+run STUB_LS_PATH=/var/lib/agentd/browsers STUB_LS=$'x.hb-root\n.hb-rootx'
+check "marker match is exact" 1 "$rc"
+run STUB_FIND_LINK=/var/lib/agentd/browsers
+check "symlinked state root refused" 1 "$rc"
+has "symlinked state root message" "is a symlink; refusing" "$out"
+lacks "symlinked state root: nothing installed" "npm" "$(calls)"
 run STUB_LS_PATH=/var/lib/agentd/browsers STUB_LS=""
 check "empty state root accepted" 0 "$rc"
 
