@@ -42,12 +42,20 @@ On macOS, every process an agent session starts (node, the `issues` CLI, MCP ser
 
 So a local macOS deploy signs the build before it stops the running agentd:
 
-- Identifier `com.cadence.agentd`, with `AGENTD_CODESIGN_IDENTITY` if set. Otherwise the first valid "Developer ID Application" identity in the keychain is used, then "Apple Development". The designated requirement is then the same on every deploy, so the grant carries over.
+- Identifier `com.cadence.agentd`, with `AGENTD_CODESIGN_IDENTITY` if set. Otherwise the first valid "Apple Development" identity in the keychain is used, then "Developer ID Application". The designated requirement is then the same on every deploy, so the grant carries over. The deploy prints the identity's name and SHA-1.
+- Apple Development is preferred on purpose. Its certificate renews yearly, and a renewal may change the requirement, which needs a one-time re-enable of Local Network. A Developer ID key is a distribution key: anything it signs can ship to other Macs as yours. To use Developer ID anyway, name it in `AGENTD_CODESIGN_IDENTITY`.
 - It prints `agentd designated requirement: ...`. Expect `identifier "com.cadence.agentd" and ...certificate...`. A bare `cdhash H"..."` means an ad-hoc signature.
-- If the code identity differs from the installed binary (the first signed deploy, or a changed identity), it warns that Local Network must be enabled again after the deploy.
-- With no identity, or if signing fails or times out (`AGENTD_CODESIGN_TIMEOUT`, default 60 s), it falls back to ad-hoc with a warning and still deploys.
-- If nothing can be signed or verified, it stops before touching the running agentd.
-- With `--detach`, the caller first signs a scratch copy, so a keychain prompt or a missing identity shows up before detaching. The first use of a signing key can raise a "codesign wants to access key" dialog: choose **Always Allow**.
+- If the installed binary is signed differently (for example an earlier ad-hoc build, or another identity), it warns that Local Network must be enabled again after the deploy. A first install has nothing to compare, so it does not warn.
+- `AGENTD_CODESIGN_IDENTITY=-` asks for ad-hoc. The deploy says so, and the Local Network grant then resets on every deploy.
+- If signing with an identity fails or times out (`AGENTD_CODESIGN_TIMEOUT`, default 60 s), the deploy refuses before agentd is stopped when the identity was named in `AGENTD_CODESIGN_IDENTITY` or the installed binary is identity-signed. With no identity in the keychain, it also refuses when the installed binary is identity-signed. Set `AGENTD_CODESIGN_ALLOW_ADHOC=1` to fall back to ad-hoc anyway (with a loud warning). Otherwise, on a first install or over an ad-hoc binary, it warns, signs ad-hoc and still deploys.
+- If nothing can be signed or verified, including the staged copy next to the installed binary, it stops before touching the running agentd.
+- With `--detach`, the caller first signs a scratch copy, so a keychain prompt, a missing identity or a refusal shows up before detaching. The signing settings (`AGENTD_CODESIGN_IDENTITY`, `AGENTD_CODESIGN_TIMEOUT`, `AGENTD_CODESIGN_ALLOW_ADHOC`) are passed on to the detached deploy.
+
+The first use of a signing key can raise a "codesign wants to access key" dialog:
+
+- **Allow** lets this one signing through. You are asked again on every deploy.
+- **Always Allow** lets any local process running as that user, agent sessions included, sign with that key without a prompt.
+- For unattended deploys, use a dedicated identity that is not a distribution key (an Apple Development certificate, not Developer ID) before choosing **Always Allow**.
 
 Check the installed binary:
 
