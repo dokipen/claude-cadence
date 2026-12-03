@@ -86,15 +86,16 @@ Deferring is the exception. Defer a finding only when it is **both large and unr
 
 Review agents recommend fixing in the PR and do not create tickets themselves; the lead makes the final call. Fix everything before merging: after the merge the ticket is closed and the lead watcher deletes the session, so do not start new work after the merge (see [Discovering New Issues](coordination-protocol.md#discovering-new-issues)).
 
-### Phase 6: Manual QA (visual changes or agent-service changes)
+### Phase 6: Manual QA (visual, agent-service or device changes)
 
 > **This phase applies only when the project's CLAUDE.md contains a `## QA Triggers` section AND the PR touches paths listed there.** If the section is absent, proceed directly from Phase 5 to Phase 7.
 
 Before running the detection below, read the `## QA Triggers` section from the project's CLAUDE.md and extract:
 - **Agent-service paths**: lines under `### Agent-service changes` (stop at next `###` or `##` heading). Each line is a single-line ERE path prefix.
 - **Visual/UI paths**: lines under `### Visual/UI changes` (stop at next `###` or `##` heading). Each line is a single-line ERE path prefix.
+- **Device paths**: lines under `### Device changes`. Don't extract these by hand; `device-qa.sh plan` (below) parses them.
 
-If the `## QA Triggers` section is absent or empty, skip this phase entirely. If only one subsection is defined, treat the other trigger category as inactive and omit its grep call.
+If the `## QA Triggers` section is absent or empty, skip this phase entirely. If a subsection is not defined, treat its trigger category as inactive and omit its check.
 
 Detect the PR type using the extracted paths:
 ```bash
@@ -108,9 +109,15 @@ VISUAL_PATTERN='^services/issues-ui/'            # from ### Visual/UI changes
 [ -n "$VISUAL_PATTERN" ] && git diff origin/main...HEAD --name-only | grep -qE "$VISUAL_PATTERN" && echo "visual changes detected"
 ```
 
-Run **both** applicable sub-sections below. A PR that touches both agent-service and UI code requires both setup paths.
+For device changes, run the plan instead of a grep:
+```bash
+bash "$CADENCE_ROOT/commands/lead/scripts/device-qa.sh" plan
+```
+It prints one `CAPABILITY PATTERN` line for each `### Device changes` pattern the PR diff (`REF...HEAD`) matches. `REF` defaults to origin's default branch; `--base REF` changes it. Empty output means no device QA. `patterns` prints every configured line.
 
-If QA needs an iOS Simulator, other macOS-only tooling or a physical Android device that this host doesn't have, delegate it with the `remote-test` skill (see [Checks this host can't run](#checks-this-host-cant-run) in Phase 3) instead of asking a human to run it.
+Run **every** applicable sub-section below. A PR that touches both agent-service and UI code requires both setup paths.
+
+Device QA (iOS Simulator, iPhone or Android phone) follows [Device changes](#device-changes). For other checks that need macOS-only tooling this host doesn't have, delegate with the `remote-test` skill (see [Checks this host can't run](#checks-this-host-cant-run) in Phase 3) instead of asking a human to run it.
 
 #### Visual/UI changes
 
@@ -146,6 +153,46 @@ Drive the QA URL from `start-qa-env.sh` yourself before handing it to the user.
 - **Cleanup:** the browser process dies when the session ends. Its profile dir is removed by the next `browser.sh sweep` (every `start` runs one), or earlier by the watchdog or `browser.sh stop`.
 
 Popups, file pickers and native dialogs need noVNC (#819). Host setup and `--mcp-config` wiring: [headless-browser skill](../../skills/headless-browser/SKILL.md).
+
+#### Device changes
+
+The lead runs device QA itself and attaches a screenshot from the device to the PR. It needs the project's `mise run dev:device` task (mobile-pipeline task contract). Set the paths once:
+
+```bash
+DQA="$CADENCE_ROOT/commands/lead/scripts/device-qa.sh"
+DR="$CADENCE_ROOT/skills/device-run/scripts/device-run.sh"
+```
+
+**Which device.** Each `plan` line names a capability. Run QA once per distinct capability. The simulator (`ios-simulator`) is the default. Use a phone only when `plan` lists `ios-device` or `android-device` for a matched pattern. Never upgrade a simulator pattern to a phone, and never downgrade a phone pattern to a simulator.
+
+For each capability `CAP`:
+
+1. **Push the branch.** Remote hosts test the commit on origin.
+2. **Try this host** with the `device-run` skill, from the worktree:
+   ```bash
+   bash "$DR" check --device CAP
+   bash "$DR" start --device CAP
+   bash "$DR" wait --pattern 'REGEX' --timeout 600
+   ```
+   Pick the `wait` pattern from `bash "$DR" logs`, as the skill describes. Exercise the change as far as the app and screenshots allow, navigating however the project's `dev:device` supports. Then take a screenshot and read the PNG to confirm it shows the change:
+   ```bash
+   bash "$DR" screenshot
+   bash "$DQA" attach --pr N --device CAP --file PNG \
+     --device-name "<device the dev:device log says it used>"
+   ```
+   `attach` commits the PNG to the repo's `qa-screenshots` branch (it never touches the worktree, index or HEAD), posts a PR comment that embeds it and names the device and host, and prints the image URL last. `--note TEXT` adds a line to the comment.
+3. **Always stop**, pass or fail:
+   ```bash
+   bash "$DR" stop
+   ```
+   `stop` releases the phone lock. If the lead dies first, the lock frees itself within about 2 min (the keepalive heartbeat dies with the session), and at the latest when its lease ends.
+4. **`check` exits 69** (this host lacks the tools, or the phone is not attached): delegate with the `remote-test` skill, `start --device CAP --pr N`. The instructions tell the remote agent to run the app with the `device-run` skill on `CAP`, take a screenshot, and attach it with `device-qa.sh attach --pr N --device CAP --device-name ...` (see the skill's "Device QA screenshot" example). A `PASS` counts only if its screenshot comment is on the PR.
+5. **`check` exits 4** (no `dev:device` task): post that on the PR, do not mark QA passed, and escalate to the user.
+6. **Exit 75 or `BUSY`** (another session holds the phone): retry later or escalate. QA has not passed.
+
+**No host has the capability.** `remote-test start` exits 3 (no matching host online), or the remote replies `BLOCKED` with a `NOT ATTACHED` line or a missing toolchain. Post a PR comment that says plainly `Device QA not run: no online host has CAP`, with what you tried. Do not record QA as passed and do not merge on that basis. Escalate to the user: this phase is blocked. Do not hand the device test to a human as a substitute unless the user chooses that.
+
+**Results.** Post one PR comment listing, per capability: PASS, FAIL or NOT RUN, the device name, the host, and a link to the screenshot comment. On a FAIL, fix it and return to Phase 5.
 
 #### Agent-service changes
 

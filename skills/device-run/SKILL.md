@@ -58,7 +58,7 @@ Run every command from the worktree under test. `bash "$DR" --help` prints the f
 | `ios-device` | iPhone on USB | shared device lock |
 | `android-device` | Android phone on USB | shared device lock |
 
-Use a phone only when the user asks for one; otherwise use the simulator. `--target ID` picks a specific simulator UDID, iPhone UDID or adb serial.
+Use a phone only when the user asks for one or a `/lead` Phase 6 device QA pattern names one; otherwise use the simulator. `--target ID` picks a specific simulator UDID, iPhone UDID or adb serial.
 
 ## Run the app
 
@@ -87,6 +87,8 @@ Use a phone only when the user asks for one; otherwise use the simulator. `--tar
    bash "$DR" stop
    ```
    It stops the task, releases the phone lock and clears the run. Logs and screenshots stay in the state dir.
+
+To attach a screenshot to a PR (as `/lead` Phase 6 device QA does), use `bash "$CADENCE_ROOT/commands/lead/scripts/device-qa.sh" attach --pr N --device D --file PNG --device-name TEXT`.
 
 `status` prints `running ...` or `stopped`. `logs --lines N` prints the log tail.
 

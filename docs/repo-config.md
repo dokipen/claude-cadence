@@ -1,12 +1,13 @@
 # Repo config files: precedence and parsing
 
-Cadence reads three sections of a consuming repo's agent instructions:
+Cadence reads four sections of a consuming repo's agent instructions:
 
 | Section | Read by |
 |---------|---------|
 | `## Ticket Provider` | `skills/ticket-provider/scripts/detect-provider.sh`, `skills/ticket-watcher/watcher.py`, `services/issues-mcp/src/config.ts`, `skills/remote-test/scripts/remote-test.sh` (`project_id`) |
 | `## Verification` | `skills/create-pr/scripts/pr-preflight.sh` (via `extract-verify-cmd.sh`) |
 | `## Remote Test` | `skills/remote-test/scripts/remote-test.sh` |
+| `## QA Triggers` (`### Device changes`) | `commands/lead/scripts/device-qa.sh` (picks the file with `repo-config.sh file`, then parses the subsection itself) |
 
 Claude Code reads `CLAUDE.md`. Other harnesses (Antigravity, Gemini CLI, Codex) auto-discover `AGENTS.md` or `GEMINI.md` instead. Every parser follows the rules below, so a repo can keep its config in whichever file its harness reads.
 
@@ -32,6 +33,7 @@ Files live at the repo root (the current directory for `detect-provider.sh` and 
 - **Headings.** A section starts at a line equal to `## <Section>`, ignoring trailing whitespace. `### <Section>` and `##<Section>` do not count. Only the **first** real section in the file is read.
 - **Section end.** The next heading of any level (`#`, `##`, `###` …) outside a fence ends the section.
 - **Keys** (`Ticket Provider`, `Remote Test`) start at column 0 as `key:`. The value is the first whitespace-separated token after the colon, so trailing `# comments` are dropped. Indented keys are ignored. If a key appears more than once, the first occurrence with a **non-empty** value wins (`provider:` followed by `provider: issues-api` gives `issues-api`).
+- **QA Triggers** for `device-qa.sh`: the `## QA Triggers` section runs to the next `#` or `##` heading, so its `###` subsections stay inside it. `### Device changes` runs to the next heading of any level. Each item is `- PATTERN [CAPABILITY]`; see the QA Triggers section of cadence's `CLAUDE.md`.
 - **Verification** keeps its own body rules (first command in a fenced block, else the first bare line that is not prose, a list item or a placeholder). See the header of `skills/create-pr/scripts/extract-verify-cmd.sh`.
 - Carriage returns (`\r`) are ignored, so CRLF files parse the same as LF files. A UTF-8 byte order mark at the start of the file is ignored.
 - **Whitespace is ASCII only:** space, tab, vertical tab and form feed. A non-breaking space or other Unicode space is ordinary text. So `#<NBSP>x` is not a heading and does not end a section, and `<NBSP>` does not split a value. The awk implementation runs under `LC_ALL=C` so its result does not depend on the locale.
