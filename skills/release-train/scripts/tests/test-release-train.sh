@@ -25,55 +25,95 @@ export CALLS="$ROOT/calls"
 
 cat > "$FAKE_BIN/gh" <<'STUB'
 #!/usr/bin/env bash
-# Fixture-driven gh. Ignores --jq and prints what the real jq would print.
+# Fixture-driven gh. Fixtures are simple text files; the stub turns them into
+# the JSON the real API returns and runs the caller's --jq filter through real
+# jq, so the script's filters are tested too. Only an allowlist of read calls
+# plus `variable set/delete` is served; anything else is logged FORBIDDEN.
 echo "$*" >> "$CALLS"
+forbid() { echo "FORBIDDEN $*" >> "$CALLS"; echo "stub gh: unexpected call: $*" >&2; exit 99; }
+jqexpr=''
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  [ "${args[$i]}" = --jq ] && jqexpr=${args[$((i + 1))]}
+done
+emit() { if [ -n "$jqexpr" ]; then jq -r "$jqexpr"; else cat; fi; }
+# "a<TAB>b..." lines -> JSON array of objects; "-" is null.
+tsv_json() {
+  jq -R -s --arg keys "$1" '
+    ($keys | split(",")) as $k
+    | split("\n") | map(select(length > 0) | split("\t")
+      | [range(0; $k | length) as $i | {key: $k[$i], value: (if .[$i] == "-" then null else .[$i] end)}]
+      | from_entries)'
+}
 sub="$1 ${2:-}"
 case "$sub" in
   "repo view") echo "acme/app"; exit 0 ;;
   "variable get")
-    if [ -f "$FIX/var_error" ]; then echo "HTTP 403: Resource not accessible" >&2; exit 1; fi
+    if [ -f "$FIX/var_error" ]; then echo "HTTP 403: Resource not accessible by integration" >&2; exit 1; fi
     if [ -f "$FIX/var" ]; then cat "$FIX/var"; exit 0; fi
-    echo "variable RELEASE_HOLD was not found" >&2; exit 1 ;;
+    echo "variable $3 was not found" >&2; exit 1 ;;
   "variable set")
-    shift 2; shift   # NAME
+    [ -f "$FIX/set_fail" ] && { echo "HTTP 403: Must have admin rights" >&2; exit 1; }
+    [ -f "$FIX/set_noop" ] && exit 0
+    shift 3
     while [ $# -gt 0 ]; do
       case "$1" in --body) printf '%s' "$2" > "$FIX/var"; shift 2 ;; *) shift ;; esac
     done
     exit 0 ;;
-  "variable delete") rm -f "$FIX/var"; exit 0 ;;
+  "variable delete")
+    [ -f "$FIX/del_fail" ] && { echo "HTTP 403: Must have admin rights" >&2; exit 1; }
+    [ -f "$FIX/del_noop" ] && exit 0
+    rm -f "$FIX/var"; exit 0 ;;
   "run list")
-    wf=''; json=''
-    while [ $# -gt 0 ]; do
-      case "$1" in --workflow) wf=$2; shift 2 ;; --json) json=$2; shift 2 ;; *) shift ;; esac
-    done
-    if [ "$json" = status,url ]; then f="$FIX/active/$wf"; else f="$FIX/runs/$wf"; fi
-    [ -f "$f" ] && cat "$f"; exit 0 ;;
-  "run view") f="$FIX/jobs/$3"; [ -f "$f" ] && cat "$f"; exit 0 ;;
+    wf=''
+    while [ $# -gt 0 ]; do case "$1" in --workflow) wf=$2; shift 2 ;; *) shift ;; esac; done
+    f="$FIX/runs/$wf"
+    { [ -f "$f" ] && cat "$f"; true; } | tsv_json databaseId,status,conclusion,createdAt,event,url |
+      jq 'map(.databaseId |= tonumber)' | emit
+    exit 0 ;;
+  "run view")
+    f="$FIX/jobs/$3"
+    { [ -f "$f" ] && cat "$f"; true; } | tsv_json databaseId,name,conclusion |
+      jq '{jobs: map(.databaseId |= tonumber)}' | emit
+    exit 0 ;;
   api*)
     path=''
-    for a in "$@"; do case "$a" in repos/*) path=$a ;; esac; done
+    for a in "$@"; do
+      case "$a" in
+        repos/*) path=$a ;;
+        -X | --method | -f | -F | --field | --raw-field | --input) forbid "$@" ;;
+      esac
+    done
+    if [ -f "$FIX/api_fail" ] && [ "${path%"$(cat "$FIX/api_fail")"}" != "$path" ]; then
+      echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1
+    fi
+    notfound() { echo '{"message":"Not Found","status":"404"}'; echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
     rest=${path#repos/acme/app/}
     case "$rest" in
       contents/.github/workflows)
-        [ -f "$FIX/workflows.list" ] || { echo "HTTP 404" >&2; exit 1; }
-        cat "$FIX/workflows.list"; exit 0 ;;
+        [ -f "$FIX/workflows.list" ] || notfound
+        jq -R -s 'split("\n") | map(select(length > 0) | {path: ., type: "file", name: (split("/") | last)})
+          + [{path: ".github/workflows/shared", type: "dir", name: "shared"}]' "$FIX/workflows.list" | emit
+        exit 0 ;;
       contents/*)
         f="$FIX/files/${rest#contents/}"
-        [ -f "$f" ] || { echo "HTTP 404" >&2; exit 1; }
+        [ -f "$f" ] || notfound
         cat "$f"; exit 0 ;;
-      git/matching-refs/pipeline/versions/)
-        [ -f "$FIX/refs/versions" ] && cut -f1 "$FIX/refs/versions"; exit 0 ;;
       git/matching-refs/pipeline/*)
         key=${rest#git/matching-refs/pipeline/}; key=${key%/}; key=${key//\//_}
-        [ -f "$FIX/refs/$key" ] && cat "$FIX/refs/$key"; exit 0 ;;
+        f="$FIX/refs/$key"
+        # versions fixtures are bare ref names; give them a sha.
+        { [ -f "$f" ] && awk -F'\t' '{ print $1 "\t" ($2 == "" ? "0000000000000000000000000000000000000000" : $2) }' "$f"; true; } |
+          tsv_json ref,sha | jq 'map({ref, object: {sha, type: "commit"}})' | emit
+        exit 0 ;;
       check-runs/*/annotations)
         id=${rest#check-runs/}; id=${id%/annotations}
-        [ -f "$FIX/annotations/$id" ] && cat "$FIX/annotations/$id"; exit 0 ;;
+        f="$FIX/annotations/$id"
+        { [ -f "$f" ] && cat "$f"; true; } | tsv_json title | jq 'map(. + {annotation_level: "notice"})' | emit
+        exit 0 ;;
     esac ;;
 esac
-echo "FORBIDDEN $*" >> "$CALLS"
-echo "stub gh: unexpected call: $*" >&2
-exit 99
+forbid "$@"
 STUB
 chmod +x "$FAKE_BIN/gh"
 export PATH="$FAKE_BIN:$PATH"
@@ -86,8 +126,9 @@ SHA_D=dddddddddddddddddddddddddddddddddddddddd
 # A conforming app: promote caller with the hold wired, internal caller,
 # ios + android, ios at 12, android at 11, last release 9.
 setup_fixture() {
+  [ -f "$CALLS" ] && cat "$CALLS" >> "$ROOT/every-call"
   rm -rf "$FIX" "$CALLS"
-  mkdir -p "$FIX/files/.github/workflows" "$FIX/refs" "$FIX/runs" "$FIX/active" "$FIX/jobs" "$FIX/annotations"
+  mkdir -p "$FIX/files/.github/workflows" "$FIX/refs" "$FIX/runs" "$FIX/jobs" "$FIX/annotations"
   : > "$CALLS"
   printf '%s\n' .github/workflows/release-promote.yml .github/workflows/release-internal.yml .github/workflows/ci.yml README.md > "$FIX/workflows.list"
   cat > "$FIX/files/.github/workflows/release-promote.yml" <<'EOF'
@@ -142,7 +183,7 @@ setup_fixture
 run status --repo acme/app
 rc_is "status exits 0" 0
 has "status names platforms" "Platforms: ios android"
-has "status: train running when unset" "Train: running (RELEASE_HOLD not set)"
+has "status: train running when unset" "Train: running (RELEASE_HOLD not set on the repo; an organization-level"
 has "status: latest ios build" "ios: build 12 (2026.12.12) at cccccccccccc"
 has "status: latest android build (numeric, not lexical)" "android: build 11 (2026.12.11) at bbbbbbbbbbbb"
 has "status: latest internal run" "Latest .github/workflows/release-internal.yml run: success"
@@ -153,7 +194,8 @@ has "status: next train is the build on every platform" "Next train: build 11 (2
 has "status: promoted run from record job" "schedule: promoted (success)"
 has "status: held run from plan annotation" "schedule: held (success)"
 has "status: smoke-failed run" "schedule: smoke-failed (failure)"
-hasnt "status: no wiring warning" "WARNING"
+hasnt "status: no warning" "WARNING"
+hasnt "status: not NOT held" "NOT held"
 
 setup_fixture
 rm -f "$FIX/runs/release-internal.yml"
@@ -200,6 +242,73 @@ run status --repo acme/app
 rc_is "status: unreadable hold is an error, not 'running'" 1
 hasnt "status: unreadable hold never says running" "Train: running"
 
+# Runs not yet finished have no conclusion; the columns must not shift.
+setup_fixture
+printf '601\tin_progress\t-\t2026-12-04T09:00:00Z\tpush\thttps://github.com/acme/app/actions/runs/601\n' > "$FIX/runs/release-internal.yml"
+printf '403\tqueued\t-\t2026-12-08T14:00:00Z\tschedule\thttps://github.com/acme/app/actions/runs/403\n' > "$FIX/runs/release-promote.yml"
+run status --repo acme/app
+has "in-progress internal run keeps its columns" "Latest .github/workflows/release-internal.yml run: in_progress (2026-12-04T09:00:00Z) https://github.com/acme/app/actions/runs/601"
+has "queued promote run keeps its columns" "2026-12-08T14:00:00Z schedule: queued https://github.com/acme/app/actions/runs/403"
+
+setup_fixture
+printf '405\tcompleted\tsuccess\t2026-12-02T14:00:00Z\tworkflow_dispatch\thttps://github.com/acme/app/actions/runs/405\n' > "$FIX/runs/release-promote.yml"
+printf '9051\tpromote / plan\tsuccess\n9052\tpromote / promote (ios)\tsuccess\n9053\tpromote / record\tskipped\n' > "$FIX/jobs/405"
+run status --repo acme/app
+has "dry run promote is labelled dry-run" "workflow_dispatch: dry-run (success)"
+
+setup_fixture
+printf '406\tcompleted\tsuccess\t2026-12-02T14:00:00Z\tschedule\thttps://github.com/acme/app/actions/runs/406\n' > "$FIX/runs/release-promote.yml"
+printf '9061\tpromote / plan\tsuccess\n9063\tpromote / record\tskipped\n' > "$FIX/jobs/406"
+echo "Nothing new to promote" > "$FIX/annotations/9061"
+run status --repo acme/app
+has "nothing-new run from plan annotation" "schedule: nothing-new (success)"
+
+setup_fixture
+printf 'refs/pipeline/versions/2026.11.9\nrefs/pipeline/versions/2026.12.12\n' > "$FIX/refs/versions"
+run status --repo acme/app
+has "next build without a version ref warns" "WARNING: build 11 has no refs/pipeline/versions/ ref"
+
+# gh failures are errors, never "absent" (matched as a path suffix).
+for frag in contents/.github/workflows contents/.github/workflows/release-promote.yml contents/mise.toml matching-refs/pipeline/internal/ios/ matching-refs/pipeline/releases/ matching-refs/pipeline/versions/; do
+  setup_fixture
+  printf '%s' "$frag" > "$FIX/api_fail"
+  run status --repo acme/app
+  rc_is "gh failure on $frag exits 1" 1
+  hasnt "gh failure on $frag is not 'not a contract'" "NOT A CONTRACT REPO"
+  hasnt "gh failure on $frag never says no build" "no internal build yet"
+  has "gh failure on $frag shows the error" "HTTP 502"
+done
+
+# Numeric, not lexical: 100 > 99 > 9, all in one ref list.
+setup_fixture
+printf 'refs/pipeline/internal/ios/9\t%s\nrefs/pipeline/internal/ios/100\t%s\nrefs/pipeline/internal/ios/99\t%s\n' "$SHA_A" "$SHA_C" "$SHA_B" > "$FIX/refs/internal_ios"
+printf 'refs/pipeline/releases/9\t%s\nrefs/pipeline/releases/10\t%s\n' "$SHA_A" "$SHA_D" > "$FIX/refs/releases"
+run status --repo acme/app
+has "latest ios build compared numerically" "ios: build 100 at cccccccccccc"
+has "last release compared numerically" "Last release (refs/pipeline/releases/<N>): build 10 at dddddddddddd"
+
+# Several builds on every platform: the newest common one is next.
+setup_fixture
+printf 'refs/pipeline/internal/ios/12\t%s\nrefs/pipeline/internal/ios/10\t%s\nrefs/pipeline/internal/ios/11\t%s\n' "$SHA_C" "$SHA_D" "$SHA_B" > "$FIX/refs/internal_ios"
+printf 'refs/pipeline/internal/android/9\t%s\nrefs/pipeline/internal/android/11\t%s\nrefs/pipeline/internal/android/10\t%s\n' "$SHA_A" "$SHA_B" "$SHA_D" > "$FIX/refs/internal_android"
+run status --repo acme/app
+has "next train is the newest build on every platform" "Next train: build 11 (2026.12.11)"
+called "matching-refs is paginated" "api --paginate repos/acme/app/git/matching-refs/pipeline/internal/ios/"
+called "versions refs are paginated" "api --paginate repos/acme/app/git/matching-refs/pipeline/versions/"
+
+setup_fixture
+printf '407\tcompleted\tfailure\t2026-12-02T14:00:00Z\tschedule\thttps://github.com/acme/app/actions/runs/407\n408\tcompleted\tcancelled\t2026-12-01T14:00:00Z\tschedule\thttps://github.com/acme/app/actions/runs/408\n' > "$FIX/runs/release-promote.yml"
+printf '9071\tpromote / plan\tsuccess\n9072\tpromote / promote (ios)\tfailure\n' > "$FIX/jobs/407"
+printf '9081\tpromote / plan\tcancelled\n' > "$FIX/jobs/408"
+run status --repo acme/app
+has "failed promote run" "schedule: failed (failure)"
+has "cancelled promote run" "schedule: cancelled (cancelled)"
+
+setup_fixture
+printf '   ' > "$FIX/var"
+run status --repo acme/app
+has "whitespace-only hold does not hold" "which does not hold"
+
 # ------------------------------------------------------------------ contract
 setup_fixture
 rm -f "$FIX/workflows.list"
@@ -237,8 +346,53 @@ printf '      platforms: "ios"\n' >> "$FIX/files/.github/workflows/release-promo
 run status --repo acme/app
 has "platforms input overrides mise.toml" "Platforms: ios"
 
-run status --repo 'acme/app;rm'
-rc_is "bad --repo is a usage error" 2
+for bad in 'acme/app;rm' 'acme/..' '../x' '-x/app' 'acme/.' 'acme'; do
+  run status --repo "$bad"
+  rc_is "bad --repo '$bad' is a usage error" 2
+done
+
+# Only the release-promote job's own inputs count, and comments never match.
+setup_fixture
+cat > "$FIX/files/.github/workflows/release-promote.yml" <<'YML'
+# uses: dokipen/mobile-pipeline/.github/workflows/release-promote.yml@0123
+jobs:
+  internal:
+    uses: dokipen/mobile-pipeline/.github/workflows/release-internal.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      app-path: wrong
+      platforms: web
+      hold: ${{ vars.RELEASE_HOLD }}
+  promote:
+    # the train
+    uses: dokipen/mobile-pipeline/.github/workflows/release-promote.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      pipeline-ref: 0123456789abcdef0123456789abcdef01234567
+  after:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "hold: ${{ vars.RELEASE_HOLD }}"
+YML
+run status --repo acme/app
+rc_is "two jobs in one file: status ok" 0
+has "two jobs: platforms not taken from the internal job" "Platforms: ios android"
+has "two jobs: hold under another job does not count" "Train: NOT held."
+
+setup_fixture
+printf '# uses: dokipen/mobile-pipeline/.github/workflows/release-promote.yml@0123\n' > "$FIX/files/.github/workflows/release-promote.yml"
+run status --repo acme/app
+rc_is "commented-out caller is not a contract" 3
+
+for bad in 'ios *' 'ios ../x' 'IOS' 'ios;rm'; do
+  setup_fixture
+  printf '[vars]\npipeline_platforms = "%s"\n' "$bad" > "$FIX/files/mise.toml"
+  run status --repo acme/app
+  rc_is "platforms '$bad' refused" 1
+done
+
+setup_fixture
+printf '[vars]\npipeline_platforms = "  ios\t android "\n' > "$FIX/files/mise.toml"
+run status --repo acme/app
+has "platforms whitespace normalised" "Platforms: ios android"
 
 # ------------------------------------------------------------------ hold
 setup_fixture
@@ -254,7 +408,7 @@ run hold --repo acme/app --reason 'new reason'
 has "hold reports the previous value" "(was 'old reason')"
 
 setup_fixture
-printf 'https://github.com/acme/app/actions/runs/403\n' > "$FIX/active/release-promote.yml"
+printf '403\tin_progress\t-\t2026-12-08T14:00:00Z\tschedule\thttps://github.com/acme/app/actions/runs/403\n' >> "$FIX/runs/release-promote.yml"
 run hold --repo acme/app --reason 'stop'
 has "hold warns about a run in progress" "applies from the next run"
 has "hold lists the run in progress" "  https://github.com/acme/app/actions/runs/403"
@@ -279,13 +433,71 @@ rc_is "hold when caller does not wire RELEASE_HOLD: exit 3" 3
 has "hold not wired: says nothing changed" "Nothing changed."
 notcalled "hold not wired: sets nothing" "variable set"
 run status --repo acme/app
-has "status warns when the hold is not wired" "WARNING"
+has "status says NOT held when the hold is not wired" "Train: NOT held. .github/workflows/release-promote.yml does not pass hold"
+printf 'stop' > "$FIX/var"
+run status --repo acme/app
+has "unwired hold set: says nothing reads it" "(the variable is set to 'stop', but nothing reads it)"
+hasnt "unwired hold set: never says HELD" "Train: HELD"
 
 setup_fixture
 rm -f "$FIX/workflows.list"
 run hold --repo acme/app --reason 'x'
 rc_is "hold on a non-contract repo: exit 3" 3
 notcalled "hold on a non-contract repo sets nothing" "variable set"
+
+# Writes must be confirmed by reading back.
+setup_fixture
+touch "$FIX/set_noop"
+run hold --repo acme/app --reason 'stop'
+rc_is "hold not confirmed on read-back: exit 1" 1
+has "hold not confirmed: says so" "still not set on acme/app after setting it"
+hasnt "hold not confirmed: never says HELD" "HELD:"
+
+setup_fixture
+printf 'old' > "$FIX/var"
+touch "$FIX/set_noop"
+run hold --repo acme/app --reason 'new'
+rc_is "hold read-back mismatch: exit 1" 1
+has "hold read-back mismatch: says so" "reads 'old', not 'new', after setting it"
+
+setup_fixture
+touch "$FIX/set_fail"
+run hold --repo acme/app --reason 'stop'
+rc_is "gh variable set failing: exit 1" 1
+has "gh variable set failing: nothing changed" "Nothing changed."
+
+setup_fixture
+touch "$FIX/var_error"
+run hold --repo acme/app --reason 'stop'
+rc_is "hold with unreadable hold: exit 1" 1
+notcalled "hold with unreadable hold sets nothing" "variable set"
+
+setup_fixture
+printf 'waiting' > "$FIX/var"
+touch "$FIX/del_noop"
+run unhold --repo acme/app
+rc_is "unhold not confirmed on read-back: exit 1" 1
+has "unhold not confirmed: says so" "still set on acme/app after deleting it"
+
+setup_fixture
+printf 'waiting' > "$FIX/var"
+touch "$FIX/del_fail"
+run unhold --repo acme/app
+rc_is "gh variable delete failing: exit 1" 1
+has "gh variable delete failing: nothing changed" "Nothing changed."
+
+setup_fixture
+run hold --repo acme/app --reason '--repo other/app'
+rc_is "reason that looks like a flag is just text" 0
+if [ "$(cat "$FIX/var")" = '--repo other/app' ]; then ok "flag-like reason stored as the value"; else fail "flag-like reason stored as the value"; fi
+
+for args in '' 'bogus' 'status --bogus' 'status --repo'; do
+  # shellcheck disable=SC2086 # split on purpose
+  run $args
+  rc_is "usage error for '$args'" 2
+done
+run --help
+rc_is "--help exits 0" 0
 
 run hold --repo acme/app
 rc_is "hold without --reason is a usage error" 2
@@ -329,9 +541,15 @@ for sub in status hold unhold; do
   if [ "$sub" = hold ]; then bash "$SCRIPT" hold --repo acme/app --reason r >/dev/null 2>&1; else bash "$SCRIPT" "$sub" --repo acme/app >/dev/null 2>&1; fi
   cat "$CALLS" >> "$ALL_CALLS"
 done
+cat "$CALLS" "$ROOT/every-call" >> "$ALL_CALLS" 2>/dev/null
 if grep -q FORBIDDEN "$ALL_CALLS"; then fail "no unknown gh call"; grep FORBIDDEN "$ALL_CALLS"; else ok "no unknown gh call"; fi
 if grep -Eq '^(workflow|run (rerun|cancel|delete|watch))' "$ALL_CALLS"; then fail "no workflow start/re-run/cancel"; else ok "no workflow start/re-run/cancel"; fi
-if grep -Eq -- '--method|-X|-f |-F ' "$ALL_CALLS"; then fail "no gh api write"; else ok "no gh api write"; fi
+if grep -Ev '^(api |variable (get|set|delete) |run (list|view) |repo view)' "$ALL_CALLS" | grep -q .; then
+  fail "every gh call is on the allowlist"
+  grep -Ev '^(api |variable (get|set|delete) |run (list|view) |repo view)' "$ALL_CALLS" | sort -u
+else
+  ok "every gh call is on the allowlist"
+fi
 # Source: no store tooling, no release tasks, no workflow triggers.
 if grep -Eqi 'fastlane|mise run|gh workflow|run rerun|ship_|release:promote|release:internal' "$SCRIPT"; then
   fail "script has no release, store or workflow-trigger command"

@@ -88,14 +88,39 @@ if [ -z "$REPO" ]; then
   REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) ||
     usage_error "no --repo given and the current directory is not a GitHub repo"
 fi
-[[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || usage_error "--repo must be OWNER/NAME, not '$REPO'"
+if [[ ! "$REPO" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || [[ "$REPO" == *..* ]]; then
+  usage_error "--repo must be OWNER/NAME"
+fi
 
 # ---------------------------------------------------------------- helpers
 
-# Raw file content from the repo's default branch, or nothing (status 1) when
-# the file is not there.
+# One stderr file for every gh call. Functions below run inside $(), so the
+# trap lives here in the main shell.
+ERRF=$(mktemp)
+trap 'rm -f "$ERRF"' EXIT
+
+# Prints gh's error, printable characters only.
+gh_error() {
+  echo "$NAME: $1:" >&2
+  LC_ALL=C tr -cd '[:print:]\n' <"$ERRF" | head -n5 >&2
+}
+
+# gh api GET. Status 0 with the output, 1 on HTTP 404, 2 (error on stderr) on
+# any other failure, so a rate limit or auth error is never read as "absent".
+gh_get() {
+  local out
+  if out=$(gh api "$@" 2>"$ERRF"); then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  if grep -q 'HTTP 404' "$ERRF"; then return 1; fi
+  gh_error "gh api ${*: -1} failed"
+  return 2
+}
+
+# Raw file content from the repo's default branch (gh_get's statuses).
 repo_file() {
-  gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/$1" 2>/dev/null
+  gh_get -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/$1"
 }
 
 # The hold rule of release-promote.yml: trim, lowercase; empty, false, 0, no
@@ -116,20 +141,15 @@ is_held_value() {
 # access, so "unreadable" is never taken for "not held". It runs inside $(),
 # so callers go through hold_state, which turns 2 into an exit.
 read_hold() {
-  local out err
-  err=$(mktemp)
-  if out=$(gh variable get "$HOLD_VAR" --repo "$REPO" 2>"$err"); then
-    rm -f "$err"
+  local out
+  if out=$(gh variable get "$HOLD_VAR" --repo "$REPO" 2>"$ERRF"); then
     printf '%s' "$out"
     return 0
   fi
-  if grep -qi 'not found' "$err"; then
-    rm -f "$err"
+  if grep -qi 'not found' "$ERRF"; then
     return 1
   fi
-  echo "$NAME: could not read $HOLD_VAR on $REPO:" >&2
-  cat "$err" >&2
-  rm -f "$err"
+  gh_error "could not read $HOLD_VAR on $REPO"
   return 2
 }
 
@@ -159,28 +179,65 @@ HOLD_WIRED=''
 APP_PATH='.'
 PLATFORMS_INPUT=''
 
+# The job in a workflow file that calls the given reusable workflow: from its
+# job key to the next line indented no deeper than that key. Empty when no
+# job calls it. Comment lines never match.
+job_block() {
+  printf '%s\n' "$1" | awk -v target="$PIPELINE_REPO/.github/workflows/$2@" '
+    function indent(s) { match(s, /^[ ]*/); return RLENGTH }
+    { line[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        t = line[i]; sub(/^[ ]*(-[ ]+)?/, "", t)
+        if (t !~ /^uses:[ ]*["\047]?/) continue
+        sub(/^uses:[ ]*["\047]?/, "", t)
+        if (index(t, target) != 1) continue
+        ui = indent(line[i])
+        for (k = i - 1; k >= 1; k--) {
+          if (line[k] ~ /^[ ]*(#.*)?$/) continue
+          if (indent(line[k]) < ui) break
+        }
+        if (k < 1) k = i
+        ji = indent(line[k])
+        for (j = k; j <= NR; j++) {
+          if (j > k && line[j] !~ /^[ ]*(#.*)?$/ && indent(line[j]) <= ji) break
+          print line[j]
+        }
+        exit
+      }
+    }'
+}
+
 find_contract() {
-  local list path content
-  list=$(gh api "repos/$REPO/contents/.github/workflows" \
-    --jq '.[] | select(.type == "file") | .path' 2>/dev/null) ||
-    not_contract "has no .github/workflows folder."
+  local list path content rc=0 block
+  list=$(gh_get "repos/$REPO/contents/.github/workflows" \
+    --jq '.[] | select(.type == "file") | .path') || rc=$?
+  case "$rc" in
+    0) ;;
+    1) not_contract "has no .github/workflows folder." ;;
+    *) exit 1 ;;
+  esac
   while IFS= read -r path; do
-    case "$path" in *.yml | *.yaml) ;; *) continue ;; esac
-    content=$(repo_file "$path") || continue
-    if [ -z "$PROMOTE_WF" ] &&
-      printf '%s\n' "$content" | grep -Eq "uses:[[:space:]]*['\"]?$PIPELINE_REPO/\.github/workflows/release-promote\.yml@"; then
-      PROMOTE_WF=$path
-      if printf '%s\n' "$content" | grep -Eq '^[[:space:]]*hold:[[:space:]]*['"'"'"]?[$][{][{][[:space:]]*vars[.]'"${HOLD_VAR}"'[[:space:]]*[}][}]'; then
-        HOLD_WIRED=1
+    # Only plain names: they are printed and passed to gh.
+    [[ "$path" =~ ^\.github/workflows/[A-Za-z0-9._-]+\.ya?ml$ ]] || continue
+    rc=0
+    content=$(repo_file "$path") || rc=$?
+    case "$rc" in 0) ;; 1) continue ;; *) exit 1 ;; esac
+    if [ -z "$PROMOTE_WF" ]; then
+      block=$(job_block "$content" release-promote.yml)
+      if [ -n "$block" ]; then
+        PROMOTE_WF=$path
+        if printf '%s\n' "$block" | grep -Eq '^[[:space:]]*hold:[[:space:]]*['"'"'"]?[$][{][{][[:space:]]*vars[.]'"${HOLD_VAR}"'[[:space:]]*[}][}]'; then
+          HOLD_WIRED=1
+        fi
+        local ap pl
+        ap=$(printf '%s\n' "$block" | sed -n "s/^[[:space:]]*app-path:[[:space:]]*['\"]\{0,1\}\([^'\"#]*\)['\"]\{0,1\}.*$/\1/p" | head -n1 | tr -d '[:space:]')
+        [ -n "$ap" ] && APP_PATH=$ap
+        pl=$(printf '%s\n' "$block" | sed -n "s/^[[:space:]]*platforms:[[:space:]]*['\"]\{0,1\}\([^'\"#]*\)['\"]\{0,1\}[[:space:]]*\(#.*\)\{0,1\}$/\1/p" | head -n1)
+        [ -n "$pl" ] && PLATFORMS_INPUT=$pl
       fi
-      local ap pl
-      ap=$(printf '%s\n' "$content" | sed -n "s/^[[:space:]]*app-path:[[:space:]]*['\"]\{0,1\}\([^'\"#]*\)['\"]\{0,1\}.*$/\1/p" | head -n1 | tr -d '[:space:]')
-      [ -n "$ap" ] && APP_PATH=$ap
-      pl=$(printf '%s\n' "$content" | sed -n "s/^[[:space:]]*platforms:[[:space:]]*['\"]\{0,1\}\([a-z ]*\)['\"]\{0,1\}[[:space:]]*$/\1/p" | head -n1)
-      [ -n "$pl" ] && PLATFORMS_INPUT=$pl
     fi
-    if [ -z "$INTERNAL_WF" ] &&
-      printf '%s\n' "$content" | grep -Eq "uses:[[:space:]]*['\"]?$PIPELINE_REPO/\.github/workflows/release-internal\.yml@"; then
+    if [ -z "$INTERNAL_WF" ] && [ -n "$(job_block "$content" release-internal.yml)" ]; then
       INTERNAL_WF=$path
     fi
   done <<<"$list"
@@ -188,37 +245,53 @@ find_contract() {
   [ -n "$PROMOTE_WF" ] ||
     not_contract "has no workflow that calls $PIPELINE_REPO/.github/workflows/release-promote.yml, so there is no release train to report on or hold."
   if [[ ! "$APP_PATH" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$APP_PATH" == *..* ]]; then
-    die "app-path '$APP_PATH' in $PROMOTE_WF is not a plain relative path"
+    die "app-path '$(clean_reason "$APP_PATH")' in $PROMOTE_WF is not a plain relative path"
   fi
 }
 
 PLATFORMS=''
 read_platforms() {
-  if [ -n "$PLATFORMS_INPUT" ]; then
-    PLATFORMS=$PLATFORMS_INPUT
-    return
-  fi
-  local toml_path toml
+  local toml_path toml rc=0 from
   toml_path=mise.toml
   [ "$APP_PATH" = . ] || toml_path="${APP_PATH%/}/mise.toml"
-  toml=$(repo_file "$toml_path") || not_contract "has no committed $toml_path."
-  PLATFORMS=$(printf '%s\n' "$toml" | awk '
-    /^[[:space:]]*\[/ { invars = ($0 ~ /^[[:space:]]*\[vars\][[:space:]]*$/); next }
-    invars && /^[[:space:]]*pipeline_platforms[[:space:]]*=/ {
-      sub(/^[^=]*=[[:space:]]*/, ""); gsub(/["\047]/, ""); sub(/[[:space:]]*#.*$/, ""); print; exit
-    }')
-  [ -n "$PLATFORMS" ] || not_contract "sets no pipeline_platforms under [vars] in $toml_path."
+  if [ -n "$PLATFORMS_INPUT" ]; then
+    PLATFORMS=$PLATFORMS_INPUT
+    from="the platforms input in $PROMOTE_WF"
+  else
+    toml=$(repo_file "$toml_path") || rc=$?
+    case "$rc" in
+      0) ;;
+      1) not_contract "has no committed $toml_path." ;;
+      *) exit 1 ;;
+    esac
+    PLATFORMS=$(printf '%s\n' "$toml" | awk '
+      /^[[:space:]]*\[/ { invars = ($0 ~ /^[[:space:]]*\[vars\][[:space:]]*$/); next }
+      invars && /^[[:space:]]*pipeline_platforms[[:space:]]*=/ {
+        sub(/^[^=]*=[[:space:]]*/, ""); gsub(/["\047]/, ""); sub(/[[:space:]]*#.*$/, ""); print; exit
+      }')
+    [ -n "$PLATFORMS" ] || not_contract "sets no pipeline_platforms under [vars] in $toml_path."
+    from="pipeline_platforms in $toml_path"
+  fi
+  # Normalise spaces, then allow only plain names: they go into API paths
+  # and the terminal, and are word-split below.
+  PLATFORMS=$(printf '%s' "$PLATFORMS" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
+  [[ "$PLATFORMS" =~ ^[a-z0-9]+(\ [a-z0-9]+)*$ ]] ||
+    die "$from is not a space-separated list of platform names: '$(clean_reason "$PLATFORMS")'"
 }
 
 # ---------------------------------------------------------------- refs
 
 # "N SHA" lines for refs/pipeline/<prefix>/<N>, sorted by N descending.
+# matching-refs answers [] when there are none, so any failure is an error
+# (status 2), never "no builds".
 ref_numbers() {
-  gh api --paginate "repos/$REPO/git/matching-refs/pipeline/$1/" \
-    --jq '.[] | [.ref, .object.sha] | @tsv' 2>/dev/null |
+  local raw
+  raw=$(gh_get --paginate "repos/$REPO/git/matching-refs/pipeline/$1/" \
+    --jq '.[] | [.ref, .object.sha] | @tsv') || return 2
+  printf '%s\n' "$raw" |
     awk -F'\t' -v p="refs/pipeline/$1/" 'index($1, p) == 1 {
-      n = substr($1, length(p) + 1); if (n ~ /^[1-9][0-9]*$/) print n, $2 }' |
-    sort -k1,1nr || true
+      n = substr($1, length(p) + 1); if (n ~ /^[1-9][0-9]*$/ && $2 ~ /^[0-9a-f]+$/) print n, $2 }' |
+    sort -k1,1nr
 }
 
 # Version name recorded for build N (refs/pipeline/versions/YYYY.M.N).
@@ -235,7 +308,7 @@ short() { printf '%s' "$1" | cut -c1-12; }
 runs_of() {
   gh run list --repo "$REPO" --workflow "$(basename "$1")" --limit "$2" \
     --json databaseId,status,conclusion,createdAt,event,url \
-    --jq '.[] | [.databaseId, .status, (.conclusion // ""), .createdAt, .event, .url] | @tsv' 2>/dev/null || true
+    --jq '.[] | [.databaseId, .status, (if (.conclusion // "") == "" then "-" else .conclusion end), .createdAt, .event, .url] | @tsv' 2>/dev/null || true
 }
 
 # The outcome of a finished release-promote run, from its jobs and the
@@ -247,7 +320,7 @@ promote_outcome() {
   if printf '%s\n' "$jobs" | awk -F'\t' '$2 ~ /(^|[ \/])record$/ && $3 == "success" { f = 1 } END { exit !f }'; then
     echo promoted; return
   fi
-  plan_id=$(printf '%s\n' "$jobs" | awk -F'\t' '$2 ~ /(^|[ \/])plan$/ { print $1; exit }')
+  plan_id=$(printf '%s\n' "$jobs" | awk -F'\t' '$2 ~ /(^|[ \/])plan$/ && $1 ~ /^[0-9]+$/ { print $1; exit }')
   if [ -n "$plan_id" ]; then
     titles=$(gh api "repos/$REPO/check-runs/$plan_id/annotations" --jq '.[].title' 2>/dev/null || true)
     case "$titles" in
@@ -257,6 +330,11 @@ promote_outcome() {
   fi
   if printf '%s\n' "$jobs" | awk -F'\t' '$2 ~ /smoke/ && $3 == "failure" { f = 1 } END { exit !f }'; then
     echo smoke-failed; return
+  fi
+  # Promote jobs passed but record was skipped: only a dry run does that.
+  if [ "$conclusion" = success ] &&
+    printf '%s\n' "$jobs" | awk -F'\t' '$2 ~ /(^|[ \/])promote( |$)/ && $3 == "success" { f = 1 } END { exit !f }'; then
+    echo dry-run; return
   fi
   case "$conclusion" in
     failure) echo failed ;;
@@ -279,7 +357,11 @@ cmd_status() {
   # Hold
   local held=''
   hold_state
-  if [ -n "$HOLD_SET" ]; then
+  if [ -z "$HOLD_WIRED" ]; then
+    local unread=''
+    [ -z "$HOLD_SET" ] || unread=" (the variable is set to '$(clean_reason "$HOLD_VALUE")', but nothing reads it)"
+    echo "Train: NOT held. $PROMOTE_WF does not pass hold: \${{ vars.$HOLD_VAR }}, so the hold switch has no effect on this repo$unread."
+  elif [ -n "$HOLD_SET" ]; then
     if is_held_value "$HOLD_VALUE"; then
       held=1
       echo "Train: HELD ($HOLD_VAR = '$(clean_reason "$HOLD_VALUE")')"
@@ -287,20 +369,17 @@ cmd_status() {
       echo "Train: running ($HOLD_VAR = '$(clean_reason "$HOLD_VALUE")', which does not hold)"
     fi
   else
-    echo "Train: running ($HOLD_VAR not set)"
-  fi
-  if [ -z "$HOLD_WIRED" ]; then
-    echo "WARNING: $PROMOTE_WF does not pass hold: \${{ vars.$HOLD_VAR }}, so the hold switch has no effect on this repo."
+    echo "Train: running ($HOLD_VAR not set on the repo; an organization-level $HOLD_VAR would also hold and is not checked)"
   fi
   echo
 
   # Internal builds
-  VERSIONS=$(gh api --paginate "repos/$REPO/git/matching-refs/pipeline/versions/" \
-    --jq '.[].ref' 2>/dev/null | sed -n 's|^refs/pipeline/versions/||p' || true)
+  VERSIONS=$(gh_get --paginate "repos/$REPO/git/matching-refs/pipeline/versions/" --jq '.[].ref') || exit 1
+  VERSIONS=$(printf '%s\n' "$VERSIONS" | sed -n 's|^refs/pipeline/versions/\([0-9]*\.[0-9]*\.[0-9]*\)$|\1|p')
   local p list n sha ver common='' first=1
   echo "Internal testers (refs/pipeline/internal/<platform>/<N>):"
   for p in $PLATFORMS; do
-    list=$(ref_numbers "internal/$p")
+    list=$(ref_numbers "internal/$p") || exit 1
     if [ -z "$list" ]; then
       echo "  $p: no internal build yet"
       common=''
@@ -324,14 +403,15 @@ cmd_status() {
     r=$(runs_of "$INTERNAL_WF" 1)
     if [ -n "$r" ]; then
       IFS=$'\t' read -r _ st co cr _ url <<<"$r"
-      echo "  Latest $INTERNAL_WF run: ${co:-$st} ($cr) $url"
+      [ "$st" = completed ] || co=$st
+      echo "  Latest $INTERNAL_WF run: $co ($cr) $url"
     fi
   fi
   echo
 
   # Releases
   local rel rel_n='' rel_sha='' rel_ver
-  rel=$(ref_numbers releases)
+  rel=$(ref_numbers releases) || exit 1
   if [ -n "$rel" ]; then
     read -r rel_n rel_sha <<<"$(printf '%s\n' "$rel" | head -n1)"
     rel_ver=$(version_of "$rel_n")
@@ -351,6 +431,8 @@ cmd_status() {
     echo "Next train: nothing new (build $next is the newest on every platform and is not above the last release)"
   else
     ver=$(version_of "$next")
+    [ -n "$ver" ] ||
+      echo "WARNING: build $next has no refs/pipeline/versions/ ref, so release-promote will fail on it; it needs a new internal build."
     if [ -n "$held" ]; then
       echo "Next train: would promote build $next${ver:+ ($ver)}, but the train is held"
     else
