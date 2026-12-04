@@ -100,6 +100,7 @@ Run `claude plugin update cadence@claude-cadence` to update, then restart Claude
 | `project-ops` | Shared worktree management utilities |
 | `headless-browser` | Headless Chromium + Playwright MCP for Linux agentd hosts, with human takeover over an SSH tunnel |
 | `device-run` | Run the app on a simulator or attached phone through `mise run dev:device`, with screenshots |
+| `release-train` | Mobile release status (internal build, last release, next train) and the weekly train's hold switch; never submits or promotes |
 
 ### Agents (specialist delegation)
 
