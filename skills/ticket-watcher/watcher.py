@@ -3292,13 +3292,16 @@ def find_session_host(hub, sid):
 
 
 def _pr_matches(pr, n):
-    """PR closes ticket n: branch `n-...` or a closing keyword for #n in the
-    body. A `(#n)` title alone is not enough (partial-work PRs use it with
-    `Ref #n`)."""
+    """PR closes issues-api ticket n: branch `n-...` or `Closes ticket n`
+    (also Fixes/Resolves) in the body. `Fixes #n` does not count: GitHub
+    reads `#n` as its own issue/PR n, a different object in an overlapping
+    number space (#846). A `(#n)` title alone is not enough either, nor is
+    a partial-work `Refs ticket n`."""
     if re.match(r"%d-" % n, pr.get("headRefName") or ""):
         return True
-    return bool(re.search(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#%d"
-                          r"(?!\d)" % n, pr.get("body") or "", re.I))
+    return bool(re.search(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+"
+                          r"ticket\s+%d(?!\d)" % n, pr.get("body") or "",
+                          re.I))
 
 
 def gh_merged_pr(n, run=subprocess.run):
@@ -3326,12 +3329,14 @@ def _ticket_branch_num(branch):
 
 
 def pr_references(pr, n):
-    """An open PR is working ticket n: branch `n-...`, or `#n` anywhere in
-    its title or body (any reference, closing or not)."""
+    """An open PR is working ticket n: branch `n-...`, or `#n` or
+    `ticket n` anywhere in its title or body (any reference, closing or
+    not; issues-api PR bodies use `Closes ticket n` / `Refs ticket n`)."""
     if _ticket_branch_num(pr.get("headRefName")) == n:
         return True
     text = "%s\n%s" % (pr.get("title") or "", pr.get("body") or "")
-    return bool(re.search(r"(?<![\w#&])#%d(?!\d)" % n, text))
+    return bool(re.search(r"(?<![\w#&])#%d(?!\d)|\bticket\s+%d(?!\d)"
+                          % (n, n), text, re.I))
 
 
 class WorkSignals:

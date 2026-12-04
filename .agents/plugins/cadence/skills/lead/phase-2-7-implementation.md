@@ -37,7 +37,7 @@ Some checks need macOS/iOS-only tooling (iOS Simulator, Xcode, `simctl`, Fastlan
 
 ### Phase 4: PR Creation
 
-1. Use `/create-pr` to create the pull request. Link to the issue with `Fixes #[NUMBER]`.
+1. Use `/create-pr` to create the pull request. Link the ticket in the PR body as the ticket-provider skill's **Link PR to Ticket** says: `Fixes #[NUMBER]` for `github`; `Closes ticket [NUMBER] ([PROJECT])` for `issues-api`. Never put `#[NUMBER]` in an issues-api PR body: the ticket numbers overlap GitHub's issue/PR numbers, and GitHub would close the unrelated GitHub issue or PR with that number on merge.
 2. **Post PR link to issue** (see ticket-provider skill — **Comment** operation):
    > PR created: #[PR-NUMBER] ([PR-URL])
 
@@ -259,7 +259,7 @@ docker compose -p <PROJECT_NAME> down
 
 ### Phase 7: Merge and Cleanup
 
-> **Merging ends the session's useful life.** The ticket closes on the merge (GitHub `Fixes #N`) or at step 2 (issues-api), and the lead watcher then deletes the session of a lead whose ticket is closed, so the steps after the close are best-effort and may be cut off. All work, follow-ups included, must be in the PR before step 1. Do not start anything new after the merge.
+> **Merging ends the session's useful life.** The ticket closes on the merge (GitHub provider, via `Fixes #N`) or at step 2 (issues-api, whose PRs carry no closing keyword), and the lead watcher then deletes the session of a lead whose ticket is closed, so the steps after the close are best-effort and may be cut off. All work, follow-ups included, must be in the PR before step 1. Do not start anything new after the merge.
 
 1. Wait for PR checks to pass, then merge. The script waits at most 10 minutes so stuck checks cannot block it, and returns at once if the checks are already green:
    ```bash
@@ -273,7 +273,7 @@ docker compose -p <PROJECT_NAME> down
    - If checks fail: report the specific failed check(s) to the user
    - If timeout is exceeded: report the timeout and the still-pending check(s) to the user
 2. Close the ticket (see ticket-provider skill — **Close Ticket** operation):
-   - **GitHub:** The PR's `Fixes #N` auto-closes it; remove the `in-progress` label: `gh issue edit [NUMBER] --remove-label "in-progress"`
+   - **GitHub provider:** The PR's `Fixes #N` auto-closes it; remove the `in-progress` label: `gh issue edit [NUMBER] --remove-label "in-progress"`
 3. Return to default branch and pull latest (skip if `WORKTREE_PREEXISTING` — the worktree is not ours to clean up):
    ```bash
    _COMMON_DIR="$(git rev-parse --git-common-dir)"

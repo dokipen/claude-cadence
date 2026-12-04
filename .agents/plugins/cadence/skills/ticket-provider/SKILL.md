@@ -306,13 +306,28 @@ EOF
 )" --json
 ```
 
+### Link PR to Ticket
+
+Every PR links its ticket in the PR body. The form depends on the provider:
+
+| Provider | PR resolves the ticket | Partial work |
+|----------|------------------------|--------------|
+| `github` (default) | `Fixes #N` (or `Closes #N` / `Resolves #N`) | `Ref #N` |
+| `issues-api` | `Closes ticket N (<project>)` | `Refs ticket N (<project>)` |
+
+`<project>` is the `project_id` from the Ticket Provider config (`$PROJECT`), e.g. `Closes ticket 846 (claude-cadence)`.
+
+**Never write `#N` for an issues-api ticket** (not with `Fixes`/`Closes`/`Resolves`, and not bare). issues-api ticket numbers and GitHub issue/PR numbers are separate number spaces that overlap. GitHub reads `#N` as its own issue or PR N, so merging a PR whose body says `Fixes #784` closes whatever unrelated GitHub PR or issue is #784 (this closed an open PR in another lead's session). The `ticket N` form has no `#`, so GitHub links nothing and closes nothing; the issues-api ticket is closed by the lead in Phase 7 instead. Do not "fix" it back to `Fixes #N`. The lead watcher recognises a merged PR for ticket N by its `N-…` branch or by `Closes ticket N` (also `Fixes`/`Resolves`), not by `#N`.
+
+A commit or PR title like `fix(#N): …` is fine: GitHub never closes anything from a title or a `#N` that does not follow a closing keyword. Keep `#N` out of closing-keyword positions in the body and in commit messages.
+
 ### Close Ticket
 
 **GitHub (default):**
 ```bash
 gh issue close [NUMBER]
 ```
-> **Note:** When closing after a PR merge (Phase 7), the PR's `Fixes #N` auto-closes the issue. Also remove the `in-progress` label if present: `gh issue edit [NUMBER] --remove-label "in-progress"`
+> **Note (GitHub only):** When closing after a PR merge (Phase 7), the PR's `Fixes #N` auto-closes the issue. Also remove the `in-progress` label if present: `gh issue edit [NUMBER] --remove-label "in-progress"`
 
 **Issues API (MCP preferred):**
 ```
