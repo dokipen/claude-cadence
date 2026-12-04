@@ -816,9 +816,9 @@ def agy_prompt_dialog(ctx, max_lines=60):
     # hold list is matched against (#923 review). A config token has no
     # spaces, so a wrap splits it over at most two lines; per-line strings
     # keep it near the anchored header however long the padded path is.
-    # The whole dialog fits on the terminal, so the real header is in the
-    # window. Cost (fail closed): a diff that mentions a config path is
-    # held too.
+    # A header padded out of the window is caught by the question check
+    # below (#845). Cost (fail closed): a diff that mentions a config path
+    # is held too.
     paths = []
     for i in range(lo, q):
         fh = _AGY_FILE_HEADERS.get(lines[i].strip().lower())
@@ -831,6 +831,14 @@ def agy_prompt_dialog(ctx, max_lines=60):
     header = lines[top].strip()
     rest = [x for x in lines[top + 2:q] if x.strip()]
     file_header = _AGY_FILE_HEADERS.get(header.lower())
+    # agy draws the question below the body, so the agent cannot forge it.
+    # A file question (`Accept this file edit?`) with no file header in the
+    # window means a padded path pushed the real header above the window (or
+    # off the screen), and a `Command` + `────` forged in the diff became
+    # the nearest top (#845). The file-header extras above never saw the
+    # real path: hold, however far up the header is.
+    if "file" in m.question.lower() and not paths:
+        return _dialog([x.strip() for x in lines[lo:q + 1]], paths, False)
     # A file dialog asks about a file and starts with a path line; anything
     # else is matched in full, diff included (fails closed).
     if outer == top and file_header and "file" in m.question.lower() \
