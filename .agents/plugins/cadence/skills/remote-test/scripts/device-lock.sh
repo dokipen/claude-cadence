@@ -108,7 +108,9 @@
 #                            by the current user, not group/other-writable)
 #   REMOTE_TEST_LOCK_LEASE   default lease in seconds (600)
 #   REMOTE_TEST_LOCK_TTL     older name for REMOTE_TEST_LOCK_LEASE
-#   REMOTE_TEST_LOCK_GRACE   max heartbeat age in seconds (90)
+#   REMOTE_TEST_LOCK_GRACE   max heartbeat age in seconds (90; keep it above
+#                            2 x BEAT, or one missed agent check can make
+#                            the lock stale)
 #   REMOTE_TEST_LOCK_BEAT    seconds between keepalive beats (30; > 0)
 #   REMOTE_TEST_LOCK_POLL    seconds between retries with --wait (5; > 0)
 #   REMOTE_TEST_DEVICE_CHECK set to 0 to skip the attach check
@@ -426,7 +428,8 @@ take_lock() {
   exp=$((now + LEASE))
   APID="$RESOLVED_APID"
   still_ours "$1" || return 1
-  # A renew (not FRESH) that found no agent pid, with the env var unset,
+  # A renew or same-owner re-acquire (not FRESH) that found no agent pid,
+  # with the env var unset,
   # keeps the recorded apid= while it is alive. still_ours 0 just read the
   # owner file into O_APID.
   if [ "$1" != 1 ] && [ -z "${REMOTE_TEST_LOCK_AGENT_PID+x}" ] &&
