@@ -45,7 +45,7 @@ trap 'kill_keepalives; rm -rf "$ROOT"' EXIT
 export REMOTE_TEST_LOCK_DIR="$ROOT/locks"
 export REMOTE_TEST_LOCK_POLL=0.1
 export REMOTE_TEST_LOCK_BEAT=0.2
-unset AGENTD_SESSION_ID REMOTE_TEST_LOCK_TTL REMOTE_TEST_LOCK_LEASE REMOTE_TEST_LOCK_GRACE REMOTE_TEST_DEVICE_CHECK
+unset AGENTD_SESSION_ID REMOTE_TEST_LOCK_TTL REMOTE_TEST_LOCK_LEASE REMOTE_TEST_LOCK_GRACE REMOTE_TEST_DEVICE_CHECK REMOTE_TEST_LOCK_AGENT_PID
 
 # Stub adb and xcrun, controlled by files in $STUB_STATE. Default: a phone
 # in the "device" state, and a paired iPhone with a connected tunnel.
@@ -982,6 +982,86 @@ sleep 0.5
 check "orphan keepalive waits for its kpid at first" "orphan exited at once" is_keepalive "$orphan"
 check "orphan keepalive exits once its kpid never arrives" "orphan $orphan still running" gone_within 6 "$orphan"
 wait "$orphan" 2>/dev/null
+
+# --- the lock records the owning agent's pid (apid) ----------------------------
+# The keepalive stops beating once that agent process is gone, so the lock goes
+# stale after GRACE instead of being held for the whole lease.
+reset
+sleep 1000 &
+agent=$!
+REMOTE_TEST_LOCK_AGENT_PID=$agent run acquire --owner alice --lease 600
+expect_rc "agent pid: acquire" 0
+check "agent pid: apid recorded from REMOTE_TEST_LOCK_AGENT_PID" "apid='$(owner_field apid)', want $agent" [ "$(owner_field apid)" = "$agent" ]
+akp=$(owner_field kpid)
+check "agent pid: keepalive running while the agent lives" "keepalive $akp not running" is_keepalive "$akp"
+kill "$agent" 2>/dev/null
+wait "$agent" 2>/dev/null
+check "agent pid: keepalive exits once the agent is gone" "keepalive $akp still running after the agent died" gone_within 5 "$akp"
+t0=$(date +%s)
+REMOTE_TEST_LOCK_GRACE=1 run acquire --owner bob --wait 10
+t1=$(date +%s)
+expect_rc "agent pid: waiter reclaims the lock" 0
+check "agent pid: waiter got the lock within the bound" "waited $((t1 - t0))s, bound 7s" [ "$((t1 - t0))" -lt 7 ]
+check "agent pid: bob owns the lock" "owner is '$(owner_field id)'" [ "$(owner_field id)" = bob ]
+
+# Control: a live agent keeps the lock; the waiter times out BUSY.
+reset
+sleep 1000 &
+agent=$!
+REMOTE_TEST_LOCK_AGENT_PID=$agent run acquire --owner alice --lease 600
+akp=$(owner_field kpid)
+REMOTE_TEST_LOCK_GRACE=1 run acquire --owner bob --wait 2
+expect_rc "live agent: waiter gets BUSY" 75
+check "live agent: keepalive still running" "keepalive $akp exited" is_keepalive "$akp"
+check "live agent: alice still owns the lock" "owner is '$(owner_field id)'" [ "$(owner_field id)" = alice ]
+kill "$agent" 2>/dev/null
+wait "$agent" 2>/dev/null
+
+no_apid_line() { ! grep -q '^apid=' "$LOCK/owner"; }
+apid_is() { [ -n "$1" ] && [ "$(owner_field apid)" = "$1" ]; }
+
+# REMOTE_TEST_LOCK_AGENT_PID=0 means no agent pid.
+reset
+REMOTE_TEST_LOCK_AGENT_PID=0 run acquire --owner alice
+expect_rc "agent pid 0: acquire" 0
+check "agent pid 0: no apid line" "apid='$(owner_field apid)'" [ -z "$(owner_field apid)" ]
+check "agent pid 0: no apid line in file" "owner: $(tr '\n' ' ' < "$LOCK/owner")" no_apid_line
+
+# Ancestor detection: the nearest ancestor named claude (here a symlink to bash,
+# so its argv[0] basename is claude) is recorded.
+reset
+mkdir -p "$ROOT/claudebin"
+ln -s "$(command -v bash)" "$ROOT/claudebin/claude"
+rm -f "$ROOT/claude.pid"
+(
+  unset REMOTE_TEST_LOCK_AGENT_PID
+  "$ROOT/claudebin/claude" -c 'echo $$ > "$1"; bash "$2" acquire --owner carol --lease 600; rc=$?; echo done >/dev/null; exit $rc' claude "$ROOT/claude.pid" "$SCRIPT" >/dev/null 2>"$ROOT/err"
+)
+RC=$?; ERR=$(cat "$ROOT/err"); track
+expect_rc "claude ancestor: acquire" 0
+cpid=$(cat "$ROOT/claude.pid" 2>/dev/null)
+check "claude ancestor: apid is the claude ancestor's pid" "apid='$(owner_field apid)', want '$cpid'" apid_is "$cpid"
+
+# No claude ancestor and no env var: no apid line. If this test run itself sits
+# under a real claude process (e.g. Claude Code running the suite), apid is
+# legitimately set, so only assert when no ancestor is named claude.
+reset
+has_claude=no
+p=$$
+while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null; do
+  c=$(ps -p "$p" -o comm= 2>/dev/null)
+  a=$(ps -p "$p" -o args= 2>/dev/null | awk '{print $1}')
+  case "$(basename "${c:-x}")" in claude) has_claude=yes ;; esac
+  case "$(basename "${a:-x}")" in claude) has_claude=yes ;; esac
+  p=$(ps -p "$p" -o ppid= 2>/dev/null | tr -d ' ')
+done
+run acquire --owner dave
+expect_rc "no claude ancestor: acquire" 0
+if [ "$has_claude" = no ]; then
+  check "no claude ancestor: no apid line" "apid='$(owner_field apid)'" [ -z "$(owner_field apid)" ]
+else
+  ok "no claude ancestor: skipped (suite runs under a claude process)"
+fi
 
 # --- no keepalive outlives the test ------------------------------------------
 kill_keepalives
