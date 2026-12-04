@@ -52,6 +52,13 @@ case "$sub" in
     if [ -f "$FIX/var_error" ]; then echo "HTTP 403: Resource not accessible by integration" >&2; exit 1; fi
     if [ -f "$FIX/var" ]; then cat "$FIX/var"; exit 0; fi
     echo "variable $3 was not found" >&2; exit 1 ;;
+  "variable set" | "variable delete")
+    # Only RELEASE_HOLD on the repo under test.
+    [ "${3:-}" = RELEASE_HOLD ] || forbid "$@"
+    [ "${*: -2:1}" = --repo ] && [ "${*: -1}" = acme/app ] || forbid "$@"
+    ;;
+esac
+case "$sub" in
   "variable set")
     [ -f "$FIX/set_fail" ] && { echo "HTTP 403: Must have admin rights" >&2; exit 1; }
     [ -f "$FIX/set_noop" ] && exit 0
@@ -78,16 +85,22 @@ case "$sub" in
     exit 0 ;;
   api*)
     path=''
-    for a in "$@"; do
-      case "$a" in
-        repos/*) path=$a ;;
-        -X | --method | -f | -F | --field | --raw-field | --input) forbid "$@" ;;
+    # GET only: the flags the script needs and nothing else.
+    shift
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        repos/*) path=$1; shift ;;
+        --paginate) shift ;;
+        --jq | -H) shift 2 ;;
+        *) forbid api "$@" ;;
       esac
     done
     if [ -f "$FIX/api_fail" ] && [ "${path%"$(cat "$FIX/api_fail")"}" != "$path" ]; then
       echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1
     fi
     notfound() { echo '{"message":"Not Found","status":"404"}'; echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    [ "$path" = repos/acme/app ] && { echo '{"full_name": "acme/app"}' | emit; exit 0; }
+    case "$path" in repos/acme/app/*) ;; *) notfound ;; esac
     rest=${path#repos/acme/app/}
     case "$rest" in
       contents/.github/workflows)
@@ -499,6 +512,33 @@ done
 run --help
 rc_is "--help exits 0" 0
 
+# CRLF workflow with blank lines inside the job.
+setup_fixture
+# shellcheck disable=SC2016 # literal ${{ }} for the workflow
+printf 'jobs:\r\n\r\n  promote:\r\n\r\n    uses: dokipen/mobile-pipeline/.github/workflows/release-promote.yml@0123456789abcdef0123456789abcdef01234567\r\n\r\n    with:\r\n      platforms: ios\r\n\r\n      hold: ${{ vars.RELEASE_HOLD }}\r\n' > "$FIX/files/.github/workflows/release-promote.yml"
+printf '[vars]\r\npipeline_platforms = "ios android"\r\n' > "$FIX/files/mise.toml"
+run status --repo acme/app
+rc_is "CRLF workflow: status ok" 0
+has "CRLF workflow: platforms from the job" "Platforms: ios"
+hasnt "CRLF workflow: hold is wired" "NOT held"
+
+# A repo that does not exist or cannot be seen is not "not a contract".
+setup_fixture
+run status --repo acme/other
+rc_is "unknown repo: exit 1" 1
+has "unknown repo: says so" "repo acme/other not found, or this gh login cannot see it"
+hasnt "unknown repo: not 'not a contract'" "NOT A CONTRACT REPO"
+
+setup_fixture
+run hold --repo acme/app --reason '   stop now  '
+rc_is "reason with surrounding spaces is trimmed" 0
+if [ "$(cat "$FIX/var")" = 'stop now' ]; then ok "trimmed reason stored"; else fail "trimmed reason stored"; fi
+
+setup_fixture
+printf 'x' > "$FIX/var_error"
+run status --repo acme/app
+has "hold read error names the API failure" "could not read RELEASE_HOLD on acme/app"
+
 run hold --repo acme/app
 rc_is "hold without --reason is a usage error" 2
 run unhold --repo acme/app --reason x
@@ -551,6 +591,11 @@ else
   ok "every gh call is on the allowlist"
 fi
 # Source: no store tooling, no release tasks, no workflow triggers.
+if grep -Eq 'gh api[^|]*(-X|--method|-f |-F |--field|--raw-field|--input)' "$SCRIPT"; then
+  fail "script has no gh api write"
+else
+  ok "script has no gh api write"
+fi
 if grep -Eqi 'fastlane|mise run|gh workflow|run rerun|ship_|release:promote|release:internal' "$SCRIPT"; then
   fail "script has no release, store or workflow-trigger command"
   grep -Eni 'fastlane|mise run|gh workflow|run rerun|ship_|release:promote|release:internal' "$SCRIPT"

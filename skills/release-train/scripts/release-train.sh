@@ -108,19 +108,24 @@ gh_error() {
 # gh api GET. Status 0 with the output, 1 on HTTP 404, 2 (error on stderr) on
 # any other failure, so a rate limit or auth error is never read as "absent".
 gh_get() {
-  local out
+  local out a path=''
+  for a in "$@"; do case "$a" in repos/*) path=$a ;; esac; done
   if out=$(gh api "$@" 2>"$ERRF"); then
     printf '%s\n' "$out"
     return 0
   fi
   if grep -q 'HTTP 404' "$ERRF"; then return 1; fi
-  gh_error "gh api ${*: -1} failed"
+  gh_error "gh api $path failed"
   return 2
 }
 
 # Raw file content from the repo's default branch (gh_get's statuses).
+# CRs are dropped so a CRLF file parses like an LF one.
 repo_file() {
-  gh_get -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/$1"
+  local out rc=0
+  out=$(gh_get -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/$1") || rc=$?
+  [ "$rc" = 0 ] || return "$rc"
+  printf '%s\n' "$out" | tr -d '\r'
 }
 
 # The hold rule of release-promote.yml: trim, lowercase; empty, false, 0, no
@@ -146,7 +151,7 @@ read_hold() {
     printf '%s' "$out"
     return 0
   fi
-  if grep -qi 'not found' "$ERRF"; then
+  if grep -q "variable $HOLD_VAR was not found\|HTTP 404" "$ERRF"; then
     return 1
   fi
   gh_error "could not read $HOLD_VAR on $REPO"
@@ -210,6 +215,12 @@ job_block() {
 
 find_contract() {
   local list path content rc=0 block
+  gh_get "repos/$REPO" --jq .full_name >/dev/null || rc=$?
+  case "$rc" in
+    0) ;;
+    1) die "repo $REPO not found, or this gh login cannot see it" ;;
+    *) exit 1 ;;
+  esac
   list=$(gh_get "repos/$REPO/contents/.github/workflows" \
     --jq '.[] | select(.type == "file") | .path') || rc=$?
   case "$rc" in
@@ -286,8 +297,11 @@ read_platforms() {
 # (status 2), never "no builds".
 ref_numbers() {
   local raw
+  local rc=0
   raw=$(gh_get --paginate "repos/$REPO/git/matching-refs/pipeline/$1/" \
-    --jq '.[] | [.ref, .object.sha] | @tsv') || return 2
+    --jq '.[] | [.ref, .object.sha] | @tsv') || rc=$?
+  if [ "$rc" = 1 ]; then echo "$NAME: gh api repos/$REPO/git/matching-refs/pipeline/$1/ answered 404" >&2; fi
+  [ "$rc" = 0 ] || return 2
   printf '%s\n' "$raw" |
     awk -F'\t' -v p="refs/pipeline/$1/" 'index($1, p) == 1 {
       n = substr($1, length(p) + 1); if (n ~ /^[1-9][0-9]*$/ && $2 ~ /^[0-9a-f]+$/) print n, $2 }' |
@@ -374,7 +388,8 @@ cmd_status() {
   echo
 
   # Internal builds
-  VERSIONS=$(gh_get --paginate "repos/$REPO/git/matching-refs/pipeline/versions/" --jq '.[].ref') || exit 1
+  VERSIONS=$(gh_get --paginate "repos/$REPO/git/matching-refs/pipeline/versions/" --jq '.[].ref') ||
+    die "could not list refs/pipeline/versions/ on $REPO"
   VERSIONS=$(printf '%s\n' "$VERSIONS" | sed -n 's|^refs/pipeline/versions/\([0-9]*\.[0-9]*\.[0-9]*\)$|\1|p')
   local p list n sha ver common='' first=1
   echo "Internal testers (refs/pipeline/internal/<platform>/<N>):"
@@ -468,6 +483,8 @@ cmd_hold() {
 
   local reason was='not set'
   reason=$(clean_reason "$REASON")
+  reason=${reason#"${reason%%[![:space:]]*}"}
+  reason=${reason%"${reason##*[![:space:]]}"}
   is_held_value "$reason" ||
     usage_error "the reason '$reason' would not hold the train (empty, false, 0, no and off run it). Give a reason such as 'waiting for the login fix'."
 
