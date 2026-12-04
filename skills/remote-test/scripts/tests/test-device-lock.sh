@@ -1035,6 +1035,7 @@ ln -s "$(command -v bash)" "$ROOT/claudebin/claude"
 rm -f "$ROOT/claude.pid"
 (
   unset REMOTE_TEST_LOCK_AGENT_PID
+  # shellcheck disable=SC2016 # $$ and $N expand in the inner shell
   "$ROOT/claudebin/claude" -c 'echo $$ > "$1"; bash "$2" acquire --owner carol --lease 600; rc=$?; echo done >/dev/null; exit $rc' claude "$ROOT/claude.pid" "$SCRIPT" >/dev/null 2>"$ROOT/err"
 )
 RC=$?; ERR=$(cat "$ROOT/err"); track
@@ -1168,6 +1169,7 @@ MID
 rm -f "$ROOT/claude.pid"
 (
   unset REMOTE_TEST_LOCK_AGENT_PID
+  # shellcheck disable=SC2016 # $$ and $N expand in the inner shell
   "$ROOT/claudebin/claude" -c 'echo $$ > "$1"; bash "$3" "$2"; rc=$?; true; exit $rc' claude "$ROOT/claude.pid" "$SCRIPT" "$ROOT/mid.sh" >/dev/null 2>"$ROOT/err"
 )
 RC=$?; ERR=$(cat "$ROOT/err"); track
@@ -1189,6 +1191,7 @@ INNER
 rm -f "$ROOT/outer.pid" "$ROOT/inner.pid"
 (
   unset REMOTE_TEST_LOCK_AGENT_PID
+  # shellcheck disable=SC2016 # $$ and $N expand in the inner shell
   "$ROOT/claudebin/claude" -c 'echo $$ > "$1"; "$2" "$3" "$4" "$5"; rc=$?; true; exit $rc' claude "$ROOT/outer.pid" "$ROOT/claudebin2/claude" "$ROOT/inner.sh" "$SCRIPT" "$ROOT/inner.pid" >/dev/null 2>"$ROOT/err"
 )
 RC=$?; ERR=$(cat "$ROOT/err"); track
