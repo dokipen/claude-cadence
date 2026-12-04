@@ -7945,7 +7945,12 @@ def _agy_padded_forged(header, n=53):
     s = _agy_file_forged(header, "/repo", pad[1:] + [
         ".claude/hooks/x.sh  +1", "Command", _AGY_RULE,
         "Requesting permission for:", "  echo hi"])
-    return s.replace("/repo  +3", "/repo" + pad[0])
+    assert "/repo  +3" in s
+    s = s.replace("/repo  +3", "/repo" + pad[0])
+    lines = s.split("\n")
+    q = max(i for i, x in enumerate(lines) if "file" in x and "?" in x)
+    assert q - max(i for i, x in enumerate(lines) if x == header) > 60
+    return s
 
 
 @pytest.mark.parametrize("header", ["Pending edit", "Create file"])
