@@ -91,7 +91,8 @@ case "$sub" in
       case "$1" in
         repos/*) path=$1; shift ;;
         --paginate) shift ;;
-        --jq | -H) shift 2 ;;
+        --jq) shift 2 ;;
+        -H) [ "${2:-}" = 'Accept: application/vnd.github.raw+json' ] || forbid api "$@"; shift 2 ;;
         *) forbid api "$@" ;;
       esac
     done
