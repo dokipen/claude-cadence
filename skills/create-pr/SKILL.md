@@ -98,7 +98,7 @@ gh pr create --title "Descriptive PR title" --body "$(cat <<'EOF'
 - Actual change 1
 - Actual change 2
 
-Fixes #<issue-number>
+<ticket-link>
 
 ## Test plan
 - [x] Verification checks pass
@@ -112,6 +112,9 @@ EOF
 ```
 
 **Notes:**
+- Replace `<ticket-link>` with the ticket link for the project's provider (see the `ticket-provider` skill, **Link PR to Ticket**). With a project PR template, put the same link in its summary section.
+  - `github` (default): `Fixes #<issue-number>` (`Ref #<issue-number>` for partial work).
+  - `issues-api`: `Closes ticket <issue-number> (<project>)` (`Refs ticket <issue-number> (<project>)` for partial work). **No `#` and no `Fixes #N`:** issues-api ticket numbers overlap GitHub's issue/PR numbers, and GitHub would close whatever unrelated GitHub issue or PR has that number when this PR merges.
 - Apply a type label: `bug`, `enhancement`, `documentation`, `testing`, or `performance`.
 - Copy relevant labels from the linked issue. For GitHub Issues, this includes estimate labels. For issues-api, estimates are native story points on the ticket and do not need to be copied.
 

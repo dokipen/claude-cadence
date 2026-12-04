@@ -3687,9 +3687,19 @@ def test_pr_matches_ticket():
     assert m({"headRefName": "714-x"}, 714)
     assert not m({"headRefName": "7140-x"}, 714)
     assert not m({"title": "feat(#714): x", "body": "Ref #714"}, 714)
-    assert m({"body": "Fixes #714."}, 714)
-    assert m({"body": "closes #714"}, 714)
-    assert not m({"body": "Closes #7145"}, 714)
+    assert m({"body": "Closes ticket 714 (claude-cadence)."}, 714)
+    assert m({"body": "fixes ticket 714"}, 714)
+    assert m({"body": "Resolves  Ticket 714"}, 714)
+    assert not m({"body": "Closes ticket 7145 (p)"}, 714)
+    assert not m({"body": "Refs ticket 714 (p)"}, 714)
+    assert not m({"body": "see ticket 714"}, 714)  # no closing keyword
+    assert m({"body": "CLOSES TICKET 714"}, 714)
+    assert m({"body": "Closes\nticket\t714"}, 714)
+    assert not m({"body": "xCloses ticket 714"}, 714)
+    assert not m({"body": "Closes ticket #714"}, 714)  # format has no `#`
+    # #846: `#714` is GitHub's issue/PR 714, not issues-api ticket 714.
+    assert not m({"body": "Fixes #714."}, 714)
+    assert not m({"body": "closes #714"}, 714)
     assert not m({"body": "Ref #714"}, 714)
 
 
@@ -3709,6 +3719,23 @@ def test_gh_merged_pr_parses_and_fails_closed():
     assert w.gh_merged_pr(999, run=run) is None
     with pytest.raises(RuntimeError):
         w.gh_merged_pr(705, run=lambda a, **k: R(1, err="auth"))
+
+
+def test_gh_merged_pr_issues_api_body_format_846():
+    # repandmate: merged PR #785 (ticket 784, branch not `784-`) said
+    # `Fixes #784`, which GitHub applied to its unrelated PR #784. Only the
+    # `Closes ticket N` form identifies the issues-api ticket.
+    class R:
+        returncode, stderr = 0, ""
+
+        def __init__(self, out):
+            self.stdout = out
+    prs = [{"number": 785, "headRefName": "x", "body": "Fixes #783"},
+           {"number": 786, "headRefName": "y",
+            "body": "## Summary\n\nCloses ticket 784 (repandmate)\n"}]
+    run = lambda a, **k: R(json.dumps(prs))  # noqa: E731
+    assert w.gh_merged_pr(784, run=run) == 786
+    assert w.gh_merged_pr(783, run=run) is None
 
 
 def test_gh_merged_pr_finds_branch_only_match_in_recent_list():
@@ -3968,6 +3995,17 @@ def test_pr_references():
     assert r({"body": "Closes #719."}, 719)
     assert not r({"body": "Closes #7190"}, 719)
     assert not r({"body": "see ##719 and abc#719 &#719;"}, 719)
+    assert r({"body": "Closes ticket 719 (claude-cadence)"}, 719)
+    assert r({"body": "Refs ticket 719 (p)"}, 719)
+    assert not r({"body": "Refs ticket 7190 (p)"}, 719)
+    assert not r({"body": "subticket 719"}, 719)
+    # Loose on purpose (a false match only holds a launch back): prose and
+    # titles count, and the project in parentheses is not checked.
+    assert r({"title": "follow-up to ticket 719"}, 719)
+    assert r({"body": "Ticket\n719"}, 719)
+    assert not r({"title": "ticket 7190"}, 719)
+    assert not r({"body": "tickets 719 ticket_719"}, 719)
+    assert r({"body": "Refs ticket 719 (other-project)"}, 719)
     assert not r({}, 719)
 
 

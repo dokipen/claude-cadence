@@ -529,8 +529,10 @@ These rules apply in every repo where the Cadence plugin is loaded.
 - Branch naming: `<issue-number>-<description>` (e.g. `42-add-sound-effects`).
 - Claim before implementing: any session that starts work on a ticket outside `/lead` must
   first assign the ticket and move it to `IN_PROGRESS`.
-- Every PR links its ticket in the body: `Closes #N` when it fully resolves the ticket,
-  `Ref #N` for partial work.
+- Every PR links its ticket in the body. GitHub Issues provider: `Closes #N` when it fully
+  resolves the ticket, `Ref #N` for partial work. issues-api provider: `Closes ticket N
+  (<project>)` or `Refs ticket N (<project>)`, never `#N` (ticket numbers overlap GitHub's
+  issue/PR numbers, so `Closes #N` would close an unrelated GitHub PR or issue on merge).
 - In shell, use `$()` for command substitution, never backticks.
 
 ## Repo configuration
