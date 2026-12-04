@@ -52,14 +52,30 @@
 # start the keepalive from it.
 #
 # The lock is an atomic mkdir of the lock dir, holding an "owner" file with
-# id=, epoch= (time of acquire/renew), expires= (epoch + lease), host= and
-# kpid= lines, and a "beat" file. acquire/renew writes the owner file
-# without kpid= first, then starts a detached keepalive and rewrites the
-# owner file with its pid in kpid= (each write re-checks that the lock is
-# still this owner's). The keepalive rewrites "beat" with the time every
-# $REMOTE_TEST_LOCK_BEAT seconds. It inherits the caller's environment, so
-# when agentd reaps a dead session's jobs it dies too. It exits when the
-# lock is gone, changes owner, gets a new keepalive, or expires.
+# id=, epoch= (time of acquire/renew), expires= (epoch + lease), host=,
+# kpid= and apid= (the owning agent's pid, when known) lines, and a "beat"
+# file. acquire/renew writes the owner file without kpid= first, then
+# starts a detached keepalive and rewrites the owner file with its pid in
+# kpid= (each write re-checks that the lock is still this owner's). The
+# keepalive rewrites "beat" with the time every $REMOTE_TEST_LOCK_BEAT
+# seconds. It inherits the caller's environment, so when agentd reaps a
+# dead session's jobs it dies too. It exits when the lock is gone, changes
+# owner, gets a new keepalive, or expires, and once the apid= process is
+# gone. That last check is needed on macOS: the Bash tool runs every
+# command under setsid and agentd's reaper finds jobs by session id, so it
+# never reaps the keepalive of a killed Claude Code session. The agent pid
+# is $REMOTE_TEST_LOCK_AGENT_PID, else the nearest ancestor named claude,
+# else none (no apid= line). The nearest one wins, so a lock taken inside a
+# nested `claude -p` is tied to that child; set REMOTE_TEST_LOCK_AGENT_PID
+# to the outer pid if that is not wanted. A renew that finds no agent pid
+# keeps the recorded apid= while that process is alive.
+#
+# Agent liveness: the pid is alive if `kill -0` or `ps -p` finds it (kill -0
+# for a restricted ps or hidepid, ps for another user's pid). On a beat
+# where it is gone the keepalive skips the beat; it exits on the 2nd miss
+# in a row. The lock then goes stale GRACE after its last beat (about 90s
+# after the agent died). An apid= of 0 or 1 is treated as none. A reused
+# pid or an unreaped zombie keeps the lock until its lease ends.
 #
 # A lock with a readable owner file is stale when: now > expires; or its
 # epoch is more than 300s in the future; or, if it has kpid=, its last
@@ -75,10 +91,10 @@
 #
 # Safety: the lock parent must be absolute, have no . or .. components, and
 # not be / or a system dir (/usr, /bin, /etc, /var, /System, /Users, /home,
-# /opt). epoch= and expires= must have 1-12 digits and kpid= 1-10, with no
-# leading zero (except "0"), else the owner file is unreadable. Temp files
-# are created with noclobber, so a planted file or symlink is never
-# followed. A lock dir is removed only if it holds
+# /opt). epoch= and expires= must have 1-12 digits and kpid= and apid=
+# 1-10 digits, with no leading zero (except "0"), else the owner file is
+# unreadable. Temp files are created with noclobber, so a planted file or
+# symlink is never followed. A lock dir is removed only if it holds
 # nothing but its owner and beat files (and their temp files); else it is
 # put back and the command fails with exit 1. A reclaim re-checks the
 # owner and beat files after moving the lock aside and puts it back if
@@ -92,17 +108,24 @@
 #                            by the current user, not group/other-writable)
 #   REMOTE_TEST_LOCK_LEASE   default lease in seconds (600)
 #   REMOTE_TEST_LOCK_TTL     older name for REMOTE_TEST_LOCK_LEASE
-#   REMOTE_TEST_LOCK_GRACE   max heartbeat age in seconds (90)
+#   REMOTE_TEST_LOCK_GRACE   max heartbeat age in seconds (90; keep it above
+#                            2 x BEAT, or one missed agent check can make
+#                            the lock stale)
 #   REMOTE_TEST_LOCK_BEAT    seconds between keepalive beats (30; > 0)
 #   REMOTE_TEST_LOCK_POLL    seconds between retries with --wait (5; > 0)
 #   REMOTE_TEST_DEVICE_CHECK set to 0 to skip the attach check
+#   REMOTE_TEST_LOCK_AGENT_PID pid of the agent that owns the lock, for
+#                            acquire and renew (above 1 and running, or 0
+#                            for none; default: the nearest claude
+#                            ancestor). Set but dead: exit 2.
 #
 # Exit codes:
 #   0   acquired / renewed / released / status printed
 #   1   other error (e.g. release or renew by a non-owner, renew of a free
 #       lock, lock dir not derivable or unsafe, unexpected files in a lock
 #       dir, lock changed hands, creating or writing the lock kept failing)
-#   2   usage error
+#   2   usage error (including an invalid or dead
+#       REMOTE_TEST_LOCK_AGENT_PID)
 #   69  NOT ATTACHED: the device is not attached to this host
 #   75  BUSY: the lock is held by another owner
 #       ("BUSY: held by <id> since <epoch> on <host>" on stderr)
@@ -228,12 +251,13 @@ check_attached() {
 
 # --- owner file, beat and staleness -----------------------------------------
 
-# Reads the owner file of $1 into O_ID, O_EPOCH, O_EXPIRES, O_HOST, O_KPID.
+# Reads the owner file of $1 into O_ID, O_EPOCH, O_EXPIRES, O_HOST, O_KPID,
+# O_APID.
 # Returns 1 when the file is missing or unreadable, or a number is invalid.
 # Without an expires= line, O_EXPIRES is epoch + lease.
 read_owner() {
-  O_ID=""; O_EPOCH=""; O_EXPIRES=""; O_HOST=""; O_KPID=""
-  local f="$1/owner" k v has_exp=0 has_kpid=0
+  O_ID=""; O_EPOCH=""; O_EXPIRES=""; O_HOST=""; O_KPID=""; O_APID=""
+  local f="$1/owner" k v has_exp=0 has_kpid=0 has_apid=0
   [ -r "$f" ] || return 1
   while IFS='=' read -r k v || [ -n "$k" ]; do
     case "$k" in
@@ -242,6 +266,7 @@ read_owner() {
       expires) O_EXPIRES="$v"; has_exp=1 ;;
       host) O_HOST="$v" ;;
       kpid) O_KPID="$v"; has_kpid=1 ;;
+      apid) O_APID="$v"; has_apid=1 ;;
     esac
   done < "$f" 2>/dev/null || return 1
   [ -n "$O_ID" ] && valid_num "$O_EPOCH" 12 || return 1
@@ -253,11 +278,17 @@ read_owner() {
   if [ "$has_kpid" = 1 ]; then
     valid_num "$O_KPID" 10 || return 1
   fi
+  if [ "$has_apid" = 1 ]; then
+    valid_num "$O_APID" 10 || return 1
+  fi
+  # apid=0 or 1 is no agent: a planted one must not stop a live keepalive.
+  case "$O_APID" in 0|1) O_APID="" ;; esac
   return 0
 }
 
 # Writes the owner file of lock dir $1 atomically: epoch $2, expires $3,
-# keepalive pid $4 (no kpid= line when empty). Fails if the lock dir is
+# keepalive pid $4 (no kpid= line when empty), agent pid $APID (no apid=
+# line when empty). Fails if the lock dir is
 # gone (e.g. reclaimed). The temp file is created with noclobber, so a
 # planted file or symlink there is never followed (the write fails).
 write_owner() {
@@ -272,6 +303,7 @@ write_owner() {
       printf 'expires=%s\n' "$3"
       printf 'host=%s\n' "$host"
       if [ -n "$4" ]; then printf 'kpid=%s\n' "$4"; fi
+      if [ -n "$APID" ]; then printf 'apid=%s\n' "$APID"; fi
     } > "$tmp"
   ) 2>/dev/null || return 1
   mv -f "$tmp" "$dir/owner" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
@@ -394,7 +426,16 @@ take_lock() {
   local now exp
   now=$(date +%s)
   exp=$((now + LEASE))
+  APID="$RESOLVED_APID"
   still_ours "$1" || return 1
+  # A renew or same-owner re-acquire (not FRESH) that found no agent pid,
+  # with the env var unset,
+  # keeps the recorded apid= while it is alive. still_ours 0 just read the
+  # owner file into O_APID.
+  if [ "$1" != 1 ] && [ -z "${REMOTE_TEST_LOCK_AGENT_PID+x}" ] &&
+     [ -z "$APID" ] && [ -n "$O_APID" ] && agent_alive "$O_APID"; then
+    APID="$O_APID"
+  fi
   write_beat "$LOCK" || return 1
   write_owner "$LOCK" "$now" "$exp" "" || return 1
   start_keepalive "$now"
@@ -407,7 +448,7 @@ take_lock() {
 }
 
 cmd_keepalive() {
-  local now orphan_after
+  local now orphan_after misses=0
   # An owner file still without our kpid this long after our start means
   # take_lock's final write failed: we are an orphan. ${BEAT%%.*} is the
   # whole seconds of BEAT; +2 leaves slack for a slow write.
@@ -425,8 +466,65 @@ cmd_keepalive() {
     fi
     now=$(date +%s)
     [ "$now" -gt "$O_EXPIRES" ] && exit 0
+    # The owning agent is gone: skip the beat, and exit on the 2nd miss in
+    # a row, so the lock goes stale GRACE after the last beat.
+    if [ -n "$O_APID" ] && ! agent_alive "$O_APID"; then
+      misses=$((misses + 1))
+      [ "$misses" -ge 2 ] && exit 0
+      continue
+    fi
+    misses=0
     if [ "$O_KPID" = "$$" ]; then write_beat "$LOCK" || exit 0; fi
   done
+}
+
+# --- agent pid ------------------------------------------------------------------
+
+# agent_alive PID: kill -0 covers a restricted ps or hidepid; ps covers
+# another user's pid (where kill -0 fails with EPERM).
+agent_alive() {
+  kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1
+}
+
+# Prints the pid of the nearest ancestor whose comm or argv[0] basename is
+# "claude", walking up from $PPID (at most 64 steps), or nothing.
+find_claude_ancestor() {
+  local p="$PPID" i=0 c a
+  while valid_num "$p" 10 && [ "$p" -gt 1 ] && [ "$i" -lt 64 ]; do
+    c=$(ps -o comm= -p "$p" 2>/dev/null || true)
+    a=$(ps -o args= -p "$p" 2>/dev/null || true)
+    a="${a#"${a%%[![:space:]]*}"}"
+    a="${a%% *}"
+    c="${c%"${c##*[![:space:]]}"}"
+    if [ "${c##*/}" = claude ] || [ "${a##*/}" = claude ]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+    p=$(ps -o ppid= -p "$p" 2>/dev/null || true)
+    p="${p//[[:space:]]/}"
+    i=$((i + 1))
+  done
+  return 0
+}
+
+# Sets RESOLVED_APID for acquire and renew: $REMOTE_TEST_LOCK_AGENT_PID (0
+# for none; else a running pid above 1), or the nearest claude ancestor.
+resolve_apid() {
+  RESOLVED_APID=""
+  if [ -n "${REMOTE_TEST_LOCK_AGENT_PID+x}" ]; then
+    local v="$REMOTE_TEST_LOCK_AGENT_PID"
+    [ "$v" = 0 ] && return 0
+    valid_num "$v" 10 ||
+      usage_err "REMOTE_TEST_LOCK_AGENT_PID must be a pid (1-10 digits, no leading 0) or 0 for none"
+    [ "$v" != 1 ] ||
+      usage_err "REMOTE_TEST_LOCK_AGENT_PID must be the agent's pid above 1, or 0 for none"
+    agent_alive "$v" ||
+      usage_err "REMOTE_TEST_LOCK_AGENT_PID=$v is not a running process"
+    RESOLVED_APID="$v"
+    return 0
+  fi
+  RESOLVED_APID=$(find_claude_ancestor)
+  valid_num "$RESOLVED_APID" 10 && [ "$RESOLVED_APID" -gt 1 ] || RESOLVED_APID=""
 }
 
 # --- commands -------------------------------------------------------------------
@@ -558,7 +656,7 @@ cmd_release() {
 }
 
 cmd_status() {
-  local stale now
+  local stale now apid=""
   if [ ! -d "$LOCK" ]; then
     echo free
     return 0
@@ -568,7 +666,8 @@ cmd_status() {
   if read_owner "$LOCK"; then
     now=$(date +%s)
     heartbeat_of "$LOCK"
-    echo "held id=$(clean "$O_ID") epoch=$O_EPOCH age=$((now - O_EPOCH))s expires_in=$((O_EXPIRES - now))s beat_age=$((now - HB))s stale=$stale"
+    if [ -n "$O_APID" ]; then apid=" apid=$O_APID"; fi
+    echo "held id=$(clean "$O_ID") epoch=$O_EPOCH age=$((now - O_EPOCH))s expires_in=$((O_EXPIRES - now))s beat_age=$((now - HB))s stale=$stale$apid"
   else
     echo "held id=unknown epoch=unknown age=unknown stale=$stale"
   fi
@@ -674,6 +773,12 @@ check_parent() {
   return 0
 }
 check_parent
+
+APID=""
+RESOLVED_APID=""
+case "$CMD" in
+  acquire|renew) resolve_apid ;;
+esac
 
 case "$CMD" in
   acquire)    cmd_acquire ;;
