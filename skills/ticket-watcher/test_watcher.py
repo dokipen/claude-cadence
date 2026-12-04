@@ -3692,6 +3692,7 @@ def test_pr_matches_ticket():
     assert m({"body": "Resolves  Ticket 714"}, 714)
     assert not m({"body": "Closes ticket 7145 (p)"}, 714)
     assert not m({"body": "Refs ticket 714 (p)"}, 714)
+    assert not m({"body": "see ticket 714"}, 714)  # no closing keyword
     # #846: `#714` is GitHub's issue/PR 714, not issues-api ticket 714.
     assert not m({"body": "Fixes #714."}, 714)
     assert not m({"body": "closes #714"}, 714)
@@ -3994,6 +3995,10 @@ def test_pr_references():
     assert r({"body": "Refs ticket 719 (p)"}, 719)
     assert not r({"body": "Refs ticket 7190 (p)"}, 719)
     assert not r({"body": "subticket 719"}, 719)
+    # Loose on purpose (a false match only holds a launch back): prose and
+    # titles count, and the project in parentheses is not checked.
+    assert r({"title": "follow-up to ticket 719"}, 719)
+    assert r({"body": "Refs ticket 719 (other-project)"}, 719)
     assert not r({}, 719)
 
 

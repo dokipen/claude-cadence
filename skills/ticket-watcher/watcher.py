@@ -3296,7 +3296,10 @@ def _pr_matches(pr, n):
     (also Fixes/Resolves) in the body. `Fixes #n` does not count: GitHub
     reads `#n` as its own issue/PR n, a different object in an overlapping
     number space (#846). A `(#n)` title alone is not enough either, nor is
-    a partial-work `Refs ticket n`."""
+    a partial-work `Refs ticket n`. The `(<project>)` after the number is
+    not checked (project_id may be a CUID, not the name PR bodies carry),
+    so another project's `Closes ticket n` in the same repo also matches;
+    that only withholds a relaunch (fail closed)."""
     if re.match(r"%d-" % n, pr.get("headRefName") or ""):
         return True
     return bool(re.search(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+"
@@ -3331,7 +3334,10 @@ def _ticket_branch_num(branch):
 def pr_references(pr, n):
     """An open PR is working ticket n: branch `n-...`, or `#n` or
     `ticket n` anywhere in its title or body (any reference, closing or
-    not; issues-api PR bodies use `Closes ticket n` / `Refs ticket n`)."""
+    not; issues-api PR bodies use `Closes ticket n` / `Refs ticket n`).
+    Deliberately loose like the bare `#n`: prose such as "see ticket n"
+    matches too, and the `(<project>)` is not checked. A false match only
+    holds a launch back."""
     if _ticket_branch_num(pr.get("headRefName")) == n:
         return True
     text = "%s\n%s" % (pr.get("title") or "", pr.get("body") or "")
