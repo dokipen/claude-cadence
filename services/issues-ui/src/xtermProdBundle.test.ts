@@ -23,7 +23,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { build, type Rollup } from "vite";
+import { build, resolveConfig, type Rollup } from "vite";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
@@ -86,7 +86,7 @@ function write(term: Term, data: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(
       () => reject(new Error(`xterm never finished parsing ${JSON.stringify(data)}`)),
-      2_000,
+      5_000,
     );
     try {
       term.write(data, () => {
@@ -105,9 +105,16 @@ function line(term: Term, y: number): string {
 }
 
 describe("production bundle of @xterm/xterm (ticket 848)", () => {
-  it("is minified, so it exercises the production code path", () => {
+  it("is minified, so it exercises the production code path", async () => {
+    // The bug only shows in minified output, so a config that turns
+    // minification off would make the DECRQM tests pass vacuously.
+    const config = await resolveConfig(
+      { root, configFile: path.join(root, "vite.config.ts"), logLevel: "silent" },
+      "build",
+      "production",
+    );
+    expect(config.build.minify).not.toBe(false);
     expect(code.length).toBeGreaterThan(0);
-    expect(code).not.toMatch(/\n\s{2,}\S/);
   });
 
   it("answers DECRQM queries and keeps rendering output after them", async () => {

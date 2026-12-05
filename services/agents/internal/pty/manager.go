@@ -116,9 +116,9 @@ func (s *session) hasWriters() bool {
 // SIGWINCH at the real size). Columns, not rows: on a rows-only change agy
 // redraws just its status line, so a viewer joining an 80-column agy session
 // saw only "? for shortcuts"; a width change makes agy and claude both clear
-// and redraw the whole screen (ticket 848). The restore happens only if the size is still the bump,
-// so a client resize in between wins. A close of stop cuts the gap short;
-// the restore still runs so the PTY is never left bumped. Only one repaint
+// and redraw the whole screen (ticket 848). The restore happens only if the
+// size is still the bump, so a client resize in between wins. A close of stop
+// cuts the gap short; the restore still runs so the PTY is never left bumped. Only one repaint
 // runs per session at a time: one started meanwhile (a redial during an
 // attach repaint, say) is dropped, since the running one already makes the
 // program redraw; overlapping bumps would restore to a bumped size.
