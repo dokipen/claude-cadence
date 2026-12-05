@@ -112,8 +112,11 @@ func (s *session) hasWriters() bool {
 }
 
 // forceRepaint makes the program on the PTY redraw its screen: it bumps the
-// row count by one (SIGWINCH) and, after gap, restores it (a second SIGWINCH
-// at the real size). The restore happens only if the size is still the bump,
+// column count by one (SIGWINCH) and, after gap, restores it (a second
+// SIGWINCH at the real size). Columns, not rows: on a rows-only change agy
+// redraws just its status line, so a viewer joining an 80-column agy session
+// saw only "? for shortcuts"; a width change makes agy and claude both clear
+// and redraw the whole screen (ticket 848). The restore happens only if the size is still the bump,
 // so a client resize in between wins. A close of stop cuts the gap short;
 // the restore still runs so the PTY is never left bumped. Only one repaint
 // runs per session at a time: one started meanwhile (a redial during an
@@ -148,7 +151,7 @@ func (s *session) repaintLocked(stop <-chan struct{}, gap time.Duration) {
 	}
 	orig := *size
 	bump := orig
-	bump.Rows++
+	bump.Cols++
 	_ = s.setsize(&bump)
 	s.repaintRestore = &orig
 	s.sizeMu.Unlock()
@@ -646,7 +649,7 @@ type resizeMsg struct {
 // PTY's current size. ttyd uses '0' for output, '1' for the window title and
 // '2' for preferences, so '3' is the next free type. A connection receives
 // one as its very first frame, and every connection receives one whenever a
-// client resize changes the PTY size. Repaint's temporary row bump is not
+// client resize changes the PTY size. Repaint's temporary column bump is not
 // announced. Clients that only handle '0' frames ignore it, so a read-only
 // viewer can learn the shared PTY size without sending a resize of its own.
 // The frame passes opaquely through the agentd and hub relays.

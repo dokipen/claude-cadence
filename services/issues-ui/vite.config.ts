@@ -16,6 +16,14 @@ const agentHubToken = process.env.HUB_API_TOKEN || process.env.AGENT_HUB_TOKEN |
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    // es2022 so esbuild does not lower `||=`. With Vite's default es2020,
+    // esbuild 0.25 lowered `r ||= {}` in xterm's requestMode and dropped
+    // `let r`, so every DECRQM query (agy sends them on startup) threw a
+    // ReferenceError and left the terminal blank (ticket 848). Matches the
+    // tsconfig target. Guarded by src/xtermProdBundle.test.ts.
+    target: "es2022",
+  },
   define: {
     __BUILD_SHA__: JSON.stringify(process.env.BUILD_SHA ?? 'dev'),
     // RFC 3339 commit time of BUILD_SHA, so the UI can tell an older
