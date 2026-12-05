@@ -271,7 +271,7 @@ func TestServeTerminal_SizeFrame_BroadcastOnResize(t *testing.T) {
 }
 
 // TestServeTerminal_SizeFrame_RepaintNotAnnounced checks that a repaint's
-// temporary row bump and restore produce no size frames, and that a client
+// temporary column bump and restore produce no size frames, and that a client
 // joining mid-bump is told the logical size, not the bump.
 func TestServeTerminal_SizeFrame_RepaintNotAnnounced(t *testing.T) {
 	// The gap is long enough that client b's connection reliably lands
@@ -297,14 +297,14 @@ func TestServeTerminal_SizeFrame_RepaintNotAnnounced(t *testing.T) {
 		defer close(done)
 		_ = m.Repaint(context.Background(), id)
 	}()
-	// Mid-gap the PTY is bumped to 25 rows.
-	waitForBufferMarker(t, m, id, "[25 80]")
+	// Mid-gap the PTY is bumped to 81 columns.
+	waitForBufferMarker(t, m, id, "[24 81]")
 	b := dialFrameClient(t, wsURL)
 	logical := ptySize{Columns: 80, Rows: 24}
 	assertFirstFrameSize(t, b, logical)
 	// b's first frame arrived before the restore, so b connected mid-bump.
 	buf, _ := m.ReadBuffer(id)
-	if !strings.Contains(string(buf), "[25 80]") || strings.Contains(string(buf), "[25 80][24 80]") {
+	if !strings.Contains(string(buf), "[24 81]") || strings.Contains(string(buf), "[24 81][24 80]") {
 		t.Fatalf("client b did not connect mid-bump; buffer %q", buf)
 	}
 
@@ -312,7 +312,7 @@ func TestServeTerminal_SizeFrame_RepaintNotAnnounced(t *testing.T) {
 	// the restore would be sent ahead of that output, so the sizes each
 	// client saw before the restore's output are all it was announced.
 	for name, c := range map[string]*frameClient{"a": a, "b": b} {
-		assertSizes(t, name, c.waitForOutput(t, "[25 80][24 80]"), []ptySize{logical})
+		assertSizes(t, name, c.waitForOutput(t, "[24 81][24 80]"), []ptySize{logical})
 	}
 	<-done
 }

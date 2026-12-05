@@ -58,7 +58,7 @@ func TestServeTerminal_AfterHolderReconnect(t *testing.T) {
 		t.Fatalf("resize write: %v", err)
 	}
 	// Client size, then the repaint bump and restore, in order.
-	readUntil(t, conn, ctx, "[31 100][30 100]")
+	readUntil(t, conn, ctx, "[30 101][30 100]")
 
 	if err := conn.Write(ctx, websocket.MessageBinary, []byte("0typed-after-restart\r")); err != nil {
 		t.Fatalf("input write: %v", err)
@@ -106,7 +106,7 @@ func TestServeTerminal_RepaintsAfterHolderRedial(t *testing.T) {
 	if err := internalpty.DisplaceHolderClientForTest(socket); err != nil {
 		t.Fatalf("displace: %v", err)
 	}
-	readUntil(t, conn, ctx, "[31 100][30 100]")
+	readUntil(t, conn, ctx, "[30 101][30 100]")
 }
 
 func readUntil(t *testing.T, conn *websocket.Conn, ctx context.Context, want string) {

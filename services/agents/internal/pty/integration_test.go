@@ -1014,7 +1014,7 @@ func TestServeTerminal_WriterNeverNilDuringHandoff(t *testing.T) {
 
 // TestServeTerminal_SkipReplay_RepaintAfterClientResize verifies that for TUI
 // sessions the repaint bump/restore happens after the client's initial resize
-// is applied: the process must see rows+1 then the restored rows, both at the
+// is applied: the process must see cols+1 then the restored cols, both at the
 // client's dimensions (30x100), not the initial 24x80.
 func TestServeTerminal_SkipReplay_RepaintAfterClientResize(t *testing.T) {
 	// A wide gap keeps the shell's trap from coalescing the two SIGWINCHs under
@@ -1065,7 +1065,7 @@ func TestServeTerminal_SkipReplay_RepaintAfterClientResize(t *testing.T) {
 	}
 
 	// stty size prints "rows cols". Expect client size, bump, restore — in order.
-	want := "[31 100][30 100]"
+	want := "[30 101][30 100]"
 	var received strings.Builder
 	for {
 		_, data, readErr := conn.Read(ctx)
@@ -1146,7 +1146,9 @@ func startRepaintTestServer(t *testing.T, m *internalpty.PTYManager, id string, 
 
 // TestServeTerminal_SkipReplay_RepaintOnResizeTimeout verifies that when the
 // client never sends a resize, the repaint still fires after the timeout at
-// the PTY's original size (25 then 24 rows at 80 cols).
+// the PTY's original size (81 then 80 cols at 24 rows). This is the 80-column
+// case from ticket 848: the bump must change the width, which makes agy
+// redraw its whole screen rather than just its status line.
 func TestServeTerminal_SkipReplay_RepaintOnResizeTimeout(t *testing.T) {
 	// Wide gap for the same reason as RepaintAfterClientResize.
 	t.Cleanup(internalpty.SetRepaintGapForTest(time.Second))
@@ -1164,7 +1166,7 @@ func TestServeTerminal_SkipReplay_RepaintOnResizeTimeout(t *testing.T) {
 
 	conn, ctx := startRepaintTestServer(t, m, "repaint-timeout-test", true)
 
-	want := "[25 80][24 80]"
+	want := "[24 81][24 80]"
 	var received strings.Builder
 	for {
 		_, data, readErr := conn.Read(ctx)

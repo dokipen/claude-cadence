@@ -24,7 +24,7 @@ fireEvent.click(button)
 ### Test file conventions
 
 - Co-locate test files next to the source: `Foo.tsx` → `Foo.test.tsx`, `useBar.ts` → `useBar.test.ts`
-- Add `// @vitest-environment jsdom` at the top of each test file
+- Add `// @vitest-environment jsdom` at the top of each test file. The exception is a test that runs `vite build` (e.g. `src/xtermProdBundle.test.ts`): it uses `// @vitest-environment node`, because esbuild refuses to start under jsdom
 - Run unit tests: `npm run test`
 - Run E2E tests: `npm run test:e2e`
 
