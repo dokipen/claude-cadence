@@ -230,13 +230,32 @@ test.describe("project selector", () => {
     const box = (await list.boundingBox())!;
     expect(box.y).toBeGreaterThanOrEqual(trigger.y + trigger.height);
     expect(box.y + box.height).toBeLessThanOrEqual(height);
+    // Two seeded options (about 30px each plus list padding) don't fit in the
+    // ~50px left, so the list must scroll.
     const scrolls = await list.evaluate((el) => el.scrollHeight > el.clientHeight);
     expect(scrolls).toBe(true);
 
-    // The last option is reachable by scrolling the list itself.
-    await list.getByRole("option", { name: "E2E Test Project", exact: true }).scrollIntoViewIfNeeded();
-    const scrollTop = await list.evaluate((el) => el.scrollTop);
-    expect(scrollTop).toBeGreaterThan(0);
+    // The list's visible area: its box minus the borders.
+    const visible = await list.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { top: r.top + el.clientTop, bottom: r.top + el.clientTop + el.clientHeight };
+    });
+    const inside = async (name: string) => {
+      const opt = (await list.getByRole("option", { name, exact: true }).boundingBox())!;
+      return opt.y >= visible.top - 0.5 && opt.y + opt.height <= visible.bottom + 0.5;
+    };
+
+    // On open, the selected (last) option is scrolled into the visible area.
+    expect(await inside("E2E Test Project")).toBe(true);
+    expect(await inside("E2E Empty Project")).toBe(false);
+    const openScrollTop = await list.evaluate((el) => el.scrollTop);
+    expect(openScrollTop).toBeGreaterThan(0);
+
+    // The first option is reachable by scrolling the list itself.
+    await list.getByRole("option", { name: "E2E Empty Project", exact: true }).scrollIntoViewIfNeeded();
+    expect(await inside("E2E Empty Project")).toBe(true);
+    // (scrollIntoView may leave the list's top padding above it, so not exactly 0.)
+    expect(await list.evaluate((el) => el.scrollTop)).toBeLessThan(openScrollTop);
   });
 
   test("invalid project ID in URL redirects to valid project", async ({

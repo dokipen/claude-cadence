@@ -148,7 +148,8 @@ export function ProjectSelector({
         openList(e.key === "Home" ? 0 : last);
       } else if (isPrintable) {
         e.preventDefault();
-        const match = findTypeahead(e.key, Math.max(selectedIndex, 0) - 1);
+        // Search after the selected project, as the open list and a native select do.
+        const match = findTypeahead(e.key, selectedIndex);
         openList(match >= 0 ? match : Math.max(selectedIndex, 0));
       }
       return;
@@ -230,6 +231,11 @@ export function ProjectSelector({
         }}
         onClick={() => (open ? close() : openList(Math.max(selectedIndex, 0)))}
         onKeyDown={onKeyDown}
+        // Firefox fires a button's Space click on keyup even when keydown was
+        // prevented, which would toggle the list right back.
+        onKeyUp={(e) => {
+          if (e.key === " ") e.preventDefault();
+        }}
       >
         <span className={styles.projectSelectorLabel}>{selectedProject?.name ?? ""}</span>
         <ChevronDown size={14} aria-hidden="true" className={styles.projectSelectorChevron} />

@@ -134,9 +134,23 @@ describe("ProjectSelector dropdown (ticket 849)", () => {
   it("stops listening for resize once closed", () => {
     const remove = vi.spyOn(window, "removeEventListener");
     const utils = setup("proj-a");
+    mockTriggerBottom(utils.trigger, 40);
+    const rect = vi.mocked(utils.trigger.getBoundingClientRect);
+    setInnerHeight(500);
     fireEvent.click(utils.trigger);
     fireEvent.keyDown(utils.trigger, { key: "Escape" });
     expect(remove).toHaveBeenCalledWith("resize", expect.any(Function));
+
+    // A resize while closed measures nothing.
+    const measured = rect.mock.calls.length;
+    setInnerHeight(300);
+    act(() => { window.dispatchEvent(new Event("resize")); });
+    expect(rect.mock.calls.length).toBe(measured);
+    expect(utils.queryByRole("listbox")).toBeNull();
+
+    // Reopening measures afresh.
+    fireEvent.click(utils.trigger);
+    expect(utils.getByRole("listbox").style.maxHeight).toBe("248px");
   });
 
   it("marks the selected project with aria-selected", () => {
@@ -279,6 +293,21 @@ describe("ProjectSelector dropdown (ticket 849)", () => {
     expect(utils.getByRole("listbox")).toBeInTheDocument();
     expect(activeOptionText(utils)).toBe("E2E Test");
     expect(utils.onProjectChange).not.toHaveBeenCalled();
+  });
+
+  it("type-ahead on the closed control moves past the selected project, like the open list", () => {
+    const utils = setup("proj-b");
+    fireEvent.keyDown(utils.trigger, { key: "b" });
+    expect(utils.getByRole("listbox")).toBeInTheDocument();
+    expect(activeOptionText(utils)).toBe("Beta");
+  });
+
+  it("prevents the default of a Space keyup so Firefox doesn't click the trigger", () => {
+    const utils = setup("proj-a");
+    fireEvent.keyDown(utils.trigger, { key: " " });
+    expect(utils.getByRole("listbox")).toBeInTheDocument();
+    expect(fireEvent.keyUp(utils.trigger, { key: " " })).toBe(false);
+    expect(fireEvent.keyUp(utils.trigger, { key: "a" })).toBe(true);
   });
 
   it("type-ahead with no match keeps the active option", () => {
