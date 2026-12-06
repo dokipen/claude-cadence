@@ -24,8 +24,9 @@ const PROJECTS: Project[] = [
   { id: "proj-d", name: "Charlie" },
 ];
 
+const originalInnerHeight = window.innerHeight;
+
 beforeEach(() => {
-  vi.restoreAllMocks();
   mockUseProjects.mockReturnValue({
     projects: PROJECTS,
     loading: false,
@@ -36,7 +37,24 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.restoreAllMocks();
+  Object.defineProperty(window, "innerHeight", { value: originalInnerHeight, configurable: true });
 });
+
+function withProjects(projects: Project[]) {
+  mockUseProjects.mockReturnValue({ projects, loading: false, error: null });
+}
+
+function mockTriggerBottom(trigger: HTMLElement, bottom: number) {
+  vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue({
+    top: bottom - 30, bottom, left: 0, right: 100, width: 100, height: 30, x: 0, y: bottom - 30,
+    toJSON: () => ({}),
+  } as DOMRect);
+}
+
+function setInnerHeight(value: number) {
+  Object.defineProperty(window, "innerHeight", { value, configurable: true });
+}
 
 function setup(selectedProjectId: string | null = "proj-a") {
   const onProjectChange = vi.fn();
@@ -84,14 +102,41 @@ describe("ProjectSelector dropdown (ticket 849)", () => {
 
   it("caps the list height to the space below the control", () => {
     const utils = setup("proj-a");
-    vi.spyOn(utils.trigger, "getBoundingClientRect").mockReturnValue({
-      top: 10, bottom: 40, left: 0, right: 100, width: 100, height: 30, x: 0, y: 10, toJSON: () => ({}),
-    } as DOMRect);
-    Object.defineProperty(window, "innerHeight", { value: 500, configurable: true });
+    mockTriggerBottom(utils.trigger, 40);
+    setInnerHeight(500);
     fireEvent.click(utils.trigger);
     const listbox = utils.getByRole("listbox");
     // 500 - 40 (control bottom) - 4 (gap) - 8 (margin)
     expect(listbox.style.maxHeight).toBe("448px");
+  });
+
+  it("keeps a minimum list height on a very short viewport", () => {
+    const utils = setup("proj-a");
+    mockTriggerBottom(utils.trigger, 40);
+    setInnerHeight(50);
+    fireEvent.click(utils.trigger);
+    expect(utils.getByRole("listbox").style.maxHeight).toBe("48px");
+  });
+
+  it("re-measures the list height when the window is resized while open", () => {
+    const utils = setup("proj-a");
+    mockTriggerBottom(utils.trigger, 40);
+    setInnerHeight(500);
+    fireEvent.click(utils.trigger);
+    const listbox = utils.getByRole("listbox");
+    expect(listbox.style.maxHeight).toBe("448px");
+
+    setInnerHeight(300);
+    act(() => { window.dispatchEvent(new Event("resize")); });
+    expect(listbox.style.maxHeight).toBe("248px");
+  });
+
+  it("stops listening for resize once closed", () => {
+    const remove = vi.spyOn(window, "removeEventListener");
+    const utils = setup("proj-a");
+    fireEvent.click(utils.trigger);
+    fireEvent.keyDown(utils.trigger, { key: "Escape" });
+    expect(remove).toHaveBeenCalledWith("resize", expect.any(Function));
   });
 
   it("marks the selected project with aria-selected", () => {
@@ -154,27 +199,197 @@ describe("ProjectSelector dropdown (ticket 849)", () => {
     expect(utils.trigger).toHaveAttribute("aria-expanded", "false");
   });
 
-  it("supports type-ahead, cycling through matches and multi-letter prefixes", () => {
+  it("type-ahead cycles through matches when one letter is repeated", () => {
     vi.useFakeTimers();
     const utils = setup("proj-a");
     fireEvent.keyDown(utils.trigger, { key: "Enter" });
 
     fireEvent.keyDown(utils.trigger, { key: "b" });
     expect(activeOptionText(utils)).toBe("Bravo");
-    fireEvent.keyDown(utils.trigger, { key: "b" }); // same letter again: next match
+    fireEvent.keyDown(utils.trigger, { key: "b" }); // no name starts with "bb": next "b"
     expect(activeOptionText(utils)).toBe("Beta");
 
     act(() => { vi.advanceTimersByTime(1000); });
     fireEvent.keyDown(utils.trigger, { key: "c" });
     expect(activeOptionText(utils)).toBe("Charlie");
 
-    act(() => { vi.advanceTimersByTime(1000); });
-    fireEvent.keyDown(utils.trigger, { key: "b" });
-    fireEvent.keyDown(utils.trigger, { key: "e" });
-    expect(activeOptionText(utils)).toBe("Beta");
+    fireEvent.keyDown(utils.trigger, { key: "Enter" });
+    expect(utils.onProjectChange).toHaveBeenCalledWith("proj-d");
+  });
 
+  it("multi-letter type-ahead searches from the active option, not the top", () => {
+    withProjects([
+      { id: "p-bear", name: "Bear" },
+      { id: "p-charlie", name: "Charlie" },
+      { id: "p-bean", name: "Bean" },
+    ]);
+    vi.useFakeTimers();
+    const utils = setup("p-charlie");
+    fireEvent.keyDown(utils.trigger, { key: "Enter" });
+
+    fireEvent.keyDown(utils.trigger, { key: "b" }); // next "b" after Charlie
+    expect(activeOptionText(utils)).toBe("Bean");
+    // "be" matches Bear and Bean; a search from the top would land on Bear.
+    fireEvent.keyDown(utils.trigger, { key: "e" });
+    expect(activeOptionText(utils)).toBe("Bean");
+    fireEvent.keyDown(utils.trigger, { key: "a" });
+    fireEvent.keyDown(utils.trigger, { key: "r" }); // "bear": wraps to Bear
+    expect(activeOptionText(utils)).toBe("Bear");
+  });
+
+  it("a repeated letter reaches a name that starts with it (\"aa\" finds Aaron)", () => {
+    withProjects([
+      { id: "p-alpha", name: "Alpha" },
+      { id: "p-ant", name: "Ant" },
+      { id: "p-apple", name: "Apple" },
+      { id: "p-aaron", name: "Aaron" },
+    ]);
+    vi.useFakeTimers();
+    const utils = setup("p-alpha");
+    fireEvent.keyDown(utils.trigger, { key: "Enter" });
+
+    fireEvent.keyDown(utils.trigger, { key: "a" });
+    expect(activeOptionText(utils)).toBe("Ant");
+    fireEvent.keyDown(utils.trigger, { key: "a" }); // cycling on "a" would give Apple
+    expect(activeOptionText(utils)).toBe("Aaron");
+  });
+
+  it("Space selects the active option when not typing", () => {
+    vi.useFakeTimers();
+    const utils = setup("proj-a");
+    fireEvent.keyDown(utils.trigger, { key: "Enter" });
+    fireEvent.keyDown(utils.trigger, { key: "ArrowDown" });
+    fireEvent.keyDown(utils.trigger, { key: " " });
+    expect(utils.onProjectChange).toHaveBeenCalledWith("proj-b");
+    expect(utils.queryByRole("listbox")).toBeNull();
+  });
+
+  it("Space inside a type-ahead string is part of the name", () => {
+    withProjects([
+      { id: "p-e2e-e", name: "E2E Empty" },
+      { id: "p-e2e-t", name: "E2E Test" },
+      { id: "p-zulu", name: "Zulu" },
+    ]);
+    vi.useFakeTimers();
+    const utils = setup("p-zulu");
+    fireEvent.keyDown(utils.trigger, { key: "Enter" });
+    for (const key of ["e", "2", "e", " ", "t"]) {
+      fireEvent.keyDown(utils.trigger, { key });
+    }
+    expect(utils.getByRole("listbox")).toBeInTheDocument();
+    expect(activeOptionText(utils)).toBe("E2E Test");
+    expect(utils.onProjectChange).not.toHaveBeenCalled();
+  });
+
+  it("type-ahead with no match keeps the active option", () => {
+    const utils = setup("proj-b");
+    fireEvent.keyDown(utils.trigger, { key: "Enter" });
+    fireEvent.keyDown(utils.trigger, { key: "z" });
+    expect(utils.getByRole("listbox")).toBeInTheDocument();
+    expect(activeOptionText(utils)).toBe("Bravo");
+  });
+
+  it("type-ahead with no match on the closed control opens on the selected project", () => {
+    const utils = setup("proj-c");
+    fireEvent.keyDown(utils.trigger, { key: "z" });
+    expect(utils.getByRole("listbox")).toBeInTheDocument();
+    expect(activeOptionText(utils)).toBe("Beta");
+  });
+
+  it("PageUp and PageDown jump to the first and last option", () => {
+    const utils = setup("proj-b");
+    fireEvent.keyDown(utils.trigger, { key: "Enter" });
+    fireEvent.keyDown(utils.trigger, { key: "PageDown" });
+    expect(activeOptionText(utils)).toBe("Charlie");
+    fireEvent.keyDown(utils.trigger, { key: "PageUp" });
+    expect(activeOptionText(utils)).toBe("Alpha");
+  });
+
+  it("ArrowUp opens the closed control on the selected project", () => {
+    const utils = setup("proj-c");
+    fireEvent.keyDown(utils.trigger, { key: "ArrowUp" });
+    expect(utils.getByRole("listbox")).toBeInTheDocument();
+    expect(activeOptionText(utils)).toBe("Beta");
+  });
+
+  it("Home and End open the closed control on the first and last option", () => {
+    const utils = setup("proj-b");
+    fireEvent.keyDown(utils.trigger, { key: "Home" });
+    expect(activeOptionText(utils)).toBe("Alpha");
+    fireEvent.keyDown(utils.trigger, { key: "Escape" });
+    fireEvent.keyDown(utils.trigger, { key: "End" });
+    expect(activeOptionText(utils)).toBe("Charlie");
+  });
+
+  it("Tab closes the list without changing the project", () => {
+    const utils = setup("proj-a");
+    fireEvent.keyDown(utils.trigger, { key: "Enter" });
+    fireEvent.keyDown(utils.trigger, { key: "ArrowDown" });
+    fireEvent.keyDown(utils.trigger, { key: "Tab" });
+    expect(utils.queryByRole("listbox")).toBeNull();
+    expect(utils.onProjectChange).not.toHaveBeenCalled();
+  });
+
+  it("moving the mouse over an option makes it active", () => {
+    const utils = setup("proj-a");
+    fireEvent.click(utils.trigger);
+    fireEvent.mouseMove(utils.getByRole("option", { name: "Beta" }));
+    expect(activeOptionText(utils)).toBe("Beta");
     fireEvent.keyDown(utils.trigger, { key: "Enter" });
     expect(utils.onProjectChange).toHaveBeenCalledWith("proj-c");
+  });
+
+  it("focuses the trigger when the list opens and after choosing", () => {
+    const utils = setup("proj-a");
+    expect(document.activeElement).not.toBe(utils.trigger);
+    fireEvent.click(utils.trigger);
+    expect(document.activeElement).toBe(utils.trigger);
+
+    const focus = vi.spyOn(utils.trigger, "focus");
+    fireEvent.click(utils.getByRole("option", { name: "Bravo" }));
+    expect(focus).toHaveBeenCalled();
+    expect(document.activeElement).toBe(utils.trigger);
+  });
+
+  it("prevents the default of a mousedown on the list so focus stays on the trigger", () => {
+    const utils = setup("proj-a");
+    fireEvent.click(utils.trigger);
+    const listbox = utils.getByRole("listbox");
+    expect(fireEvent.mouseDown(listbox)).toBe(false);
+    expect(fireEvent.mouseDown(utils.getByRole("option", { name: "Bravo" }))).toBe(false);
+  });
+
+  it("a mousedown inside the list does not close it", () => {
+    const utils = setup("proj-a");
+    fireEvent.click(utils.trigger);
+    fireEvent.mouseDown(utils.getByRole("listbox"));
+    fireEvent.mouseDown(utils.getByRole("option", { name: "Beta" }));
+    expect(utils.getByRole("listbox")).toBeInTheDocument();
+  });
+
+  it("closes when focus leaves the component", () => {
+    const outside = document.createElement("button");
+    document.body.appendChild(outside);
+    try {
+      const utils = setup("proj-a");
+      fireEvent.click(utils.trigger);
+      fireEvent.blur(utils.trigger, { relatedTarget: utils.getByRole("listbox") });
+      expect(utils.getByRole("listbox")).toBeInTheDocument();
+      fireEvent.blur(utils.trigger, { relatedTarget: outside });
+      expect(utils.queryByRole("listbox")).toBeNull();
+      expect(utils.onProjectChange).not.toHaveBeenCalled();
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it("sets aria-controls only while the list is open", () => {
+    const utils = setup("proj-a");
+    expect(utils.trigger).not.toHaveAttribute("aria-controls");
+    fireEvent.click(utils.trigger);
+    expect(utils.trigger).toHaveAttribute("aria-controls", utils.getByRole("listbox").id);
+    fireEvent.keyDown(utils.trigger, { key: "Escape" });
+    expect(utils.trigger).not.toHaveAttribute("aria-controls");
   });
 
   it("type-ahead on the closed control opens the list on the match", () => {
@@ -212,12 +427,14 @@ describe("ProjectSelector project id validation", () => {
     expect(onProjectChange).toHaveBeenCalledWith("proj-a");
   });
 
-  it("only offers ids from the projects list", () => {
-    const utils = setup("proj-a");
+  it("disables the control when there are no projects, so no empty list opens", () => {
+    withProjects([]);
+    const utils = setup(null);
+    expect(utils.trigger).toBeDisabled();
     fireEvent.click(utils.trigger);
-    for (const option of utils.getAllByRole("option")) {
-      expect(PROJECTS.some((p) => option.getAttribute("data-value") === p.id)).toBe(true);
-    }
+    fireEvent.keyDown(utils.trigger, { key: "ArrowDown" });
+    expect(utils.queryByRole("listbox")).toBeNull();
+    expect(utils.onProjectChange).not.toHaveBeenCalled();
   });
 
   it("shows a loading placeholder while projects load", () => {

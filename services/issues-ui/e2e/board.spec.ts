@@ -178,7 +178,8 @@ test.describe("project selector", () => {
   });
 
   test("dropdown opens below the control and fits in the viewport", async ({ page }) => {
-    // Select the last project, the case where the native macOS popup opened upward (ticket 849).
+    // Open with "E2E Test Project" selected, the last of the two seeded projects
+    // alphabetically: the case where the native macOS popup opened upward (ticket 849).
     await page.goto("/projects/e2e-test-project");
     const selector = page.getByTestId("project-selector");
     await expect(selector).toBeVisible();
@@ -200,12 +201,42 @@ test.describe("project selector", () => {
     await expect(list).not.toBeVisible();
     await expect(page).toHaveURL(/\/projects\/e2e-test-project$/);
 
-    // Keyboard: type-ahead + Enter switches project.
+    // Keyboard: ArrowDown opens on the selected (last) project, ArrowUp moves to
+    // "E2E Empty Project", Enter switches to it.
     await selector.focus();
     await page.keyboard.press("ArrowDown");
-    await page.keyboard.type("E2E E");
+    await expect(list).toBeVisible();
+    await page.keyboard.press("ArrowUp");
     await page.keyboard.press("Enter");
+    await expect(list).not.toBeVisible();
     await expect(page).toHaveURL(/\/projects\/e2e-test-project-2/);
+  });
+
+  test("dropdown on a short viewport opens below the control and scrolls inside", async ({ page }) => {
+    await page.goto("/projects/e2e-test-project");
+    const selector = page.getByTestId("project-selector");
+    await expect(selector).toBeVisible();
+    const before = (await selector.boundingBox())!;
+    // Leave about 50px below the control (after the 4px gap and 8px margin):
+    // less than the two seeded options need.
+    const width = page.viewportSize()!.width;
+    const height = Math.ceil(before.y + before.height) + 4 + 8 + 50;
+    await page.setViewportSize({ width, height });
+
+    await selector.click();
+    const list = page.getByTestId("project-selector-list");
+    await expect(list).toBeVisible();
+    const trigger = (await selector.boundingBox())!;
+    const box = (await list.boundingBox())!;
+    expect(box.y).toBeGreaterThanOrEqual(trigger.y + trigger.height);
+    expect(box.y + box.height).toBeLessThanOrEqual(height);
+    const scrolls = await list.evaluate((el) => el.scrollHeight > el.clientHeight);
+    expect(scrolls).toBe(true);
+
+    // The last option is reachable by scrolling the list itself.
+    await list.getByRole("option", { name: "E2E Test Project", exact: true }).scrollIntoViewIfNeeded();
+    const scrollTop = await list.evaluate((el) => el.scrollTop);
+    expect(scrollTop).toBeGreaterThan(0);
   });
 
   test("invalid project ID in URL redirects to valid project", async ({
