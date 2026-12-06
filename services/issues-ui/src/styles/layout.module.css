@@ -91,7 +91,15 @@
   background: rgba(255, 255, 255, 0.25);
 }
 
+.projectSelectorRoot {
+  position: relative;
+}
+
 .projectSelector {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
   background: rgba(255, 255, 255, 0.15);
   color: #fff;
   border: 1px solid rgba(255, 255, 255, 0.25);
@@ -99,13 +107,78 @@
   padding: 0.3rem 0.5rem;
   font-size: 0.85rem;
   font-family: inherit;
+  line-height: 1.2;
   cursor: pointer;
   min-width: 140px;
+  max-width: 260px;
 }
 
-.projectSelector option {
-  background: var(--primary-dark);
-  color: #fff;
+.projectSelector:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.projectSelector:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.8);
+  outline-offset: 1px;
+}
+
+.projectSelectorLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.projectSelectorChevron {
+  flex-shrink: 0;
+  opacity: 0.8;
+}
+
+/* Opens below the control, like a traditional dropdown (ticket 849).
+   max-height is set inline from the space below the control; 70vh is a fallback. */
+.projectSelectorList {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 100%;
+  max-width: calc(100vw - 32px);
+  max-height: 70vh;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0.25rem 0;
+  list-style: none;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  z-index: 100;
+  outline: none;
+}
+
+.projectSelectorOption {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.4rem 0.75rem 0.4rem 0.5rem;
+  font-size: 0.85rem;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+
+.projectSelectorOption[data-active] {
+  background: rgba(128, 128, 128, 0.15);
+}
+
+.projectSelectorOption[aria-selected="true"] {
+  font-weight: 600;
+  color: var(--primary-light);
+}
+
+.projectSelectorCheck {
+  display: inline-flex;
+  width: 14px;
+  flex-shrink: 0;
 }
 
 .projectLoading {

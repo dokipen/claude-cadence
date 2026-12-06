@@ -1,4 +1,14 @@
+import type { Page } from "@playwright/test";
 import { test, expect } from "./fixtures/auth";
+
+/** Pick a project from the header's custom dropdown (it is not a native select). */
+async function selectProject(page: Page, name: string) {
+  await page.getByTestId("project-selector").click();
+  await page
+    .getByTestId("project-selector-list")
+    .getByRole("option", { name, exact: true })
+    .click();
+}
 
 test.describe("kanban board", () => {
   test.beforeEach(async ({ page }) => {
@@ -119,8 +129,7 @@ test.describe("kanban board", () => {
 
   test("empty column shows empty state message", async ({ page }) => {
     // Switch to the second project which has only a BACKLOG ticket
-    const selector = page.getByTestId("project-selector");
-    await selector.selectOption({ label: "E2E Empty Project" });
+    await selectProject(page, "E2E Empty Project");
 
     await expect(page.getByTestId("count-BACKLOG")).toHaveText("1");
     await expect(page.getByTestId("empty-REFINED")).toBeVisible();
@@ -157,8 +166,7 @@ test.describe("project selector", () => {
     ).toBeVisible();
 
     // Switch to second project
-    const selector = page.getByTestId("project-selector");
-    await selector.selectOption({ label: "E2E Empty Project" });
+    await selectProject(page, "E2E Empty Project");
 
     // Second project ticket visible, first project ticket gone
     await expect(
@@ -169,6 +177,87 @@ test.describe("project selector", () => {
     ).not.toBeVisible();
   });
 
+  test("dropdown opens below the control and fits in the viewport", async ({ page }) => {
+    // Open with "E2E Test Project" selected, the last of the two seeded projects
+    // alphabetically: the case where the native macOS popup opened upward (ticket 849).
+    await page.goto("/projects/e2e-test-project");
+    const selector = page.getByTestId("project-selector");
+    await expect(selector).toBeVisible();
+    await selector.click();
+
+    const list = page.getByTestId("project-selector-list");
+    await expect(list).toBeVisible();
+    const trigger = (await selector.boundingBox())!;
+    const box = (await list.boundingBox())!;
+    expect(box.y).toBeGreaterThanOrEqual(trigger.y + trigger.height);
+    expect(box.y + box.height).toBeLessThanOrEqual(page.viewportSize()!.height);
+    // No scrolling needed for a normal number of projects.
+    const scrolls = await list.evaluate((el) => el.scrollHeight > el.clientHeight);
+    expect(scrolls).toBe(false);
+    await expect(list.getByRole("option", { selected: true })).toHaveCount(1);
+
+    // Keyboard: Escape closes without switching.
+    await page.keyboard.press("Escape");
+    await expect(list).not.toBeVisible();
+    await expect(page).toHaveURL(/\/projects\/e2e-test-project$/);
+
+    // Keyboard: ArrowDown opens on the selected (last) project, ArrowUp moves to
+    // "E2E Empty Project", Enter switches to it.
+    await selector.focus();
+    await page.keyboard.press("ArrowDown");
+    await expect(list).toBeVisible();
+    await page.keyboard.press("ArrowUp");
+    await page.keyboard.press("Enter");
+    await expect(list).not.toBeVisible();
+    await expect(page).toHaveURL(/\/projects\/e2e-test-project-2/);
+  });
+
+  test("dropdown on a short viewport opens below the control and scrolls inside", async ({ page }) => {
+    await page.goto("/projects/e2e-test-project");
+    const selector = page.getByTestId("project-selector");
+    await expect(selector).toBeVisible();
+    const before = (await selector.boundingBox())!;
+    // Leave about 50px below the control (after the 4px gap and 8px margin):
+    // less than the two seeded options need.
+    const width = page.viewportSize()!.width;
+    const height = Math.ceil(before.y + before.height) + 4 + 8 + 50;
+    await page.setViewportSize({ width, height });
+
+    await selector.click();
+    const list = page.getByTestId("project-selector-list");
+    await expect(list).toBeVisible();
+    const trigger = (await selector.boundingBox())!;
+    const box = (await list.boundingBox())!;
+    expect(box.y).toBeGreaterThanOrEqual(trigger.y + trigger.height);
+    expect(box.y + box.height).toBeLessThanOrEqual(height);
+    // Two seeded options (about 30px each plus list padding) don't fit in the
+    // ~50px left, so the list must scroll.
+    const scrolls = await list.evaluate((el) => el.scrollHeight > el.clientHeight);
+    expect(scrolls).toBe(true);
+
+    // The list's visible area: its box minus the borders.
+    const visible = await list.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { top: r.top + el.clientTop, bottom: r.top + el.clientTop + el.clientHeight };
+    });
+    const inside = async (name: string) => {
+      const opt = (await list.getByRole("option", { name, exact: true }).boundingBox())!;
+      return opt.y >= visible.top - 0.5 && opt.y + opt.height <= visible.bottom + 0.5;
+    };
+
+    // On open, the selected (last) option is scrolled into the visible area.
+    expect(await inside("E2E Test Project")).toBe(true);
+    expect(await inside("E2E Empty Project")).toBe(false);
+    const openScrollTop = await list.evaluate((el) => el.scrollTop);
+    expect(openScrollTop).toBeGreaterThan(0);
+
+    // The first option is reachable by scrolling the list itself.
+    await list.getByRole("option", { name: "E2E Empty Project", exact: true }).scrollIntoViewIfNeeded();
+    expect(await inside("E2E Empty Project")).toBe(true);
+    // (scrollIntoView may leave the list's top padding above it, so not exactly 0.)
+    expect(await list.evaluate((el) => el.scrollTop)).toBeLessThan(openScrollTop);
+  });
+
   test("invalid project ID in URL redirects to valid project", async ({
     page,
   }) => {
@@ -177,7 +266,7 @@ test.describe("project selector", () => {
 
     // Should fall back to first valid project alphabetically ("E2E Empty Project" = e2e-test-project-2)
     const selector = page.getByTestId("project-selector");
-    await expect(selector).toHaveValue("e2e-test-project-2");
+    await expect(selector).toHaveAttribute("data-value", "e2e-test-project-2");
     await expect(page).toHaveURL(/\/projects\/e2e-test-project-2/);
   });
 
@@ -186,8 +275,7 @@ test.describe("project selector", () => {
     await expect(page.getByTestId("kanban-board")).toBeVisible();
 
     // Switch to second project
-    const selector = page.getByTestId("project-selector");
-    await selector.selectOption({ label: "E2E Empty Project" });
+    await selectProject(page, "E2E Empty Project");
     await expect(
       page.getByTestId("column-BACKLOG").getByText("Other project ticket"),
     ).toBeVisible();
