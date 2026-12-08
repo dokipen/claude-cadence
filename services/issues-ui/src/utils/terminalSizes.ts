@@ -19,6 +19,14 @@ type Listener = (size: TerminalSize | undefined) => void;
 const sizes = new Map<string, Map<symbol, TerminalSize>>();
 const listeners = new Map<string, Set<Listener>>();
 
+// key -> the last size any window of this tab set for the session, kept after
+// the window closes. Closing a window does not resize the PTY, so this is the
+// PTY's size unless another client has resized it since. The hover preview
+// falls back to it when agentd sends no size frame (builds before #834, #850).
+// Oldest-updated entries are dropped past MAX_LAST_SIZES.
+const lastSizes = new Map<string, TerminalSize>();
+const MAX_LAST_SIZES = 256;
+
 /** Key for a session, matching SessionList's sessionKey format. */
 export function terminalSizeKey(agentName: string, sessionId: string): string {
   return `${agentName}:${sessionId}`;
@@ -36,7 +44,17 @@ export function getTerminalSize(key: string): TerminalSize | undefined {
   // entry is the most recently updated owner.
   let last: TerminalSize | undefined;
   for (const s of owners.values()) last = s;
-  return last;
+  return last ? { ...last } : undefined;
+}
+
+// Record size as the session's last size and mark it most recently used.
+function rememberSize(key: string, size: TerminalSize): void {
+  lastSizes.delete(key);
+  lastSizes.set(key, { cols: size.cols, rows: size.rows });
+  if (lastSizes.size > MAX_LAST_SIZES) {
+    const oldest = lastSizes.keys().next().value;
+    if (oldest !== undefined) lastSizes.delete(oldest);
+  }
 }
 
 export function setTerminalSize(key: string, owner: symbol, size: TerminalSize): void {
@@ -50,12 +68,27 @@ export function setTerminalSize(key: string, owner: symbol, size: TerminalSize):
   if (prev && prev.cols === size.cols && prev.rows === size.rows) return;
   owners.delete(owner);
   owners.set(owner, { cols: size.cols, rows: size.rows });
+  rememberSize(key, size);
   notify(key);
+}
+
+/**
+ * The size of the session's most recently closed window of this tab, or,
+ * while windows are open, the last size one of them set. Undefined if no
+ * window ever showed the session.
+ */
+export function getLastTerminalSize(key: string): TerminalSize | undefined {
+  const size = lastSizes.get(key);
+  return size ? { ...size } : undefined;
 }
 
 export function clearTerminalSize(key: string, owner: symbol): void {
   const owners = sizes.get(key);
-  if (!owners || !owners.delete(owner)) return;
+  const removed = owners?.get(owner);
+  if (!owners || !removed || !owners.delete(owner)) return;
+  // The PTY keeps the closing window's size, so record it (and refresh its
+  // LRU position: a window that never changed size may have aged out).
+  rememberSize(key, removed);
   if (owners.size === 0) sizes.delete(key);
   notify(key);
 }
@@ -77,4 +110,5 @@ export function subscribeTerminalSize(key: string, cb: Listener): () => void {
 export function resetTerminalSizes(): void {
   sizes.clear();
   listeners.clear();
+  lastSizes.clear();
 }
