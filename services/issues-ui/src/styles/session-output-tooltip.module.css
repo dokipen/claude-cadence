@@ -22,14 +22,3 @@
   height: 100%;
   overflow: hidden;
 }
-
-/* Read-only preview with pointer-events: none — a scrollbar can't be used and
- * would only overlay (and with the native viewport scrollbar, eat) the
- * rightmost columns of the scaled screen (#834). */
-.terminal :global(.xterm-viewport) {
-  overflow: hidden;
-}
-
-.terminal :global(.xterm-scrollable-element) > :global(.scrollbar) {
-  display: none;
-}

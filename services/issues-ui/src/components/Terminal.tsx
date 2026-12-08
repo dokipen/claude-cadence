@@ -112,8 +112,8 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
   // set to true around programmatic scrollToLine calls to prevent onScroll from overwriting the user's tracked position
   const suppressScrollTrackingRef = useRef(false);
   const [connState, setConnState] = useState<ConnectionState>("connecting");
-  // Identifies this terminal in the shared size registry, which hover
-  // previews read so they never resize a PTY this window owns (#821).
+  // Identifies this terminal in the shared size registry. Hover previews
+  // read it and show nothing for a session whose window is open (#852).
   const sizeOwnerRef = useRef(Symbol("terminal"));
   const sizeKeyRef = useRef<string | null>(null);
 
