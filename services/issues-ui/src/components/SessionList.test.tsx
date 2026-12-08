@@ -721,39 +721,15 @@ describe("SessionList", () => {
     expect(container?.hasAttribute("inert")).toBe(true);
   });
 
-  describe("stale network badge (#835)", () => {
-    it("shows the badge with an explanatory tooltip when staleNetwork is true", () => {
-      const s = makeSession("stale-1", "agent-a");
-      s.session.staleNetwork = true;
-      const { getByTestId } = render(
-        <SessionList {...defaultProps} agents={[makeAgent("agent-a")]} sessions={[s]} />,
-      );
-      const badge = getByTestId("stale-network-badge");
-      expect(badge.textContent).toBe("lost LAN");
-      expect(badge.getAttribute("title")).toContain("Local Network access");
-      expect(badge.getAttribute("title")).toContain("Recreate it");
-    });
-
-    it("does not show the badge when staleNetwork is false", () => {
-      const s = makeSession("fresh-1", "agent-a");
-      s.session.staleNetwork = false;
-      const { queryByTestId, getAllByTestId } = render(
-        <SessionList {...defaultProps} agents={[makeAgent("agent-a")]} sessions={[s]} />,
-      );
-      expect(getAllByTestId("sidebar-session")).toHaveLength(1);
-      expect(queryByTestId("stale-network-badge")).toBeNull();
-    });
-
-    it("does not show the badge when staleNetwork is unset", () => {
-      const { queryByTestId, getAllByTestId } = render(
-        <SessionList
-          {...defaultProps}
-          agents={[makeAgent("agent-a")]}
-          sessions={[makeSession("fresh-2", "agent-a")]}
-        />,
-      );
-      expect(getAllByTestId("sidebar-session")).toHaveLength(1);
-      expect(queryByTestId("stale-network-badge")).toBeNull();
-    });
+  // The "lost LAN" badge (#835) was removed (#853): surviving sessions keep
+  // Local Network access with a signed agentd.
+  it("shows no lost-LAN badge even when staleNetwork is true", () => {
+    const s = makeSession("stale-1", "agent-a");
+    s.session.staleNetwork = true;
+    const { queryByText, getAllByTestId } = render(
+      <SessionList {...defaultProps} agents={[makeAgent("agent-a")]} sessions={[s]} />,
+    );
+    expect(getAllByTestId("sidebar-session")).toHaveLength(1);
+    expect(queryByText("lost LAN")).toBeNull();
   });
 });

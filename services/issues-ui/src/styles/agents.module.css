@@ -572,19 +572,6 @@
   white-space: nowrap;
 }
 
-/* Session predates the current agentd start and lost LAN access (#835). */
-.staleNetworkBadge {
-  flex-shrink: 0;
-  margin-left: 0.35rem;
-  padding: 0 4px;
-  border: 1px solid var(--amber);
-  border-radius: 3px;
-  color: var(--amber);
-  font-size: 0.6rem;
-  line-height: 1.4;
-  white-space: nowrap;
-}
-
 /* Tiling container */
 .tilingContainer {
   flex: 1;
