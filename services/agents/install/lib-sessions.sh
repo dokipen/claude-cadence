@@ -4,6 +4,39 @@
 # hosts over ssh via `declare -f`, so they must be self-contained and must not
 # depend on any other function or variable in the calling script.
 
+# session_dir <config> [sudo] — print agentd's session.dir from <config>
+# (~/ expanded), with live_sessions' exit statuses: 2 = not configured
+# (no config, no session.dir, missing directory), 3 = sudo failed.
+session_dir() {
+    local config="$1" use_sudo="${2:-}"
+    _run() { if [[ "$use_sudo" == "sudo" ]]; then sudo "$@"; else "$@"; fi; }
+
+    if [[ "$use_sudo" == "sudo" ]]; then
+        sudo true 2>/dev/null || return 3
+    fi
+    _run test -f "$config" 2>/dev/null || return 2
+
+    local dir
+    dir="$(_run cat "$config" 2>/dev/null | awk '
+        /^session:/ { in_s = 1; next }
+        /^[^ \t#]/ { in_s = 0 }
+        in_s && /^[ \t]+dir:/ {
+            sub(/^[^:]*:[ \t]*/, "")
+            sub(/[ \t]*#.*$/, "")
+            gsub(/["\047]/, "")
+            print
+            exit
+        }')"
+    [[ -z "$dir" ]] && return 2
+    # shellcheck disable=SC2088  # literal ~ match is intentional
+    if [[ "$dir" == "~/"* ]]; then
+        [[ "$use_sudo" == "sudo" ]] && return 2
+        dir="$HOME/${dir#\~/}"
+    fi
+    _run test -d "$dir" 2>/dev/null || return 2
+    printf '%s\n' "$dir"
+}
+
 # live_sessions <config-path> [sudo]
 #
 # Reads session.dir from the agentd config, scans the persisted session JSON
@@ -32,32 +65,10 @@
 # configured (no config, no session.dir, missing directory), 3 = the probe
 # itself failed (sudo failure, unreadable directory).
 live_sessions() {
-    local config="$1" use_sudo="${2:-}"
+    local config="$1" use_sudo="${2:-}" dir status=0
     _run() { if [[ "$use_sudo" == "sudo" ]]; then sudo "$@"; else "$@"; fi; }
-
-    if [[ "$use_sudo" == "sudo" ]]; then
-        sudo true 2>/dev/null || return 3
-    fi
-    _run test -f "$config" 2>/dev/null || return 2
-
-    local dir
-    dir="$(_run cat "$config" 2>/dev/null | awk '
-        /^session:/ { in_s = 1; next }
-        /^[^ \t#]/ { in_s = 0 }
-        in_s && /^[ \t]+dir:/ {
-            sub(/^[^:]*:[ \t]*/, "")
-            sub(/[ \t]*#.*$/, "")
-            gsub(/["\047]/, "")
-            print
-            exit
-        }')"
-    [[ -z "$dir" ]] && return 2
-    # shellcheck disable=SC2088  # literal ~ match is intentional
-    if [[ "$dir" == "~/"* ]]; then
-        [[ "$use_sudo" == "sudo" ]] && return 2
-        dir="$HOME/${dir#\~/}"
-    fi
-    _run test -d "$dir" 2>/dev/null || return 2
+    dir="$(session_dir "$config" "$use_sudo")" || status=$?
+    [[ "$status" -eq 0 ]] || return "$status"
 
     local f content state pid hpid hsock holder name id files
     files="$(_run find "$dir" -maxdepth 1 -type f -name '*.json' 2>/dev/null)" || return 3
