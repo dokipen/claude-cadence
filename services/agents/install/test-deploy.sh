@@ -263,13 +263,24 @@ run() {
 calls() { cat "$CALLS" 2>/dev/null || true; }
 logpath() { printf '%s\n' "$out" | sed -n 's/^DEPLOY_LOG=//p'; }
 
-# 1. Inside a session, local, without --detach: refuse before doing anything.
-reset
+# 1. Inside a session without a PTY holder, local, without --detach: refuse
+#    before agentd is stopped (#851: only holder-less callers are refused).
+reset; live_caller
 run AGENTD_SESSION_ID="$CALLER" -- --force
-check "in-session foreground deploy refused" 1 "$rc"
+check "holder-less in-session foreground deploy refused" 1 "$rc"
 has "refusal explains --detach" "--detach" "$out"
 has "refusal names the session" "$CALLER" "$out"
-check "refusal runs no commands" "" "$(calls)"
+has "refusal says no holder" "has no PTY holder" "$out"
+lacks "refusal stops nothing (no bootout)" "bootout" "$(calls)"
+lacks "refusal starts nothing (no bootstrap)" "bootstrap" "$(calls)"
+
+# 1b. Inside a session that is not among this agentd's live sessions (e.g. a
+#     session on another host): a foreground local deploy is allowed.
+reset
+run AGENTD_SESSION_ID="$CALLER" -- --force
+check "unlisted in-session caller allowed" 0 "$rc"
+has "unlisted caller deploy completes" "Deploy complete!" "$out"
+lacks "unlisted caller not refused" "has no PTY holder" "$out"
 
 # 2. --detach on macOS: one-shot launchd job, no KeepAlive, never submit.
 reset
@@ -350,6 +361,13 @@ check "holder caller without --force proceeds" 0 "$rc"
 has "holder caller listed as surviving" "keep running across the restart" "$out"
 lacks "no will-die warning for holder caller" "will die" "$out"
 
+# 6c. Holder caller, foreground (no --detach): allowed (#851).
+run AGENTD_SESSION_ID="$CALLER" -- --force
+check "holder caller foreground deploy allowed" 0 "$rc"
+has "holder caller foreground completes" "Deploy complete!" "$out"
+lacks "holder caller foreground not refused" "Re-run with --detach" "$out"
+has "holder caller marked" "holder $FAKE_HOLDER, pid $$)  <-- caller" "$out"
+
 # 7. A previous detached deploy still running: refuse.
 reset
 run AGENTD_DEPLOY_OS=Darwin STUB_PRINT="	pid = 4242" -- --detach
@@ -412,6 +430,7 @@ run AGENTD_DEPLOY_CALLER_SESSION="$CALLER" AGENTD_DEPLOY_HUB_TOKEN_FILE="$tokfil
 check "child deploy exit" 0 "$rc"
 has "child completes" "Deploy complete!" "$out"
 lacks "child not refused as in-session" "Running inside agentd session" "$out"
+lacks "child not refused as holder-less caller" "Re-run with --detach" "$out"
 has "child marks caller" "<-- caller" "$out"
 has "child warns caller dies" "calling session $CALLER: it has no PTY holder and will die" "$out"
 check "token file consumed" "no" "$(exists "$tokfile")"
@@ -477,8 +496,14 @@ check "token file deleted despite build failure" "no" "$(exists "$tokfile")"
 reset
 run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_HUB_TOKEN=tok STUB_SSH_LIVE="lead-722 ($CALLER, pid 7)" -- --host remote1 --force
 check "remote deploy of caller's own host refused" 1 "$rc"
-has "explains caller runs there" "runs on remote1" "$out"
+has "explains caller runs there" "runs on remote1 and has no PTY holder" "$out"
 lacks "nothing stopped" "systemctl stop" "$(calls)"
+
+# 15b. Remote, in-session, caller on the target host WITH a holder: allowed (#851).
+reset
+run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_HUB_TOKEN=tok STUB_SSH_LIVE="lead-722 ($CALLER, holder 9, pid 7)" -- --host remote1
+check "remote deploy of caller's host with holder allowed" 0 "$rc"
+has "remote holder-caller deploy completes" "Deploy complete!" "$out"
 
 # 16. Remote, in-session, caller elsewhere: allowed (no self-kill).
 reset

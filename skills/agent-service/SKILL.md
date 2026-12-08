@@ -298,22 +298,30 @@ To run one test on another host (iOS Simulator, or an Android device plugged int
 
 ## Deploying agentd From an Agent Session
 
-Restarting agentd terminates **every** live session, including the one doing the
-deploy. A foreground `services/agents/install/deploy.sh` run from a session dies
+Restarting agentd ends every live session that has no PTY holder. Sessions with
+a holder keep running across the restart. A foreground
+`services/agents/install/deploy.sh` run from a session without a holder dies
 partway through and can leave agentd stopped. So when `$AGENTD_SESSION_ID` is
-set, `deploy.sh` refuses a local deploy, or a `--host` deploy to the host
-running your session, unless `--detach` is given:
+set and your session has no holder, `deploy.sh` refuses a local deploy, or a
+`--host` deploy to the host running your session, unless `--detach` is given.
+A local foreground deploy is also refused if the live-session check fails. A
+session with a holder can deploy in the foreground:
 
 ```bash
+# Session with a PTY holder:
+bash services/agents/install/deploy.sh --name mac
+# Session without one:
 bash services/agents/install/deploy.sh --name mac --detach --force
 ```
 
 See the `deploy-agentd` skill for the full procedure, including macOS code signing (without it agentd loses its Local Network permission on every deploy).
 
 `--detach` runs the deploy exactly once, as a one-shot launchd job on macOS or
-`systemd-run --user --collect` on Linux, and prints `DEPLOY_LOG=<path>`. Your
-session will end if the deploy restarts the agentd hosting it. Check the log from
-a new session.
+`systemd-run --user --collect` on Linux, and prints `DEPLOY_LOG=<path>`. A
+session without a holder ends when the deploy restarts the agentd hosting it.
+Check the log from a new session. A detached deploy can't prompt for sudo, so
+when the binary lives in a root-owned dir (the `install.sh` layout,
+`/usr/local/bin`) run it in the foreground from a session with a holder.
 
 - **Never** use `launchctl submit` to background a deploy (or any one-shot job). Submitted jobs are KeepAlive and re-run the command until removed, restarting agentd in a loop.
 - **Never** run a deploy against the installed agentd to "test" something. Use the sandbox overrides documented in `deploy.sh`: all five `AGENTD_*` path and label overrides, a throwaway config with an unreachable hub URL, and `AGENTD_DEPLOY_HUB_TOKEN`. Or run `install/test-deploy.sh`.

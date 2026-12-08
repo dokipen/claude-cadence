@@ -21,9 +21,13 @@ set -euo pipefail
 #                deploy refuses while any are live.
 #   --detach     Run the deploy once, detached from the caller's process tree, and
 #                print the log path. Required when run from inside an agentd
-#                session ($AGENTD_SESSION_ID set): restarting agentd can kill the
-#                caller's own session, and with it a non-detached deploy, which can
-#                leave agentd stopped. macOS: one-shot launchd job (no KeepAlive).
+#                session ($AGENTD_SESSION_ID set) that has no PTY holder, or whose
+#                holder can't be checked: restarting agentd kills such a session,
+#                and with it a non-detached deploy, which can leave agentd stopped.
+#                A session with a holder (#700) survives the restart and can
+#                deploy in the foreground (#851). For --host, this applies when
+#                the caller's session runs on that host.
+#                macOS: one-shot launchd job (no KeepAlive).
 #                Linux: systemd-run --user --collect.
 #                Never use `launchctl submit` for this: submitted jobs are
 #                KeepAlive and re-run the deploy (restarting agentd) until removed.
@@ -156,9 +160,26 @@ mark_caller() {
 # warn_caller <marked-live-sessions-output> — only reached when the guard let
 # the deploy continue, i.e. no live sessions or --force.
 warn_caller() {
-    if [[ -n "$CALLER_SESSION" && "$1" == *"<-- caller"* ]] &&
-        ! printf '%s\n' "$1" | grep -qE ', holder [0-9]+, pid [0-9]+\)  <-- caller: [^()]*$'; then
+    if [[ -n "$CALLER_SESSION" ]] && caller_lacks_holder "$1"; then
         warn "This includes the calling session $CALLER_SESSION: it has no PTY holder and will die when agentd stops."
+    fi
+}
+
+# caller_lacks_holder <marked-live-sessions-output> — true if the session
+# running this deploy is listed as live without a PTY holder.
+caller_lacks_holder() {
+    [[ "$1" == *"<-- caller"* ]] &&
+        ! printf '%s\n' "$1" | grep -qE ', holder [0-9]+, pid [0-9]+\)  <-- caller: [^()]*$'
+}
+
+# refuse_unheld_caller <marked-live-sessions-output> <where> — a foreground
+# deploy run from a session WITHOUT a PTY holder dies with that session when
+# agentd stops, and can leave agentd stopped. Sessions with a holder (#700)
+# survive the restart, so a foreground deploy from one is allowed (#851).
+refuse_unheld_caller() {
+    [[ "$DETACH" != "true" && -n "${AGENTD_SESSION_ID:-}" ]] || return 0
+    if caller_lacks_holder "$1"; then
+        error "This session ($AGENTD_SESSION_ID) runs on $2 and has no PTY holder: restarting agentd ends it, and this deploy would die with it (possibly leaving agentd stopped). Re-run with --detach (plus --force to accept ending sessions without a holder) and read the printed log path. Never use 'launchctl submit': its jobs are KeepAlive and re-run the deploy until removed."
     fi
 }
 
@@ -167,6 +188,11 @@ check_live_local() {
     info "Checking for live sessions..."
     live="$(live_sessions "$config_file")" || status=$?
     live="$(mark_caller "$live")"
+    # Fail closed when the probe can't tell whether the caller has a holder.
+    if [[ "$status" -ne 0 && "$DETACH" != "true" && -n "${AGENTD_SESSION_ID:-}" ]]; then
+        error "Running inside agentd session $AGENTD_SESSION_ID and could not check whether it has a PTY holder (live-session probe status $status). Re-run with --detach and read the printed log path."
+    fi
+    refuse_unheld_caller "$live" "localhost"
     guard_live_sessions "$FORCE" "localhost" "$live" "$status"
     warn_caller "$live"
     if [[ "$status" -eq 0 ]]; then LIVE_BEFORE_RESTART="$live"; fi
@@ -198,9 +224,7 @@ check_live_remote() {
     live="$(printf '%s\nlive_sessions %q sudo\n' "$(declare -f live_sessions)" "$remote_config" | ssh -- "$HOST" bash -s)" || status=$?
     live="$(mark_caller "$live")"
     # ssh exit 255 means the connection itself failed: guard treats it as a probe failure.
-    if [[ "$DETACH" != "true" && -n "${AGENTD_SESSION_ID:-}" && "$live" == *"<-- caller"* ]]; then
-        error "This session ($AGENTD_SESSION_ID) runs on $HOST: restarting its agentd can kill this deploy midway. Re-run with --detach."
-    fi
+    refuse_unheld_caller "$live" "$HOST"
     guard_live_sessions "$FORCE" "$HOST" "$live" "$status"
     warn_caller "$live"
 }
@@ -329,15 +353,9 @@ fi
 
 validate_yaml_string "$HUB_URL" "hub-url"
 
-# --- Refuse to kill our own caller ---
-# Restarting the local agentd ends every session that has no PTY holder (#700),
-# and the one running this script may be one of them; a foreground deploy then
-# dies with it and can leave agentd stopped. Kept even for holder sessions: the
-# deploy must not depend on its caller surviving. (Remote deploys are refused
-# only if the caller lives on $HOST; see check_live_remote.)
-if [[ "$MODE" == "local" && -n "${AGENTD_SESSION_ID:-}" && "$DETACH" != "true" ]]; then
-    error "Running inside agentd session $AGENTD_SESSION_ID. Restarting agentd ends this session if it has no PTY holder (started before the holder upgrade), and this deploy would die with it (possibly leaving agentd stopped). Re-run with --detach (plus --force to accept ending sessions without a holder) and read the printed log path. Never use 'launchctl submit': its jobs are KeepAlive and re-run the deploy until removed."
-fi
+# A deploy run from inside an agentd session is refused only if that session
+# has no PTY holder (refuse_unheld_caller, called from check_live_local and
+# check_live_remote before anything is stopped, #851).
 
 # --- Sandbox overrides: all or nothing; labels must be plain names ---
 SANDBOX="false"

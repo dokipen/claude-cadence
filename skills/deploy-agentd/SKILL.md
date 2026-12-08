@@ -16,11 +16,17 @@ description: >
 
 - **Deploy from an up-to-date main checkout**, not a feature branch. The script builds whatever is checked out.
 - **Never deploy to "test" a change.** QA happens on throwaway instances (sandbox overrides, `install/test-deploy.sh`, `commands/lead/scripts/qa-agent-services.sh`). A real deploy restarts the installed agentd.
-- **Inside an agent session** (`$AGENTD_SESSION_ID` is set), a local deploy, or a `--host` deploy to the host running your session, is refused without `--detach`. Restarting agentd can end your own session.
+- **Inside an agent session** (`$AGENTD_SESSION_ID` is set), a foreground local deploy, or a `--host` deploy to the host running your session, is refused only if your session has **no PTY holder**: restarting agentd ends such a session, and the deploy would die with it. A session with a holder survives the restart, so it can deploy in the foreground. A local foreground deploy is also refused when the live-session check fails, since it can't tell whether your session has a holder.
 
 ## Run it
 
-Local Mac, from inside a session:
+Local Mac, from a terminal or a session with a PTY holder:
+
+```bash
+bash services/agents/install/deploy.sh --name mac
+```
+
+Local Mac, from a session without a PTY holder (the deploy refuses a foreground run and says so):
 
 ```bash
 bash services/agents/install/deploy.sh --name mac --detach --force
@@ -32,7 +38,8 @@ Remote Linux host:
 bash services/agents/install/deploy.sh --name bootsy --host bootsy
 ```
 
-- `--detach` runs the deploy once as a one-shot launchd job (macOS) or `systemd-run --user --collect` unit (Linux) and prints `DEPLOY_LOG=<path>`. Read that log afterwards, from a new session if yours ended.
+- `--detach` runs the deploy once as a one-shot launchd job (macOS) or `systemd-run --user --collect` unit (Linux) and prints `DEPLOY_LOG=<path>`. Read that log afterwards, from a new session if yours ended. Use it when your session has no PTY holder.
+- A detached deploy has no terminal, so it can't prompt for sudo. If the agentd binary lives in a root-owned dir (the `install.sh` layout, `/usr/local/bin`) and sudo isn't cached, `--detach` refuses: run the deploy in the foreground, from a terminal or a session with a PTY holder.
 - `--force` lets the deploy proceed while sessions without a PTY holder are live; they lose their terminal. Sessions with a holder survive and are only listed.
 - **Never** background a deploy with `launchctl submit`. Submitted jobs are KeepAlive and re-run the deploy, restarting agentd in a loop.
 

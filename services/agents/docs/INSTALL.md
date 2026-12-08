@@ -662,7 +662,8 @@ it stops before changing anything and prints the commands to run by hand.
 macOS keeps sudo credentials per terminal, so cached credentials in the calling
 terminal may not reach the `--detach` child. The child then stops with the
 `needs root` message before anything is stopped. Unless sudo is `NOPASSWD`,
-run the deploy from a terminal instead of with `--detach`. When it needs sudo, it
+run the deploy in the foreground (from a terminal, or from a session with a
+PTY holder) instead of with `--detach`. When it needs sudo, it
 refuses a binary path that runs through a symlink not owned by root. It always
 refuses a binary that is not a regular file and a plist that has neither shape,
 and leaves them untouched.
@@ -776,11 +777,18 @@ before this change get it from `deploy.sh --host` as the drop-in
 
 Agents run inside agentd sessions. If the calling session has no PTY holder
 (section 11), a foreground `deploy.sh` kills its own caller when it stops
-agentd. If the script dies between "stop" and "install", agentd stays down. The
-refusal below applies to every session, holder or not, so a deploy never
-depends on its caller surviving. When `$AGENTD_SESSION_ID` is set, a local `deploy.sh` refuses
-to run without `--detach`. A remote deploy (`--host`) is refused only when the
-caller's own session is live on that host:
+agentd. If the script dies between "stop" and "install", agentd stays down. A
+session with a holder survives the restart, and so does a foreground deploy
+run from it.
+
+So when `$AGENTD_SESSION_ID` is set and the deploy isn't `--detach`ed,
+`deploy.sh` checks the live sessions before it stops anything. It refuses if
+the calling session is listed without a holder, on this host for a local
+deploy or on the target host for a remote one (`--host`). A local deploy is
+also refused when the live-session check fails or isn't configured, because it
+can't tell whether the caller has a holder. `--force` does not override this
+refusal. A caller that has a holder, or that isn't a session of the agentd
+being deployed, deploys in the foreground. Otherwise use `--detach`:
 
 ```bash
 bash install/deploy.sh --name mac --detach --force
