@@ -658,6 +658,41 @@ describe("SessionOutputTooltip", () => {
       expect([term.cols, term.rows]).toEqual([100, 30]);
     });
 
+    it("prefers a window that is still open over a closed window's size", async () => {
+      setTerminalSize(key, owner, { cols: 100, rows: 30 });
+      const closed = Symbol("closed window");
+      setTerminalSize(key, closed, { cols: 200, rows: 50 });
+      clearTerminalSize(key, closed);
+      await hoverAndOpen();
+      const term = xtermInstances[0];
+      expect([term.cols, term.rows]).toEqual([100, 30]);
+    });
+
+    it("switches to a window opened mid-hover, without sending a resize", async () => {
+      setTerminalSize(key, owner, { cols: 200, rows: 50 });
+      clearTerminalSize(key, owner);
+      await hoverAndOpen();
+      await act(async () => {
+        setTerminalSize(key, Symbol("new window"), { cols: 120, rows: 35 });
+      });
+      const term = xtermInstances[0];
+      expect([term.cols, term.rows]).toEqual([120, 35]);
+      expect(resizeFrames()).toEqual([]);
+    });
+
+    it("keeps its size when a window closes mid-hover", async () => {
+      await hoverAndOpen();
+      await act(async () => {
+        setTerminalSize(key, owner, { cols: 200, rows: 50 });
+      });
+      await act(async () => {
+        clearTerminalSize(key, owner);
+      });
+      const term = xtermInstances[0];
+      expect([term.cols, term.rows]).toEqual([200, 50]);
+      expect(resizeFrames()).toEqual([]);
+    });
+
     it("does not use another session's closed window", async () => {
       setTerminalSize(terminalSizeKey("my-agent", "other"), owner, { cols: 200, rows: 50 });
       clearTerminalSize(terminalSizeKey("my-agent", "other"), owner);

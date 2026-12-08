@@ -44,7 +44,17 @@ export function getTerminalSize(key: string): TerminalSize | undefined {
   // entry is the most recently updated owner.
   let last: TerminalSize | undefined;
   for (const s of owners.values()) last = s;
-  return last;
+  return last ? { ...last } : undefined;
+}
+
+// Record size as the session's last size and mark it most recently used.
+function rememberSize(key: string, size: TerminalSize): void {
+  lastSizes.delete(key);
+  lastSizes.set(key, { cols: size.cols, rows: size.rows });
+  if (lastSizes.size > MAX_LAST_SIZES) {
+    const oldest = lastSizes.keys().next().value;
+    if (oldest !== undefined) lastSizes.delete(oldest);
+  }
 }
 
 export function setTerminalSize(key: string, owner: symbol, size: TerminalSize): void {
@@ -58,18 +68,14 @@ export function setTerminalSize(key: string, owner: symbol, size: TerminalSize):
   if (prev && prev.cols === size.cols && prev.rows === size.rows) return;
   owners.delete(owner);
   owners.set(owner, { cols: size.cols, rows: size.rows });
-  lastSizes.delete(key);
-  lastSizes.set(key, { cols: size.cols, rows: size.rows });
-  if (lastSizes.size > MAX_LAST_SIZES) {
-    const oldest = lastSizes.keys().next().value;
-    if (oldest !== undefined) lastSizes.delete(oldest);
-  }
+  rememberSize(key, size);
   notify(key);
 }
 
 /**
- * The last size a window of this tab set for the session, even if that
- * window has since closed. Undefined if no window ever showed the session.
+ * The size of the session's most recently closed window of this tab, or,
+ * while windows are open, the last size one of them set. Undefined if no
+ * window ever showed the session.
  */
 export function getLastTerminalSize(key: string): TerminalSize | undefined {
   const size = lastSizes.get(key);
@@ -78,7 +84,11 @@ export function getLastTerminalSize(key: string): TerminalSize | undefined {
 
 export function clearTerminalSize(key: string, owner: symbol): void {
   const owners = sizes.get(key);
-  if (!owners || !owners.delete(owner)) return;
+  const removed = owners?.get(owner);
+  if (!owners || !removed || !owners.delete(owner)) return;
+  // The PTY keeps the closing window's size, so record it (and refresh its
+  // LRU position: a window that never changed size may have aged out).
+  rememberSize(key, removed);
   if (owners.size === 0) sizes.delete(key);
   notify(key);
 }
