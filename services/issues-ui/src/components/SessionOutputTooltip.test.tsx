@@ -20,10 +20,7 @@ const fitAddonInstances = vi.hoisted(() => [] as Array<{ fit: ReturnType<typeof 
 vi.mock("@xterm/xterm", () => ({
   Terminal: class MockXTerm {
     loadAddon = vi.fn();
-    // Mimic the DOM xterm.js v6 creates so scaleToFit has elements to measure.
-    open = vi.fn((el: HTMLElement) => {
-      el.innerHTML = '<div class="xterm"><div class="xterm-screen"></div></div>';
-    });
+    open = vi.fn();
     dispose = vi.fn();
     write = vi.fn();
     onData = vi.fn();
@@ -482,11 +479,26 @@ describe("SessionOutputTooltip", () => {
       await act(async () => {
         MockWebSocket.instances[0].simulateOpen();
         MockWebSocket.instances[0].simulateMessage('3{"columns":200,"rows":50}');
-        MockWebSocket.instances[0].simulateMessage(new TextEncoder().encode('3{"columns":200,"rows":50}').buffer);
+        MockWebSocket.instances[0].simulateMessage(new Uint8Array([0x33, 0x7b, 0x7d]).buffer);
       });
       expect(xtermInstances[0].write).not.toHaveBeenCalled();
       expect(xtermInstances[0].resize).not.toHaveBeenCalled();
     });
+  });
+
+  it("writes string output frames to xterm", async () => {
+    const { container } = render(
+      <SessionOutputTooltip session={makeSession()}>
+        <span>icon</span>
+      </SessionOutputTooltip>,
+    );
+    await act(async () => {
+      fireEvent.mouseEnter(container.firstChild as Element);
+    });
+    await act(async () => {
+      MockWebSocket.instances[0].simulateMessage("0hello");
+    });
+    expect(xtermInstances[0].write).toHaveBeenCalledWith("hello");
   });
 
   describe("session with an open terminal window (#852)", () => {

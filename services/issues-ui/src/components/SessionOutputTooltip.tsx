@@ -104,12 +104,15 @@ export function SessionOutputTooltip({ session, children }: SessionOutputTooltip
   // Close the preview if a window for this session opens while hovering.
   useEffect(() => {
     if (!visible || !session.agentName || !session.sessionId) return;
-    return subscribeTerminalSize(
-      terminalSizeKey(session.agentName, session.sessionId),
-      (size) => {
-        if (size) setVisible(false);
-      },
-    );
+    const key = terminalSizeKey(session.agentName, session.sessionId);
+    // A window may have opened between mouseenter and this effect.
+    if (getTerminalSize(key)) {
+      setVisible(false);
+      return;
+    }
+    return subscribeTerminalSize(key, (size) => {
+      if (size) setVisible(false);
+    });
   }, [visible, session.agentName, session.sessionId]);
 
   // Mount xterm and connect WebSocket when tooltip becomes visible. The
