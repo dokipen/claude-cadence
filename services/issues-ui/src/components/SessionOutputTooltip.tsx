@@ -5,6 +5,7 @@ import "@xterm/xterm/css/xterm.css";
 import type { ActiveSessionInfo } from "../types";
 import styles from "../styles/session-output-tooltip.module.css";
 import {
+  getLastTerminalSize,
   getTerminalSize,
   subscribeTerminalSize,
   terminalSizeKey,
@@ -174,7 +175,11 @@ export function SessionOutputTooltip({ session, children }: SessionOutputTooltip
     //      arrived, registry updates are ignored for the rest of the hover.
     //   2. This tab's open-window registry (#821): a fast path before the
     //      first size frame (and the only source on older servers).
-    //   3. Neither: xterm's default cols/rows.
+    //   3. The last size a window of this tab set for the session, after
+    //      that window closed: closing a window leaves the PTY at its size.
+    //      Matters when agentd predates #834 and sends no size frame (#850).
+    //   4. None of these: xterm's default cols/rows. A session no window has
+    //      ever resized has an 80x24 PTY, so this is its real size.
     const sizeKey = terminalSizeKey(session.agentName, session.sessionId);
     let haveServerSize = false;
     let rafId: number | null = null;
@@ -205,7 +210,7 @@ export function SessionOutputTooltip({ session, children }: SessionOutputTooltip
       }
       scheduleScale();
     };
-    const initialSize = getTerminalSize(sizeKey);
+    const initialSize = getTerminalSize(sizeKey) ?? getLastTerminalSize(sizeKey);
     if (initialSize) applySize(initialSize);
     else scheduleScale();
     const unsubscribe = subscribeTerminalSize(sizeKey, (size) => {

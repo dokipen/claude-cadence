@@ -611,6 +611,63 @@ describe("SessionOutputTooltip", () => {
     });
   });
 
+  // agentd builds before #834 send no size frame (#850). A window that was
+  // open in this tab and then closed leaves the PTY at its size, so the
+  // preview uses that size instead of xterm's default 80x24.
+  describe("closed window, no size frame (#850)", () => {
+    const owner = Symbol("window");
+    const key = terminalSizeKey("my-agent", "session-abc");
+
+    const hoverAndOpen = async (session = makeSession()) => {
+      const { container } = render(
+        <SessionOutputTooltip session={session}>
+          <span>icon</span>
+        </SessionOutputTooltip>,
+      );
+      await act(async () => {
+        fireEvent.mouseEnter(container.firstChild as Element);
+      });
+      await act(async () => {
+        MockWebSocket.instances[0].simulateOpen();
+      });
+    };
+
+    const resizeFrames = () =>
+      MockWebSocket.instances[0].send.mock.calls
+        .map((c) => c[0])
+        .filter((m) => typeof m === "string" && m.startsWith("1"));
+
+    it("renders at the closed window's last cols/rows, without sending a resize", async () => {
+      setTerminalSize(key, owner, { cols: 132, rows: 40 });
+      setTerminalSize(key, owner, { cols: 200, rows: 50 });
+      clearTerminalSize(key, owner);
+      await hoverAndOpen();
+      const term = xtermInstances[0];
+      expect([term.cols, term.rows]).toEqual([200, 50]);
+      expect(resizeFrames()).toEqual([]);
+    });
+
+    it("a size frame still overrides the closed window's size", async () => {
+      setTerminalSize(key, owner, { cols: 200, rows: 50 });
+      clearTerminalSize(key, owner);
+      await hoverAndOpen();
+      await act(async () => {
+        MockWebSocket.instances[0].simulateMessage('3{"columns":100,"rows":30}');
+      });
+      const term = xtermInstances[0];
+      expect([term.cols, term.rows]).toEqual([100, 30]);
+    });
+
+    it("does not use another session's closed window", async () => {
+      setTerminalSize(terminalSizeKey("my-agent", "other"), owner, { cols: 200, rows: 50 });
+      clearTerminalSize(terminalSizeKey("my-agent", "other"), owner);
+      await hoverAndOpen();
+      const term = xtermInstances[0];
+      expect(term.resize).not.toHaveBeenCalled();
+      expect([term.cols, term.rows]).toEqual([80, 24]);
+    });
+  });
+
   describe("PTY size frames ('3', #834)", () => {
     const owner = Symbol("window");
     const key = terminalSizeKey("my-agent", "session-abc");

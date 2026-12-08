@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach } from "vitest";
 import {
+  getLastTerminalSize,
   getTerminalSize,
   setTerminalSize,
   clearTerminalSize,
@@ -60,5 +61,41 @@ describe("terminalSizes", () => {
     unsub();
     setTerminalSize(key, owner, { cols: 1, rows: 1 });
     expect(cb).toHaveBeenCalledTimes(2);
+  });
+
+  describe("last size after the window closes (#850)", () => {
+    it("is undefined when no window ever showed the session", () => {
+      expect(getLastTerminalSize(key)).toBeUndefined();
+    });
+
+    it("keeps the latest size after the owner clears", () => {
+      const owner = Symbol("a");
+      setTerminalSize(key, owner, { cols: 100, rows: 30 });
+      setTerminalSize(key, owner, { cols: 150, rows: 45 });
+      clearTerminalSize(key, owner);
+      expect(getTerminalSize(key)).toBeUndefined();
+      expect(getLastTerminalSize(key)).toEqual({ cols: 150, rows: 45 });
+    });
+
+    it("ignores invalid sizes", () => {
+      setTerminalSize(key, Symbol("a"), { cols: 0, rows: 30 });
+      expect(getLastTerminalSize(key)).toBeUndefined();
+    });
+
+    it("drops the least recently updated session past 256 entries", () => {
+      const owner = Symbol("a");
+      for (let i = 0; i < 257; i++) {
+        setTerminalSize(terminalSizeKey("agent", `s${i}`), owner, { cols: 100, rows: 30 });
+      }
+      expect(getLastTerminalSize(terminalSizeKey("agent", "s0"))).toBeUndefined();
+      expect(getLastTerminalSize(terminalSizeKey("agent", "s1"))).toEqual({ cols: 100, rows: 30 });
+      expect(getLastTerminalSize(terminalSizeKey("agent", "s256"))).toEqual({ cols: 100, rows: 30 });
+    });
+
+    it("is cleared by resetTerminalSizes", () => {
+      setTerminalSize(key, Symbol("a"), { cols: 100, rows: 30 });
+      resetTerminalSizes();
+      expect(getLastTerminalSize(key)).toBeUndefined();
+    });
   });
 });
