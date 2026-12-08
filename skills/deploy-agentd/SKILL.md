@@ -16,7 +16,7 @@ description: >
 
 - **Deploy from an up-to-date main checkout**, not a feature branch. The script builds whatever is checked out.
 - **Never deploy to "test" a change.** QA happens on throwaway instances (sandbox overrides, `install/test-deploy.sh`, `commands/lead/scripts/qa-agent-services.sh`). A real deploy restarts the installed agentd.
-- **Inside an agent session** (`$AGENTD_SESSION_ID` is set), a foreground local deploy, or a `--host` deploy to the host running your session, is refused only if your session has **no PTY holder**: restarting agentd ends such a session, and the deploy would die with it. A session with a holder survives the restart, so it can deploy in the foreground. A local foreground deploy is also refused when the live-session check fails, since it can't tell whether your session has a holder.
+- **Inside an agent session** (`$AGENTD_SESSION_ID` is set), a foreground local deploy, or a `--host` deploy to the host running your session, is refused only if your session has **no PTY holder**: restarting agentd ends such a session, and the deploy would die with it. A session with a holder survives the restart, so it can deploy in the foreground. A foreground deploy is also refused when the live-session check fails (local or `--host`), or when your session's file exists but the check didn't list it, since it can't tell whether your session has a holder.
 
 ## Run it
 

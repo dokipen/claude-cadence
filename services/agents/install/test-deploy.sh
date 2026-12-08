@@ -81,7 +81,10 @@ fi
 # drain piped input (run() gives deploy.sh /dev/null as stdin)
 cat > /dev/null
 # the live-session probe arrives on stdin as "bash -s"
-if [[ "$*" == *"bash -s"* ]]; then printf '%s' "${STUB_SSH_LIVE:-}"; fi
+if [[ "$*" == *"bash -s"* ]]; then
+    [[ -z "${STUB_SSH_PROBE_FAIL:-}" ]] || exit 3   # e.g. sudo failed on the host
+    printf '%s' "${STUB_SSH_LIVE:-}"
+fi
 # The hub's env file is 0600 root (#809): only a sudo read gets the token.
 if [[ "${*: -1}" == *"sudo -n grep '^HUB_AGENT_TOKEN=' /etc/agent-hub/env"* ]]; then
     [[ -z "${STUB_SSH_TOKEN_FAIL:-}" ]] || exit 1   # e.g. sudo -n needs a password
@@ -273,6 +276,16 @@ has "refusal names the session" "$CALLER" "$out"
 has "refusal says no holder" "has no PTY holder" "$out"
 lacks "refusal stops nothing (no bootout)" "bootout" "$(calls)"
 lacks "refusal starts nothing (no bootstrap)" "bootstrap" "$(calls)"
+
+# 1a. The caller's session file exists but the probe skips it (its agent pid
+#     is dead): its holder is unknown, so a foreground deploy fails closed.
+reset
+printf '{"id":"%s","name":"lead-722","state":2,"agent_pid":999999}' "$CALLER" > "$SB/sessions/$CALLER.json"
+run AGENTD_SESSION_ID="$CALLER" -- --force
+check "unlisted caller with a session file refused" 1 "$rc"
+has "unlisted file explains" "its session file exists but the probe did not list it" "$out"
+lacks "unlisted file: nothing stopped" "bootout" "$(calls)"
+rm -f "$SB/sessions/$CALLER.json"
 
 # 1b. Inside a session that is not among this agentd's live sessions (e.g. a
 #     session on another host): a foreground local deploy is allowed.
@@ -504,6 +517,34 @@ reset
 run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_HUB_TOKEN=tok STUB_SSH_LIVE="lead-722 ($CALLER, holder 9, pid 7)" -- --host remote1
 check "remote deploy of caller's host with holder allowed" 0 "$rc"
 has "remote holder-caller deploy completes" "Deploy complete!" "$out"
+
+# 15c. A held session whose NAME contains "(<caller id>," must not make the
+#      holder-less caller look held (#851).
+reset
+run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_HUB_TOKEN=tok STUB_SSH_LIVE="x ($CALLER, (other-id, holder 9, pid 8)
+lead-722 ($CALLER, pid 7)" -- --host remote1 --force
+check "lookalike name doesn't hide holder-less caller" 1 "$rc"
+has "lookalike: real caller refused" "has no PTY holder" "$out"
+lacks "lookalike line not marked as caller" "(other-id, holder 9, pid 8)  <-- caller" "$out"
+lacks "lookalike: nothing stopped" "systemctl stop" "$(calls)"
+
+# 15c2. Reverse: the caller has a holder and a holder-less session's NAME
+#       contains "(<caller id>,": only the caller's own line is matched,
+#       so the deploy is allowed (#851).
+reset
+run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_HUB_TOKEN=tok STUB_SSH_LIVE="x ($CALLER, (other-id, pid 8)
+lead-722 ($CALLER, holder 9, pid 7)" -- --host remote1 --force
+check "lookalike name not mistaken for the caller" 0 "$rc"
+has "lookalike: real caller marked" "($CALLER, holder 9, pid 7)  <-- caller" "$out"
+lacks "lookalike: lookalike line not marked" "(other-id, pid 8)  <-- caller" "$out"
+
+# 15d. Remote, in-session, foreground, probe failed: fail closed even with
+#      --force (the caller's holder can't be checked, #851).
+reset
+run AGENTD_SESSION_ID="$CALLER" AGENTD_DEPLOY_HUB_TOKEN=tok STUB_SSH_PROBE_FAIL=1 -- --host remote1 --force
+check "remote in-session probe failure refused" 1 "$rc"
+has "remote probe failure explains" "could not check whether it has a PTY holder on remote1" "$out"
+lacks "remote probe failure: nothing stopped" "systemctl stop" "$(calls)"
 
 # 16. Remote, in-session, caller elsewhere: allowed (no self-kill).
 reset

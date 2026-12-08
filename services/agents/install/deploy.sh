@@ -144,6 +144,9 @@ xml_escape() {
     printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
 }
 
+# Appended to the caller's line in live-session listings.
+CALLER_MARK="  <-- caller: the session running this deploy"
+
 # mark_caller <live-sessions-output> — tag the line of the session that started
 # this deploy, so the --force listing shows that the caller dies too.
 mark_caller() {
@@ -152,9 +155,14 @@ mark_caller() {
         printf '%s' "$live"
         return 0
     fi
+    # Match the id only in the line's last "(...)" group, the one
+    # live_sessions writes, so a session NAME containing "(<id>," can't
+    # be mistaken for the caller (#851).
     printf '%s\n' "$live" | CALLER_ID="($CALLER_SESSION," awk '{
-        if (index($0, ENVIRON["CALLER_ID"])) print $0 "  <-- caller: the session running this deploy"; else print
-    }'
+        p = 0
+        while ((i = index(substr($0, p + 1), "(")) > 0) p += i
+        if (p > 0 && index(substr($0, p), ENVIRON["CALLER_ID"]) == 1) print $0 CALLER_MARK; else print
+    }' CALLER_MARK="$CALLER_MARK"
 }
 
 # warn_caller <marked-live-sessions-output> — only reached when the guard let
@@ -165,11 +173,16 @@ warn_caller() {
     fi
 }
 
-# caller_lacks_holder <marked-live-sessions-output> — true if the session
-# running this deploy is listed as live without a PTY holder.
+# caller_lacks_holder <marked-live-sessions-output> — true if any line
+# marked as the caller is listed as live without a PTY holder.
 caller_lacks_holder() {
-    [[ "$1" == *"<-- caller"* ]] &&
-        ! printf '%s\n' "$1" | grep -qE ', holder [0-9]+, pid [0-9]+\)  <-- caller: [^()]*$'
+    printf '%s\n' "$1" | grep -F -- "$CALLER_MARK" |
+        grep -qvE ", holder [0-9]+, pid [0-9]+\)$CALLER_MARK\$"
+}
+
+# caller_marked <marked-live-sessions-output> — true if the caller is listed.
+caller_marked() {
+    [[ "$1" == *"$CALLER_MARK" || "$1" == *"$CALLER_MARK"$'\n'* ]]
 }
 
 # refuse_unheld_caller <marked-live-sessions-output> <where> — a foreground
@@ -183,14 +196,29 @@ refuse_unheld_caller() {
     fi
 }
 
+# refuse_unchecked_caller <probe-status|unlisted> <where> — fail closed for a
+# foreground in-session deploy when the probe can't say whether the caller
+# has a PTY holder (#851).
+refuse_unchecked_caller() {
+    [[ "$DETACH" != "true" && -n "${AGENTD_SESSION_ID:-}" && "$1" != "0" ]] || return 0
+    local why="live-session probe status $1"
+    [[ "$1" == "unlisted" ]] && why="its session file exists but the probe did not list it"
+    error "Running inside agentd session $AGENTD_SESSION_ID and could not check whether it has a PTY holder on $2 ($why). Re-run with --detach and read the printed log path."
+}
+
 check_live_local() {
     local config_file="$1" live status=0
     info "Checking for live sessions..."
     live="$(live_sessions "$config_file")" || status=$?
     live="$(mark_caller "$live")"
-    # Fail closed when the probe can't tell whether the caller has a holder.
-    if [[ "$status" -ne 0 && "$DETACH" != "true" && -n "${AGENTD_SESSION_ID:-}" ]]; then
-        error "Running inside agentd session $AGENTD_SESSION_ID and could not check whether it has a PTY holder (live-session probe status $status). Re-run with --detach and read the printed log path."
+    refuse_unchecked_caller "$status" "localhost"
+    # The probe skips session files it can't read or whose agent isn't alive.
+    # If the caller's own file is there but unlisted, its holder is unknown.
+    if [[ "$DETACH" != "true" && -n "${AGENTD_SESSION_ID:-}" ]] && ! caller_marked "$live"; then
+        local sdir
+        if sdir="$(session_dir "$config_file")" && [[ -e "$sdir/$AGENTD_SESSION_ID.json" ]]; then
+            refuse_unchecked_caller "unlisted" "localhost"
+        fi
     fi
     refuse_unheld_caller "$live" "localhost"
     guard_live_sessions "$FORCE" "localhost" "$live" "$status"
@@ -221,9 +249,10 @@ warn_lost_lan() {
 check_live_remote() {
     local remote_config="$1" live status=0
     info "Checking for live sessions on $HOST..."
-    live="$(printf '%s\nlive_sessions %q sudo\n' "$(declare -f live_sessions)" "$remote_config" | ssh -- "$HOST" bash -s)" || status=$?
+    live="$(printf '%s\n%s\nlive_sessions %q sudo\n' "$(declare -f session_dir)" "$(declare -f live_sessions)" "$remote_config" | ssh -- "$HOST" bash -s)" || status=$?
     live="$(mark_caller "$live")"
     # ssh exit 255 means the connection itself failed: guard treats it as a probe failure.
+    refuse_unchecked_caller "$status" "$HOST"
     refuse_unheld_caller "$live" "$HOST"
     guard_live_sessions "$FORCE" "$HOST" "$live" "$status"
     warn_caller "$live"

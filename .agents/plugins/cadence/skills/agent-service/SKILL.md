@@ -303,7 +303,8 @@ a holder keep running across the restart. A foreground
 partway through and can leave agentd stopped. So when `$AGENTD_SESSION_ID` is
 set and your session has no holder, `deploy.sh` refuses a local deploy, or a
 `--host` deploy to the host running your session, unless `--detach` is given.
-A local foreground deploy is also refused if the live-session check fails. A
+A foreground deploy is also refused if the live-session check fails, or if your
+session's file exists but the check didn't list it. A
 session with a holder can deploy in the foreground:
 
 ```bash

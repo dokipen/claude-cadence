@@ -784,9 +784,12 @@ run from it.
 So when `$AGENTD_SESSION_ID` is set and the deploy isn't `--detach`ed,
 `deploy.sh` checks the live sessions before it stops anything. It refuses if
 the calling session is listed without a holder, on this host for a local
-deploy or on the target host for a remote one (`--host`). A local deploy is
-also refused when the live-session check fails or isn't configured, because it
-can't tell whether the caller has a holder. `--force` does not override this
+deploy or on the target host for a remote one (`--host`). It also refuses
+when the live-session check fails or isn't configured (local or remote), or,
+locally, when the caller's session file exists but the check skipped it,
+because it can't tell whether the caller has a holder. Only the caller's own
+`(<id>, ...)` group counts, so a session whose name contains the caller's id
+can't stand in for it. `--force` does not override this
 refusal. A caller that has a holder, or that isn't a session of the agentd
 being deployed, deploys in the foreground. Otherwise use `--detach`:
 

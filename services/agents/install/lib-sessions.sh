@@ -31,7 +31,10 @@
 # Exit status: 0 = detection worked (output may be empty), 2 = detection not
 # configured (no config, no session.dir, missing directory), 3 = the probe
 # itself failed (sudo failure, unreadable directory).
-live_sessions() {
+# session_dir <config> [sudo] — print agentd's session.dir from <config>
+# (~/ expanded), with live_sessions' exit statuses: 2 = not configured
+# (no config, no session.dir, missing directory), 3 = sudo failed.
+session_dir() {
     local config="$1" use_sudo="${2:-}"
     _run() { if [[ "$use_sudo" == "sudo" ]]; then sudo "$@"; else "$@"; fi; }
 
@@ -58,6 +61,14 @@ live_sessions() {
         dir="$HOME/${dir#\~/}"
     fi
     _run test -d "$dir" 2>/dev/null || return 2
+    printf '%s\n' "$dir"
+}
+
+live_sessions() {
+    local config="$1" use_sudo="${2:-}" dir status=0
+    _run() { if [[ "$use_sudo" == "sudo" ]]; then sudo "$@"; else "$@"; fi; }
+    dir="$(session_dir "$config" "$use_sudo")" || status=$?
+    [[ "$status" -eq 0 ]] || return "$status"
 
     local f content state pid hpid hsock holder name id files
     files="$(_run find "$dir" -maxdepth 1 -type f -name '*.json' 2>/dev/null)" || return 3
