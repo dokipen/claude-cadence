@@ -4,33 +4,6 @@
 # hosts over ssh via `declare -f`, so they must be self-contained and must not
 # depend on any other function or variable in the calling script.
 
-# live_sessions <config-path> [sudo]
-#
-# Reads session.dir from the agentd config, scans the persisted session JSON
-# files, and prints one line per session whose persisted state is creating (1)
-# or running (2) and whose agent process is still alive:
-#   "<name> (<id>, pid <pid>)"                    no PTY holder
-#   "<name> (<id>, holder <holder-pid>, pid <pid>)" PTY holder alive (#700)
-# The line always ends in ", pid <pid>)" (uninstall.sh parses that). A session
-# is tagged with a holder only if its persisted holder_pid is alive and runs
-# `agentd __pty-holder` and its holder_socket exists: such a session survives
-# an agentd restart, the others lose their terminal. Pass "sudo" as the second
-# argument to read/probe as root.
-#
-# session.dir should be an absolute path. A leading "~/" is only expanded when
-# not using sudo (the invoker is then the service user); with sudo it is
-# treated as undetectable.
-#
-# The sed-based JSON parsing relies on the compact (no whitespace) encoding
-# produced by json.Marshal in the persistence code (internal/session). A PID
-# that was reused by an unrelated process yields a false positive, which is
-# deliberately conservative for the restart guard (it only makes it stricter).
-# Callers that SIGNAL these pids must validate them first (see uninstall.sh
-# valid_session_pid): kill -0 is the only check made here.
-#
-# Exit status: 0 = detection worked (output may be empty), 2 = detection not
-# configured (no config, no session.dir, missing directory), 3 = the probe
-# itself failed (sudo failure, unreadable directory).
 # session_dir <config> [sudo] — print agentd's session.dir from <config>
 # (~/ expanded), with live_sessions' exit statuses: 2 = not configured
 # (no config, no session.dir, missing directory), 3 = sudo failed.
@@ -64,6 +37,33 @@ session_dir() {
     printf '%s\n' "$dir"
 }
 
+# live_sessions <config-path> [sudo]
+#
+# Reads session.dir from the agentd config, scans the persisted session JSON
+# files, and prints one line per session whose persisted state is creating (1)
+# or running (2) and whose agent process is still alive:
+#   "<name> (<id>, pid <pid>)"                    no PTY holder
+#   "<name> (<id>, holder <holder-pid>, pid <pid>)" PTY holder alive (#700)
+# The line always ends in ", pid <pid>)" (uninstall.sh parses that). A session
+# is tagged with a holder only if its persisted holder_pid is alive and runs
+# `agentd __pty-holder` and its holder_socket exists: such a session survives
+# an agentd restart, the others lose their terminal. Pass "sudo" as the second
+# argument to read/probe as root.
+#
+# session.dir should be an absolute path. A leading "~/" is only expanded when
+# not using sudo (the invoker is then the service user); with sudo it is
+# treated as undetectable.
+#
+# The sed-based JSON parsing relies on the compact (no whitespace) encoding
+# produced by json.Marshal in the persistence code (internal/session). A PID
+# that was reused by an unrelated process yields a false positive, which is
+# deliberately conservative for the restart guard (it only makes it stricter).
+# Callers that SIGNAL these pids must validate them first (see uninstall.sh
+# valid_session_pid): kill -0 is the only check made here.
+#
+# Exit status: 0 = detection worked (output may be empty), 2 = detection not
+# configured (no config, no session.dir, missing directory), 3 = the probe
+# itself failed (sudo failure, unreadable directory).
 live_sessions() {
     local config="$1" use_sudo="${2:-}" dir status=0
     _run() { if [[ "$use_sudo" == "sudo" ]]; then sudo "$@"; else "$@"; fi; }

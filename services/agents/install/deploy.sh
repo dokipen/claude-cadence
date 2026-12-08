@@ -176,8 +176,11 @@ warn_caller() {
 # caller_lacks_holder <marked-live-sessions-output> — true if any line
 # marked as the caller is listed as live without a PTY holder.
 caller_lacks_holder() {
-    printf '%s\n' "$1" | grep -F -- "$CALLER_MARK" |
-        grep -qvE ", holder [0-9]+, pid [0-9]+\)$CALLER_MARK\$"
+    # No pipe into grep -q: under pipefail an early exit could SIGPIPE the
+    # writer and turn "lacks a holder" into a non-zero (held) result.
+    local marked
+    marked="$(printf '%s\n' "$1" | grep -F -- "$CALLER_MARK")" || return 1
+    grep -qvE ", holder [0-9]+, pid [0-9]+\)$CALLER_MARK\$" <<< "$marked"
 }
 
 # caller_marked <marked-live-sessions-output> — true if the caller is listed.
