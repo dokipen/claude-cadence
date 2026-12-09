@@ -2149,8 +2149,9 @@ class Watcher:
         Prune: a ticket no longer in any list this tick (closed, deleted,
         moved to a state this mode does not work) leaves `_time_blocks`
         and `_adopt_deferred` silently, so neither grows without bound.
-        When IN_PROGRESS was not listed in lead mode, deferred adoptions
-        (IN_PROGRESS sessions) and their blocks are kept.
+        Only with complete data: when IN_PROGRESS was not listed in lead
+        mode, nothing is pruned, so an IN_PROGRESS ticket's block is not
+        forgotten (and re-logged) for a tick.
 
         Deferred adoption: live sessions left alone for a time block are
         adopted once the block expires, or earlier when this tick's data
@@ -2159,11 +2160,10 @@ class Watcher:
         now = self.clock()
         cur = {t["number"]: t for t in (ip or [])}
         cur.update({t["number"]: t for t in src})
-        complete = ip is not None or self.mode != "lead"
-        keep = set(cur) if complete else set(cur) | set(self._adopt_deferred)
-        for d in (self._time_blocks, self._adopt_deferred):
-            for n in [n for n in d if n not in keep]:
-                del d[n]
+        if ip is not None or self.mode != "lead":  # this tick's data is complete
+            for d in (self._time_blocks, self._adopt_deferred):
+                for n in [n for n in d if n not in cur]:
+                    del d[n]
         due = set()
         for n, u in self._adopt_deferred.items():
             cu = cur[n].get("blocked_until") if n in cur else u

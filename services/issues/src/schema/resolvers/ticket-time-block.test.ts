@@ -364,6 +364,23 @@ describe("sanitizeBlockReason", () => {
   it("keeps ordinary non-ASCII text", () => {
     expect(sanitizeBlockReason("Café review — 審査")).toBe("Café review — 審査");
   });
+
+  it("removes bidi controls, zero-width characters and tag characters", () => {
+    expect(sanitizeBlockReason("a‮b​c\u{E0041}")).toBe("abc");
+    expect(
+      sanitizeBlockReason(
+        "a‎‏‪‫‬‭⁦⁧⁨⁩؜b‌‍⁠﻿c\u{E0000}\u{E007F}d",
+      ),
+    ).toBe("abcd");
+  });
+
+  it("does not leave double spaces where invisibles sat between spaces", () => {
+    expect(sanitizeBlockReason("a ​ b")).toBe("a b");
+  });
+
+  it("returns null when only invisible characters remain", () => {
+    expect(sanitizeBlockReason("‮​﻿\u{E0041} ⁦")).toBeNull();
+  });
 });
 
 describe("markdownCodeSpan", () => {

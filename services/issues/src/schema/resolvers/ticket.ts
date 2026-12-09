@@ -19,14 +19,23 @@ const MAX_LABEL_NAMES = 20;
 const MAX_LABEL_LENGTH = 100;
 const MAX_BLOCK_REASON_LENGTH = 500;
 
+// Invisible format characters: bidi marks, embeddings, overrides and isolates,
+// zero-width space/non-joiner/joiner, word joiner, BOM, and the tag block.
+// Keep in sync with INVISIBLE_RE in services/issues-cli/src/sanitize.ts.
+// Written as escapes: the characters themselves would be a Trojan Source hazard.
+const INVISIBLE_RE = /[\u{61c}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}\u{2066}-\u{2069}\u{feff}\u{e0000}-\u{e007f}]/gu;
+
 /**
- * Sanitize a time-block reason: every whitespace run (CR, LF, TAB, U+2028,
- * U+2029, NEL, ...) becomes one space, remaining C0/DEL/C1 control characters
- * are removed, and the result is trimmed. Returns null when nothing is left.
+ * Sanitize a time-block reason: invisible format characters (bidi controls,
+ * zero-width characters, tags) are removed, every whitespace run (CR, LF, TAB,
+ * U+2028, U+2029, NEL, ...) becomes one space, remaining C0/DEL/C1 control
+ * characters are removed, and the result is trimmed. Returns null when nothing
+ * is left.
  */
 export function sanitizeBlockReason(reason: string | null | undefined): string | null {
   if (reason == null) return null;
   const cleaned = reason
+    .replace(INVISIBLE_RE, "")
     .replace(/[\s\u0085\u2028\u2029]+/g, " ")
     .replace(/[\u0000-\u001F\u007F-\u009F]/g, "")
     .replace(/ {2,}/g, " ")

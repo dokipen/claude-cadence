@@ -8322,6 +8322,35 @@ def test_deferred_adoption_pruned_when_ticket_gone(tmp_path):
     assert wt._adopt_deferred == {} and wt._time_blocks == {}
 
 
+def test_time_blocks_kept_when_in_progress_list_fails(tmp_path):
+    # Lead mode, IN_PROGRESS not listed this tick (scan error): the data is
+    # incomplete, so nothing is pruned (no duplicate "blocked until" log
+    # and no lost "time block expired" log).
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    until = clk.t + 3600
+    iss.set(5, "IN_PROGRESS", blocked_until=until)
+    wt.tick()
+    assert set(wt._time_blocks) == {5}
+    real = iss.list_state
+
+    def failing(state):
+        if state == "IN_PROGRESS":
+            raise RuntimeError("boom")
+        return real(state)
+    iss.list_state = failing
+    clk.t += 60
+    wt.tick()
+    assert set(wt._time_blocks) == {5}
+    assert any("orphan scan error" in m for m in logs)
+    iss.list_state = real
+    clk.t += 60
+    wt.tick()
+    assert logs.count(_blocked_line(5, until)) == 1
+    clk.t = until
+    wt.tick()
+    assert logs.count("#5 time block expired") == 1
+
+
 @pytest.mark.parametrize("cleared", [True, False])
 def test_time_blocked_live_session_adopted_when_block_cleared_early(
         tmp_path, cleared):
