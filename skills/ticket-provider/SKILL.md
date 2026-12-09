@@ -92,7 +92,7 @@ When `provider: github` (or no config), use `gh` CLI commands.
 
 When `provider: issues-api`, prefer `mcp__issues__*` MCP tools — they require no shell escaping and no CLI install. Fall back to the `issues` CLI when MCP tools are absent. Refer to the `issues-api` skill for the full command reference for both paths.
 
-**Important:** MCP tools are deferred and will not appear in your tool list until probed. Before assuming they are absent and falling back to CLI, call `ToolSearch` with query `select:mcp__issues__ticket_get,mcp__issues__ticket_list,mcp__issues__ticket_create,mcp__issues__ticket_update,mcp__issues__ticket_transition,mcp__issues__ticket_assign,mcp__issues__ticket_unassign,mcp__issues__comment_add,mcp__issues__label_add,mcp__issues__label_remove,mcp__issues__label_list` to load all MCP tool schemas. If `ToolSearch` returns tool definitions, use MCP tools. Only use the CLI fallback if `ToolSearch` returns no results.
+**Important:** MCP tools are deferred and will not appear in your tool list until probed. Before assuming they are absent and falling back to CLI, call `ToolSearch` with query `select:mcp__issues__ticket_get,mcp__issues__ticket_list,mcp__issues__ticket_create,mcp__issues__ticket_update,mcp__issues__ticket_transition,mcp__issues__ticket_assign,mcp__issues__ticket_unassign,mcp__issues__comment_add,mcp__issues__label_add,mcp__issues__label_remove,mcp__issues__label_list,mcp__issues__ticket_block_add,mcp__issues__ticket_block_remove,mcp__issues__ticket_block_until,mcp__issues__ticket_block_clear` to load all MCP tool schemas. If `ToolSearch` returns tool definitions, use MCP tools. Only use the CLI fallback if `ToolSearch` returns no results.
 
 The table below shows the CLI fallback commands. When `mcp__issues__*` tools are available, use them instead — see the `issues-api` skill for MCP tool signatures.
 
@@ -108,7 +108,8 @@ The table below shows the CLI fallback commands. When `mcp__issues__*` tools are
 | Remove label | `mcp__issues__label_remove` | `issues label remove TICKET_ID --label LABEL_ID --json` |
 | Comment | `mcp__issues__comment_add` | `issues comment add TICKET_ID --body "$(cat <<'EOF' ... EOF)" --json` |
 | Close ticket | `mcp__issues__ticket_transition` | `issues ticket transition TICKET_ID --to CLOSED --json` |
-| Check blockers | `mcp__issues__ticket_get` (read `blockedBy`) | `issues ticket view N --project "$PROJECT" --json` (read `blockedBy` array) |
+| Check blockers | `mcp__issues__ticket_get` (read `isBlocked`, `blockedBy` and `blockedUntil`) | `issues ticket view N --project "$PROJECT" --json` (read `isBlocked`, the `blockedBy` array and `blockedUntil`) |
+| Time block | `mcp__issues__ticket_block_until` / `mcp__issues__ticket_block_clear` | `issues ticket block N --until "..." --reason "..." --project "$PROJECT"` / `issues ticket block N --clear --project "$PROJECT"` |
 | Check state | `mcp__issues__ticket_get` (read `state`) | `issues ticket view N --project "$PROJECT" --json` (read `state` field) |
 | Assign to self | `mcp__issues__ticket_assign` (`userId` from `issues auth whoami --json`) | `issues assign N --project "$PROJECT" --user me --json` |
 | Who am I | — | `issues auth whoami --json` (read `id`, `login`) |
@@ -131,6 +132,7 @@ The two providers use different terminology in some areas:
 | Claim/start work | Assign `@me` + add `in-progress` label | Assign self + transition to `IN_PROGRESS` |
 | Mark refined | Add `refined` label | Transition to `REFINED` |
 | Blocking | GitHub dependencies API | `issues block add/remove --blocker X --blocked Y --json` |
+| Blocked until a time | Not supported (use a waiting-on-human label or a comment) | `issues ticket block N --until "..."` (see **Time Block**) |
 
 ## Important Notes
 
@@ -380,7 +382,49 @@ gh issue edit [BLOCKED-NUMBER] --body "$CURRENT_BODY
 Blocked by: #[BLOCKER-NUMBER]"
 ```
 
-**Issues API (CLI only — no MCP tool for block relationships):**
+**Issues API (MCP preferred):**
+```
+mcp__issues__ticket_block_add
+  blockerNumber: [BLOCKER-NUMBER]   # Or blockerId: "<CUID>"
+  blockedNumber: [BLOCKED-NUMBER]   # Or blockedId: "<CUID>"
+  projectName: "$PROJECT"
+```
+`mcp__issues__ticket_block_remove` takes the same arguments.
+
+**Issues API (CLI fallback):**
 ```bash
 issues block add --blocker [BLOCKER-NUMBER] --blocked [BLOCKED-NUMBER] --project "$PROJECT" --json
 ```
+
+### Check Blockers
+
+**GitHub (default):** `gh api repos/{owner}/{repo}/issues/N/dependencies/blocked_by` (open dependencies only; GitHub has no time blocks).
+
+**Issues API:** read the ticket (`mcp__issues__ticket_get`, or `issues ticket view N --project "$PROJECT" --json`). It is blocked when `isBlocked` is true: any `blockedBy` ticket that is not `CLOSED`, or a time block (`blockedUntil`) still in the future (`isTimeBlocked`). A `blockedUntil` in the past is history, not a block. `blockedUntilReason` and `blockedUntilZone` say why and in which zone it was set.
+
+### Time Block
+
+Block a ticket until a point in time, when the work is waiting on something external with a known end (a store review, a release cycle). While the block lasts the ticket cannot move to `IN_PROGRESS`, and `/lead-watch` neither launches it nor relaunches it as an orphan; after the time passes it launches normally.
+
+**GitHub (default):** Not supported. Add a waiting-on-human label (e.g. `waiting`) or a comment saying what you are waiting for and until when, and remove the label when the wait is over.
+
+**Issues API (MCP preferred):**
+```
+mcp__issues__ticket_block_until
+  number: N                          # Or ticketId: "<CUID>"
+  projectName: "$PROJECT"
+  until: "2026-12-10 10:00 ET"
+  reason: "waiting on Google review" # Optional
+
+mcp__issues__ticket_block_clear
+  number: N
+  projectName: "$PROJECT"
+```
+
+**Issues API (CLI fallback):**
+```bash
+issues ticket block N --until "2026-12-10 10:00 ET" --reason "waiting on Google review" --project "$PROJECT"
+issues ticket block N --clear --project "$PROJECT"
+```
+
+`until` must name a zone and be in the future: ISO 8601 with `Z` or an offset, or `YYYY-MM-DD HH:MM <ZONE>` with an IANA name, `UTC`, an offset or `ET`/`CT`/`MT`/`PT` (and their `S`/`D` forms). See the `issues-api` skill for the full rules. Setting a block replaces an earlier one; both setting and clearing add a ticket comment.

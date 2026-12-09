@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useId, type FormEvent } from "react";
 import { useParams, Link, Navigate, useNavigate } from "react-router";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { useTransitionTicket } from "../hooks/useTransitionTicket";
@@ -10,7 +10,16 @@ import { Markdown } from "./Markdown";
 import { AnimatedCadenceIcon } from "./AnimatedCadenceIcon";
 import { SessionOutputTooltip } from "./SessionOutputTooltip";
 import { getActiveSessions } from "./TicketCard";
-import type { Comment as CommentType, RelatedTicket, TicketState, ActiveSessionInfo } from "../types";
+import { useTimeBlock } from "../hooks/useTimeBlock";
+import { useTicketTimeBlock } from "../hooks/useTicketTimeBlock";
+import { browserTimeZone, buildUntilInput, formatInstant, formatWallTime } from "../utils/timeBlock";
+import type {
+  Comment as CommentType,
+  RelatedTicket,
+  TicketState,
+  ActiveSessionInfo,
+  TicketDetail as TicketDetailType,
+} from "../types";
 import styles from "../styles/detail.module.css";
 
 const STATE_LABELS: Record<TicketState, { label: string; className: string }> = {
@@ -98,13 +107,162 @@ function BlockingList({
   );
 }
 
+const COMMON_ZONES = [
+  "UTC",
+  "America/New_York",
+  "America/Chicago",
+  "America/Denver",
+  "America/Los_Angeles",
+  "Europe/London",
+];
+
+export function TimeBlockSection({
+  ticket,
+  onChanged,
+}: {
+  ticket: TicketDetailType;
+  onChanged: () => void;
+}) {
+  const { active, expired } = useTimeBlock(ticket.blockedUntil);
+  const { setBlockedUntil, clearBlockedUntil, loading, error } = useTicketTimeBlock();
+  const browserZone = browserTimeZone();
+  const zones = [browserZone, ...COMMON_ZONES.filter((z) => z !== browserZone)];
+  const [localTime, setLocalTime] = useState("");
+  const [zone, setZone] = useState(browserZone);
+  const [reason, setReason] = useState("");
+  const idPrefix = useId();
+
+  const handleSet = useCallback(
+    async (e: FormEvent) => {
+      e.preventDefault();
+      if (!localTime) return;
+      try {
+        await setBlockedUntil(ticket.id, buildUntilInput(localTime, zone), reason);
+        setLocalTime("");
+        setReason("");
+        onChanged();
+      } catch {
+        // error shown inline by the hook
+      }
+    },
+    [localTime, zone, reason, ticket.id, setBlockedUntil, onChanged],
+  );
+
+  const handleClear = useCallback(async () => {
+    try {
+      await clearBlockedUntil(ticket.id);
+      onChanged();
+    } catch {
+      // error shown inline by the hook
+    }
+  }, [ticket.id, clearBlockedUntil, onChanged]);
+
+  return (
+    <div className={`${styles.sidebarItem} ${styles.timeBlock}`} data-testid="detail-time-block">
+      <span className={styles.sidebarLabel}>Time block</span>
+      {ticket.blockedUntil && active && (
+        <div className={styles.timeBlockStatus} data-testid="time-block-active">
+          <span className={styles.timeBlockUntil}>
+            Blocked until {formatInstant(ticket.blockedUntil)}
+          </span>
+          {ticket.blockedUntilZone && (
+            <span className={styles.timeBlockMuted}>
+              {" "}(set as {formatWallTime(ticket.blockedUntil, ticket.blockedUntilZone)})
+            </span>
+          )}
+          {ticket.blockedUntilReason && (
+            <div className={styles.timeBlockReason} data-testid="time-block-reason">
+              {ticket.blockedUntilReason}
+            </div>
+          )}
+        </div>
+      )}
+      {ticket.blockedUntil && expired && (
+        <div className={styles.timeBlockStatus} data-testid="time-block-expired">
+          <span className={styles.timeBlockMuted}>
+            Time block expired {formatInstant(ticket.blockedUntil)}
+          </span>
+          {ticket.blockedUntilReason && (
+            <div className={styles.timeBlockReason}>{ticket.blockedUntilReason}</div>
+          )}
+        </div>
+      )}
+      {ticket.blockedUntil && (active || expired) && (
+        <div>
+          <button
+            type="button"
+            className={styles.timeBlockButton}
+            onClick={handleClear}
+            disabled={loading}
+            data-testid="time-block-clear"
+          >
+            Clear
+          </button>
+        </div>
+      )}
+      <form className={styles.timeBlockForm} onSubmit={handleSet} data-testid="time-block-form">
+        <label className={styles.timeBlockField} htmlFor={`${idPrefix}-until`}>
+          <span>Blocked until</span>
+          <input
+            id={`${idPrefix}-until`}
+            type="datetime-local"
+            value={localTime}
+            onChange={(e) => setLocalTime(e.target.value)}
+            required
+            data-testid="time-block-until"
+          />
+        </label>
+        <label className={styles.timeBlockField} htmlFor={`${idPrefix}-zone`}>
+          <span>Time zone</span>
+          <select
+            id={`${idPrefix}-zone`}
+            value={zone}
+            onChange={(e) => setZone(e.target.value)}
+            data-testid="time-block-zone"
+          >
+            {zones.map((z) => (
+              <option key={z} value={z}>
+                {z}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className={styles.timeBlockField} htmlFor={`${idPrefix}-reason`}>
+          <span>Reason (optional)</span>
+          <input
+            id={`${idPrefix}-reason`}
+            type="text"
+            value={reason}
+            maxLength={500}
+            onChange={(e) => setReason(e.target.value)}
+            data-testid="time-block-reason-input"
+          />
+        </label>
+        <button
+          type="submit"
+          className={styles.timeBlockButton}
+          disabled={loading || !localTime}
+          data-testid="time-block-set"
+        >
+          Set
+        </button>
+      </form>
+      {error && (
+        <div className={styles.timeBlockError} role="alert" data-testid="time-block-error">
+          {error}
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface TicketDetailProps {
   sessions?: ActiveSessionInfo[];
 }
 
 export function TicketDetail({ sessions = [] }: TicketDetailProps) {
   const { id } = useParams<{ id: string }>();
-  const { ticket, loading, error } = useTicket(id);
+  const { ticket, loading, error, refetch } = useTicket(id);
   const { projects, loading: projectsLoading } = useProjects();
 
   const navigate = useNavigate();
@@ -255,6 +413,7 @@ export function TicketDetail({ sessions = [] }: TicketDetailProps) {
           <span className={styles.sidebarLabel}>Created</span>
           <span className={styles.sidebarValue}>{formatDate(ticket.createdAt)}</span>
         </div>
+        <TimeBlockSection ticket={ticket} onChanged={refetch} />
       </div>
 
       {ticket.description && (

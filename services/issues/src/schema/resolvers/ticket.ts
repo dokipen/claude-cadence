@@ -1,7 +1,8 @@
 import type { PrismaClient, Ticket, Comment, User } from "@prisma/client";
 import { Prisma } from "@prisma/client";
 import type { Loaders } from "../../loaders.js";
-import { validateTransition, checkBlockerGuard } from "../../fsm/ticket-machine.js";
+import { validateTransition, checkBlockerGuard, isTimeBlocked } from "../../fsm/ticket-machine.js";
+import { parseBlockedUntil, formatUtc, formatInZone } from "../../time/parseBlockedUntil.js";
 import { GraphQLError } from "graphql";
 import { requireAuth } from "./auth.js";
 
@@ -16,6 +17,7 @@ const VALID_PRIORITIES = new Set(["HIGHEST", "HIGH", "MEDIUM", "LOW", "LOWEST"])
 const MAX_PAGE_SIZE = 100;
 const MAX_LABEL_NAMES = 20;
 const MAX_LABEL_LENGTH = 100;
+const MAX_BLOCK_REASON_LENGTH = 500;
 
 export const ticketResolvers = {
   Query: {
@@ -156,14 +158,26 @@ export const ticketResolvers = {
         };
       }
 
-      if (isBlocked === true) {
-        where.blockedBy = {
-          some: { blocker: { state: { not: "CLOSED" } } },
-        };
-      } else if (isBlocked === false) {
-        where.blockedBy = {
-          none: { blocker: { state: { not: "CLOSED" } } },
-        };
+      if (isBlocked === true || isBlocked === false) {
+        // Blocked = an open blocker OR an unexpired time block. Combined via AND
+        // so it never clobbers other top-level OR/AND clauses.
+        const now = new Date();
+        const blockedClauses: Prisma.TicketWhereInput[] = isBlocked
+          ? [
+              {
+                OR: [
+                  { blockedBy: { some: { blocker: { state: { not: "CLOSED" } } } } },
+                  { blockedUntil: { gt: now } },
+                ],
+              },
+            ]
+          : [
+              { blockedBy: { none: { blocker: { state: { not: "CLOSED" } } } } },
+              { OR: [{ blockedUntil: null }, { blockedUntil: { lte: now } }] },
+            ];
+        where.AND = where.AND
+          ? [...(Array.isArray(where.AND) ? where.AND : [where.AND]), ...blockedClauses]
+          : blockedClauses;
       }
 
       const queryArgs: Prisma.TicketFindManyArgs = {
@@ -572,7 +586,7 @@ export const ticketResolvers = {
           }
 
           if (to === "IN_PROGRESS") {
-            const guard = await checkBlockerGuard(id, tx as unknown as PrismaClient);
+            const guard = await checkBlockerGuard(id, tx as unknown as PrismaClient, ticket);
             if (!guard.allowed) {
               throw new GraphQLError(guard.error!, {
                 extensions: { code: "BAD_USER_INPUT" },
@@ -664,6 +678,93 @@ export const ticketResolvers = {
         if (error instanceof GraphQLError) throw error;
         console.error("Failed to remove block relation:", error instanceof Error ? error.message : String(error));
         throw new GraphQLError("Failed to remove block relation", {
+          extensions: { code: "INTERNAL_SERVER_ERROR" },
+        });
+      }
+    },
+
+    setTicketBlockedUntil: async (
+      _: unknown,
+      { id, until, reason }: { id: string; until: string; reason?: string | null },
+      context: Context
+    ) => {
+      const user = requireAuth(context);
+      const now = new Date();
+      const { instant, zone } = parseBlockedUntil(until, now);
+
+      const trimmedReason = reason?.trim() ? reason.trim() : null;
+      if (trimmedReason && trimmedReason.length > MAX_BLOCK_REASON_LENGTH) {
+        throw new GraphQLError(`Reason must be at most ${MAX_BLOCK_REASON_LENGTH} characters`, {
+          extensions: { code: "BAD_USER_INPUT" },
+        });
+      }
+
+      try {
+        return await context.prisma.$transaction(async (tx) => {
+          const ticket = await tx.ticket.findUnique({ where: { id } });
+          if (!ticket) {
+            throw new GraphQLError("Ticket not found", {
+              extensions: { code: "NOT_FOUND" },
+            });
+          }
+
+          let body = `Time block set: blocked until ${formatUtc(instant)}`;
+          if (zone !== "UTC") body += ` (${formatInZone(instant, zone)})`;
+          body += ".";
+          if (ticket.blockedUntil) {
+            body += isTimeBlocked(ticket.blockedUntil, now)
+              ? ` Replaces the block until ${formatUtc(ticket.blockedUntil)}.`
+              : ` Replaces the block which expired at ${formatUtc(ticket.blockedUntil)}.`;
+          }
+          if (trimmedReason) body += ` Reason: ${trimmedReason}`;
+
+          const updated = await tx.ticket.update({
+            where: { id },
+            data: { blockedUntil: instant, blockedUntilZone: zone, blockedUntilReason: trimmedReason },
+          });
+          await tx.comment.create({ data: { ticketId: id, body, authorId: user.id } });
+          return updated;
+        });
+      } catch (error) {
+        if (error instanceof GraphQLError) throw error;
+        console.error("Failed to set time block:", error instanceof Error ? error.message : String(error));
+        throw new GraphQLError("Failed to set time block", {
+          extensions: { code: "INTERNAL_SERVER_ERROR" },
+        });
+      }
+    },
+
+    clearTicketBlockedUntil: async (
+      _: unknown,
+      { id }: { id: string },
+      context: Context
+    ) => {
+      const user = requireAuth(context);
+      try {
+        return await context.prisma.$transaction(async (tx) => {
+          const ticket = await tx.ticket.findUnique({ where: { id } });
+          if (!ticket) {
+            throw new GraphQLError("Ticket not found", {
+              extensions: { code: "NOT_FOUND" },
+            });
+          }
+          if (!ticket.blockedUntil) return ticket;
+
+          const body = isTimeBlocked(ticket.blockedUntil)
+            ? `Time block cleared (was until ${formatUtc(ticket.blockedUntil)})`
+            : `Time block cleared (it had expired at ${formatUtc(ticket.blockedUntil)})`;
+
+          const updated = await tx.ticket.update({
+            where: { id },
+            data: { blockedUntil: null, blockedUntilZone: null, blockedUntilReason: null },
+          });
+          await tx.comment.create({ data: { ticketId: id, body, authorId: user.id } });
+          return updated;
+        });
+      } catch (error) {
+        if (error instanceof GraphQLError) throw error;
+        console.error("Failed to clear time block:", error instanceof Error ? error.message : String(error));
+        throw new GraphQLError("Failed to clear time block", {
           extensions: { code: "INTERNAL_SERVER_ERROR" },
         });
       }
@@ -891,6 +992,22 @@ export const ticketResolvers = {
         return await loaders.blockedByTicketId.load(parent.id);
       } catch (error) {
         console.error("ticket blockedBy query failed:", error instanceof Error ? error.message : String(error));
+        throw new GraphQLError("Failed to load blocking tickets", {
+          extensions: { code: "INTERNAL_SERVER_ERROR" },
+        });
+      }
+    },
+
+    isTimeBlocked: (parent: Ticket) => isTimeBlocked(parent.blockedUntil),
+
+    isBlocked: async (parent: Ticket, _: unknown, { loaders }: Context) => {
+      if (isTimeBlocked(parent.blockedUntil)) return true;
+      try {
+        // The loader only returns blockers that are not CLOSED.
+        const blockers = await loaders.blockedByTicketId.load(parent.id);
+        return blockers.length > 0;
+      } catch (error) {
+        console.error("ticket isBlocked query failed:", error instanceof Error ? error.message : String(error));
         throw new GraphQLError("Failed to load blocking tickets", {
           extensions: { code: "INTERNAL_SERVER_ERROR" },
         });

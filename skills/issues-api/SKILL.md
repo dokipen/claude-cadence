@@ -28,7 +28,7 @@ Valid transitions:
 - `IN_PROGRESS` → `CLOSED`, `REFINED`
 - `CLOSED` → `BACKLOG`
 
-Blocked tickets cannot transition to `IN_PROGRESS`.
+Blocked tickets cannot transition to `IN_PROGRESS`. That includes a ticket under a time block that has not passed yet: the transition fails with `Ticket is blocked until <UTC>` (see [Time Blocks](#time-blocks)).
 
 ```
            ┌────────────────────────┐
@@ -70,7 +70,7 @@ mcp__issues__ticket_list
   projectName: "claude-cadence"       # Alternative to projectId
   state: "REFINED"                    # BACKLOG | REFINED | IN_PROGRESS | CLOSED
   labelNames: ["bug", "enhancement"]  # OR filter: matches either label
-  isBlocked: true                     # Filter to only blocked tickets
+  isBlocked: true                     # Filter to only blocked tickets (an open blocker or a time block still in the future)
   priority: "HIGH"                    # HIGHEST | HIGH | MEDIUM | LOW | LOWEST
   limit: 50                           # Default: 20, max: 100
 ```
@@ -197,6 +197,40 @@ mcp__issues__ticket_block_remove
   blockedNumber: 148
   projectName: "PROJECT"
 ```
+
+### Time Blocks
+
+A ticket can be blocked until a point in time, for waits with a known end (a store review, a release cycle, a vendor's reply date). Identify the ticket by CUID (`ticketId`) or by number (`number`, resolved against `projectId`, `projectName`, or `ISSUES_PROJECT_ID`). Both tools return the ticket with its time-block fields.
+
+#### Set a time block
+
+```
+mcp__issues__ticket_block_until
+  number: 148                    # Or ticketId: "<CUID>"
+  projectName: "PROJECT"         # Needed with number, unless ISSUES_PROJECT_ID is set
+  until: "2026-12-10 10:00 ET"   # Required; parsed by the server (formats below)
+  reason: "waiting on Google review"   # Optional, at most 500 chars
+```
+
+Setting a block replaces any earlier one and adds a ticket comment from you, e.g. `Time block set: blocked until 2026-12-10 15:00 UTC (2026-12-10 10:00 America/New_York). Reason: waiting on Google review`.
+
+#### Clear a time block
+
+```
+mcp__issues__ticket_block_clear
+  number: 148                    # Or ticketId: "<CUID>"
+  projectName: "PROJECT"
+```
+
+Clearing adds a `Time block cleared (...)` comment. With no block set it does nothing and adds no comment.
+
+**Accepted `until` formats.** The server parses the string as written and rejects anything else with an error:
+- ISO 8601 with `Z` or an offset: `2026-12-10T15:00:00Z`, `2026-12-10T10:00-05:00` (a space instead of `T` is fine).
+- `YYYY-MM-DD HH:MM[:SS] <ZONE>` (or with `T`), where ZONE is an IANA name (`America/New_York`), `UTC`/`GMT`/`Z`, an offset (`+02:00`, `-0500`), or a US abbreviation, case-insensitive: `ET`/`EST`/`EDT` (New York), `CT`/`CST`/`CDT` (Chicago), `MT`/`MST`/`MDT` (Denver), `PT`/`PST`/`PDT` (Los Angeles). An abbreviation is stored as its IANA zone.
+
+Rejected: no zone, an unknown zone, an unparseable string, a local time that does not exist (a DST gap such as `2027-03-14 02:30 America/New_York`), and a time that is not in the future. An ambiguous fall-back time takes the earlier instant.
+
+**Fields.** `blockedUntil` (UTC instant, or null), `blockedUntilZone` (the zone as written, normalized), `blockedUntilReason`, `isTimeBlocked` (`blockedUntil` is set and still in the future, computed at read time) and `isBlocked` (`isTimeBlocked`, or any `blockedBy` ticket that is not `CLOSED`). `blockedUntil` stays set after it passes, as history, until it is cleared or replaced; an expired block does not block. While a ticket is time-blocked it cannot move to `IN_PROGRESS`, and the lead watcher neither launches it nor treats it as an orphan (see the `ticket-watcher` skill).
 
 ### Comment Operations
 

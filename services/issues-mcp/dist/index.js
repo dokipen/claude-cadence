@@ -35639,6 +35639,11 @@ var GET_TICKET = gql`
         title
         state
       }
+      blockedUntil
+      blockedUntilZone
+      blockedUntilReason
+      isTimeBlocked
+      isBlocked
       createdAt
       updatedAt
     }
@@ -35690,6 +35695,11 @@ var GET_TICKET_BY_NUMBER = gql`
         title
         state
       }
+      blockedUntil
+      blockedUntilZone
+      blockedUntilReason
+      isTimeBlocked
+      isBlocked
       createdAt
       updatedAt
     }
@@ -35739,6 +35749,11 @@ var LIST_TICKETS = gql`
             id
             state
           }
+          blockedUntil
+          blockedUntilZone
+          blockedUntilReason
+          isTimeBlocked
+          isBlocked
           createdAt
           updatedAt
         }
@@ -35762,6 +35777,11 @@ var UPDATE_TICKET = gql`
       state
       storyPoints
       priority
+      blockedUntil
+      blockedUntilZone
+      blockedUntilReason
+      isTimeBlocked
+      isBlocked
       updatedAt
     }
   }
@@ -36170,6 +36190,27 @@ var REMOVE_BLOCK_RELATION = gql`
     }
   }
 `;
+var TIME_BLOCK_RESULT = `
+      id
+      number
+      title
+      state
+      blockedUntil
+      blockedUntilZone
+      blockedUntilReason
+      isTimeBlocked
+      isBlocked
+`;
+var SET_TICKET_BLOCKED_UNTIL = gql`
+  mutation SetTicketBlockedUntil($id: ID!, $until: String!, $reason: String) {
+    setTicketBlockedUntil(id: $id, until: $until, reason: $reason) {${TIME_BLOCK_RESULT}    }
+  }
+`;
+var CLEAR_TICKET_BLOCKED_UNTIL = gql`
+  mutation ClearTicketBlockedUntil($id: ID!) {
+    clearTicketBlockedUntil(id: $id) {${TIME_BLOCK_RESULT}    }
+  }
+`;
 function ok4(data) {
   return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
 }
@@ -36179,30 +36220,36 @@ function err4(message) {
     isError: true
   };
 }
-async function resolveTicket(role, id, number3, projectId) {
+var ROLE_NAMES = {
+  blocker: { idName: "blockerId", numberName: "blockerNumber", label: "Blocker ticket" },
+  blocked: { idName: "blockedId", numberName: "blockedNumber", label: "Blocked ticket" }
+};
+var TICKET_NAMES = { idName: "ticketId", numberName: "number", label: "Ticket" };
+async function resolveTicket(names, id, number3, projectId) {
+  const { idName, numberName } = names;
   if (id !== void 0 && number3 !== void 0) {
-    return err4(`Provide ${role}Id OR ${role}Number, not both`);
+    return err4(`Provide ${idName} OR ${numberName}, not both`);
   }
   if (id !== void 0) {
-    if (typeof id !== "string" || id.trim() === "") return err4(`${role}Id must be a non-empty string`);
+    if (typeof id !== "string" || id.trim() === "") return err4(`${idName} must be a non-empty string`);
     return id;
   }
   if (number3 === void 0) {
-    return err4(`${role}Id or ${role}Number is required`);
+    return err4(`${idName} or ${numberName} is required`);
   }
   const n = typeof number3 === "string" && /^\d+$/.test(number3.trim()) ? parseInt(number3, 10) : number3;
   if (typeof n !== "number" || !Number.isInteger(n)) {
-    return err4(`${role}Number must be an integer, got ${JSON.stringify(number3)}`);
+    return err4(`${numberName} must be an integer, got ${JSON.stringify(number3)}`);
   }
   if (!projectId) {
-    return err4(`projectId or projectName is required when using ${role}Number (or set ISSUES_PROJECT_ID)`);
+    return err4(`projectId or projectName is required when using ${numberName} (or set ISSUES_PROJECT_ID)`);
   }
   const data = await getClient().request(
     TICKET_ID_BY_NUMBER,
     { projectId, number: n }
   );
   if (!data.ticketByNumber) {
-    return err4(`${role === "blocker" ? "Blocker" : "Blocked"} ticket #${n} not found`);
+    return err4(`${names.label} #${n} not found`);
   }
   return data.ticketByNumber.id;
 }
@@ -36213,9 +36260,9 @@ async function mutateBlock(params, document, field) {
       projectId = await resolveProjectName(params.projectName);
     }
     projectId ??= getDefaultProjectId();
-    const blockerId = await resolveTicket("blocker", params.blockerId, params.blockerNumber, projectId);
+    const blockerId = await resolveTicket(ROLE_NAMES.blocker, params.blockerId, params.blockerNumber, projectId);
     if (typeof blockerId !== "string") return blockerId;
-    const blockedId = await resolveTicket("blocked", params.blockedId, params.blockedNumber, projectId);
+    const blockedId = await resolveTicket(ROLE_NAMES.blocked, params.blockedId, params.blockedNumber, projectId);
     if (typeof blockedId !== "string") return blockedId;
     const data = await getClient().request(document, { blockerId, blockedId });
     return ok4(data[field]);
@@ -36228,6 +36275,42 @@ function ticketBlockAdd(params) {
 }
 function ticketBlockRemove(params) {
   return mutateBlock(params, REMOVE_BLOCK_RELATION, "removeBlockRelation");
+}
+async function resolveTimeBlockTicket(params) {
+  let projectId = params.projectId;
+  if (projectId === void 0 && params.projectName !== void 0 && params.number !== void 0) {
+    projectId = await resolveProjectName(params.projectName);
+  }
+  projectId ??= getDefaultProjectId();
+  return resolveTicket(TICKET_NAMES, params.ticketId, params.number, projectId);
+}
+async function ticketBlockUntil(params) {
+  if (typeof params.until !== "string" || params.until.trim() === "") {
+    return err4('until is required, with a zone, e.g. "2026-12-10 10:00 America/New_York"');
+  }
+  if (params.reason !== void 0 && typeof params.reason !== "string") {
+    return err4("reason must be a string");
+  }
+  try {
+    const id = await resolveTimeBlockTicket(params);
+    if (typeof id !== "string") return id;
+    const variables = { id, until: params.until };
+    if (params.reason !== void 0) variables.reason = params.reason;
+    const data = await getClient().request(SET_TICKET_BLOCKED_UNTIL, variables);
+    return ok4(data.setTicketBlockedUntil);
+  } catch (error2) {
+    return err4(toolErrorMessage(error2));
+  }
+}
+async function ticketBlockClear(params) {
+  try {
+    const id = await resolveTimeBlockTicket(params);
+    if (typeof id !== "string") return id;
+    const data = await getClient().request(CLEAR_TICKET_BLOCKED_UNTIL, { id });
+    return ok4(data.clearTicketBlockedUntil);
+  } catch (error2) {
+    return err4(toolErrorMessage(error2));
+  }
 }
 
 // src/index.ts
@@ -36313,7 +36396,10 @@ var TOOLS = [
           enum: ["HIGHEST", "HIGH", "MEDIUM", "LOW", "LOWEST"],
           description: "Filter by priority"
         },
-        isBlocked: { type: "boolean", description: "Filter to only blocked tickets" },
+        isBlocked: {
+          type: "boolean",
+          description: "Filter to only blocked tickets: an open blocker ticket, or a time block (blockedUntil) still in the future"
+        },
         limit: {
           type: "number",
           description: "Max tickets to return (default: 20, max: 100)"
@@ -36473,6 +36559,50 @@ var TOOLS = [
         }
       }
     }
+  },
+  {
+    name: "ticket_block_until",
+    description: "Block a ticket until a point in time (e.g. waiting on an external review or a date). While the time is in the future the ticket counts as blocked (`isBlocked`, `isTimeBlocked`) and cannot move to IN_PROGRESS; it unblocks on its own once the time passes. Setting a new time replaces any earlier time block. `until` must include a zone; accepted forms: ISO 8601 with Z or an offset (`2026-12-10T15:00:00Z`, `2026-12-10T10:00-05:00`), or `YYYY-MM-DD HH:MM[:SS] <ZONE>` where ZONE is an IANA name (`America/New_York`), UTC/GMT/Z, an offset (`+02:00`), or ET/CT/MT/PT (also EST/EDT etc.). A time without a zone, in a DST gap, or not in the future is rejected. The server adds a ticket comment recording the block. Identify the ticket by `ticketId` or by `number` (needs projectId, projectName, or ISSUES_PROJECT_ID). Returns the ticket's id, number, title, state, blockedUntil (UTC), blockedUntilZone, blockedUntilReason, isTimeBlocked and isBlocked.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ticketId: { type: "string", description: "Ticket CUID. Provide ticketId OR number." },
+        number: { type: "number", description: "Project-scoped ticket number. Provide number OR ticketId." },
+        projectId: {
+          type: "string",
+          description: "Project CUID for resolving the ticket number (takes precedence over projectName; falls back to ISSUES_PROJECT_ID)"
+        },
+        projectName: {
+          type: "string",
+          description: "Project name for resolving the ticket number (resolved to CUID if projectId is not provided)"
+        },
+        until: {
+          type: "string",
+          description: 'When the block ends, with a zone, e.g. "2026-12-10 10:00 America/New_York", "2026-12-10 10:00 ET", "2026-12-10T15:00:00Z"'
+        },
+        reason: { type: "string", description: 'Optional reason, e.g. "waiting on Google review" (max 500 characters)' }
+      },
+      required: ["until"]
+    }
+  },
+  {
+    name: "ticket_block_clear",
+    description: "Remove a ticket's time block (set by `ticket_block_until`), whether it is still active or already expired. Does nothing if no time block is set. Blocker-ticket relationships are not affected (use `ticket_block_remove`). Identify the ticket by `ticketId` or by `number` (needs projectId, projectName, or ISSUES_PROJECT_ID).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ticketId: { type: "string", description: "Ticket CUID. Provide ticketId OR number." },
+        number: { type: "number", description: "Project-scoped ticket number. Provide number OR ticketId." },
+        projectId: {
+          type: "string",
+          description: "Project CUID for resolving the ticket number (takes precedence over projectName; falls back to ISSUES_PROJECT_ID)"
+        },
+        projectName: {
+          type: "string",
+          description: "Project name for resolving the ticket number (resolved to CUID if projectId is not provided)"
+        }
+      }
+    }
   }
 ];
 var server = new Server(
@@ -36578,6 +36708,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request2) => {
       };
       return name === "ticket_block_add" ? ticketBlockAdd(blockParams) : ticketBlockRemove(blockParams);
     }
+    case "ticket_block_until":
+      return ticketBlockUntil({
+        ticketId: params.ticketId,
+        number: params.number,
+        projectId: params.projectId,
+        projectName: params.projectName,
+        until: params.until,
+        reason: params.reason
+      });
+    case "ticket_block_clear":
+      return ticketBlockClear({
+        ticketId: params.ticketId,
+        number: params.number,
+        projectId: params.projectId,
+        projectName: params.projectName
+      });
     default:
       return {
         content: [{ type: "text", text: `Error: Unknown tool: ${name}` }],

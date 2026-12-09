@@ -7,6 +7,13 @@ import { handleError } from "../errors.js";
 import { resolveProjectId } from "../project-resolver.js";
 import { resolveLabelIds } from "../resolve-label.js";
 import { resolveTicketId } from "../resolve-ticket.js";
+import {
+  describeTimeBlock,
+  isTicketBlocked,
+  isTimeBlockActive,
+  validateBlockOptions,
+  type TimeBlockFields,
+} from "../time-block.js";
 
 // --- GraphQL Documents ---
 
@@ -78,6 +85,11 @@ const GET_TICKET = gql`
         title
         state
       }
+      blockedUntil
+      blockedUntilZone
+      blockedUntilReason
+      isTimeBlocked
+      isBlocked
       createdAt
       updatedAt
     }
@@ -130,6 +142,11 @@ const GET_TICKET_BY_NUMBER = gql`
         title
         state
       }
+      blockedUntil
+      blockedUntilZone
+      blockedUntilReason
+      isTimeBlocked
+      isBlocked
       createdAt
       updatedAt
     }
@@ -180,6 +197,11 @@ const LIST_TICKETS = gql`
             id
             state
           }
+          blockedUntil
+          blockedUntilZone
+          blockedUntilReason
+          isTimeBlocked
+          isBlocked
         }
       }
       pageInfo {
@@ -237,6 +259,11 @@ const LIST_TICKETS_VERBOSE = gql`
             id
             state
           }
+          blockedUntil
+          blockedUntilZone
+          blockedUntilReason
+          isTimeBlocked
+          isBlocked
           createdAt
           updatedAt
         }
@@ -272,8 +299,37 @@ const UPDATE_TICKET = gql`
       state
       storyPoints
       priority
+      blockedUntil
+      blockedUntilZone
+      blockedUntilReason
+      isTimeBlocked
+      isBlocked
       updatedAt
     }
+  }
+`;
+
+const TIME_BLOCK_RESULT = `
+      id
+      number
+      title
+      state
+      blockedUntil
+      blockedUntilZone
+      blockedUntilReason
+      isTimeBlocked
+      isBlocked
+`;
+
+const SET_TICKET_BLOCKED_UNTIL = gql`
+  mutation SetTicketBlockedUntil($id: ID!, $until: String!, $reason: String) {
+    setTicketBlockedUntil(id: $id, until: $until, reason: $reason) {${TIME_BLOCK_RESULT}    }
+  }
+`;
+
+const CLEAR_TICKET_BLOCKED_UNTIL = gql`
+  mutation ClearTicketBlockedUntil($id: ID!) {
+    clearTicketBlockedUntil(id: $id) {${TIME_BLOCK_RESULT}    }
   }
 `;
 
@@ -310,7 +366,7 @@ function stripAnsi(s: string): string {
   return s.replace(ANSI_RE, "");
 }
 
-export interface TicketNode {
+export interface TicketNode extends TimeBlockFields {
   id: string;
   number?: number;
   title: string;
@@ -321,15 +377,21 @@ export interface TicketNode {
   project?: { name: string } | null;
   labels?: { name: string }[];
   blockedBy?: { id: string; state: string }[];
+  isBlocked?: boolean | null;
 }
 
-export function formatTicketTable(tickets: TicketNode[], options?: { showProject?: boolean; showHeader?: boolean }, maxWidth = 120): string {
+export function formatTicketTable(
+  tickets: TicketNode[],
+  options?: { showProject?: boolean; showHeader?: boolean; now?: Date },
+  maxWidth = 120,
+): string {
   const showProject = options?.showProject ?? false;
   const showHeader = options?.showHeader ?? true;
+  const now = options?.now ?? new Date();
 
   const rows = tickets.map((t) => {
     const id = t.number != null ? chalk.bold(`#${t.number}`) : chalk.dim(`#${t.id}`);
-    const isBlocked = t.blockedBy?.some((b) => b.state !== "CLOSED") ?? false;
+    const isBlocked = isTicketBlocked(t, now);
     const state = isBlocked ? chalk.red("BLOCKED") : formatState(t.state);
     const priority = formatPriority(t.priority);
     const project = showProject && t.project ? chalk.green(t.project.name) : "";
@@ -431,6 +493,32 @@ interface TransitionOptions {
   to: string;
   project?: string;
   json?: boolean;
+}
+
+interface BlockOptions {
+  until?: string;
+  reason?: string;
+  clear?: boolean;
+  project?: string;
+  json?: boolean;
+}
+
+export interface TimeBlockResult extends TimeBlockFields {
+  id: string;
+  number: number;
+  title: string;
+  state: string;
+  isBlocked?: boolean;
+}
+
+/** One-line confirmation for `ticket block`, e.g. "#868 blocked until Thu Dec 10 2026 10:00 EST (set as …)". */
+export function formatBlockConfirmation(t: TimeBlockResult, now: Date = new Date(), viewerZone?: string): string {
+  const described = describeTimeBlock(t, now, viewerZone);
+  if (!described) return `#${t.number} time block cleared`;
+  if (described.startsWith("Blocked until: ")) {
+    return `#${t.number} blocked until ${described.slice("Blocked until: ".length)}`;
+  }
+  return `#${t.number} ${described.charAt(0).toLowerCase()}${described.slice(1)}`;
 }
 
 interface UpdateOptions {
@@ -546,6 +634,11 @@ export function registerTicketCommand(program: Command): void {
           }[];
           blocks: { id: string; number: number; title: string; state: string }[];
           blockedBy: { id: string; number: number; title: string; state: string }[];
+          blockedUntil?: string | null;
+          blockedUntilZone?: string | null;
+          blockedUntilReason?: string | null;
+          isTimeBlocked?: boolean;
+          isBlocked?: boolean;
           createdAt: string;
           updatedAt: string;
         };
@@ -584,6 +677,12 @@ export function registerTicketCommand(program: Command): void {
         );
 
         console.log(`  Project: ${chalk.bold(t.project.name)}`);
+
+        const timeBlock = describeTimeBlock(t);
+        if (timeBlock) {
+          const active = isTimeBlockActive(t.blockedUntil);
+          console.log(`  ${active ? chalk.red(timeBlock) : chalk.dim(timeBlock)}`);
+        }
 
         if (t.storyPoints != null) {
           console.log(`  Story Points: ${chalk.magenta(String(t.storyPoints))}`);
@@ -719,6 +818,11 @@ export function registerTicketCommand(program: Command): void {
           project: { id: string; name: string } | null;
           labels: { id?: string; name: string }[];
           blockedBy?: { id: string; state: string }[];
+          blockedUntil?: string | null;
+          blockedUntilZone?: string | null;
+          blockedUntilReason?: string | null;
+          isTimeBlocked?: boolean;
+          isBlocked?: boolean;
           description?: string | null;
           acceptanceCriteria?: string | null;
           createdAt?: string;
@@ -864,6 +968,62 @@ export function registerTicketCommand(program: Command): void {
         console.log();
       } catch (error) {
         spinner.fail("Failed to update ticket");
+        handleError(error);
+      }
+    });
+
+  // --- block (time-based) ---
+  ticket
+    .command("block <id>")
+    .description("Block a ticket until a time (--until) or clear its time block (--clear)")
+    .option(
+      "--until <time>",
+      'When the block ends, with a zone: "2026-12-10 10:00 America/New_York", "2026-12-10 10:00 ET", 2026-12-10T15:00:00Z',
+    )
+    .option("--reason <text>", "Why the ticket is blocked (with --until)")
+    .option("--clear", "Remove the ticket's time block")
+    .option("--project <project>", "Project name or ID (required when using ticket number)")
+    .option("--json", "Output raw JSON")
+    .action(async (id: string, opts: BlockOptions) => {
+      const invalid = validateBlockOptions(opts);
+      if (invalid) {
+        console.error(chalk.red(`Error: ${invalid}`));
+        process.exitCode = 1;
+        return;
+      }
+
+      const spinner = ora({
+        text: opts.clear ? "Clearing time block..." : "Setting time block...",
+        isSilent: !!opts.json,
+      }).start();
+      try {
+        const resolvedId = await resolveTicketId(id, opts.project);
+        const client = getClient();
+        let t: TimeBlockResult;
+        if (opts.clear) {
+          const data = await client.request<{ clearTicketBlockedUntil: TimeBlockResult }>(
+            CLEAR_TICKET_BLOCKED_UNTIL,
+            { id: resolvedId },
+          );
+          t = data.clearTicketBlockedUntil;
+        } else {
+          const variables: Record<string, unknown> = { id: resolvedId, until: opts.until };
+          if (opts.reason !== undefined) variables.reason = opts.reason;
+          const data = await client.request<{ setTicketBlockedUntil: TimeBlockResult }>(
+            SET_TICKET_BLOCKED_UNTIL,
+            variables,
+          );
+          t = data.setTicketBlockedUntil;
+        }
+
+        spinner.stop();
+        if (opts.json) {
+          console.log(JSON.stringify(t, null, 2));
+          return;
+        }
+        console.log(formatBlockConfirmation(t));
+      } catch (error) {
+        spinner.fail(opts.clear ? "Failed to clear time block" : "Failed to set time block");
         handleError(error);
       }
     });
