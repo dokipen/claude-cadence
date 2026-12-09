@@ -19,6 +19,34 @@ const MAX_LABEL_NAMES = 20;
 const MAX_LABEL_LENGTH = 100;
 const MAX_BLOCK_REASON_LENGTH = 500;
 
+/**
+ * Sanitize a time-block reason: every whitespace run (CR, LF, TAB, U+2028,
+ * U+2029, NEL, ...) becomes one space, remaining C0/DEL/C1 control characters
+ * are removed, and the result is trimmed. Returns null when nothing is left.
+ */
+export function sanitizeBlockReason(reason: string | null | undefined): string | null {
+  if (reason == null) return null;
+  const cleaned = reason
+    .replace(/[\s\u0085\u2028\u2029]+/g, " ")
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, "")
+    .replace(/ {2,}/g, " ")
+    .trim();
+  return cleaned ? cleaned : null;
+}
+
+/**
+ * Render text as a CommonMark inline code span, so it reads as literal user
+ * text and cannot inject links, images or other markdown. The fence is one
+ * backtick longer than the longest backtick run in the text, and the text is
+ * padded with a space when it starts or ends with a backtick.
+ */
+export function markdownCodeSpan(text: string): string {
+  const longestRun = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(longestRun + 1);
+  const padded = text.startsWith("`") || text.endsWith("`") ? ` ${text} ` : text;
+  return `${fence}${padded}${fence}`;
+}
+
 export const ticketResolvers = {
   Query: {
     ticket: async (_: unknown, { id }: { id: string }, { prisma }: Context) => {
@@ -692,8 +720,8 @@ export const ticketResolvers = {
       const now = new Date();
       const { instant, zone } = parseBlockedUntil(until, now);
 
-      const trimmedReason = reason?.trim() ? reason.trim() : null;
-      if (trimmedReason && trimmedReason.length > MAX_BLOCK_REASON_LENGTH) {
+      const cleanReason = sanitizeBlockReason(reason);
+      if (cleanReason && cleanReason.length > MAX_BLOCK_REASON_LENGTH) {
         throw new GraphQLError(`Reason must be at most ${MAX_BLOCK_REASON_LENGTH} characters`, {
           extensions: { code: "BAD_USER_INPUT" },
         });
@@ -716,11 +744,11 @@ export const ticketResolvers = {
               ? ` Replaces the block until ${formatUtc(ticket.blockedUntil)}.`
               : ` Replaces the block which expired at ${formatUtc(ticket.blockedUntil)}.`;
           }
-          if (trimmedReason) body += ` Reason: ${trimmedReason}`;
+          if (cleanReason) body += ` Reason: ${markdownCodeSpan(cleanReason)}`;
 
           const updated = await tx.ticket.update({
             where: { id },
-            data: { blockedUntil: instant, blockedUntilZone: zone, blockedUntilReason: trimmedReason },
+            data: { blockedUntil: instant, blockedUntilZone: zone, blockedUntilReason: cleanReason },
           });
           await tx.comment.create({ data: { ticketId: id, body, authorId: user.id } });
           return updated;

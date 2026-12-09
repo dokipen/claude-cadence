@@ -212,7 +212,7 @@ mcp__issues__ticket_block_until
   reason: "waiting on Google review"   # Optional, at most 500 chars
 ```
 
-Setting a block replaces any earlier one and adds a ticket comment from you, e.g. `Time block set: blocked until 2026-12-10 15:00 UTC (2026-12-10 10:00 America/New_York). Reason: waiting on Google review`.
+Setting a block replaces any earlier one and adds a ticket comment from you, e.g. ``Time block set: blocked until 2026-12-10 15:00 UTC (2026-12-10 10:00 America/New_York). Reason: `waiting on Google review` ``. The comment shows the reason as inline code.
 
 #### Clear a time block
 
@@ -226,11 +226,11 @@ Clearing adds a `Time block cleared (...)` comment. With no block set it does no
 
 **Accepted `until` formats.** The server parses the string as written and rejects anything else with an error:
 - ISO 8601 with `Z` or an offset: `2026-12-10T15:00:00Z`, `2026-12-10T10:00-05:00` (a space instead of `T` is fine).
-- `YYYY-MM-DD HH:MM[:SS] <ZONE>` (or with `T`), where ZONE is an IANA name (`America/New_York`), `UTC`/`GMT`/`Z`, an offset (`+02:00`, `-0500`), or a US abbreviation, case-insensitive: `ET`/`EST`/`EDT` (New York), `CT`/`CST`/`CDT` (Chicago), `MT`/`MST`/`MDT` (Denver), `PT`/`PST`/`PDT` (Los Angeles). An abbreviation is stored as its IANA zone.
+- `YYYY-MM-DD HH:MM[:SS] <ZONE>` (or with `T`), where ZONE is an IANA name (`America/New_York`), `UTC`/`GMT`/`Z`, an offset (`+02:00`, `-0500`), or a US abbreviation, case-insensitive: `ET`/`EST`/`EDT` (New York), `CT`/`CST`/`CDT` (Chicago), `MT`/`MST`/`MDT` (Denver), `PT`/`PST`/`PDT` (Los Angeles). An abbreviation names its region's IANA zone, not a fixed offset: `EST` and `EDT` both mean New York wall time, so `2027-07-10 10:00 EST` is 10:00 EDT (14:00 UTC), not 15:00 UTC. Use an offset (`-05:00`) for a fixed offset.
 
 Rejected: no zone, an unknown zone, an unparseable string, a local time that does not exist (a DST gap such as `2027-03-14 02:30 America/New_York`), and a time that is not in the future. An ambiguous fall-back time takes the earlier instant.
 
-**Fields.** `blockedUntil` (UTC instant, or null), `blockedUntilZone` (the zone as written, normalized), `blockedUntilReason`, `isTimeBlocked` (`blockedUntil` is set and still in the future, computed at read time) and `isBlocked` (`isTimeBlocked`, or any `blockedBy` ticket that is not `CLOSED`). `blockedUntil` stays set after it passes, as history, until it is cleared or replaced; an expired block does not block. While a ticket is time-blocked it cannot move to `IN_PROGRESS`, and the lead watcher neither launches it nor treats it as an orphan (see the `ticket-watcher` skill).
+**Fields.** `blockedUntil` (UTC instant, or null), `blockedUntilZone` (the zone, stored normalized: `ET`/`EST`/`EDT` → `America/New_York`, `CT`/`CST`/`CDT` → `America/Chicago`, and so on; `Z`/`GMT` → `UTC`; an IANA name in its canonical case), `blockedUntilReason`, `isTimeBlocked` (`blockedUntil` is set and still in the future, computed at read time) and `isBlocked` (`isTimeBlocked`, or any `blockedBy` ticket that is not `CLOSED`). `blockedUntil` stays set after it passes, as history, until it is cleared or replaced; an expired block does not block. While a ticket is time-blocked it cannot move to `IN_PROGRESS`, and the lead watcher neither launches it nor treats it as an orphan (see the `ticket-watcher` skill).
 
 ### Comment Operations
 

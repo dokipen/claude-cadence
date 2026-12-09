@@ -60,7 +60,11 @@ export const ticketTypeDefs = `
     blockedBy: [Ticket!]!
     "UTC instant a time-based block ends; null when none. Stays set after it passes until cleared or replaced."
     blockedUntil: DateTime
-    "Zone the block was written in: IANA name (America/New_York), UTC, or an offset (+02:00)."
+    """
+    Normalized zone the block was written in: an IANA name (America/New_York), UTC, or an offset (+02:00).
+    Input is normalized (ET -> America/New_York, Z/GMT -> UTC). EST/EDT, CST/CDT, MST/MDT and PST/PDT
+    also map to the region's IANA zone, not a fixed offset, so "10:00 EST" in July means 10:00 New York wall time.
+    """
     blockedUntilZone: String
     blockedUntilReason: String
     "True while blockedUntil is set and now < blockedUntil (computed at read time)."

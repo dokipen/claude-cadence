@@ -4,7 +4,7 @@ import type { User } from "@prisma/client";
 
 process.env.JWT_SECRET = "test-secret-for-unit-tests";
 
-const { ticketResolvers } = await import("./ticket.js");
+const { ticketResolvers, sanitizeBlockReason, markdownCodeSpan } = await import("./ticket.js");
 const { setTicketBlockedUntil, clearTicketBlockedUntil, transitionTicket } = ticketResolvers.Mutation;
 
 const NOW = new Date("2026-12-09T12:00:00Z");
@@ -85,7 +85,7 @@ describe("setTicketBlockedUntil", () => {
         authorId: "user-1",
         body:
           "Time block set: blocked until 2026-12-10 15:00 UTC (2026-12-10 10:00 America/New_York). " +
-          "Reason: waiting on Google review",
+          "Reason: `waiting on Google review`",
       },
     });
   });
@@ -127,6 +127,78 @@ describe("setTicketBlockedUntil", () => {
       "Time block set: blocked until 2026-12-10 15:00 UTC (2026-12-10 16:00 +01:00). " +
         "Replaces the block which expired at 2026-12-08 18:00 UTC."
     );
+  });
+
+  it("shows the wall time in the zone for a block on the DST fall-back day (earlier instant)", async () => {
+    vi.setSystemTime(new Date("2026-10-01T00:00:00Z"));
+    const { context, txMock } = makeMockContext();
+    txMock.ticket.findUnique.mockResolvedValue({ id: "t1", blockedUntil: null });
+
+    await setTicketBlockedUntil(undefined, { id: "t1", until: "2026-11-01 01:30 America/New_York" }, context);
+
+    expect(txMock.ticket.update.mock.calls[0][0].data.blockedUntil).toEqual(new Date("2026-11-01T05:30:00Z"));
+    expect(txMock.comment.create.mock.calls[0][0].data.body).toBe(
+      "Time block set: blocked until 2026-11-01 05:30 UTC (2026-11-01 01:30 America/New_York)."
+    );
+  });
+
+  it("treats EST in summer as New York wall time", async () => {
+    vi.setSystemTime(new Date("2026-06-01T00:00:00Z"));
+    const { context, txMock } = makeMockContext();
+    txMock.ticket.findUnique.mockResolvedValue({ id: "t1", blockedUntil: null });
+
+    await setTicketBlockedUntil(undefined, { id: "t1", until: "2026-07-15 10:00 EST" }, context);
+
+    expect(txMock.ticket.update.mock.calls[0][0].data).toMatchObject({
+      blockedUntil: new Date("2026-07-15T14:00:00Z"),
+      blockedUntilZone: "America/New_York",
+    });
+    expect(txMock.comment.create.mock.calls[0][0].data.body).toBe(
+      "Time block set: blocked until 2026-07-15 14:00 UTC (2026-07-15 10:00 America/New_York)."
+    );
+  });
+
+  it("stores the sanitized reason and renders it as a code span in the comment", async () => {
+    const { context, txMock } = makeMockContext();
+    txMock.ticket.findUnique.mockResolvedValue({ id: "t1", blockedUntil: null });
+
+    await setTicketBlockedUntil(
+      undefined,
+      { id: "t1", until: "2026-12-10T15:00:00Z", reason: "line one\r\n\u001b[31mred [x](http://evil) `a`\u0085" },
+      context
+    );
+
+    expect(txMock.ticket.update.mock.calls[0][0].data.blockedUntilReason).toBe("line one [31mred [x](http://evil) `a`");
+    expect(txMock.comment.create.mock.calls[0][0].data.body).toBe(
+      "Time block set: blocked until 2026-12-10 15:00 UTC. Reason: `` line one [31mred [x](http://evil) `a` ``"
+    );
+  });
+
+  it("stores a null reason and no Reason text when the reason is only control characters", async () => {
+    const { context, txMock } = makeMockContext();
+    txMock.ticket.findUnique.mockResolvedValue({ id: "t1", blockedUntil: null });
+
+    await setTicketBlockedUntil(
+      undefined,
+      { id: "t1", until: "2026-12-10T15:00:00Z", reason: "\u0000\u001b\u007f\u009b\r\n\t" },
+      context
+    );
+
+    expect(txMock.ticket.update.mock.calls[0][0].data.blockedUntilReason).toBeNull();
+    expect(txMock.comment.create.mock.calls[0][0].data.body).toBe("Time block set: blocked until 2026-12-10 15:00 UTC.");
+  });
+
+  it("applies the 500-character cap after sanitizing", async () => {
+    const { context, txMock } = makeMockContext();
+    txMock.ticket.findUnique.mockResolvedValue({ id: "t1", blockedUntil: null });
+
+    await setTicketBlockedUntil(
+      undefined,
+      { id: "t1", until: "2026-12-10T15:00:00Z", reason: "x".repeat(500) + "\u0001".repeat(50) },
+      context
+    );
+
+    expect(txMock.ticket.update.mock.calls[0][0].data.blockedUntilReason).toBe("x".repeat(500));
   });
 
   it("rejects a past time without touching the database", async () => {
@@ -258,5 +330,55 @@ describe("transitionTicket with a time block", () => {
 
     await transitionTicket(undefined, { id: "t1", to: "CLOSED" }, context);
     expect(txMock.ticket.update).toHaveBeenCalled();
+  });
+});
+
+describe("sanitizeBlockReason", () => {
+  it("returns null for null, undefined and blank input", () => {
+    expect(sanitizeBlockReason(null)).toBeNull();
+    expect(sanitizeBlockReason(undefined)).toBeNull();
+    expect(sanitizeBlockReason("   ")).toBeNull();
+  });
+
+  it("collapses newlines, tabs and line/paragraph separators to one space", () => {
+    expect(sanitizeBlockReason("a\r\n\r\nb\tc\u2028d\u2029e")).toBe("a b c d e");
+    expect(sanitizeBlockReason("  waiting \n\n on review  ")).toBe("waiting on review");
+  });
+
+  it("removes an ANSI escape's ESC character", () => {
+    expect(sanitizeBlockReason("\u001b[31mred\u001b[0m")).toBe("[31mred[0m");
+  });
+
+  it("removes C0, DEL and C1 control characters", () => {
+    expect(sanitizeBlockReason("a\u0000b\u0007c\u007fd\u0080e\u009bf\u009fg")).toBe("abcdefg");
+  });
+
+  it("does not leave double spaces where controls sat between spaces", () => {
+    expect(sanitizeBlockReason("a \u0001 b")).toBe("a b");
+  });
+
+  it("returns null when only control characters remain", () => {
+    expect(sanitizeBlockReason("\u0000\u001b\u007f\u0085\u009f")).toBeNull();
+  });
+
+  it("keeps ordinary non-ASCII text", () => {
+    expect(sanitizeBlockReason("Café review — 審査")).toBe("Café review — 審査");
+  });
+});
+
+describe("markdownCodeSpan", () => {
+  it("wraps plain text in single backticks", () => {
+    expect(markdownCodeSpan("waiting on [x](http://evil)")).toBe("`waiting on [x](http://evil)`");
+  });
+
+  it("uses a fence one longer than the longest backtick run inside", () => {
+    expect(markdownCodeSpan("a `b` c")).toBe("``a `b` c``");
+    expect(markdownCodeSpan("a ``b`` c ` d")).toBe("```a ``b`` c ` d```");
+  });
+
+  it("pads with spaces when the text starts or ends with a backtick", () => {
+    expect(markdownCodeSpan("`start")).toBe("`` `start ``");
+    expect(markdownCodeSpan("end`")).toBe("`` end` ``");
+    expect(markdownCodeSpan("`")).toBe("`` ` ``");
   });
 });

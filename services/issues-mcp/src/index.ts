@@ -284,6 +284,8 @@ const TOOLS = [
       "Setting a new time replaces any earlier time block. `until` must include a zone; accepted forms: " +
       "ISO 8601 with Z or an offset (`2026-12-10T15:00:00Z`, `2026-12-10T10:00-05:00`), or `YYYY-MM-DD HH:MM[:SS] <ZONE>` where ZONE is " +
       "an IANA name (`America/New_York`), UTC/GMT/Z, an offset (`+02:00`), or ET/CT/MT/PT (also EST/EDT etc.). " +
+      "EST/EDT, CST/CDT, MST/MDT and PST/PDT map to the region's IANA zone, not a fixed offset, so `10:00 EST` in July means 10:00 New York wall time (EDT); " +
+      "use an offset such as `-05:00` for a fixed offset. blockedUntilZone is stored normalized (ET -> America/New_York, Z/GMT -> UTC). " +
       "A time without a zone, in a DST gap, or not in the future is rejected. The server adds a ticket comment recording the block. " +
       "Identify the ticket by `ticketId` or by `number` (needs projectId, projectName, or ISSUES_PROJECT_ID). " +
       "Returns the ticket's id, number, title, state, blockedUntil (UTC), blockedUntilZone, blockedUntilReason, isTimeBlocked and isBlocked.",

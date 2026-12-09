@@ -5,6 +5,18 @@
  * against the clock so a block that has just passed never shows as active.
  */
 
+import { stripTerminalControls } from "./sanitize.js";
+
+/**
+ * Make server text (reason, zone) safe to print on one terminal line: escape
+ * sequences, C0/DEL/C1 controls and invisible format characters go, and runs
+ * of whitespace (CR, LF, tab included) collapse to one space. Not capped: the
+ * server bounds the reason's length.
+ */
+export function terminalSafe(text: string): string {
+  return stripTerminalControls(text).replace(/\s+/g, " ").trim();
+}
+
 export interface TimeBlockFields {
   blockedUntil?: string | null;
   blockedUntilZone?: string | null;
@@ -117,10 +129,15 @@ export function formatSetAs(iso: string, zone: string, viewerZone?: string): str
  */
 export function describeTimeBlock(t: TimeBlockFields, now: Date = new Date(), viewerZone?: string): string | null {
   if (!t.blockedUntil) return null;
-  const local = formatLocalTime(t.blockedUntil, viewerZone);
-  const setAs = t.blockedUntilZone ? ` (set as ${formatSetAs(t.blockedUntil, t.blockedUntilZone, viewerZone)})` : "";
-  const reason = t.blockedUntilReason ? ` — ${t.blockedUntilReason}` : "";
-  if (isTimeBlockActive(t.blockedUntil, now)) {
+  // Every server-supplied field is cleaned before it reaches the terminal: an
+  // unparseable `blockedUntil` is echoed as-is, and the zone and reason are free text.
+  const until = terminalSafe(t.blockedUntil);
+  const zone = t.blockedUntilZone ? terminalSafe(t.blockedUntilZone) : "";
+  const reasonText = t.blockedUntilReason ? terminalSafe(t.blockedUntilReason) : "";
+  const local = formatLocalTime(until, viewerZone);
+  const setAs = zone ? ` (set as ${formatSetAs(until, zone, viewerZone)})` : "";
+  const reason = reasonText ? ` — ${reasonText}` : "";
+  if (isTimeBlockActive(until, now)) {
     return `Blocked until: ${local}${setAs}${reason}`;
   }
   return `Time block expired ${local}${setAs}${reason}`;

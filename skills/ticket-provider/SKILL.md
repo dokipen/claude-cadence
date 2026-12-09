@@ -427,4 +427,4 @@ issues ticket block N --until "2026-12-10 10:00 ET" --reason "waiting on Google 
 issues ticket block N --clear --project "$PROJECT"
 ```
 
-`until` must name a zone and be in the future: ISO 8601 with `Z` or an offset, or `YYYY-MM-DD HH:MM <ZONE>` with an IANA name, `UTC`, an offset or `ET`/`CT`/`MT`/`PT` (and their `S`/`D` forms). See the `issues-api` skill for the full rules. Setting a block replaces an earlier one; both setting and clearing add a ticket comment.
+`until` must name a zone and be in the future: ISO 8601 with `Z` or an offset, or `YYYY-MM-DD HH:MM <ZONE>` with an IANA name, `UTC`, an offset or `ET`/`CT`/`MT`/`PT` (and their `S`/`D` forms). An abbreviation means its region's IANA zone, not a fixed offset: `10:00 EST` in July is 10:00 New York wall time (EDT). `blockedUntilZone` is stored normalized (`ET` → `America/New_York`, `Z` → `UTC`). See the `issues-api` skill for the full rules. Setting a block replaces an earlier one; both setting and clearing add a ticket comment.

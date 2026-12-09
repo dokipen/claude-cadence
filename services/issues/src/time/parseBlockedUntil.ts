@@ -52,6 +52,9 @@ function badInput(message: string): GraphQLError {
 }
 
 const formatterCache = new Map<string, Intl.DateTimeFormat>();
+// Keys come from user input (zone names are case-insensitive, so variants of
+// one zone are distinct keys); cap the cache so it cannot grow without bound.
+const MAX_CACHED_FORMATTERS = 1000;
 
 function formatterFor(zone: string): Intl.DateTimeFormat {
   let f = formatterCache.get(zone);
@@ -66,6 +69,7 @@ function formatterFor(zone: string): Intl.DateTimeFormat {
       minute: "2-digit",
       second: "2-digit",
     });
+    if (formatterCache.size >= MAX_CACHED_FORMATTERS) formatterCache.clear();
     formatterCache.set(zone, f);
   }
   return f;
@@ -77,7 +81,7 @@ function resolveIanaZone(name: string): string | null {
   // on newer runtimes, which we handle separately.
   if (!/^[A-Za-z][A-Za-z0-9_+\-/]*$/.test(name)) return null;
   try {
-    return new Intl.DateTimeFormat("en-US", { timeZone: name }).resolvedOptions().timeZone;
+    return formatterFor(name).resolvedOptions().timeZone;
   } catch {
     return null;
   }

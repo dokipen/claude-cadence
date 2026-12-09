@@ -69,6 +69,26 @@ describe("formatting", () => {
     ).toBe("Time block expired Thu Dec 10 2026 15:00 UTC (set as 15:00 UTC)");
   });
 
+  it("strips terminal controls from the reason and zone", () => {
+    const line = describeTimeBlock(
+      {
+        blockedUntil: UNTIL,
+        blockedUntilZone: "UTC\u001b[2J",
+        blockedUntilReason: "\u001b[31mred\u001b[0m and \u001b]8;;http://x\u0007link\u001b]8;;\u0007\r\nnext\tline\u0007\u009b\u007f",
+      },
+      NOW,
+      "UTC",
+    )!;
+    expect(line).toBe("Blocked until: Thu Dec 10 2026 15:00 UTC (set as 15:00 UTC) — red and link next line");
+    expect(line).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+  });
+
+  it("strips terminal controls from an unparseable blockedUntil", () => {
+    const line = describeTimeBlock({ blockedUntil: "bad\u001b]0;title\u0007\nvalue" }, NOW, "UTC")!;
+    expect(line).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+    expect(line).toContain("bad value");
+  });
+
   it("returns null when no block is set", () => {
     expect(describeTimeBlock({ blockedUntil: null }, NOW)).toBeNull();
   });

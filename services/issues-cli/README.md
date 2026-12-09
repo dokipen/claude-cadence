@@ -243,6 +243,8 @@ Exactly one of `--until` or `--clear` is required, and `--reason` goes only with
 - ISO 8601 with `Z` or an offset: `2026-12-10T15:00:00Z`, `2026-12-10T10:00-05:00`
 - `YYYY-MM-DD HH:MM[:SS] <ZONE>`, where the zone is an IANA name (`America/New_York`), `UTC`/`GMT`/`Z`, an offset (`+02:00`), or `ET`/`CT`/`MT`/`PT` (also `EST`, `EDT` and the like)
 
+`EST`/`EDT`, `CST`/`CDT`, `MST`/`MDT` and `PST`/`PDT` map to the region's IANA zone, not a fixed offset, so `10:00 EST` in July means 10:00 New York wall time (EDT). For a fixed offset, write it, e.g. `-05:00`. The zone is stored normalized: `ET` becomes `America/New_York`, `Z` and `GMT` become `UTC`, and that is the `blockedUntilZone` that `--json` and `ticket view` show.
+
 A time with no zone, an unknown zone, a local time skipped by a DST change, or a time not in the future is rejected. Setting a new time replaces the earlier block, and the server records each set or clear as a ticket comment.
 
 While the time is in the future, the ticket shows as `BLOCKED` in `ticket list`, matches `ticket list --blocked`, and cannot move to `IN_PROGRESS`. It unblocks on its own once the time passes. `ticket view` prints the block in your local zone, along with the time as it was set:

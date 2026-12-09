@@ -16,13 +16,13 @@
 **Mutations:**
 - `addBlockRelation(blockerId: ID!, blockedId: ID!): Ticket` — creates a directional blocking relationship where the blocker ticket blocks the blocked ticket
 - `removeBlockRelation(blockerId: ID!, blockedId: ID!): Ticket` — removes the blocking relationship
-- `setTicketBlockedUntil(id: ID!, until: String!, reason: String): Ticket!` — time block. The server parses `until`: ISO 8601 with `Z` or an offset (`2026-12-10T15:00:00Z`, `2026-12-10T10:00-05:00`), or `YYYY-MM-DD HH:MM[:SS] <zone>` where zone is an IANA name (`America/New_York`), `UTC`/`GMT`/`Z`, an offset (`+02:00`, `-0500`) or ET/CT/MT/PT (and their S/D forms, stored as the IANA zone). Rejected: no zone, unknown zone, unparseable, a local time skipped by a DST change, a time not in the future. Ambiguous fall-back times take the earlier instant. `reason` is trimmed, max 500 chars. Replaces any existing time block and adds a comment by the caller.
+- `setTicketBlockedUntil(id: ID!, until: String!, reason: String): Ticket!` — time block. The server parses `until`: ISO 8601 with `Z` or an offset (`2026-12-10T15:00:00Z`, `2026-12-10T10:00-05:00`), or `YYYY-MM-DD HH:MM[:SS] <zone>` where zone is an IANA name (`America/New_York`), `UTC`/`GMT`/`Z`, an offset (`+02:00`, `-0500`) or ET/CT/MT/PT (and their S/D forms, stored as the IANA zone). The abbreviations name a region, not a fixed offset: EST/EDT, CST/CDT, MST/MDT and PST/PDT all map to that region's IANA zone, so `10:00 EST` in July means 10:00 New York wall time (14:00 UTC). Rejected: no zone, unknown zone, unparseable, a local time skipped by a DST change, a time not in the future. Ambiguous fall-back times take the earlier instant. `reason` is sanitized (whitespace runs including CR/LF/TAB and U+2028/U+2029 become one space; other C0, DEL and C1 control characters are removed; then trimmed; blank becomes null), max 500 chars after sanitizing, and appears in the auto comment as an inline code span. Replaces any existing time block and adds a comment by the caller.
 - `clearTicketBlockedUntil(id: ID!): Ticket!` — removes the time block and adds a comment; a no-op (no comment) when none is set
 
 **Field resolvers:**
 - `Ticket.blocks: [Ticket!]!` — tickets that this ticket blocks (downstream dependents)
 - `Ticket.blockedBy: [Ticket!]!` — tickets that block this ticket (upstream dependencies)
-- `Ticket.blockedUntil: DateTime`, `blockedUntilZone: String`, `blockedUntilReason: String` — the time block (UTC instant, zone as written, reason). Stays set after it passes until cleared or replaced, so the expiry stays visible
+- `Ticket.blockedUntil: DateTime`, `blockedUntilZone: String`, `blockedUntilReason: String` — the time block (UTC instant; normalized zone such as `America/New_York` for ET, `UTC` for Z/GMT, or `+02:00`; reason). Stays set after it passes until cleared or replaced, so the expiry stays visible
 - `Ticket.isTimeBlocked: Boolean!` — `blockedUntil` is set and now < `blockedUntil`, computed at read time
 - `Ticket.isBlocked: Boolean!` — time-blocked, or any `blockedBy` ticket not CLOSED
 
