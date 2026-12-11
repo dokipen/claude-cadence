@@ -63,6 +63,18 @@ def _block_real_issues_cli(tmp_path_factory, monkeypatch):
     monkeypatch.delenv("ISSUES_REFRESH_TOKEN", raising=False)
 
 
+_REAL_FIND_PARENT = w.find_parent
+
+
+@pytest.fixture(autouse=True)
+def _no_real_parent_bind(monkeypatch):
+    """Tests run inside a Claude Code session: CLAUDE_PID is set and a
+    `claude` process is an ancestor. No test may bind a watcher to it
+    (#855); tests that need a parent inject a fake process table."""
+    monkeypatch.delenv("CLAUDE_PID", raising=False)
+    monkeypatch.setattr(w, "find_parent", lambda **k: None)
+
+
 def test_block_real_issues_cli_fixture():
     exe = shutil.which("issues")
     assert exe and os.path.basename(os.path.dirname(exe)).startswith(
@@ -6256,6 +6268,10 @@ ACTIONABLE = {
     "watcher stopped, state saved",
     "warning: started from a worktree (%s); start the watcher from the repo "
     "root so removing the worktree cannot strand it",
+    # parent session binding and registry (#855)
+    "parent session ended (pid %d, started %s), stopping",
+    "parent session check failed: %s; still running",
+    "watcher registry write failed: %s",
 }
 
 # Routine progress; the Monitor may show or drop these.
@@ -6315,6 +6331,9 @@ INFORMATIONAL = {
     "#%d: deleted dead session %s (shell prompt on screen twice) before "
     "orphan relaunch",
     "#%d looks worked outside a lead session (%s), not relaunching",
+    "bound to parent session (pid %d, started %s)",
+    "no parent Claude Code session found: running unbound",
+    "--no-parent-bind: not bound to a parent session",
 }
 
 # Concrete lines for log messages built by a helper call.
@@ -8026,6 +8045,1038 @@ def test_agy_padded_path_forged_command_held_end_to_end(tmp_path, header):
     _two_peeks(wt, clk)
     assert hub.sent == []
     assert any(m.startswith("#1 HELD (") for m in logs)
+
+
+# ------------------------------------------- parent binding (#855)
+
+class FakeProcs:
+    """Fake process table {pid: (ppid, comm, start[, uid])} for the #855
+    helpers; uid defaults to ours."""
+
+    def __init__(self, table):
+        self.t = dict(table)
+        self.error = None
+        self.start_calls = 0
+
+    def start(self, pid):
+        self.start_calls += 1
+        if self.error:
+            raise w.ProcLookupError(self.error)
+        e = self.t.get(pid)
+        return e[2] if e else None
+
+    def parent(self, pid):
+        e = self.t.get(pid)
+        if not e:
+            return None
+        return e[0], (e[1],), e[3] if len(e) > 3 else os.getuid()
+
+
+def _bind(procs, pid=500):
+    return w.ParentBind(pid, procs.t[pid][2], start_of=procs.start)
+
+
+class StopLoop(Exception):
+    pass
+
+
+def _sleeps(n, before=None):
+    """sleep() that runs `before(i)` and raises StopLoop on call n+1."""
+    calls = []
+
+    def sleep(_):
+        if len(calls) >= n:
+            raise StopLoop()
+        calls.append(1)
+        if before:
+            before(len(calls))
+    sleep.calls = calls
+    return sleep
+
+
+def test_parent_exit_mid_run_stops_within_one_poll(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", include_all=True)
+    iss.set(1, "REFINED")
+    procs = FakeProcs({500: (1, "claude", "proc:77")})
+    wt = mk()
+    ticks = []
+    orig_tick = wt.tick
+    wt.tick = lambda: (ticks.append(1), orig_tick())
+
+    def gone(i):
+        if i == 2:
+            del procs.t[500]
+            wt.s["queue"].append(99)  # changed after the tick's own save
+    sleep = _sleeps(10, gone)
+    w.run_forever(wt, 30, sleep=sleep, parent=_bind(procs))
+    assert len(sleep.calls) == 2 and len(ticks) == 2
+    assert "parent session ended (pid 500, started proc:77), stopping" \
+        in logs
+    assert logs[-1] == "watcher stopped, state saved"
+    st = mk().s
+    assert "1" in st["tracked"] and 99 in st["queue"]
+
+
+def test_parent_pid_reused_is_gone(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    procs = FakeProcs({500: (1, "claude", "proc:77")})
+    wt = mk()
+    bind = _bind(procs)
+    procs.t[500] = (1, "bash", "proc:999")  # same pid, new process
+    assert bind.check() == "gone"
+    w.run_forever(wt, 30, sleep=_sleeps(5), parent=bind)
+    assert any(m.startswith("parent session ended (pid 500") for m in logs)
+
+
+def test_parent_same_start_keeps_running(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    procs = FakeProcs({500: (1, "claude", "proc:77")})
+    wt = mk()
+    sleep = _sleeps(4)
+    with pytest.raises(StopLoop):
+        w.run_forever(wt, 30, sleep=sleep, parent=_bind(procs))
+    assert len(sleep.calls) == 4
+    assert not any("parent session" in m for m in logs)
+    assert logs[-1] == "watcher stopped, state saved"
+
+
+def test_parent_check_unknown_keeps_running_logs_once(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    procs = FakeProcs({500: (1, "claude", "proc:77")})
+    bind = _bind(procs)
+    procs.error = "ps: cannot run"
+    assert bind.check() == "unknown"
+    sleep = _sleeps(3)
+    with pytest.raises(StopLoop):
+        w.run_forever(mk(), 30, sleep=sleep, parent=bind)
+    msgs = [m for m in logs if m.startswith("parent session check failed")]
+    assert msgs == ["parent session check failed: ps: cannot run; "
+                    "still running"]
+    assert not any("parent session ended" in m for m in logs)
+
+
+def test_parent_bind_alive_and_gone():
+    procs = FakeProcs({500: (1, "claude", "proc:77")})
+    bind = _bind(procs)
+    assert bind.check() == "alive"
+    del procs.t[500]
+    assert bind.check() == "gone"
+    # A parent already gone at startup (start None) is always gone.
+    assert w.ParentBind(500, None, start_of=procs.start).check() == "gone"
+
+
+def _find(env, procs, ppid=300):
+    return _REAL_FIND_PARENT(env=env, ppid=ppid, parent_of=procs.parent,
+                             start_of=procs.start)
+
+
+def test_find_parent_prefers_claude_pid():
+    procs = FakeProcs({300: (200, "bash", "s300"),
+                       200: (100, "claude", "s200"),
+                       700: (1, "claude", "s700")})
+    assert _find({"CLAUDE_PID": "700"}, procs) == (700, "s700")
+    assert _find({}, procs) == (200, "s200")
+
+
+@pytest.mark.parametrize("bad", ["", "abc", "0", "1", "-5", "1.5", " ",
+                                 "99999999999999999999x"])
+def test_find_parent_bad_claude_pid_ignored(bad):
+    procs = FakeProcs({300: (200, "bash", "s300"),
+                       200: (100, "claude", "s200")})
+    assert _find({"CLAUDE_PID": bad}, procs) == (200, "s200")
+
+
+def test_find_parent_claude_pid_dead_reports_no_start():
+    procs = FakeProcs({300: (200, "bash", "s300")})
+    assert _find({"CLAUDE_PID": "700"}, procs) == (700, None)
+
+
+def test_find_parent_nearest_claude_wins():
+    procs = FakeProcs({300: (250, "/usr/local/bin/claude", "s300"),
+                       250: (200, "claude", "s250")})
+    assert _find({}, procs) == (300, "s300")
+
+
+def test_find_parent_none():
+    procs = FakeProcs({300: (200, "bash", "s300"), 200: (1, "zsh", "s200"),
+                       1: (0, "launchd", "s1")})
+    assert _find({}, procs) is None
+    assert _find({}, FakeProcs({}), ppid=1) is None
+
+
+def test_find_parent_walk_is_bounded():
+    # A cycle in a broken table must not loop forever.
+    procs = FakeProcs({300: (301, "bash", "a"), 301: (300, "bash", "b")})
+    assert _find({}, procs) is None
+
+
+def test_proc_start_linux_stat(tmp_path):
+    d = tmp_path / "42"
+    d.mkdir()
+    fields = ["S"] + [str(i) for i in range(4, 22)] + ["123456", "x"]
+    (d / "stat").write_text("42 (we ird) name)) " + " ".join(fields) + "\n")
+    assert w.proc_start(42, proc_root=str(tmp_path)) == "proc:123456"
+    assert w.proc_start(43, proc_root=str(tmp_path)) is None
+    fields[0] = "Z"
+    (d / "stat").write_text("42 (z) " + " ".join(fields) + "\n")
+    assert w.proc_start(42, proc_root=str(tmp_path)) is None
+
+
+def test_proc_start_ps(tmp_path):
+    class R:
+        def __init__(self, rc, out):
+            self.returncode, self.stdout, self.stderr = rc, out, ""
+    root = str(tmp_path / "noproc")
+    seen = []
+
+    def run(a, **k):
+        seen.append((a, k.get("env", {}).get("LC_ALL")))
+        return R(0, "Ss   Thu Dec 10  9:01:02   2026\n")
+    assert w.proc_start(42, proc_root=root, run=run) \
+        == "Thu Dec 10 9:01:02 2026"
+    assert seen[0][1] == "C" and "-p" in seen[0][0] and "42" in seen[0][0]
+    assert w.proc_start(42, proc_root=root,
+                        run=lambda a, **k: R(1, "")) is None
+    assert w.proc_start(42, proc_root=root,
+                        run=lambda a, **k: R(0, "Z+ Thu Dec 10")) is None
+
+    def boom(a, **k):
+        raise OSError("no ps")
+    with pytest.raises(w.ProcLookupError):
+        w.proc_start(42, proc_root=root, run=boom)
+    with pytest.raises(w.ProcLookupError):
+        w.proc_start(42, proc_root=root, run=lambda a, **k: R(2, ""))
+
+
+def test_proc_start_real_self_and_missing():
+    me = w.proc_start(os.getpid())
+    assert me and me == w.proc_start(os.getpid())
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    assert w.proc_start(p.pid) is None
+
+
+def test_proc_parent_real_self():
+    ppid, names, uid = w.proc_parent(os.getpid())
+    assert ppid == os.getppid() and uid == os.getuid()
+    assert any("python" in n.lower() for n in names)
+
+
+def _git_repo(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    monkeypatch.chdir(repo)
+    return repo
+
+
+def _main_through_run(tmp_path, monkeypatch, extra, ticks):
+    """main() up to the first tick; the tick records and raises StopLoop."""
+    def tick(self):
+        ticks.append(self)
+        raise StopLoop()
+    monkeypatch.setattr(w.Watcher, "tick", tick)
+    monkeypatch.setattr(w, "install_stop_handlers", lambda: None)
+    monkeypatch.setattr(w, "StaleCheck", lambda *a, **k: None)
+    _run_main_until_watcher(["--state-dir", str(tmp_path / "st")] + extra)
+
+
+def test_main_no_parent_bind_flag(tmp_path, monkeypatch, capsys):
+    _git_repo(tmp_path, monkeypatch)
+
+    def no_lookup(**k):
+        raise AssertionError("parent looked up with --no-parent-bind")
+    monkeypatch.setattr(w, "find_parent", no_lookup)
+    ticks = []
+    with pytest.raises(StopLoop):
+        _main_through_run(tmp_path, monkeypatch, ["--no-parent-bind"], ticks)
+    assert len(ticks) == 1
+    out = capsys.readouterr().out
+    assert "--no-parent-bind: not bound to a parent session" in out
+
+
+def test_main_binds_live_parent(tmp_path, monkeypatch, capsys):
+    _git_repo(tmp_path, monkeypatch)
+    procs = FakeProcs({700: (1, "claude", "s700")})
+    seen = {}
+    real = w.run_forever
+
+    def rf(wt, poll, sleep=time.sleep, argv=None, parent=None):
+        seen["parent"] = parent
+        return real(wt, poll, sleep=sleep, argv=argv, parent=parent)
+    monkeypatch.setattr(w, "run_forever", rf)
+    monkeypatch.setattr(w, "find_parent", lambda **k: _find(
+        {"CLAUDE_PID": "700"}, procs))
+    monkeypatch.setattr(w, "proc_start", procs.start)
+    ticks = []
+    with pytest.raises(StopLoop):
+        _main_through_run(tmp_path, monkeypatch, [], ticks)
+    assert seen["parent"].pid == 700 and seen["parent"].start == "s700"
+    assert "bound to parent session (pid 700, started s700)" \
+        in capsys.readouterr().out
+
+
+def test_main_dead_claude_pid_stops_without_tick(tmp_path, monkeypatch,
+                                                 capsys):
+    _git_repo(tmp_path, monkeypatch)
+    procs = FakeProcs({})
+    monkeypatch.setattr(w, "find_parent", lambda **k: _find(
+        {"CLAUDE_PID": "700"}, procs))
+    monkeypatch.setattr(w, "proc_start", procs.start)
+    ticks = []
+    _main_through_run(tmp_path, monkeypatch, [], ticks)  # returns: exit 0
+    assert ticks == []
+    out = capsys.readouterr().out
+    assert "parent session ended (pid 700, started ?), stopping" in out
+    assert "watcher stopped, state saved" in out
+    assert os.path.exists(str(tmp_path / "st" / "state.json"))
+
+
+def test_main_no_parent_found_runs_unbound(tmp_path, monkeypatch, capsys):
+    _git_repo(tmp_path, monkeypatch)
+    ticks = []
+    with pytest.raises(StopLoop):
+        _main_through_run(tmp_path, monkeypatch, [], ticks)
+    assert len(ticks) == 1
+    assert "no parent Claude Code session found: running unbound" \
+        in capsys.readouterr().out
+
+
+def test_main_parent_lookup_error_runs_unbound(tmp_path, monkeypatch,
+                                               capsys):
+    _git_repo(tmp_path, monkeypatch)
+
+    def err(**k):
+        raise w.ProcLookupError("ps: boom")
+    monkeypatch.setattr(w, "find_parent", err)
+    ticks = []
+    with pytest.raises(StopLoop):
+        _main_through_run(tmp_path, monkeypatch, [], ticks)
+    assert len(ticks) == 1
+    assert "parent session check failed: ps: boom; still running" \
+        in capsys.readouterr().out
+
+
+def test_restart_after_parent_exit_resumes(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", include_all=True)
+    iss.set(1, "REFINED")
+    procs = FakeProcs({500: (1, "claude", "proc:77")})
+
+    def gone(i):
+        del procs.t[500]
+    w.run_forever(mk(), 30, sleep=_sleeps(5, gone), parent=_bind(procs))
+    assert len(hub.created) == 1
+    launches = dict(mk().s["launches"])
+    assert launches
+    wt = mk()  # the restarted watcher on the same state dir
+    wt.tick()
+    assert len(hub.created) == 1
+    assert wt.s["launches"] == launches and "1" in wt.s["tracked"]
+
+
+# ------------------------------------------------- registry + status (#855)
+
+def _reg_dir(repo):
+    return os.path.join(str(repo), ".git", "cadence-watchers")
+
+
+def test_register_watcher_writes_private_entry(tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd = tmp_path / "st"
+    sd.mkdir()
+    path = w.register_watcher("lead", "my proj/x", str(sd),
+                              ["--mode", "lead", "--state-dir", str(sd)],
+                              now=lambda: 1234.0)
+    d = _reg_dir(repo)
+    assert os.path.realpath(path) == os.path.realpath(
+        os.path.join(d, "lead-my_proj_x.json"))
+    assert os.stat(d).st_mode & 0o777 == 0o700
+    assert os.stat(path).st_mode & 0o777 == 0o600
+    with open(path) as f:
+        rec = json.load(f)
+    assert set(rec) == {"mode", "project", "state_dir", "cwd", "argv",
+                        "python", "started"}
+    assert rec["mode"] == "lead" and rec["project"] == "my proj/x"
+    assert rec["state_dir"] == str(sd) and rec["started"] == 1234.0
+    assert os.path.realpath(rec["cwd"]) == os.path.realpath(str(repo))
+    assert rec["python"] == sys.executable
+    assert rec["argv"] == ["--mode", "lead", "--state-dir", str(sd)]
+    assert not [f for f in os.listdir(d) if f.endswith(".tmp")]
+
+
+def test_register_watcher_relative_state_dir_made_absolute(tmp_path,
+                                                          monkeypatch):
+    repo = _git_repo(tmp_path, monkeypatch)
+    path = w.register_watcher("refine", "p", "st", [])
+    with open(path) as f:
+        assert json.load(f)["state_dir"] == os.path.join(os.getcwd(), "st")
+    assert os.path.realpath(os.path.dirname(path)) == os.path.realpath(
+        _reg_dir(repo))
+
+
+def test_register_watcher_outside_git_skips(tmp_path, monkeypatch):
+    d = tmp_path / "nogit"
+    d.mkdir()
+    monkeypatch.chdir(d)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    assert w.register_watcher("lead", "p", "st", []) is None
+
+
+def test_main_registers_and_logs_failure(tmp_path, monkeypatch, capsys):
+    repo = _git_repo(tmp_path, monkeypatch)
+    ticks = []
+    with pytest.raises(StopLoop):
+        _main_through_run(tmp_path, monkeypatch, ["--no-parent-bind"], ticks)
+    with open(os.path.join(_reg_dir(repo), "lead-proj.json")) as f:
+        rec = json.load(f)
+    assert "--no-parent-bind" in rec["argv"] and "--mode" in rec["argv"]
+    # A file where the registry dir should be: logged, the watcher runs.
+    shutil.rmtree(_reg_dir(repo))
+    with open(_reg_dir(repo), "w") as f:
+        f.write("x")
+    with pytest.raises(StopLoop):
+        _main_through_run(tmp_path, monkeypatch, ["--no-parent-bind"], ticks)
+    assert len(ticks) == 2
+    assert "watcher registry write failed: " in capsys.readouterr().out
+
+
+def _entry(repo, tmp_path, mode="lead", project="proj", pid=None,
+           state=True, argv=None, **kw):
+    sd = tmp_path / ("sd-" + mode)
+    if pid is not False:
+        sd.mkdir(exist_ok=True)
+        if pid is not None:
+            (sd / "pid").write_text(str(pid))
+        if state:
+            (sd / "state.json").write_text("{}")
+    rec = {"mode": mode, "project": project, "state_dir": str(sd),
+           "cwd": str(repo), "python": sys.executable, "started": 1.0,
+           "argv": argv if argv is not None else
+           ["--mode", mode, "--state-dir", str(sd)]}
+    rec.update(kw)
+    d = _reg_dir(repo)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "%s-%s.json" % (mode, project)), "w") as f:
+        json.dump(rec, f)
+    return sd
+
+
+def _status(*argv, cmdline=None, now=None):
+    import io
+    import argparse
+    out = io.StringIO()
+    ns = argparse.Namespace(stale_after=300, forget=None)
+    it = iter(argv)
+    for a in it:
+        if a == "--stale-after":
+            ns.stale_after = float(next(it))
+        elif a == "--forget":
+            ns.forget = next(it)
+    rc = w.cmd_status(ns, out=out, now=now or time.time,
+                      cmdline=cmdline or (lambda pid: None))
+    return rc, out.getvalue()
+
+
+def _wcmd(*sds):
+    """cmdline() where every pid is a watcher for these state dirs."""
+    return lambda pid: ("python3 -u /x/watcher.py --mode lead --state-dir "
+                        + " ".join(str(d) for d in sds))
+
+
+def test_status_ok(tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd = _entry(repo, tmp_path, pid=4242)
+    rc, out = _status(cmdline=_wcmd(sd))
+    assert rc == 0
+    assert out.splitlines() == [
+        "WATCHER OK mode=lead project=proj pid=4242 age=0s state_dir=%s"
+        % sd]
+
+
+def test_status_stale_uses_state_then_pid_mtime(tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd = _entry(repo, tmp_path, pid=4242)
+    old = time.time() - 1000
+    os.utime(str(sd / "state.json"), (old, old))
+    rc, out = _status(cmdline=_wcmd(sd))
+    lines = out.splitlines()
+    assert rc == 1 and len(lines) == 3
+    assert re.fullmatch(r"WATCHER STALE mode=lead project=proj pid=4242 "
+                        r"age=10\d\ds state_dir=.*", lines[0])
+    # C3: stop the hung watcher first, or the restart runs a twin.
+    assert lines[1] == "  stop: kill 4242"
+    assert lines[2].startswith("  restart: (cd ")
+    # No state.json: the pid file's mtime is the heartbeat.
+    os.remove(str(sd / "state.json"))
+    os.utime(str(sd / "pid"), (old, old))
+    assert "WATCHER STALE" in _status(cmdline=_wcmd(sd))[1]
+    os.utime(str(sd / "pid"))
+    assert _status(cmdline=_wcmd(sd))[0] == 0
+    rc, out = _status("--stale-after", "5000", cmdline=_wcmd(sd),
+                      now=lambda: time.time() + 1000)
+    assert rc == 0 and "age=100" in out
+
+
+@pytest.mark.parametrize("pid,cmd,reason", [
+    (None, None, "pid file missing"),
+    ("abc", None, "bad pid file"),
+    ("1", None, "bad pid file"),
+    (4242, None, "process 4242 is gone"),
+    (4242, "/usr/bin/vim notes.txt", "pid 4242 is not a watcher.py process"),
+    # S7: a watcher.py, but for another state dir, is not this watcher.
+    (4242, "python3 -u /x/watcher.py --mode lead --state-dir /elsewhere",
+     "pid 4242 is not a watcher.py process for this state dir"),
+])
+def test_status_dead(tmp_path, monkeypatch, pid, cmd, reason):
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd = _entry(repo, tmp_path, pid=pid)
+    rc, out = _status(cmdline=lambda p: cmd)
+    lines = out.splitlines()
+    assert rc == 1 and len(lines) == 2
+    shown = pid if isinstance(pid, int) else "-"
+    assert lines[0].startswith("WATCHER DEAD mode=lead project=proj pid=%s "
+                               "state_dir=%s (" % (shown, sd))
+    assert reason in lines[0]
+    assert lines[1].startswith("  restart: ")
+
+
+def test_status_restart_line_exact_form(tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd = tmp_path / "sd-lead"
+    argv = ["--mode", "lead", "--state-dir", str(sd), "--hold",
+            "rm -rf; $(x)'"]
+    _entry(repo, tmp_path, pid=4242, argv=argv)
+    _, out = _status()
+    rl = out.splitlines()[1]
+    import shlex
+    root = w.main_checkout()
+    assert rl == ("  restart: (cd %s && exec nohup %s -u %s %s >> %s 2>&1) &"
+                  % (shlex.quote(root), "python3",
+                     shlex.quote(os.path.abspath(w.__file__)),
+                     " ".join(shlex.quote(a) for a in argv),
+                     shlex.quote(os.path.join(str(sd), "watcher.log"))))
+    # The line runs as written: bash parses it to that one command.
+    r = subprocess.run(["bash", "-n", "-c", rl.split("restart: ", 1)[1]])
+    assert r.returncode == 0
+
+
+def test_status_recorded_python_ignored(tmp_path, monkeypatch):
+    """S1: the registry's `python` never reaches the restart line; only the
+    state dir's own venv python or python3."""
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd = _entry(repo, tmp_path, pid=4242, python=sys.executable)
+    out = _status()[1]
+    assert " && exec nohup python3 -u " in out
+    assert shlex_quote(sys.executable) + " -u" not in out
+
+
+def shlex_quote(x):
+    import shlex
+    return shlex.quote(str(x))
+
+
+def _venv(sd, link_to=None):
+    vb = sd / "venv" / "bin"
+    vb.mkdir(parents=True)
+    os.chmod(str(sd / "venv"), 0o755)
+    os.chmod(str(vb), 0o755)
+    if link_to:
+        os.symlink(str(link_to), str(vb / "python"))
+    else:
+        (vb / "python").write_text("")
+        os.chmod(str(vb / "python"), 0o755)
+    return vb / "python"
+
+
+def _restart_py(out):
+    return out.split(" && exec nohup ", 1)[1].split(" -u ", 1)[0]
+
+
+def test_status_venv_python_symlink_accepted(tmp_path, monkeypatch):
+    """A venv's bin/python is a symlink (python3 -m venv): accepted inside
+    trusted venv/ and venv/bin/ dirs when its target exists."""
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd = _entry(repo, tmp_path, pid=None, python="/tmp/evil")
+    py = _venv(sd, link_to=sys.executable)
+    out = _status()[1]
+    assert _restart_py(out) == shlex_quote(py)
+    assert "/tmp/evil" not in out
+
+
+def test_status_venv_python_regular_file_accepted(tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd = _entry(repo, tmp_path, pid=None)
+    py = _venv(sd)
+    assert _restart_py(_status()[1]) == shlex_quote(py)
+    os.chmod(str(py), 0o775)  # group-writable file: not used
+    assert _restart_py(_status()[1]) == "python3"
+
+
+def test_status_venv_dangling_symlink_rejected(tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd = _entry(repo, tmp_path, pid=None)
+    _venv(sd, link_to=tmp_path / "missing")
+    assert _restart_py(_status()[1]) == "python3"
+
+
+@pytest.mark.parametrize("which", ["venv", "bin"])
+def test_status_venv_untrusted_dirs_rejected(tmp_path, monkeypatch, which):
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd = _entry(repo, tmp_path, pid=None)
+    py = _venv(sd, link_to=sys.executable)
+    d = sd / "venv" if which == "venv" else py.parent
+    os.chmod(str(d), 0o775)  # group-writable
+    assert _restart_py(_status()[1]) == "python3"
+    os.chmod(str(d), 0o755)
+    assert _restart_py(_status()[1]) == shlex_quote(py)
+    # A symlinked venv/ or venv/bin/ dir is not followed either.
+    os.rename(str(d), str(d) + ".real")
+    os.symlink(str(d) + ".real", str(d))
+    assert _restart_py(_status()[1]) == "python3"
+
+
+def test_status_gone_no_restart(tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd = _entry(repo, tmp_path, pid=False)
+    rc, out = _status()
+    assert rc == 1
+    assert out.splitlines() == [
+        "WATCHER GONE mode=lead project=proj state_dir=%s "
+        "(state dir missing)" % sd]
+
+
+def test_status_sorted_and_malformed(tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd1 = _entry(repo, tmp_path, mode="refine", pid=4242)
+    sd2 = _entry(repo, tmp_path, mode="lead", pid=4243)
+    d = _reg_dir(repo)
+    bad = {"junk.json": "{not json",
+           "list.json": "[]",
+           "types.json": json.dumps({"mode": "lead", "project": "p",
+                                     "state_dir": "/x", "cwd": "/",
+                                     "argv": "--mode lead",
+                                     "python": "py", "started": 1}),
+           "nl.json": json.dumps({"mode": "lead", "project": "p\nWATCHER OK",
+                                  "state_dir": "/x", "cwd": "/", "argv": [],
+                                  "python": "py", "started": 1}),
+           "rel.json": json.dumps({"mode": "lead", "project": "p",
+                                   "state_dir": "rel", "cwd": "/",
+                                   "argv": [], "python": "py",
+                                   "started": 1})}
+    for name, text in bad.items():
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text)
+    rc, out = _status(cmdline=_wcmd(sd1, sd2))
+    lines = out.splitlines()
+    assert rc == 1
+    assert lines[0].startswith("WATCHER OK mode=lead ")
+    assert lines[1].startswith("WATCHER OK mode=refine ")
+    unread = sorted(ln for ln in lines[2:])
+    assert unread == sorted("WATCHER ? %s (unreadable registry entry)"
+                            % os.path.join(d, n) for n in bad)
+
+
+def test_status_none_registered(tmp_path, monkeypatch):
+    _git_repo(tmp_path, monkeypatch)
+    assert _status() == (0, "no watchers registered for this repo\n")
+
+
+def test_status_forget(tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path, monkeypatch)
+    _entry(repo, tmp_path, mode="refine", pid=4242)
+    _entry(repo, tmp_path, mode="lead", pid=4243)
+    rc, out = _status("--forget", "lead")
+    assert rc == 0
+    assert out == "forgot %s\n" % os.path.join(_reg_dir(repo),
+                                               "lead-proj.json")
+    assert os.listdir(_reg_dir(repo)) == ["refine-proj.json"]
+
+
+def test_status_subcommand_via_main(tmp_path, monkeypatch, capsys):
+    repo = _git_repo(tmp_path, monkeypatch)
+    _entry(repo, tmp_path, pid=None)
+    with pytest.raises(SystemExit) as e:
+        w.main(["status", "--stale-after", "60"])
+    assert e.value.code == 1
+    assert "WATCHER DEAD" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as e:
+        w.main(["status", "--forget", "lead"])
+    assert e.value.code == 0
+    with pytest.raises(SystemExit) as e:
+        w.main(["status"])
+    assert e.value.code == 0
+    assert "no watchers registered" in capsys.readouterr().out
+
+
+def test_status_real_cmdline_lookup():
+    assert "python" in (w.proc_cmdline(os.getpid()) or "").lower()
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    assert w.proc_cmdline(p.pid) is None
+
+
+# ------------------------------------- #855 review: hardening and fixes
+
+def test_find_parent_claude_pid_not_claude_falls_back_to_walk():
+    """C5: a live CLAUDE_PID that is not a `claude` process, or not ours,
+    is ignored; the ancestor walk decides."""
+    procs = FakeProcs({300: (200, "bash", "s300"),
+                       200: (100, "claude", "s200"),
+                       700: (1, "node", "s700"),
+                       701: (1, "claude", "s701", os.getuid() + 1)})
+    assert _find({"CLAUDE_PID": "700"}, procs) == (200, "s200")
+    assert _find({"CLAUDE_PID": "701"}, procs) == (200, "s200")
+    # Dead at startup: still reported, so the watcher stops at once.
+    assert _find({"CLAUDE_PID": "702"}, procs) == (702, None)
+
+
+def test_find_parent_walk_skips_other_users_claude():
+    procs = FakeProcs({300: (250, "claude", "s300", os.getuid() + 1),
+                       250: (200, "bash", "s250"),
+                       200: (1, "claude", "s200")})
+    assert _find({}, procs) == (200, "s200")
+
+
+def test_main_captures_ppid_before_slow_work(tmp_path, monkeypatch):
+    """C1: the walk starts from the parent main() saw first thing, not the
+    one left after preflight/hub/git work (by then reparented to 1)."""
+    _git_repo(tmp_path, monkeypatch)
+    ppid = [300]
+    monkeypatch.setattr(os, "getppid", lambda: ppid[0])
+    real_pre = w.preflight
+
+    def pre(*a, **k):
+        ppid[0] = 1  # the launching shell exited meanwhile
+        return real_pre(*a, **k)
+    monkeypatch.setattr(w, "preflight", pre)
+    monkeypatch.setattr(w, "issues_cli_api_url", lambda *a, **k: "http://i")
+    seen = {}
+
+    def fp(**k):
+        seen.update(k)
+        return None
+    monkeypatch.setattr(w, "find_parent", fp)
+    ticks = []
+    with pytest.raises(StopLoop):
+        _main_through_run(tmp_path, monkeypatch, [], ticks)
+    assert seen["ppid"] == 300 and ppid[0] == 1
+
+
+def test_bind_exports_claude_pid_for_reexec(tmp_path, monkeypatch):
+    """C2: a parent found by the walk is exported as CLAUDE_PID, so the
+    image exec'd by --reexec-on-update (same env, now reparented) rebinds
+    to the same session."""
+    procs = FakeProcs({300: (200, "bash", "s300"),
+                       200: (100, "claude", "s200")})
+    monkeypatch.setattr(w, "find_parent", lambda **k: _find(
+        {}, procs, ppid=k["ppid"]))
+    mk, iss, hub, clk, logs = make(tmp_path,
+                                   selfcheck=w.StaleCheck(w.__file__))
+    wt = mk()
+    bind = w.bind_parent(wt, ppid=300)
+    assert (bind.pid, bind.start) == (200, "s200")
+    assert os.environ["CLAUDE_PID"] == "200"
+    seen = {}
+
+    def execv(exe, cmd):
+        seen["env"] = os.environ.get("CLAUDE_PID")
+    w.reexec(wt, ["--mode", "refine"], execv=execv)
+    assert seen["env"] == "200"
+    # The new image: reparented (walk finds nothing) but CLAUDE_PID wins.
+    assert _find(dict(os.environ), procs, ppid=1) == (200, "s200")
+
+
+def test_bind_unbound_does_not_export(tmp_path, monkeypatch):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    assert w.bind_parent(mk(), ppid=300) is None
+    assert "CLAUDE_PID" not in os.environ
+
+
+def test_main_real_find_parent_and_proc_start(tmp_path, monkeypatch,
+                                              capsys):
+    """T4: main() with the real find_parent and proc_start, CLAUDE_PID set
+    to a real live process; only the name lookup is injected (the child is
+    `sleep`, not `claude`)."""
+    _git_repo(tmp_path, monkeypatch)
+    child = subprocess.Popen(["sleep", "60"])
+    try:
+        def named_claude(pid):
+            info = w.proc_parent(pid)
+            return info and (info[0], ("claude",), info[2])
+        import functools
+        monkeypatch.setattr(w, "find_parent", functools.partial(
+            _REAL_FIND_PARENT, parent_of=named_claude))
+        monkeypatch.setenv("CLAUDE_PID", str(child.pid))
+        seen = {}
+        real = w.run_forever
+
+        def rf(wt, poll, sleep=time.sleep, argv=None, parent=None):
+            seen["parent"] = parent
+            return real(wt, poll, sleep=sleep, argv=argv, parent=parent)
+        monkeypatch.setattr(w, "run_forever", rf)
+        with pytest.raises(StopLoop):
+            _main_through_run(tmp_path, monkeypatch, [], [])
+        p = seen["parent"]
+        assert p.pid == child.pid and p.start == w.proc_start(child.pid)
+        assert "bound to parent session (pid %d, started %s)" % (
+            child.pid, p.start) in capsys.readouterr().out
+        assert p.check() == "alive"
+    finally:
+        child.kill()
+        child.wait()
+    assert p.check() == "gone"
+
+
+def test_status_stale_boundary(tmp_path, monkeypatch):
+    """T1: age == --stale-after is OK; one second more is STALE."""
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd = _entry(repo, tmp_path, pid=4242)
+    beat = os.stat(str(sd / "state.json")).st_mtime
+    rc, out = _status(cmdline=_wcmd(sd), now=lambda: beat + 300)
+    assert rc == 0 and "WATCHER OK" in out and "age=300s" in out
+    rc, out = _status(cmdline=_wcmd(sd), now=lambda: beat + 301)
+    assert rc == 1 and "WATCHER STALE" in out and "age=301s" in out
+
+
+def test_register_tightens_existing_dir(tmp_path, monkeypatch):
+    """T2/S6: an existing registry dir of ours is tightened to 0700."""
+    repo = _git_repo(tmp_path, monkeypatch)
+    os.makedirs(_reg_dir(repo))
+    os.chmod(_reg_dir(repo), 0o755)
+    w.register_watcher("lead", "p", "st", [])
+    assert os.stat(_reg_dir(repo)).st_mode & 0o777 == 0o700
+
+
+def test_register_refuses_foreign_dir(tmp_path, monkeypatch):
+    """A registry dir someone else owns is neither chmodded nor written."""
+    repo = _git_repo(tmp_path, monkeypatch)
+    os.makedirs(_reg_dir(repo))
+    os.chmod(_reg_dir(repo), 0o755)
+    chmods = []
+    monkeypatch.setattr(w.os, "getuid", lambda: os.stat(
+        _reg_dir(repo)).st_uid + 1)
+    real_chmod = os.chmod
+    monkeypatch.setattr(w.os, "chmod", lambda *a: chmods.append(a)
+                        or real_chmod(*a))
+    with pytest.raises(OSError, match="is owned by uid"):
+        w.register_watcher("lead", "p", "st", [])
+    assert chmods == [] and os.listdir(_reg_dir(repo)) == []
+
+
+def test_register_refuses_dir_still_writable_after_chmod(tmp_path,
+                                                         monkeypatch):
+    repo = _git_repo(tmp_path, monkeypatch)
+    os.makedirs(_reg_dir(repo))
+    os.chmod(_reg_dir(repo), 0o777)
+
+    def chmod_fails(*a):
+        raise PermissionError("EPERM")
+    monkeypatch.setattr(w.os, "chmod", chmod_fails)
+    with pytest.raises(OSError, match="group/world writable"):
+        w.register_watcher("lead", "p", "st", [])
+    assert os.listdir(_reg_dir(repo)) == []
+
+
+def test_main_logs_untrusted_registry_dir(tmp_path, monkeypatch, capsys):
+    repo = _git_repo(tmp_path, monkeypatch)
+    os.makedirs(_reg_dir(repo))
+    os.chmod(_reg_dir(repo), 0o777)
+    monkeypatch.setattr(w.os, "chmod", lambda *a: None)  # chmod "fails"
+    ticks = []
+    with pytest.raises(StopLoop):
+        _main_through_run(tmp_path, monkeypatch, ["--no-parent-bind"], ticks)
+    assert len(ticks) == 1 and os.listdir(_reg_dir(repo)) == []
+    assert re.search(r"watcher registry write failed: registry dir \S+ is "
+                     r"group/world writable", capsys.readouterr().out)
+
+
+def test_status_deeply_nested_registry_file(tmp_path, monkeypatch):
+    """A 64 KiB `[[[[…` file is an unreadable entry, not a crash."""
+    repo = _git_repo(tmp_path, monkeypatch)
+    _entry(repo, tmp_path, pid=None)
+    bad = os.path.join(_reg_dir(repo), "deep.json")
+    with open(bad, "w") as f:
+        f.write("[" * (64 * 1024))
+    rc, out = _status()
+    assert rc == 1
+    assert "WATCHER ? %s (unreadable registry entry)" % bad in out
+    assert "WATCHER DEAD mode=lead" in out
+
+
+def test_register_refuses_symlinked_dir(tmp_path, monkeypatch):
+    """S6: a symlinked registry dir is never written through."""
+    repo = _git_repo(tmp_path, monkeypatch)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    os.symlink(str(target), _reg_dir(repo))
+    with pytest.raises(OSError, match="symlink"):
+        w.register_watcher("lead", "p", "st", [])
+    assert os.listdir(str(target)) == []
+
+
+def _one_restart(out):
+    return [ln for ln in out.splitlines() if ln.startswith("  restart:")]
+
+
+@pytest.mark.parametrize("cwd", ["relative/dir", "/"])
+def test_status_foreign_cwd_no_restart(tmp_path, monkeypatch, cwd):
+    """S2/T3: a cwd other than this repo's main checkout gets no restart
+    line, and the status line says why. A relative cwd is malformed."""
+    repo = _git_repo(tmp_path, monkeypatch)
+    _entry(repo, tmp_path, pid=None, cwd=cwd)
+    rc, out = _status()
+    assert rc == 1 and not _one_restart(out)
+    if cwd.startswith("/"):
+        assert out.splitlines()[0].endswith(
+            "(no restart: registry cwd is not this repo's main checkout)")
+    else:
+        assert "unreadable registry entry" in out
+
+
+def test_status_from_worktree_restarts_in_main_checkout(tmp_path,
+                                                        monkeypatch):
+    repo = _git_repo(tmp_path, monkeypatch)
+    for c in (["commit", "-q", "--allow-empty", "-m", "x"],
+              ["worktree", "add", "-q", str(repo / ".worktrees" / "wt")]):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+                       + c, check=True, cwd=str(repo))
+    _entry(repo, tmp_path, pid=None)
+    monkeypatch.chdir(repo / ".worktrees" / "wt")
+    import shlex
+    rl = _one_restart(_status()[1])
+    assert rl and rl[0].startswith("  restart: (cd %s && exec nohup "
+                                   % shlex.quote(w.main_checkout()))
+    assert os.path.realpath(w.main_checkout()) == os.path.realpath(
+        str(repo))
+
+
+@pytest.mark.parametrize("argv,reason", [
+    (["--mode", "refine", "--state-dir", "SD"],
+     "recorded argv --mode is not lead"),
+    (["--mode", "lead", "--state-dir", "/other"],
+     "recorded argv --state-dir is not the entry's state dir"),
+    (["--mode", "lead"],
+     "recorded argv --state-dir is not the entry's state dir"),
+    (["--mode", "lead", "--state-dir", "SD", "--bogus"],
+     "recorded argv does not parse"),
+    (["--mode", "lead", "--state-dir", "SD", "--max", "x"],
+     "recorded argv does not parse"),
+    (["--mode", "lead", "--state-dir", "SD", "--help"],
+     "recorded argv does not parse"),
+    (["status", "--forget", "lead"], "recorded argv"),
+])
+def test_status_argv_must_reparse_to_entry(tmp_path, monkeypatch, capsys,
+                                           argv, reason):
+    """S3: the recorded argv must parse with the watcher's own options to
+    the entry's mode and state dir; else no restart line."""
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd = tmp_path / "sd-lead"
+    _entry(repo, tmp_path, pid=None,
+           argv=[str(sd) if a == "SD" else a for a in argv])
+    rc, out = _status()
+    assert rc == 1 and not _one_restart(out)
+    assert "(no restart: %s" % reason in out
+    assert capsys.readouterr().out == ""  # argparse printed nothing
+
+
+def test_status_relative_state_dir_argv(tmp_path, monkeypatch):
+    """A relative --state-dir (as recorded) resolves against the main
+    checkout; liveness accepts it in the command line too."""
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd = repo / "st"
+    sd.mkdir()
+    (sd / "pid").write_text("4242")
+    (sd / "state.json").write_text("{}")
+    w.register_watcher("lead", "proj", "st",
+                       ["--mode", "lead", "--state-dir", "st"])
+    rc, out = _status(cmdline=lambda p: "python3 watcher.py --mode lead "
+                      "--state-dir st")
+    assert rc == 0 and "WATCHER OK" in out
+    rc, out = _status()
+    assert rc == 1 and _one_restart(out)
+
+
+def test_status_untrusted_registry_files(tmp_path, monkeypatch):
+    """S4: symlinked or group/world-writable registry files are not read."""
+    repo = _git_repo(tmp_path, monkeypatch)
+    _entry(repo, tmp_path, pid=None)
+    d = _reg_dir(repo)
+    good = os.path.join(d, "lead-proj.json")
+    os.symlink(good, os.path.join(d, "link.json"))
+    with open(good) as f:
+        text = f.read()
+    gw = os.path.join(d, "gw.json")
+    with open(gw, "w") as f:
+        f.write(text)
+    os.chmod(gw, 0o664)
+    rc, out = _status()
+    assert rc == 1
+    assert "WATCHER ? %s (untrusted registry entry: file is a symlink)" \
+        % os.path.join(d, "link.json") in out
+    assert "WATCHER ? %s (untrusted registry entry: file is group/world " \
+        "writable)" % gw in out
+    assert len(_one_restart(out)) == 1  # only the private lead-proj.json
+
+
+def test_status_foreign_owner_registry(tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path, monkeypatch)
+    _entry(repo, tmp_path, pid=None)
+    uid = os.getuid()
+    monkeypatch.setattr(w.os, "getuid", lambda: uid + 1)
+    rc, out = _status()
+    assert rc == 1 and not _one_restart(out)
+    assert "(untrusted registry entry: registry dir is owned by uid %d)" \
+        % uid in out
+
+
+@pytest.mark.parametrize("how", ["symlink", "writable"])
+def test_status_untrusted_registry_dir(tmp_path, monkeypatch, how):
+    repo = _git_repo(tmp_path, monkeypatch)
+    _entry(repo, tmp_path, pid=None)
+    d = _reg_dir(repo)
+    if how == "symlink":
+        os.rename(d, d + ".real")
+        os.symlink(d + ".real", d)
+        why = "registry dir is a symlink"
+    else:
+        os.chmod(d, 0o777)
+        why = "registry dir is group/world writable"
+    rc, out = _status()
+    assert rc == 1 and not _one_restart(out)
+    assert out == "WATCHER ? %s (untrusted registry entry: %s)\n" % (
+        os.path.join(d, "lead-proj.json"), why)
+
+
+@pytest.mark.parametrize("how", ["symlink", "writable"])
+def test_status_untrusted_state_dir_no_restart(tmp_path, monkeypatch, how):
+    repo = _git_repo(tmp_path, monkeypatch)
+    sd = _entry(repo, tmp_path, pid=None)
+    if how == "symlink":
+        os.rename(str(sd), str(sd) + ".real")
+        os.symlink(str(sd) + ".real", str(sd))
+        why = "state dir is a symlink"
+    else:
+        os.chmod(str(sd), 0o777)
+        why = "state dir is group/world writable"
+    rc, out = _status()
+    assert rc == 1 and not _one_restart(out)
+    assert out.splitlines()[0].endswith("(no restart: %s)" % why)
+
+
+@pytest.mark.parametrize("bad", ["p\U00002028x", "p\U0000202ex", "p\x85x",
+                                 "p\x1bx", "p\tx"])
+def test_status_unprintable_fields_rejected(tmp_path, monkeypatch, bad):
+    """S5: any non-printable character (C0/C1, line/paragraph separators,
+    bidi controls) in any string field makes the entry unreadable."""
+    repo = _git_repo(tmp_path, monkeypatch)
+    _entry(repo, tmp_path, pid=None, project=bad)
+    rc, out = _status()
+    assert rc == 1 and "unreadable registry entry" in out
+    assert "WATCHER DEAD" not in out
+    _entry(repo, tmp_path, pid=None, project="ok",
+           argv=["--mode", "lead", "--state-dir",
+                 str(tmp_path / "sd-lead"), "--hold", bad])
+    assert "WATCHER DEAD mode=lead project=ok" not in _status()[1]
 
 
 # ------------------------------------------------- time blocks (#854)
