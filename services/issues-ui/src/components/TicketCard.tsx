@@ -15,6 +15,8 @@ import agentStyles from "../styles/agents.module.css";
 import { AnimatedCadenceIcon } from "./AnimatedCadenceIcon";
 import { SessionOutputTooltip } from "./SessionOutputTooltip";
 import { sessionMatchesTicket } from "../utils/sessionName";
+import { formatInstant, hasOpenBlocker } from "../utils/timeBlock";
+import { useTimeBlock } from "../hooks/useTimeBlock";
 import { validateAgentProfile, validateSessionId } from "../utils/validateSession";
 import { HubError, deleteSession, sendSessionInput } from "../api/agentHubClient";
 
@@ -50,6 +52,7 @@ export function TicketCard({
   const [confirmCloseOpen, setConfirmCloseOpen] = useState(false);
   const [closeAnchorRect, setCloseAnchorRect] = useState<DOMRect | undefined>(undefined);
   const [closed, setClosed] = useState(false);
+  const timeBlock = useTimeBlock(ticket.blockedUntil);
   const [showKillConfirm, setShowKillConfirm] = useState(false);
   const [killAnchorRect, setKillAnchorRect] = useState<DOMRect | undefined>(undefined);
   const [killing, setKilling] = useState(false);
@@ -206,11 +209,19 @@ export function TicketCard({
             {ticket.labels.map((label) => (
               <LabelBadge key={label.id} label={label} />
             ))}
-            {ticket.blockedBy.some((b) => b.state !== "CLOSED") && (
+            {timeBlock.active && ticket.blockedUntil ? (
+              <span
+                className={styles.blockedBadge}
+                data-testid="blocked-badge"
+                title={ticket.blockedUntilReason ?? undefined}
+              >
+                Blocked until {formatInstant(ticket.blockedUntil)}
+              </span>
+            ) : hasOpenBlocker(ticket) ? (
               <span className={styles.blockedBadge} data-testid="blocked-badge">
                 Blocked
               </span>
-            )}
+            ) : null}
           </div>
         </Link>
         <div className={styles.cardFooter}>

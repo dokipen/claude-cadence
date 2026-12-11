@@ -151,6 +151,7 @@ Each story maps to a docs file and an e2e test file.
 - As a user, I can view which tickets a ticket blocks
 - As a user, I can view which tickets block a ticket
 - As a user, I cannot move a blocked ticket to In-Progress until all blockers are Closed
+- As a user, I can block a ticket until a point in time (with an optional reason); it cannot move to In-Progress until that time passes
 
 ### 06 — Assignment
 - As a user, I can assign a ticket to a user
@@ -213,7 +214,7 @@ All queries require authentication.
 - **Assignment**: `assignTicket`, `unassignTicket`
 - **Labels**: `createLabel`, `addLabel(ticketId, labelId)`, `removeLabel`
 - **Comments**: `addComment`, `updateComment`, `deleteComment`
-- **Blocking**: `addBlockRelation(blockerId, blockedId)`, `removeBlockRelation`
+- **Blocking**: `addBlockRelation(blockerId, blockedId)`, `removeBlockRelation`, `setTicketBlockedUntil(id, until, reason)`, `clearTicketBlockedUntil(id)`
 - **Auth**: `authenticateWithGitHubCode(code)`, `authenticateWithGitHubPAT(token)` — only unauthenticated mutations
 
 ### Input Types
@@ -265,6 +266,7 @@ CLOSED      → [BACKLOG]
 
 Guards:
 - Tickets with open blockers cannot transition to IN_PROGRESS
+- Tickets with an unexpired time block (`blockedUntil` in the future) cannot transition to IN_PROGRESS
 - Refined → In-Progress is blocked if any blocker ticket is not CLOSED
 
 ## Auth Architecture

@@ -78,6 +78,11 @@ const GET_TICKET = gql`
         title
         state
       }
+      blockedUntil
+      blockedUntilZone
+      blockedUntilReason
+      isTimeBlocked
+      isBlocked
       createdAt
       updatedAt
     }
@@ -130,6 +135,11 @@ const GET_TICKET_BY_NUMBER = gql`
         title
         state
       }
+      blockedUntil
+      blockedUntilZone
+      blockedUntilReason
+      isTimeBlocked
+      isBlocked
       createdAt
       updatedAt
     }
@@ -180,6 +190,11 @@ const LIST_TICKETS = gql`
             id
             state
           }
+          blockedUntil
+          blockedUntilZone
+          blockedUntilReason
+          isTimeBlocked
+          isBlocked
           createdAt
           updatedAt
         }
@@ -204,6 +219,11 @@ const UPDATE_TICKET = gql`
       state
       storyPoints
       priority
+      blockedUntil
+      blockedUntilZone
+      blockedUntilReason
+      isTimeBlocked
+      isBlocked
       updatedAt
     }
   }

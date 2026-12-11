@@ -34,6 +34,14 @@ export interface Ticket {
   assignee?: User;
   labels: Label[];
   blockedBy: { id: string; state: TicketState }[];
+  /** UTC instant (ISO 8601) the ticket is time-blocked until; stays set after it passes until cleared. */
+  blockedUntil?: string | null;
+  /** Zone the block was written in (IANA name, "UTC" or an offset like "+02:00"). */
+  blockedUntilZone?: string | null;
+  blockedUntilReason?: string | null;
+  /** Server-computed at read time; the UI re-computes from blockedUntil so badges drop without a refetch. */
+  isTimeBlocked?: boolean;
+  isBlocked?: boolean;
 }
 
 export interface Comment {

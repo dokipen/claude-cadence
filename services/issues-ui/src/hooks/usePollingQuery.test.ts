@@ -407,3 +407,28 @@ describe("usePollingQuery — cleanup on unmount", () => {
     expect(mockRequest.mock.calls.length).toBe(callsAtUnmount);
   });
 });
+
+describe("usePollingQuery — refetch", () => {
+  it("fetches again immediately without returning to the loading state", async () => {
+    mockRequest
+      .mockResolvedValueOnce(makeResponse(["a"]))
+      .mockResolvedValueOnce(makeResponse(["a", "b"]));
+
+    const { result } = renderHook(() => usePollingQuery(makeHookOptions()));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(result.current.data).toEqual({ items: [{ id: "a" }] });
+    expect(mockRequest).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      result.current.refetch();
+    });
+    expect(result.current.loading).toBe(false);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mockRequest).toHaveBeenCalledTimes(2);
+    expect(result.current.data).toEqual({ items: [{ id: "a" }, { id: "b" }] });
+  });
+});

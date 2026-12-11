@@ -19,6 +19,8 @@ interface UsePollingQueryResult<TData> {
   data: TData;
   loading: boolean;
   error: string | null;
+  /** Fetches again now (without the initial loading state) and restarts the poll interval. */
+  refetch: () => void;
 }
 
 export function usePollingQuery<TResponse, TData>({
@@ -34,6 +36,8 @@ export function usePollingQuery<TResponse, TData>({
   const [data, setData] = useState<TData>(initialData);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const refetch = useCallback(() => setReloadKey((k) => k + 1), []);
 
   const handleAuthFailure = useCallback(() => {
     logout();
@@ -100,7 +104,7 @@ export function usePollingQuery<TResponse, TData>({
       cancelled = true;
       if (interval) clearInterval(interval);
     };
-  }, [variablesKey, query, transform, errorMessage, intervalMs, handleAuthFailure, hidden]);
+  }, [variablesKey, query, transform, errorMessage, intervalMs, handleAuthFailure, hidden, reloadKey]);
 
-  return { data, loading, error };
+  return { data, loading, error, refetch };
 }

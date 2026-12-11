@@ -1,5 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
 import { ALLOWED_TRANSITIONS } from "./transitions.js";
+import { formatUtc } from "../time/parseBlockedUntil.js";
 
 export function validateTransition(
   from: string,
@@ -24,10 +25,27 @@ export function validateTransition(
   return { valid: true };
 }
 
+/** True while a time block is in force: blockedUntil is set and now < blockedUntil. */
+export function isTimeBlocked(
+  blockedUntil: Date | null | undefined,
+  now: Date = new Date(),
+): boolean {
+  return blockedUntil != null && now.getTime() < blockedUntil.getTime();
+}
+
 export async function checkBlockerGuard(
   ticketId: string,
   prisma: PrismaClient,
+  ticket?: { blockedUntil?: Date | null },
+  now: Date = new Date(),
 ): Promise<{ allowed: boolean; error?: string }> {
+  if (ticket && isTimeBlocked(ticket.blockedUntil, now)) {
+    return {
+      allowed: false,
+      error: `Ticket is blocked until ${formatUtc(ticket.blockedUntil!)}`,
+    };
+  }
+
   const unresolvedCount = await prisma.blockRelation.count({
     where: {
       blockedId: ticketId,

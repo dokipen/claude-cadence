@@ -1,6 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import stripAnsi from "strip-ansi";
-import { formatTicketTable, type TicketNode } from "./ticket.js";
+import { formatBlockConfirmation, formatTicketTable, type TicketNode } from "./ticket.js";
 
 const ticket: TicketNode = {
   id: "abc123",
@@ -127,5 +127,64 @@ describe("formatTicketTable", () => {
     const headerPriorityIdx = header.indexOf("Priority");
     const dataPriorityIdx = data.indexOf("HIGH");
     expect(headerPriorityIdx).toBe(dataPriorityIdx);
+  });
+});
+
+describe("formatTicketTable time blocks", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("shows BLOCKED while blockedUntil is in the future", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-09T12:00:00Z"));
+    const output = formatTicketTable([{ ...ticket, blockedUntil: "2026-12-10T15:00:00.000Z", blockedBy: [] }]);
+    const dataLine = stripAnsi(output.split("\n")[2]);
+    expect(dataLine).toContain("BLOCKED");
+    expect(dataLine).not.toContain("[OPEN]");
+  });
+
+  it("does not show BLOCKED once blockedUntil has passed, even if the server still said so", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-11T12:00:00Z"));
+    const output = formatTicketTable([
+      { ...ticket, blockedUntil: "2026-12-10T15:00:00.000Z", isTimeBlocked: true, isBlocked: true, blockedBy: [] },
+    ]);
+    const dataLine = stripAnsi(output.split("\n")[2]);
+    expect(dataLine).not.toContain("BLOCKED");
+    expect(dataLine).toContain("[OPEN]");
+  });
+
+  it("uses the server isBlocked flag when blockedBy was not selected", () => {
+    const output = formatTicketTable([{ ...ticket, isBlocked: true, isTimeBlocked: false }]);
+    expect(stripAnsi(output.split("\n")[2])).toContain("BLOCKED");
+  });
+
+  it("still shows BLOCKED for an open blocker when the time block has expired", () => {
+    const output = formatTicketTable([
+      {
+        ...ticket,
+        blockedUntil: "2026-12-10T15:00:00.000Z",
+        blockedBy: [{ id: "b", state: "REFINED" }],
+      },
+    ], { now: new Date("2026-12-11T00:00:00Z") });
+    expect(stripAnsi(output.split("\n")[2])).toContain("BLOCKED");
+  });
+});
+
+describe("formatBlockConfirmation", () => {
+  const base = { id: "c1", number: 868, title: "t", state: "REFINED" };
+
+  it("describes an active block in the viewer's zone and the zone as set", () => {
+    const line = formatBlockConfirmation(
+      { ...base, blockedUntil: "2026-12-10T15:00:00.000Z", blockedUntilZone: "America/New_York", blockedUntilReason: "waiting on review" },
+      new Date("2026-12-09T12:00:00Z"),
+      "America/New_York",
+    );
+    expect(line).toBe("#868 blocked until Thu Dec 10 2026 10:00 EST (set as 10:00 America/New_York) — waiting on review");
+  });
+
+  it("reports a cleared block", () => {
+    expect(formatBlockConfirmation({ ...base, blockedUntil: null })).toBe("#868 time block cleared");
   });
 });

@@ -11,6 +11,7 @@ interface UseTicketResult {
   ticket: TicketDetail | null;
   loading: boolean;
   error: string | null;
+  refetch: () => void;
 }
 
 const transformTicket = (result: TicketDetailResponse): TicketDetail =>
@@ -19,7 +20,7 @@ const transformTicket = (result: TicketDetailResponse): TicketDetail =>
 export function useTicket(id: string | undefined): UseTicketResult {
   const variables = useMemo(() => (id ? { id } : null), [id]);
 
-  const { data, loading, error } = usePollingQuery<
+  const { data, loading, error, refetch } = usePollingQuery<
     TicketDetailResponse,
     TicketDetail | null
   >({
@@ -30,5 +31,5 @@ export function useTicket(id: string | undefined): UseTicketResult {
     errorMessage: "Failed to load ticket",
   });
 
-  return { ticket: data, loading, error };
+  return { ticket: data, loading, error, refetch };
 }

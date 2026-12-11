@@ -84,3 +84,32 @@ describe("checkBlockerGuard", () => {
     expect(result.error).toContain("2 unresolved blocker(s)");
   });
 });
+
+describe("checkBlockerGuard with a time block", () => {
+  const until = new Date("2026-12-10T15:00:00Z");
+  function mockPrisma(unresolvedCount: number) {
+    return { blockRelation: { count: vi.fn().mockResolvedValue(unresolvedCount) } } as any;
+  }
+
+  it("rejects while now < blockedUntil", async () => {
+    const result = await checkBlockerGuard("ticket-1", mockPrisma(0), { blockedUntil: until }, new Date(until.getTime() - 1));
+    expect(result).toEqual({ allowed: false, error: "Ticket is blocked until 2026-12-10 15:00 UTC" });
+  });
+
+  it("allows exactly at and after expiry", async () => {
+    expect(await checkBlockerGuard("ticket-1", mockPrisma(0), { blockedUntil: until }, until)).toEqual({ allowed: true });
+    expect(
+      await checkBlockerGuard("ticket-1", mockPrisma(0), { blockedUntil: until }, new Date(until.getTime() + 1))
+    ).toEqual({ allowed: true });
+  });
+
+  it("still rejects for open ticket blockers after the time block expires", async () => {
+    const result = await checkBlockerGuard("ticket-1", mockPrisma(1), { blockedUntil: until }, new Date(until.getTime() + 1));
+    expect(result.allowed).toBe(false);
+    expect(result.error).toContain("1 unresolved blocker(s)");
+  });
+
+  it("allows when blockedUntil is null", async () => {
+    expect(await checkBlockerGuard("ticket-1", mockPrisma(0), { blockedUntil: null })).toEqual({ allowed: true });
+  });
+});

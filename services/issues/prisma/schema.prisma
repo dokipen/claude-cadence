@@ -47,6 +47,12 @@ model Ticket {
   priority           String   @default("MEDIUM")
   assigneeId         String?
   projectId          String
+  // Time-based block: the ticket is blocked while now < blockedUntil (UTC).
+  // blockedUntilZone is the zone the setter wrote (IANA name, "UTC" or an
+  // offset like "+02:00"). The fields stay set after expiry until cleared.
+  blockedUntil       DateTime?
+  blockedUntilZone   String?
+  blockedUntilReason String?
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
 

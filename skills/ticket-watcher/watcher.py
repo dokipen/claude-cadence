@@ -10,6 +10,7 @@ Python 3 stdlib only (optional `websockets` for `peek`).
 import argparse
 import codecs
 import collections
+import datetime
 import hashlib
 import ipaddress
 import itertools
@@ -1048,24 +1049,30 @@ _BEARER_RE = re.compile(r"\b(bearer) \S+", re.I)
 _EVENT_WORDS_RE = re.compile(r"\b(?:auth expired|network down)\b", re.I)
 
 
-def _log_tail(text, limit):
-    """The end of `text` as one log-safe line of at most `limit` chars:
-    no ANSI, control, zero-width, bidi or tag characters, whitespace (line
-    breaks too) collapsed, JWTs and GitHub and bearer tokens redacted.
+def _log_safe(text):
+    """`text` as one log-safe line: no ANSI, control (C0, DEL, C1),
+    zero-width, bidi or tag characters, whitespace (CR/LF/TAB too)
+    collapsed to one space, JWTs and GitHub and bearer tokens redacted.
 
     Only the words a Monitor reacts to are defused: `AUTH EXPIRED` and
     `NETWORK DOWN` (any case) become `auth-expired` / `network-down`, and
     any other uppercase `AUTH` (the Monitor filter matches it anywhere)
-    becomes `auth`. The filter's other words are harmless here, as the
-    line always starts with `issues <cmd> killed with`. CLI output must
-    not forge log lines or Monitor events, nor leak a token."""
-    text = " ".join(_LOG_UNSAFE_RE.sub("", strip_ansi(text)).split())
+    becomes `auth`. Text from outside (CLI output, ticket fields) must not
+    forge log lines or Monitor events, nor leak a token."""
+    text = " ".join(_LOG_UNSAFE_RE.sub("", strip_ansi(str(text))).split())
     text = _JWT_RE.sub("<redacted>", text)
     text = _GITHUB_TOKEN_RE.sub("<redacted>", text)
     text = _BEARER_RE.sub(r"\1 <redacted>", text)
     text = _EVENT_WORDS_RE.sub(
         lambda m: m.group(0).lower().replace(" ", "-"), text)
-    text = text.replace("AUTH", "auth")
+    return text.replace("AUTH", "auth")
+
+
+def _log_tail(text, limit):
+    """The end of `text` as one _log_safe() line of at most `limit` chars.
+    The filter's other words are harmless here, as the line always starts
+    with `issues <cmd> killed with`."""
+    text = _log_safe(text)
     if len(text) > limit:
         text = "..." + text[-(limit - 3):]
     return text
@@ -1351,6 +1358,39 @@ class Issues:
                                "--project", self.project, "--json"))
 
 
+def parse_instant(v):
+    """Epoch seconds for an ISO 8601 instant such as the API's blockedUntil
+    ("2026-12-10T15:00:00.000Z"), else None (missing or unparseable: the
+    caller treats the ticket as not time-blocked). A value without a zone is
+    taken as UTC. Python 3.9's fromisoformat rejects a trailing Z, and
+    fractions other than 3 or 6 digits, so both are normalized first."""
+    if not isinstance(v, str) or not v.strip():
+        return None
+    s = v.strip()
+    if s[-1] in "Zz":
+        s = s[:-1] + "+00:00"
+    m = re.match(r"^(.*T\d\d:\d\d:\d\d)\.(\d+)(.*)$", s)
+    if m:
+        s = "%s.%s%s" % (m.group(1), (m.group(2) + "000000")[:6], m.group(3))
+    try:
+        d = datetime.datetime.fromisoformat(s)
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=datetime.timezone.utc)
+        # An offset can push year 1 / 9999 out of range (OverflowError).
+        return d.timestamp()
+    except (ValueError, OverflowError, TypeError):
+        return None
+
+
+def utc_iso(ts):
+    """An epoch time as a UTC ISO string for log lines; never raises (an
+    out-of-range time is shown as its epoch seconds)."""
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+    except (OverflowError, OSError, ValueError, TypeError):
+        return "epoch %r" % (ts,)
+
+
 def _norm(t):
     return {"number": t["number"], "state": t["state"],
             "priority": t.get("priority"),
@@ -1359,7 +1399,12 @@ def _norm(t):
                           "id": b.get("id"), "title": b.get("title")}
                          for b in (t.get("blockedBy") or [])],
             "labels": [lb["name"] for lb in (t.get("labels") or [])
-                       if isinstance(lb, dict) and lb.get("name")]}
+                       if isinstance(lb, dict) and lb.get("name")],
+            # Time block (#854): epoch seconds, or None when unset or
+            # unparseable (then the ticket is not time-blocked).
+            "blocked_until": parse_instant(t.get("blockedUntil")),
+            "blocked_until_zone": t.get("blockedUntilZone"),
+            "blocked_until_reason": t.get("blockedUntilReason")}
 
 
 def blocker_label(b):
@@ -1713,6 +1758,12 @@ class Watcher:
         self._hold = False  # launches held: a session is BLOCKED (#736)
         self._hold_logged = 0.0
         self._live_adopted = False  # startup adoption done (#772)
+        # Time blocks (#854), in memory: n -> blocked_until last logged, and
+        # n -> blocked_until of a live session adoption skipped (adoption
+        # runs again once that block expires).
+        self._time_blocks = {}
+        self._adopt_deferred = {}
+        self._tick_ip = None
         # host -> our-named live sessions not tracked (#822: every host
         # whose list was loaded this tick)
         self._live_untracked = {}
@@ -1847,6 +1898,34 @@ class Watcher:
             tgt["host"] = host
         return tgt, []
 
+    def _time_blocked(self, n, t):
+        """True while ticket n has a time block in the future (#854): it is
+        not launched, relaunched, taken for an orphan or adopted. Logged
+        once per blocked_until value; the first check after the block
+        expires (or is cleared) logs that once and returns False."""
+        until = (t or {}).get("blocked_until")
+        if until is not None and self.clock() < until:
+            if self._time_blocks.get(n) != until:
+                self._time_blocks[n] = until
+                extra = []
+                # Ticket fields: one log-safe line each (no log forging).
+                zone = _log_safe((t or {}).get("blocked_until_zone") or "")
+                reason = _log_safe(
+                    (t or {}).get("blocked_until_reason") or "")
+                if zone:
+                    extra.append("set in %s" % _clip(zone, 64))
+                if reason:
+                    extra.append("reason: %s" % _clip(reason, 200))
+                self.log("#%d blocked until %s%s"
+                         % (n, utc_iso(until),
+                            " (%s)" % "; ".join(extra) if extra else ""))
+            return True
+        if n in self._time_blocks:
+            del self._time_blocks[n]
+            self.log("#%d time block expired" % n if until is not None
+                     else "#%d time block cleared" % n)
+        return False
+
     def _log_held(self, n, reasons):
         self.log_once(("labels-held", n, tuple(reasons)),
                       "#%d held: invalid session labels (%s)"
@@ -1970,6 +2049,7 @@ class Watcher:
                      % (AUTH_RESTORED_MSG, n, "" if n == 1 else "s"))
 
     def _tick(self):
+        self._tick_ip = None  # IN_PROGRESS tickets, if listed this tick
         if not self._live_adopted:
             try:
                 self._adopt_live()
@@ -2052,6 +2132,7 @@ class Watcher:
             except Exception as e:
                 self.log_once(("orphanerr", repr(e)),
                               "orphan scan error: %r" % (e,))
+        self._time_block_upkeep(src, self._tick_ip)
         try:
             self._launch_queue(src, extra)
         except AuthExpired:
@@ -2060,6 +2141,49 @@ class Watcher:
             self._note_net(e)
             self.log_once(("launchq", repr(e)), "launch error: %r" % (e,))
         self._service_tracked()
+
+    def _time_block_upkeep(self, src, ip):
+        """Per tick (#854), with this tick's ticket lists: `src` (the
+        source state) and `ip` (IN_PROGRESS, or None when not listed).
+
+        Prune: a ticket no longer in any list this tick (closed, deleted,
+        moved to a state this mode does not work) leaves `_time_blocks`
+        and `_adopt_deferred` silently, so neither grows without bound.
+        Only with complete data: when IN_PROGRESS was not listed in lead
+        mode, nothing is pruned, so an IN_PROGRESS ticket's block is not
+        forgotten (and re-logged) for a tick.
+
+        Deferred adoption: live sessions left alone for a time block are
+        adopted once the block expires, or earlier when this tick's data
+        shows it cleared or moved to the past. Only those tickets:
+        adoption of anything else stays startup-only."""
+        now = self.clock()
+        cur = {t["number"]: t for t in (ip or [])}
+        cur.update({t["number"]: t for t in src})
+        if ip is not None or self.mode != "lead":  # this tick's data is complete
+            for d in (self._time_blocks, self._adopt_deferred):
+                for n in [n for n in d if n not in cur]:
+                    del d[n]
+        due = set()
+        for n, u in self._adopt_deferred.items():
+            cu = cur[n].get("blocked_until") if n in cur else u
+            if now >= u or cu is None or now >= cu:
+                due.add(n)
+        if not due or not self._live_adopted:
+            return
+        try:
+            for n in due:
+                self._adopt_deferred.pop(n, None)
+            self._adopt_live(only=due)
+        except AuthExpired:
+            raise
+        except Exception as e:  # retried next tick
+            for n in due:
+                self._adopt_deferred.setdefault(n, now)
+            self._note_net(e)
+            self.log_once(("tb-adopterr", repr(e)),
+                          "adoption after time block skipped (%r), "
+                          "retrying next tick" % (e,))
 
     def _find_orphans(self):
         """IN_PROGRESS tickets with no tracked entry and no live hub session of
@@ -2072,10 +2196,19 @@ class Watcher:
         counts as dead when the screen positively shows a shell prompt (a
         blank or unavailable peek is unknown = not an orphan). A ticket whose
         PR is already merged is never relaunched."""
-        ip = {t["number"]: t for t in self.issues.list_state("IN_PROGRESS")}
+        ip_list = self.issues.list_state("IN_PROGRESS")
+        self._tick_ip = ip_list
+        ip = {t["number"]: t for t in ip_list}
+        # A time-blocked ticket (#854) is not an orphan: its lead ended on
+        # purpose and the watcher relaunches it once the block expires
+        # (after the usual candidate ticks and grace).
+        blocked = {n for n in sorted(ip)
+                   if str(n) not in self.s["tracked"]
+                   and self._time_blocked(n, ip[n])}
         keep = []
         for n in self.s["orphans"]:
-            if n in ip and str(n) not in self.s["tracked"]:
+            if n in ip and str(n) not in self.s["tracked"] \
+                    and n not in blocked:
                 keep.append(n)
             else:
                 if n in self.s["queue"]:
@@ -2093,6 +2226,7 @@ class Watcher:
                     if str(n) not in self.s["tracked"]
                     and n not in self.s["queue"]
                     and n not in self.s["adopted"]
+                    and n not in blocked
                     and self.s["launches"].get(str(n), 0) < 3]
         if not eligible:
             self.s["orphan_candidates"] = {}
@@ -2397,7 +2531,7 @@ class Watcher:
             "done_since": None, "misses": 0, "idle_since": None,
             "last_nudge": None}
 
-    def _adopt_live(self):
+    def _adopt_live(self, only=None):
         """Startup (#772): live hub sessions named like ours (prefix-mode-N)
         that no tracked entry covers were most likely launched by an earlier
         watcher killed before it saved. Track them, so they are serviced
@@ -2408,7 +2542,10 @@ class Watcher:
         adopted; others are left alone but still count toward the cap.
         Tickets a human took over (renamed sessions) and manual-only tickets
         are left alone. Besides our host, the hosts that workable tickets'
-        labels name are scanned; any session-list error retries later."""
+        labels name are scanned; any session-list error retries later.
+        Sessions of time-blocked tickets are not adopted (#854); `only`
+        (a set of ticket numbers) re-runs adoption for just those once
+        their blocks expire."""
         # Our host first: a hub outage fails before any issues call.
         own = self.hub.sessions_strict(self.host)  # raises: retry later
         states = ("REFINED", "IN_PROGRESS") if self.mode == "lead" \
@@ -2434,7 +2571,8 @@ class Watcher:
         cands = []
         for host, x in found:
             n = self.own_number(x.get("name"))
-            if n is None or not is_live(x) or not x.get("id") \
+            if n is None or (only is not None and n not in only) \
+                    or not is_live(x) or not x.get("id") \
                     or x["id"] in sids or str(n) in self.s["tracked"] \
                     or n in self.s["adopted"]:
                 continue
@@ -2461,6 +2599,17 @@ class Watcher:
                 self.log("live session %s: #%d is not %s, not adopted"
                          % (x["name"], n, " or ".join(states)))
                 continue
+            if self._time_blocked(n, workable[n]):
+                # #854: a lead waiting out a time block should have ended;
+                # servicing (nudging) it would only wake it early. It still
+                # holds its name (no duplicate launch) and a cap slot.
+                # Adoption runs again once the block expires.
+                self._adopt_deferred[n] = workable[n]["blocked_until"]
+                self.log_once(("tb-noadopt", n, workable[n]["blocked_until"]),
+                              "live session %s: #%d is time-blocked, not "
+                              "adopted" % (x["name"], n))
+                continue
+            self._adopt_deferred.pop(n, None)
             # launched=0: age unknown, never taken for an early stop (#704)
             self._track(n, x["id"], x["name"], launched=0, host=host,
                         profile=x.get("agent_profile"))
@@ -2615,6 +2764,8 @@ class Watcher:
             self.log("#%d left REFINED, dropping" % n)
             self.s["queue"].remove(n)
             self._drop_orphan(n)
+            return
+        if self._time_blocked(n, t):  # both modes (#854): stays queued
             return
         counted = self._counted()
         if counted >= self.max:

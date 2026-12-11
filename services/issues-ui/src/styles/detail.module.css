@@ -389,6 +389,81 @@
   color: #fff;
 }
 
+.timeBlock {
+  grid-column: 1 / -1;
+}
+
+.timeBlockStatus {
+  font-size: 0.85rem;
+  color: var(--text);
+}
+
+.timeBlockUntil {
+  color: var(--blocked-text);
+  font-weight: 600;
+}
+
+.timeBlockMuted {
+  color: var(--text-muted);
+}
+
+.timeBlockReason {
+  margin-top: 0.2rem;
+  color: var(--text-secondary);
+}
+
+.timeBlockForm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.5rem;
+  margin-top: 0.35rem;
+}
+
+.timeBlockField {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.timeBlockField input,
+.timeBlockField select {
+  font: inherit;
+  font-size: 0.8rem;
+  padding: 0.25rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.timeBlockButton {
+  background: none;
+  border: 1px solid var(--primary-light);
+  color: var(--primary-light);
+  font-size: 0.8rem;
+  padding: 0.3rem 0.65rem;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.timeBlockButton:hover:not(:disabled) {
+  background: var(--primary-light);
+  color: var(--on-primary);
+}
+
+.timeBlockButton:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.timeBlockError {
+  font-size: 0.8rem;
+  color: var(--error);
+}
+
 @media (max-width: 600px) {
   .sidebar {
     grid-template-columns: 1fr;

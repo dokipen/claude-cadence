@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, cleanup } from "@testing-library/react";
+import { render, cleanup, fireEvent, act } from "@testing-library/react";
 import type { TicketDetail as TicketDetailType, Project, ActiveSessionInfo } from "../types";
 
 const mockDetailNavigate = vi.fn();
@@ -40,6 +40,21 @@ vi.mock("../hooks/useTransitionTicket", () => ({
   }),
 }));
 
+const timeBlockMock = vi.hoisted(() => ({
+  setBlockedUntil: vi.fn(),
+  clearBlockedUntil: vi.fn(),
+  error: null as string | null,
+}));
+
+vi.mock("../hooks/useTicketTimeBlock", () => ({
+  useTicketTimeBlock: () => ({
+    setBlockedUntil: timeBlockMock.setBlockedUntil,
+    clearBlockedUntil: timeBlockMock.clearBlockedUntil,
+    loading: false,
+    error: timeBlockMock.error,
+  }),
+}));
+
 // Mock child components that have complex dependencies
 vi.mock("./PriorityBadge", () => ({
   PriorityBadge: () => <span data-testid="priority-badge" />,
@@ -65,6 +80,7 @@ vi.mock("./AnimatedCadenceIcon", () => ({
 vi.mock("../styles/detail.module.css", () => ({ default: {} }));
 
 import { TicketDetail } from "./TicketDetail";
+import { formatInstant } from "../utils/timeBlock";
 import { useProjects } from "../hooks/useProjects";
 import { useTicket } from "../hooks/useTicket";
 import { useParams } from "react-router";
@@ -273,5 +289,153 @@ describe("TicketDetail inline session icons", () => {
     // Sessions without sessionId/agentName are pre-filtered, so no container rendered
     expect(queryByTestId("detail-active-session-icons")).toBeNull();
     expect(queryByTestId("animated-icon")).toBeNull();
+  });
+});
+
+describe("TicketDetail time block", () => {
+  const NOW = Date.parse("2026-12-09T12:00:00Z");
+  const UNTIL = "2026-12-10T15:00:00.000Z";
+  const mockRefetch = vi.fn();
+
+  function setup(overrides: Partial<TicketDetailType> = {}) {
+    mockUseTicket.mockReturnValue({
+      ticket: { ...makeTicket(KNOWN_PROJECT.id), ...overrides },
+      loading: false,
+      error: null,
+      refetch: mockRefetch,
+    });
+    mockUseProjects.mockReturnValue({ projects: [KNOWN_PROJECT], loading: false, error: null });
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: NOW, toFake: ["setTimeout", "clearTimeout", "Date"] });
+    timeBlockMock.setBlockedUntil.mockReset().mockResolvedValue(undefined);
+    timeBlockMock.clearBlockedUntil.mockReset().mockResolvedValue(undefined);
+    timeBlockMock.error = null;
+    mockRefetch.mockReset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("shows an active block in the viewer's zone, the zone as written and the reason", () => {
+    setup({
+      blockedUntil: UNTIL,
+      blockedUntilZone: "America/New_York",
+      blockedUntilReason: "waiting on Google review",
+    });
+    const { getByTestId, queryByTestId } = render(<TicketDetail />);
+    const active = getByTestId("time-block-active");
+    expect(active.textContent).toContain(`Blocked until ${formatInstant(UNTIL)}`);
+    expect(active.textContent).toContain("(set as Dec 10, 10:00 AM America/New_York)");
+    expect(getByTestId("time-block-reason").textContent).toBe("waiting on Google review");
+    expect(getByTestId("time-block-clear")).toBeTruthy();
+    expect(queryByTestId("time-block-expired")).toBeNull();
+  });
+
+  it("shows 'Time block expired <time>' with Clear for a past block", () => {
+    setup({ blockedUntil: "2026-12-08T15:00:00.000Z", blockedUntilZone: "UTC" });
+    const { getByTestId, queryByTestId } = render(<TicketDetail />);
+    expect(getByTestId("time-block-expired").textContent).toContain(
+      `Time block expired ${formatInstant("2026-12-08T15:00:00.000Z")}`,
+    );
+    expect(queryByTestId("time-block-active")).toBeNull();
+    expect(getByTestId("time-block-clear")).toBeTruthy();
+  });
+
+  it("switches from active to expired when the time passes", () => {
+    setup({ blockedUntil: "2026-12-09T12:00:30Z", blockedUntilZone: "UTC" });
+    const { getByTestId, queryByTestId } = render(<TicketDetail />);
+    expect(getByTestId("time-block-active")).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(queryByTestId("time-block-active")).toBeNull();
+    expect(getByTestId("time-block-expired")).toBeTruthy();
+  });
+
+  it("shows only the form when no block is set", () => {
+    setup();
+    const { getByTestId, queryByTestId, getByLabelText } = render(<TicketDetail />);
+    expect(queryByTestId("time-block-active")).toBeNull();
+    expect(queryByTestId("time-block-expired")).toBeNull();
+    expect(queryByTestId("time-block-clear")).toBeNull();
+    expect(getByTestId("time-block-form")).toBeTruthy();
+    expect(getByLabelText("Blocked until")).toBeTruthy();
+    expect(getByLabelText("Time zone")).toBeTruthy();
+    expect(getByLabelText("Reason (optional)")).toBeTruthy();
+  });
+
+  it("defaults the zone to the browser zone and offers common zones", () => {
+    setup();
+    const { getByTestId } = render(<TicketDetail />);
+    const select = getByTestId("time-block-zone") as HTMLSelectElement;
+    expect(select.value).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
+    const values = Array.from(select.options).map((o) => o.value);
+    expect(values).toEqual(
+      expect.arrayContaining([
+        "UTC",
+        "America/New_York",
+        "America/Chicago",
+        "America/Denver",
+        "America/Los_Angeles",
+        "Europe/London",
+      ]),
+    );
+  });
+
+  it("sends the mutation with '<local time> <zone>' and the reason, then refetches", async () => {
+    setup();
+    const { getByTestId } = render(<TicketDetail />);
+    fireEvent.change(getByTestId("time-block-until"), { target: { value: "2026-12-10T10:00" } });
+    fireEvent.change(getByTestId("time-block-zone"), { target: { value: "America/New_York" } });
+    fireEvent.change(getByTestId("time-block-reason-input"), {
+      target: { value: "waiting on Google review" },
+    });
+    await act(async () => {
+      fireEvent.click(getByTestId("time-block-set"));
+    });
+    expect(timeBlockMock.setBlockedUntil).toHaveBeenCalledWith(
+      "ticket-1",
+      "2026-12-10T10:00 America/New_York",
+      "waiting on Google review",
+    );
+    expect(mockRefetch).toHaveBeenCalledTimes(1);
+    expect((getByTestId("time-block-until") as HTMLInputElement).value).toBe("");
+  });
+
+  it("disables Set until a time is entered", () => {
+    setup();
+    const { getByTestId } = render(<TicketDetail />);
+    expect((getByTestId("time-block-set") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("does not refetch when the mutation fails", async () => {
+    timeBlockMock.setBlockedUntil.mockRejectedValue(new Error("bad"));
+    setup();
+    const { getByTestId } = render(<TicketDetail />);
+    fireEvent.change(getByTestId("time-block-until"), { target: { value: "2026-12-10T10:00" } });
+    await act(async () => {
+      fireEvent.click(getByTestId("time-block-set"));
+    });
+    expect(mockRefetch).not.toHaveBeenCalled();
+  });
+
+  it("shows the server error inline", () => {
+    timeBlockMock.error = "Unknown time zone: Mars/Olympus";
+    setup();
+    const { getByRole } = render(<TicketDetail />);
+    expect(getByRole("alert").textContent).toBe("Unknown time zone: Mars/Olympus");
+  });
+
+  it("Clear calls clearTicketBlockedUntil and refetches", async () => {
+    setup({ blockedUntil: UNTIL, blockedUntilZone: "UTC" });
+    const { getByTestId } = render(<TicketDetail />);
+    await act(async () => {
+      fireEvent.click(getByTestId("time-block-clear"));
+    });
+    expect(timeBlockMock.clearBlockedUntil).toHaveBeenCalledWith("ticket-1");
+    expect(mockRefetch).toHaveBeenCalledTimes(1);
   });
 });

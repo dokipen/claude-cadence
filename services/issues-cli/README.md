@@ -199,7 +199,7 @@ BACKLOG → REFINED → IN_PROGRESS → CLOSED
 CLOSED → BACKLOG (reopen)
 ```
 
-A ticket cannot transition to `IN_PROGRESS` if it has unresolved blockers.
+A ticket cannot transition to `IN_PROGRESS` if it has unresolved blockers or an active time block (see [Time-based blocks](#time-based-blocks)).
 
 **Note:** `--labels` on `ticket create` takes comma-separated label **IDs**. The `--label` filter on `ticket list` takes a label **name**.
 
@@ -228,6 +228,32 @@ issues unassign <ticketId>
 issues block add --blocker <ticketId> --blocked <ticketId>
 issues block remove --blocker <ticketId> --blocked <ticketId>
 ```
+
+#### Time-based blocks
+
+A ticket can also be blocked until a point in time, for example while waiting on an external review:
+
+```bash
+issues ticket block <id> --until "2026-12-10 10:00 America/New_York" [--reason "waiting on Google review"] [--project P] [--json]
+issues ticket block <id> --clear
+```
+
+Exactly one of `--until` or `--clear` is required, and `--reason` goes only with `--until`. Quote the time when it contains spaces. The CLI sends it as written and the server parses it. It must include a zone. Accepted forms:
+
+- ISO 8601 with `Z` or an offset: `2026-12-10T15:00:00Z`, `2026-12-10T10:00-05:00`
+- `YYYY-MM-DD HH:MM[:SS] <ZONE>`, where the zone is an IANA name (`America/New_York`), `UTC`/`GMT`/`Z`, an offset (`+02:00`), or `ET`/`CT`/`MT`/`PT` (also `EST`, `EDT` and the like)
+
+`EST`/`EDT`, `CST`/`CDT`, `MST`/`MDT` and `PST`/`PDT` map to the region's IANA zone, not a fixed offset, so `10:00 EST` in July means 10:00 New York wall time (EDT). For a fixed offset, write it, e.g. `-05:00`. The zone is stored normalized: `ET` becomes `America/New_York`, `Z` and `GMT` become `UTC`, and that is the `blockedUntilZone` that `--json` and `ticket view` show.
+
+A time with no zone, an unknown zone, a local time skipped by a DST change, or a time not in the future is rejected. Setting a new time replaces the earlier block, and the server records each set or clear as a ticket comment.
+
+While the time is in the future, the ticket shows as `BLOCKED` in `ticket list`, matches `ticket list --blocked`, and cannot move to `IN_PROGRESS`. It unblocks on its own once the time passes. `ticket view` prints the block in your local zone, along with the time as it was set:
+
+```
+  Blocked until: Thu Dec 10 2026 10:00 EST (set as 10:00 America/New_York) — waiting on Google review
+```
+
+After the time passes, `ticket view` shows `Time block expired …` until the block is cleared or replaced. `ticket view --json` and `ticket list --json` include `blockedUntil` (UTC), `blockedUntilZone`, `blockedUntilReason`, `isTimeBlocked` and `isBlocked`, where `isBlocked` means an open blocker ticket or an active time block.
 
 ### Comments
 

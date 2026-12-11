@@ -58,6 +58,19 @@ export const ticketTypeDefs = `
     comments: [Comment!]!
     blocks: [Ticket!]!
     blockedBy: [Ticket!]!
+    "UTC instant a time-based block ends; null when none. Stays set after it passes until cleared or replaced."
+    blockedUntil: DateTime
+    """
+    Normalized zone the block was written in: an IANA name (America/New_York), UTC, or an offset (+02:00).
+    Input is normalized (ET -> America/New_York, Z/GMT -> UTC). EST/EDT, CST/CDT, MST/MDT and PST/PDT
+    also map to the region's IANA zone, not a fixed offset, so "10:00 EST" in July means 10:00 New York wall time.
+    """
+    blockedUntilZone: String
+    blockedUntilReason: String
+    "True while blockedUntil is set and now < blockedUntil (computed at read time)."
+    isTimeBlocked: Boolean!
+    "True when time-blocked or when any blockedBy ticket is not CLOSED."
+    isBlocked: Boolean!
     createdAt: DateTime!
     updatedAt: DateTime!
   }
@@ -106,6 +119,7 @@ export const ticketTypeDefs = `
       "Filter by multiple label names (OR). Max 20 entries."
       labelNames: [String!]
       assigneeLogin: String
+      "true: has an open blocker or an unexpired time block; false: neither."
       isBlocked: Boolean
       priority: Priority
       excludeLabelName: String
@@ -129,6 +143,10 @@ export const ticketTypeDefs = `
     unassignTicket(ticketId: ID!): Ticket!
     transitionTicket(id: ID!, to: TicketState!): Ticket!
     addBlockRelation(blockerId: ID!, blockedId: ID!): Ticket!
+    "Block the ticket until a time. until is parsed by the server: ISO 8601 with Z/offset, or 'YYYY-MM-DD HH:MM <zone>' (IANA, UTC, offset, ET/CT/MT/PT). Must be in the future. Replaces any existing time block and adds a comment."
+    setTicketBlockedUntil(id: ID!, until: String!, reason: String): Ticket!
+    "Remove the time block and add a comment. No-op (no comment) when none is set."
+    clearTicketBlockedUntil(id: ID!): Ticket!
     removeBlockRelation(blockerId: ID!, blockedId: ID!): Ticket!
     addComment(ticketId: ID!, body: String!): Comment!
     updateComment(id: ID!, body: String!): Comment!
