@@ -8837,7 +8837,8 @@ def test_register_tightens_existing_dir(tmp_path, monkeypatch):
     assert os.stat(_reg_dir(repo)).st_mode & 0o777 == 0o700
 
 
-def test_register_leaves_foreign_dir_mode(tmp_path, monkeypatch):
+def test_register_refuses_foreign_dir(tmp_path, monkeypatch):
+    """A registry dir someone else owns is neither chmodded nor written."""
     repo = _git_repo(tmp_path, monkeypatch)
     os.makedirs(_reg_dir(repo))
     os.chmod(_reg_dir(repo), 0o755)
@@ -8847,8 +8848,49 @@ def test_register_leaves_foreign_dir_mode(tmp_path, monkeypatch):
     real_chmod = os.chmod
     monkeypatch.setattr(w.os, "chmod", lambda *a: chmods.append(a)
                         or real_chmod(*a))
-    w.register_watcher("lead", "p", "st", [])
-    assert chmods == []
+    with pytest.raises(OSError, match="is owned by uid"):
+        w.register_watcher("lead", "p", "st", [])
+    assert chmods == [] and os.listdir(_reg_dir(repo)) == []
+
+
+def test_register_refuses_dir_still_writable_after_chmod(tmp_path,
+                                                         monkeypatch):
+    repo = _git_repo(tmp_path, monkeypatch)
+    os.makedirs(_reg_dir(repo))
+    os.chmod(_reg_dir(repo), 0o777)
+
+    def chmod_fails(*a):
+        raise PermissionError("EPERM")
+    monkeypatch.setattr(w.os, "chmod", chmod_fails)
+    with pytest.raises(OSError, match="group/world writable"):
+        w.register_watcher("lead", "p", "st", [])
+    assert os.listdir(_reg_dir(repo)) == []
+
+
+def test_main_logs_untrusted_registry_dir(tmp_path, monkeypatch, capsys):
+    repo = _git_repo(tmp_path, monkeypatch)
+    os.makedirs(_reg_dir(repo))
+    os.chmod(_reg_dir(repo), 0o777)
+    monkeypatch.setattr(w.os, "chmod", lambda *a: None)  # chmod "fails"
+    ticks = []
+    with pytest.raises(StopLoop):
+        _main_through_run(tmp_path, monkeypatch, ["--no-parent-bind"], ticks)
+    assert len(ticks) == 1 and os.listdir(_reg_dir(repo)) == []
+    assert re.search(r"watcher registry write failed: registry dir \S+ is "
+                     r"group/world writable", capsys.readouterr().out)
+
+
+def test_status_deeply_nested_registry_file(tmp_path, monkeypatch):
+    """A 64 KiB `[[[[…` file is an unreadable entry, not a crash."""
+    repo = _git_repo(tmp_path, monkeypatch)
+    _entry(repo, tmp_path, pid=None)
+    bad = os.path.join(_reg_dir(repo), "deep.json")
+    with open(bad, "w") as f:
+        f.write("[" * (64 * 1024))
+    rc, out = _status()
+    assert rc == 1
+    assert "WATCHER ? %s (unreadable registry entry)" % bad in out
+    assert "WATCHER DEAD mode=lead" in out
 
 
 def test_register_refuses_symlinked_dir(tmp_path, monkeypatch):

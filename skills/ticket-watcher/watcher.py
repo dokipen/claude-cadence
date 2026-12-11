@@ -3997,7 +3997,7 @@ def register_watcher(mode, project, state_dir, argv, now=time.time,
                      run=subprocess.run):
     """Write this watcher's registry entry (0600 in a 0700 dir, atomic).
     Returns its path, None outside a git repo; raises OSError, also for a
-    symlinked registry dir."""
+    registry dir that is a symlink, not ours, or group/world writable."""
     d = registry_dir(run)
     if not d:
         return None
@@ -4009,7 +4009,14 @@ def register_watcher(mode, project, state_dir, argv, now=time.time,
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise OSError("%s is a symlink or not a directory" % d)
     if st.st_uid == os.getuid() and st.st_mode & 0o777 != 0o700:
-        os.chmod(d, 0o700)
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass  # re-checked below
+        st = os.lstat(d)
+    why = _untrusted(st, "registry dir %s" % d)
+    if why:  # never write into a dir someone else owns or can write
+        raise OSError(why)
     rec = {"mode": mode, "project": project,
            "state_dir": os.path.abspath(state_dir), "cwd": os.getcwd(),
            "argv": list(argv), "python": sys.executable, "started": now()}
@@ -4049,7 +4056,8 @@ def _read_registry(path):
                 return None, "untrusted registry entry: file changed"
             rec = json.loads(f.read(_REGISTRY_MAX + 1)[:_REGISTRY_MAX]
                              .decode("utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
+        # RecursionError: deeply nested JSON (`[[[[…`) must not crash status
         return None, "unreadable registry entry"
     rec = _registry_entry(rec)
     return (rec, None) if rec else (None, "unreadable registry entry")
