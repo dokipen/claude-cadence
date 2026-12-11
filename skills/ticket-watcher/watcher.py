@@ -3708,6 +3708,395 @@ def preflight(hub_url, env=None, which=shutil.which, home=None):
     return "watcher prerequisites missing: " + "; ".join(missing)
 
 
+# ------------------------------------------- parent session binding (#855)
+#
+# A watcher started with `nohup … &` from a Claude Code session loses its
+# network when that session ends (the sandbox proxy dies with it) but its
+# PID lives on. So it binds to the launching session and stops, state
+# saved, when that process is gone; a new session restarts it from the
+# registry (`watcher.py status`).
+
+PROC_ROOT = "/proc"
+_MAX_ANCESTORS = 64
+
+
+class ProcLookupError(Exception):
+    """The process table could not be read (not: no such process)."""
+
+
+def _ps(fields, pid, run=subprocess.run):
+    """`ps -o FIELDS -p PID` output, stripped; "" when there is no such
+    process (exit 1, no output). Raises ProcLookupError when ps cannot run
+    or fails otherwise, so a broken ps never reads as "process gone"."""
+    try:
+        r = run(["ps", "-o", fields, "-p", str(pid)], capture_output=True,
+                text=True, timeout=10, env=dict(os.environ, LC_ALL="C"))
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ProcLookupError("ps: %s" % e)
+    out = (r.stdout or "").strip()
+    if r.returncode == 0 or (r.returncode == 1 and not out):
+        return out if r.returncode == 0 else ""
+    raise ProcLookupError("ps exited %d" % r.returncode)
+
+
+def _proc_stat(pid, proc_root):
+    """Fields after the command name in /proc/PID/stat (field 3 first), None
+    for no such process; parsed after the last ")" so a command name with
+    spaces or parentheses cannot shift them. Raises ProcLookupError."""
+    try:
+        with open(os.path.join(proc_root, str(pid), "stat")) as f:
+            line = f.read()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise ProcLookupError("/proc: %s" % e)
+    return line.rpartition(")")[2].split()
+
+
+def proc_start(pid, proc_root=None, run=subprocess.run):
+    """Identity of PID's start time ("proc:<ticks>" from /proc, else `ps -o
+    lstart=` whitespace-normalized); None when there is no such process or
+    it is a zombie. Port of proc_ident in device-run.sh. Raises
+    ProcLookupError when it cannot be determined."""
+    proc_root = PROC_ROOT if proc_root is None else proc_root
+    if os.path.isdir(proc_root):
+        f = _proc_stat(pid, proc_root)
+        if f is None or not f or f[0] == "Z":
+            return None
+        if len(f) < 20 or not f[19].isdigit():
+            raise ProcLookupError("/proc/%s/stat unreadable" % pid)
+        return "proc:" + f[19]
+    out = _ps("stat=,lstart=", pid, run)
+    stat, _, start = out.partition(" ")
+    if not stat or stat.startswith("Z") or not start.strip():
+        return None
+    return " ".join(start.split())
+
+
+def proc_parent(pid, proc_root=None, run=subprocess.run):
+    """(ppid, names) for PID, or None when there is no such process; names
+    are the basenames of its comm and its first argv word."""
+    proc_root = PROC_ROOT if proc_root is None else proc_root
+    if os.path.isdir(proc_root):
+        f = _proc_stat(pid, proc_root)
+        if not f or len(f) < 2 or not f[1].isdigit():
+            return None
+        try:
+            with open(os.path.join(proc_root, str(pid), "comm")) as fh:
+                comm = fh.read().strip()
+        except OSError:
+            comm = ""
+        args = proc_cmdline(pid, proc_root, run) or ""
+        ppid = int(f[1])
+    else:
+        ppid = _ps("ppid=", pid, run)
+        if not ppid.isdigit():
+            return None
+        comm = _ps("comm=", pid, run)
+        args = _ps("args=", pid, run)
+        ppid = int(ppid)
+    first = args.split()[0] if args.split() else ""
+    return ppid, tuple(os.path.basename(n) for n in (comm, first) if n)
+
+
+def proc_cmdline(pid, proc_root=None, run=subprocess.run):
+    """PID's command line (space-joined), None when there is no such process
+    (or a zombie, whose /proc cmdline is empty)."""
+    proc_root = PROC_ROOT if proc_root is None else proc_root
+    if os.path.isdir(proc_root):
+        try:
+            with open(os.path.join(proc_root, str(pid), "cmdline"),
+                      "rb") as f:
+                raw = f.read()
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise ProcLookupError("/proc: %s" % e)
+        text = raw.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        return text or None
+    return _ps("args=", pid, run) or None
+
+
+def _pid_value(v):
+    """int pid > 1 from a string, else None."""
+    v = (v or "").strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", v) or int(v) <= 1:
+        return None
+    return int(v)
+
+
+def find_parent(env=None, getppid=os.getppid, parent_of=None,
+                start_of=None):
+    """(pid, start) of the Claude Code session that launched us, or None.
+    CLAUDE_PID (exported by Claude Code to Bash-tool shells) wins; start is
+    None when that process is already gone. Else the nearest `claude`
+    ancestor (port of find_claude_ancestor in device-lock.sh); that walk
+    alone races with `nohup … &`, which reparents us to 1 once the shell
+    exits. Raises ProcLookupError when the process table cannot be read."""
+    env = os.environ if env is None else env
+    parent_of = parent_of or proc_parent
+    start_of = start_of or proc_start
+    pid = _pid_value(env.get("CLAUDE_PID"))
+    if pid is not None:
+        return pid, start_of(pid)
+    p, seen = getppid(), set()
+    for _ in range(_MAX_ANCESTORS):
+        if not isinstance(p, int) or p <= 1 or p in seen:
+            return None
+        seen.add(p)
+        info = parent_of(p)
+        if info is None:
+            return None
+        ppid, names = info
+        if any(os.path.basename(n) == "claude" for n in names):
+            start = start_of(p)
+            return (p, start) if start is not None else None
+        p = ppid
+    return None
+
+
+class ParentBind:
+    """The launching session: pid plus its start identity (#855)."""
+
+    def __init__(self, pid, start, start_of=None):
+        self.pid, self.start = pid, start
+        self._start_of = start_of
+        self.error = None
+
+    def check(self):
+        """"alive", "gone" (exited, or its PID now names another process),
+        or "unknown" (the lookup failed; self.error says why)."""
+        try:
+            cur = (self._start_of or proc_start)(self.pid)
+        except ProcLookupError as e:
+            self.error = str(e)
+            return "unknown"
+        if self.start is None or cur is None or cur != self.start:
+            return "gone"
+        return "alive"
+
+
+def parent_gone(w, parent):
+    """True when the bound parent session has ended (logged). A failed
+    check is logged once and never stops the watcher."""
+    if parent is None:
+        return False
+    st = parent.check()
+    if st == "gone":
+        w.log("parent session ended (pid %d, started %s), stopping"
+              % (parent.pid, parent.start or "?"))
+        return True
+    if st == "unknown":
+        w.log_once(("parent", "check"),
+                   "parent session check failed: %s; still running"
+                   % parent.error)
+    return False
+
+
+def bind_parent(w, no_bind=False):
+    """ParentBind for run_forever, or None to run unbound. A CLAUDE_PID
+    already gone gives a bind whose first check stops the watcher."""
+    if no_bind:
+        w.log("--no-parent-bind: not bound to a parent session")
+        return None
+    try:
+        found = find_parent()
+    except ProcLookupError as e:
+        w.log_once(("parent", "check"),
+                   "parent session check failed: %s; still running" % e)
+        return None
+    if found is None:
+        w.log("no parent Claude Code session found: running unbound")
+        return None
+    pid, start = found
+    if start is not None:
+        w.log("bound to parent session (pid %d, started %s)" % (pid, start))
+    return ParentBind(pid, start)
+
+
+# ------------------------------------------------ watcher registry (#855)
+#
+# <git common dir>/cadence-watchers/<mode>-<project>.json records how each
+# watcher was started, so any later session in this repo (even one that
+# cannot see the old session's scratchpad) can find and restart both.
+
+REGISTRY_DIR = "cadence-watchers"
+_REG_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def registry_dir(run=subprocess.run):
+    """This repo's registry dir (shared by all worktrees), None outside git."""
+    try:
+        r = run(["git", "rev-parse", "--path-format=absolute",
+                 "--git-common-dir"], capture_output=True, text=True,
+                timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = (r.stdout or "").strip()
+    if r.returncode != 0 or not out:
+        return None
+    return os.path.join(out, REGISTRY_DIR)
+
+
+def registry_name(mode, project):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", "%s-%s" % (mode, project)) \
+        + ".json"
+
+
+def register_watcher(mode, project, state_dir, argv, now=time.time,
+                     run=subprocess.run):
+    """Write this watcher's registry entry (0600 in a 0700 dir, atomic).
+    Returns its path, None outside a git repo; raises OSError."""
+    d = registry_dir(run)
+    if not d:
+        return None
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    rec = {"mode": mode, "project": project,
+           "state_dir": os.path.abspath(state_dir), "cwd": os.getcwd(),
+           "argv": list(argv), "python": sys.executable, "started": now()}
+    path = os.path.join(d, registry_name(mode, project))
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(rec, f)
+    os.replace(tmp, path)
+    return path
+
+
+def _registry_entry(path):
+    """Validated registry record, or None. The file is untrusted data:
+    every field is type-checked and no field may hold control characters
+    (a forged newline could fake a status line)."""
+    try:
+        with open(path) as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rec, dict):
+        return None
+    strs = ("mode", "project", "state_dir", "cwd", "python")
+    if not all(isinstance(rec.get(k), str) and rec[k]
+               and not _REG_CTRL_RE.search(rec[k]) for k in strs):
+        return None
+    argv = rec.get("argv")
+    if not isinstance(argv, list) or not all(
+            isinstance(a, str) and not _REG_CTRL_RE.search(a) for a in argv):
+        return None
+    if rec["mode"] not in ("refine", "lead"):
+        return None
+    if not (os.path.isabs(rec["state_dir"]) and os.path.isabs(rec["cwd"])):
+        return None
+    if isinstance(rec.get("started"), bool) or not isinstance(
+            rec.get("started"), (int, float)):
+        return None
+    return rec
+
+
+def _heartbeat(state_dir):
+    """mtime of state.json, else of pid (as the Monitor loop reads it)."""
+    for name in ("state.json", "pid"):
+        try:
+            return os.stat(os.path.join(state_dir, name)).st_mtime
+        except OSError:
+            continue
+    return None
+
+
+def _restart_line(rec):
+    import shlex
+    py = rec["python"] if os.path.isfile(rec["python"]) else "python3"
+    cmd = [py, "-u", os.path.abspath(__file__)] + rec["argv"]
+    log = os.path.join(rec["state_dir"], "watcher.log")
+    return "  restart: cd %s && nohup %s >> %s 2>&1 &" % (
+        shlex.quote(rec["cwd"]), " ".join(shlex.quote(a) for a in cmd),
+        shlex.quote(log))
+
+
+def _watcher_status(rec, stale_after, now, cmdline):
+    """(word, line) for one registry record."""
+    head = "mode=%s project=%s" % (rec["mode"], rec["project"])
+    sd = rec["state_dir"]
+    if not os.path.isdir(sd):
+        return "GONE", "WATCHER GONE %s state_dir=%s (state dir missing)" \
+            % (head, sd)
+    try:
+        with open(os.path.join(sd, "pid")) as f:
+            raw = f.read()
+    except OSError:
+        raw = None
+    pid = _pid_value(raw) if raw is not None else None
+    reason = None
+    if raw is None:
+        reason = "pid file missing"
+    elif pid is None:
+        reason = "bad pid file"
+    else:
+        try:
+            cmd = cmdline(pid)
+        except ProcLookupError as e:
+            return "UNKNOWN", ("WATCHER UNKNOWN %s pid=%d state_dir=%s "
+                               "(process check failed: %s)"
+                               % (head, pid, sd, e))
+        if cmd is None:
+            reason = "process %d is gone" % pid
+        elif "watcher.py" not in cmd:
+            reason = "pid %d is not a watcher.py process (PID reused)" % pid
+    if reason:
+        return "DEAD", "WATCHER DEAD %s pid=%s state_dir=%s (%s)" % (
+            head, pid if pid is not None else "-", sd, reason)
+    beat = _heartbeat(sd)
+    age = int(max(0, now() - beat)) if beat is not None else -1
+    word = "OK" if 0 <= age <= stale_after else "STALE"
+    return word, "WATCHER %s %s pid=%d age=%ds state_dir=%s" % (
+        word, head, pid, age, sd)
+
+
+def cmd_status(args, out=None, now=time.time, cmdline=None,
+               run=subprocess.run):
+    """`watcher.py status`: report every watcher registered for this repo,
+    with a restart command for each one not running. Exit status 0 when
+    all are OK (or none are registered), else 1 (#855)."""
+    out = out or sys.stdout
+    cmdline = cmdline or proc_cmdline
+    d = registry_dir(run)
+    try:
+        names = sorted(n for n in os.listdir(d) if n.endswith(".json")) \
+            if d else []
+    except OSError:
+        names = []
+    entries, bad = [], []
+    for n in names:
+        path = os.path.join(d, n)
+        rec = _registry_entry(path)
+        if rec is None:
+            bad.append(path)
+        else:
+            entries.append((rec["mode"], rec["project"], path, rec))
+    entries.sort(key=lambda e: e[:3])
+    if args.forget:
+        for mode, _, path, _ in entries:
+            if mode == args.forget:
+                os.remove(path)
+                out.write("forgot %s\n" % path)
+        return 0
+    if not entries and not bad:
+        out.write("no watchers registered for this repo\n")
+        return 0
+    ok = not bad
+    for _, _, _, rec in entries:
+        word, line = _watcher_status(rec, args.stale_after, now, cmdline)
+        out.write(line + "\n")
+        if word != "OK":
+            ok = False
+        if word in ("STALE", "DEAD"):
+            out.write(_restart_line(rec) + "\n")
+    for path in bad:
+        out.write("WATCHER ? %s (unreadable registry entry)\n" % path)
+    return 0 if ok else 1
+
+
 def cmd_peek(args):
     api = os.environ.get("CADENCE_API_URL", "").rstrip("/")
     hub_url = args.hub or (api + "/api/v1" if api else "")
@@ -3731,6 +4120,14 @@ def main(argv=None):
     pk.add_argument("session")
     pk.add_argument("--host")
     pk.add_argument("--hub")
+    stp = sub.add_parser("status", help="report this repo's registered "
+                         "watchers, with restart commands (#855)")
+    stp.add_argument("--stale-after", type=float, default=300,
+                     metavar="SECONDS",
+                     help="heartbeat age that counts as STALE (default 300)")
+    stp.add_argument("--forget", choices=["refine", "lead"], metavar="MODE",
+                     help="delete the registry entries for MODE (a watcher "
+                          "stopped on purpose)")
     ap.add_argument("--mode", choices=["refine", "lead"])
     ap.add_argument("--state-dir")
     ap.add_argument("--project")
@@ -3783,9 +4180,15 @@ def main(argv=None):
                     help="re-exec with the same argv when watcher.py changes "
                          "on disk and still compiles (state persists; the "
                          "PID stays the same)")
+    ap.add_argument("--no-parent-bind", action="store_true",
+                    help="keep running after the launching Claude Code "
+                         "session ends (for supervised hosts such as "
+                         "systemd/launchd)")
     args = ap.parse_args(argv)
     if args.cmd == "peek":
         return cmd_peek(args)
+    if args.cmd == "status":
+        sys.exit(cmd_status(args))
     if not args.mode or not args.state_dir:
         ap.error("--mode and --state-dir are required")
 
@@ -3865,8 +4268,16 @@ def main(argv=None):
         w.log("warning: started from a worktree (%s); start the watcher from "
               "the repo root so removing the worktree cannot strand it"
               % os.getcwd())
+    try:
+        register_watcher(args.mode, project, args.state_dir,
+                         sys.argv[1:] if argv is None else argv)
+    except OSError as e:
+        w.log("watcher registry write failed: %s" % e)
+    # After --reexec-on-update this runs again: same env and PID, so the
+    # watcher rebinds to the same session (#855).
+    parent = bind_parent(w, args.no_parent_bind)
     install_stop_handlers()
-    run_forever(w, args.poll, argv=argv)
+    run_forever(w, args.poll, argv=argv, parent=parent)
 
 
 def _stop(signum, frame):
@@ -3883,9 +4294,13 @@ def install_stop_handlers():
         signal.signal(sig, _stop)
 
 
-def run_forever(w, poll, sleep=time.sleep, argv=None):
+def run_forever(w, poll, sleep=time.sleep, argv=None, parent=None):
+    """Tick every `poll` seconds. With `parent` (a ParentBind), return once
+    the launching session is gone, checked before each tick, i.e. right
+    after each sleep: the `finally` saves state and the process exits 0
+    within one poll interval (#855)."""
     try:
-        while True:
+        while not parent_gone(w, parent):
             w.tick()
             if w.will_reexec():
                 reexec(w, argv)  # tick() saved; returns only if exec failed
