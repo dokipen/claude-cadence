@@ -17,7 +17,7 @@ import {
 } from "./tools/tickets.js";
 import { labelList, labelAdd, labelRemove } from "./tools/labels.js";
 import { commentAdd } from "./tools/comments.js";
-import { ticketBlockAdd, ticketBlockRemove } from "./tools/blocks.js";
+import { ticketBlockAdd, ticketBlockClear, ticketBlockRemove, ticketBlockUntil } from "./tools/blocks.js";
 
 // Auth and project-name resolution run lazily on the first tool call; see init.ts.
 
@@ -107,7 +107,10 @@ const TOOLS = [
           enum: ["HIGHEST", "HIGH", "MEDIUM", "LOW", "LOWEST"],
           description: "Filter by priority",
         },
-        isBlocked: { type: "boolean", description: "Filter to only blocked tickets" },
+        isBlocked: {
+          type: "boolean",
+          description: "Filter to only blocked tickets: an open blocker ticket, or a time block (blockedUntil) still in the future",
+        },
         limit: {
           type: "number",
           description: "Max tickets to return (default: 20, max: 100)",
@@ -273,6 +276,63 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "ticket_block_until",
+    description:
+      "Block a ticket until a point in time (e.g. waiting on an external review or a date). While the time is in the future " +
+      "the ticket counts as blocked (`isBlocked`, `isTimeBlocked`) and cannot move to IN_PROGRESS; it unblocks on its own once the time passes. " +
+      "Setting a new time replaces any earlier time block. `until` must include a zone; accepted forms: " +
+      "ISO 8601 with Z or an offset (`2026-12-10T15:00:00Z`, `2026-12-10T10:00-05:00`), or `YYYY-MM-DD HH:MM[:SS] <ZONE>` where ZONE is " +
+      "an IANA name (`America/New_York`), UTC/GMT/Z, an offset (`+02:00`), or ET/CT/MT/PT (also EST/EDT etc.). " +
+      "EST/EDT, CST/CDT, MST/MDT and PST/PDT map to the region's IANA zone, not a fixed offset, so `10:00 EST` in July means 10:00 New York wall time (EDT); " +
+      "use an offset such as `-05:00` for a fixed offset. blockedUntilZone is stored normalized (ET -> America/New_York, Z/GMT -> UTC). " +
+      "A time without a zone, in a DST gap, or not in the future is rejected. The server adds a ticket comment recording the block. " +
+      "Identify the ticket by `ticketId` or by `number` (needs projectId, projectName, or ISSUES_PROJECT_ID). " +
+      "Returns the ticket's id, number, title, state, blockedUntil (UTC), blockedUntilZone, blockedUntilReason, isTimeBlocked and isBlocked.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ticketId: { type: "string", description: "Ticket CUID. Provide ticketId OR number." },
+        number: { type: "number", description: "Project-scoped ticket number. Provide number OR ticketId." },
+        projectId: {
+          type: "string",
+          description: "Project CUID for resolving the ticket number (takes precedence over projectName; falls back to ISSUES_PROJECT_ID)",
+        },
+        projectName: {
+          type: "string",
+          description: "Project name for resolving the ticket number (resolved to CUID if projectId is not provided)",
+        },
+        until: {
+          type: "string",
+          description: 'When the block ends, with a zone, e.g. "2026-12-10 10:00 America/New_York", "2026-12-10 10:00 ET", "2026-12-10T15:00:00Z"',
+        },
+        reason: { type: "string", description: "Optional reason, e.g. \"waiting on Google review\" (max 500 characters)" },
+      },
+      required: ["until"],
+    },
+  },
+  {
+    name: "ticket_block_clear",
+    description:
+      "Remove a ticket's time block (set by `ticket_block_until`), whether it is still active or already expired. " +
+      "Does nothing if no time block is set. Blocker-ticket relationships are not affected (use `ticket_block_remove`). " +
+      "Identify the ticket by `ticketId` or by `number` (needs projectId, projectName, or ISSUES_PROJECT_ID).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ticketId: { type: "string", description: "Ticket CUID. Provide ticketId OR number." },
+        number: { type: "number", description: "Project-scoped ticket number. Provide number OR ticketId." },
+        projectId: {
+          type: "string",
+          description: "Project CUID for resolving the ticket number (takes precedence over projectName; falls back to ISSUES_PROJECT_ID)",
+        },
+        projectName: {
+          type: "string",
+          description: "Project name for resolving the ticket number (resolved to CUID if projectId is not provided)",
+        },
+      },
+    },
+  },
 ] as const;
 
 // --- Server setup ---
@@ -397,6 +457,24 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       };
       return name === "ticket_block_add" ? ticketBlockAdd(blockParams) : ticketBlockRemove(blockParams);
     }
+
+    case "ticket_block_until":
+      return ticketBlockUntil({
+        ticketId: params.ticketId as string | undefined,
+        number: params.number as number | undefined,
+        projectId: params.projectId as string | undefined,
+        projectName: params.projectName as string | undefined,
+        until: params.until as string | undefined,
+        reason: params.reason as string | undefined,
+      });
+
+    case "ticket_block_clear":
+      return ticketBlockClear({
+        ticketId: params.ticketId as string | undefined,
+        number: params.number as number | undefined,
+        projectId: params.projectId as string | undefined,
+        projectName: params.projectName as string | undefined,
+      });
 
     default:
       return {

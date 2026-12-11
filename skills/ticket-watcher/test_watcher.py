@@ -96,7 +96,8 @@ class FakeIssues:
         self.auth_nums = set()  # get(n) raises AuthExpired for these
 
     def set(self, n, state, blockers=(), assignee=None, priority=None,
-            labels=()):
+            labels=(), blocked_until=None, blocked_until_reason=None,
+            blocked_until_zone=None):
         bl = []
         for b in blockers:
             if isinstance(b, dict):
@@ -105,7 +106,10 @@ class FakeIssues:
                 bl.append({"number": b[0], "state": b[1]})
         self.tickets[n] = {"number": n, "state": state, "blockers": bl,
                            "assignee": assignee, "priority": priority,
-                           "labels": list(labels)}
+                           "labels": list(labels),
+                           "blocked_until": blocked_until,
+                           "blocked_until_zone": blocked_until_zone,
+                           "blocked_until_reason": blocked_until_reason}
 
     def list_state(self, state):
         if self.auth:
@@ -6295,6 +6299,12 @@ INFORMATIONAL = {
     "live session %s: host %s is not %s, not adopted",
     "orphan scan skipped for host %s (%s)",
     "startup adoption skipped (hub sessions: %r), retrying next tick",
+    # time blocks (#854)
+    "#%d blocked until %s%s",
+    "#%d time block expired",
+    "#%d time block cleared",
+    "live session %s: #%d is time-blocked, not adopted",
+    "adoption after time block skipped (%r), retrying next tick",
     "#%d no longer being worked (%s cleared)",
     "#%d back in auto mode, auto-approve re-enabled",
     "#%d hub reports working but screen is %s",
@@ -9067,3 +9077,345 @@ def test_status_unprintable_fields_rejected(tmp_path, monkeypatch, bad):
            argv=["--mode", "lead", "--state-dir",
                  str(tmp_path / "sd-lead"), "--hold", bad])
     assert "WATCHER DEAD mode=lead project=ok" not in _status()[1]
+
+
+# ------------------------------------------------- time blocks (#854)
+
+def test_norm_parses_blocked_until():
+    base = {"number": 1, "state": "REFINED"}
+    t = w._norm(dict(base, blockedUntil="2026-12-10T15:00:00.000Z",
+                     blockedUntilZone="America/New_York",
+                     blockedUntilReason="waiting on Google review"))
+    assert t["blocked_until"] == 1796914800.0
+    assert t["blocked_until_zone"] == "America/New_York"
+    assert t["blocked_until_reason"] == "waiting on Google review"
+    for v in ("2026-12-10T15:00:00Z", "2026-12-10T15:00:00+00:00",
+              "2026-12-10T10:00:00-05:00", "2026-12-10T15:00:00.5Z",
+              "2026-12-10T15:00:00"):
+        assert w._norm(dict(base, blockedUntil=v))["blocked_until"] == \
+            pytest.approx(1796914800.0, abs=1), v
+    for v in (None, "", "soon", "2026-13-45T99:00:00Z", 12345, {"x": 1}):
+        t = w._norm(dict(base, blockedUntil=v))
+        assert t["blocked_until"] is None, v
+    t = w._norm(base)
+    assert t["blocked_until"] is None
+    assert t["blocked_until_zone"] is None
+    assert t["blocked_until_reason"] is None
+
+
+def _blocked_line(n, until, extra=""):
+    return "#%d blocked until %s%s" % (n, w.utc_iso(until), extra)
+
+
+@pytest.mark.parametrize("mode,state", [("lead", "REFINED"),
+                                        ("refine", "BACKLOG")])
+def test_time_block_skips_launch_until_expiry(tmp_path, mode, state):
+    mk, iss, hub, clk, logs = make(tmp_path, mode=mode)
+    wt = mk()
+    wt.tick()
+    until = clk.t + 3600
+    iss.set(5, state, blocked_until=until, blocked_until_zone="UTC",
+            blocked_until_reason="store review")
+    for _ in range(3):
+        wt.tick()
+        clk.t += 60
+    assert hub.created == []
+    assert wt.s["queue"] == [5]  # stays queued
+    assert logs.count(_blocked_line(
+        5, until, " (set in UTC; reason: store review)")) == 1
+    clk.t = until
+    wt.tick()
+    assert hub.created == [("PID-%s-5" % mode, "/%s 5" % mode)]
+    wt.tick()
+    assert logs.count("#5 time block expired") == 1
+    assert logs.index("#5 time block expired") < \
+        [i for i, m in enumerate(logs) if m.startswith("launched #5")][0]
+
+
+def test_time_block_does_not_take_a_cap_slot(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, max_sessions=1)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG", blocked_until=clk.t + 600)
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    assert hub.created == [("PID-refine-2", "/refine 2")]
+    assert not any("cap of" in m and "#1" in m for m in logs)
+
+
+def test_time_block_logged_again_only_when_changed(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    u1 = clk.t + 600
+    iss.set(5, "REFINED", blocked_until=u1)
+    wt.tick()
+    wt.tick()
+    u2 = clk.t + 7200
+    iss.set(5, "REFINED", blocked_until=u2)  # extended
+    wt.tick()
+    wt.tick()
+    assert [m for m in logs if "blocked until" in m] == \
+        [_blocked_line(5, u1), _blocked_line(5, u2)]
+    clk.t = u1 + 1  # past the old block, not the new one
+    wt.tick()
+    assert hub.created == [] and "#5 time block expired" not in logs
+
+
+def test_time_block_cleared_launches(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED", blocked_until=clk.t + 600)
+    wt.tick()
+    iss.set(5, "REFINED")  # block cleared early
+    wt.tick()
+    assert logs.count("#5 time block cleared") == 1
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+
+
+def test_expired_time_block_set_before_first_sight_launches(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED", blocked_until=clk.t - 1)  # history only
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    assert not any("time block" in m or "blocked until" in m for m in logs)
+
+
+def test_time_blocked_in_progress_not_orphan_until_expiry(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    until = clk.t + 3600
+    iss.set(5, "IN_PROGRESS", blocked_until=until)
+    for _ in range(4):
+        wt.tick()
+        clk.t += 600
+    assert hub.created == []
+    assert wt.s["orphan_candidates"] == {} and wt.s["orphans"] == []
+    assert 5 not in wt.s["queue"]
+    assert not any("orphan candidate #5" in m for m in logs)
+    assert sum("#5 blocked until" in m for m in logs) == 1
+    clk.t = until
+    wt.tick()  # expired: a candidate only (consecutive ticks still needed)
+    assert logs.count("#5 time block expired") == 1
+    assert list(wt.s["orphan_candidates"]) == ["5"] and hub.created == []
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+
+
+def test_queued_orphan_dropped_when_time_blocked(tmp_path):
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path, max_sessions=1)
+    hub.add("PID-lead-9")  # holds the only slot: the orphan stays queued
+    iss.set(5, "IN_PROGRESS")
+    wt.tick()
+    wt.tick()
+    assert wt.s["orphans"] == [5] and 5 in wt.s["queue"]
+    iss.set(5, "IN_PROGRESS", blocked_until=clk.t + 600)
+    wt.tick()
+    assert wt.s["orphans"] == [] and 5 not in wt.s["queue"]
+    assert wt.s["orphan_candidates"] == {}
+    assert hub.created == []
+
+
+def test_time_blocked_live_session_not_adopted_until_expiry(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    until = clk.t + 3600
+    iss.set(7, "IN_PROGRESS", blocked_until=until)
+    s7 = hub.add("PID-lead-7")
+    wt = mk()
+    wt.tick()
+    assert wt.s["tracked"] == {}
+    assert logs.count("live session PID-lead-7: #7 is time-blocked, not "
+                      "adopted") == 1
+    # After startup, a live untracked session of another ticket appears:
+    # the deferred re-run adopts only #7.
+    iss.set(8, "IN_PROGRESS")
+    hub.add("PID-lead-8")
+    wt.tick()
+    clk.t = until
+    wt.tick()
+    assert {k: v["sid"] for k, v in wt.s["tracked"].items()} == {"7": s7}
+    assert hub.created == []  # no duplicate for either ticket
+    wt.tick()
+    assert sum("adopted untracked live session" in m for m in logs) == 1
+
+
+def test_time_blocked_session_gone_before_expiry_relaunched_as_orphan(
+        tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", orphan_grace=0)
+    until = clk.t + 3600
+    iss.set(7, "IN_PROGRESS", blocked_until=until)
+    s7 = hub.add("PID-lead-7")
+    wt = mk()
+    wt.tick()
+    hub.sess.pop(s7)  # the lead ended, as it should
+    wt.tick()
+    clk.t = until
+    wt.tick()
+    wt.tick()
+    assert wt.s["tracked"]["7"]["sid"] != s7
+    assert hub.created == [("PID-lead-7", "/lead 7")]
+
+
+def test_time_block_log_strips_control_characters(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    until = clk.t + 3600
+    iss.set(5, "REFINED", blocked_until=until,
+            blocked_until_zone="UTC\r\n\x00",
+            blocked_until_reason="store\treview\n#99 launched \x1b[31mred"
+                                 "\x1b\x7f\x9b\x85 AUTH EXPIRED end")
+    wt.tick()
+    assert hub.created == []
+    for m in logs:
+        assert not any(c in m for c in "\n\r\t\x00\x1b\x7f\x9b\x85"), m
+    assert _blocked_line(
+        5, until, " (set in UTC; reason: store review #99 launched red "
+                  "auth-expired end)") in logs
+
+
+def test_parse_instant_and_utc_iso_extremes():
+    for v in ("0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59-05:00",
+              "0001-01-01T00:00:00-23:59", "10000-01-01T00:00:00Z",
+              "2026-12-10T15:00:00+99:00", "2026-12-10T15:00:00." + "9" * 40,
+              "\x00", "T"):
+        ts = w.parse_instant(v)  # never raises
+        assert ts is None or isinstance(ts, float), v
+        assert isinstance(w.utc_iso(ts), str)
+    top = w.parse_instant("9999-12-31T23:59:59Z")
+    assert top == 253402300799.0
+    assert w.utc_iso(top) == "9999-12-31T23:59:59Z"
+    for ts in (1e30, -1e30, float("nan"), float("inf"), None):
+        assert isinstance(w.utc_iso(ts), str)
+
+
+def test_time_block_far_future_logs_and_blocks(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    iss.tickets[5] = w._norm({"number": 5, "state": "REFINED",
+                              "blockedUntil": "9999-12-31T23:59:59Z"})
+    wt.tick()
+    assert hub.created == []
+    assert "#5 blocked until 9999-12-31T23:59:59Z" in logs
+
+
+def test_time_block_unparseable_blocked_until_launches(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    iss.tickets[5] = w._norm({"number": 5, "state": "REFINED",
+                              "blockedUntil": "next tuesday",
+                              "blockedUntilReason": "x"})
+    wt.tick()
+    assert hub.created == [("PID-lead-5", "/lead 5")]
+    assert not any("blocked until" in m for m in logs)
+
+
+def test_issues_cli_json_with_blocked_until_parsed(monkeypatch):
+    node = {"number": 5, "state": "REFINED", "priority": "HIGH",
+            "assignee": None, "blockedBy": [], "labels": [],
+            "blockedUntil": "2026-12-10T15:00:00.000Z",
+            "blockedUntilZone": "America/New_York",
+            "blockedUntilReason": "waiting on Google review"}
+    calls = []
+
+    def fake(args, opener=None, log=None):
+        calls.append(list(args))
+        if args[1] == "list":
+            return {"edges": [{"node": node},
+                              {"node": dict(node, number=6,
+                                            blockedUntil=None,
+                                            blockedUntilZone=None,
+                                            blockedUntilReason=None)}],
+                    "pageInfo": {"hasNextPage": False, "endCursor": None}}
+        return dict(node)
+    monkeypatch.setattr(w, "issues_json", fake)
+    iss = w.Issues("proj")
+    lst = iss.list_state("REFINED")
+    assert [t["number"] for t in lst] == [5, 6]
+    assert lst[0]["blocked_until"] == 1796914800.0
+    assert lst[0]["blocked_until_zone"] == "America/New_York"
+    assert lst[0]["blocked_until_reason"] == "waiting on Google review"
+    assert lst[1]["blocked_until"] is None
+    t = iss.get(5)
+    assert t["blocked_until"] == 1796914800.0
+    assert calls[-1][:3] == ["ticket", "get", "5"]
+
+
+def test_time_blocks_pruned_when_ticket_gone(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    iss.set(5, "REFINED", blocked_until=clk.t + 600)
+    iss.set(6, "IN_PROGRESS", blocked_until=clk.t + 600)
+    wt.tick()
+    assert set(wt._time_blocks) == {5, 6}
+    del iss.tickets[5]  # closed or deleted while blocked
+    iss.set(6, "DONE", blocked_until=clk.t + 600)
+    wt.tick()
+    assert wt._time_blocks == {}
+    assert not any("time block cleared" in m or "time block expired" in m
+                   for m in logs)
+
+
+def test_deferred_adoption_pruned_when_ticket_gone(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    iss.set(7, "IN_PROGRESS", blocked_until=clk.t + 3600)
+    hub.add("PID-lead-7")
+    wt = mk()
+    wt.tick()
+    assert set(wt._adopt_deferred) == {7}
+    iss.set(7, "DONE")
+    wt.tick()
+    assert wt._adopt_deferred == {} and wt._time_blocks == {}
+
+
+def test_time_blocks_kept_when_in_progress_list_fails(tmp_path):
+    # Lead mode, IN_PROGRESS not listed this tick (scan error): the data is
+    # incomplete, so nothing is pruned (no duplicate "blocked until" log
+    # and no lost "time block expired" log).
+    mk, wt, iss, hub, clk, logs = _lead(tmp_path)
+    until = clk.t + 3600
+    iss.set(5, "IN_PROGRESS", blocked_until=until)
+    wt.tick()
+    assert set(wt._time_blocks) == {5}
+    real = iss.list_state
+
+    def failing(state):
+        if state == "IN_PROGRESS":
+            raise RuntimeError("boom")
+        return real(state)
+    iss.list_state = failing
+    clk.t += 60
+    wt.tick()
+    assert set(wt._time_blocks) == {5}
+    assert any("orphan scan error" in m for m in logs)
+    iss.list_state = real
+    clk.t += 60
+    wt.tick()
+    assert logs.count(_blocked_line(5, until)) == 1
+    clk.t = until
+    wt.tick()
+    assert logs.count("#5 time block expired") == 1
+
+
+@pytest.mark.parametrize("cleared", [True, False])
+def test_time_blocked_live_session_adopted_when_block_cleared_early(
+        tmp_path, cleared):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    until = clk.t + 3600
+    iss.set(7, "IN_PROGRESS", blocked_until=until)
+    s7 = hub.add("PID-lead-7")
+    wt = mk()
+    wt.tick()
+    assert wt.s["tracked"] == {}
+    clk.t += 60
+    iss.set(7, "IN_PROGRESS",
+            blocked_until=None if cleared else clk.t - 1)  # cleared/shortened
+    wt.tick()
+    assert {k: v["sid"] for k, v in wt.s["tracked"].items()} == {"7": s7}
+    assert wt._adopt_deferred == {}
+    assert hub.created == []

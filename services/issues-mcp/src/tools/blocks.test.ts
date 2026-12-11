@@ -24,7 +24,7 @@ vi.mock("../projects.js", () => ({
   resolveProjectName: vi.fn(async () => "proj-resolved"),
 }));
 
-const { ticketBlockAdd, ticketBlockRemove } = await import("./blocks.js");
+const { ticketBlockAdd, ticketBlockClear, ticketBlockRemove, ticketBlockUntil } = await import("./blocks.js");
 const { resolveProjectName } = await import("../projects.js");
 
 function text(result: { content: Array<{ type: string; text?: string }> }): string {
@@ -225,5 +225,98 @@ describe("ticketBlockRemove", () => {
     expect(mockRequest.mock.calls[2][1]).toEqual({ blockerId: "id-1", blockedId: "id-2" });
     expect(result.isError).toBe(true);
     expect(text(result)).toContain("Relation not found");
+  });
+});
+
+describe("ticketBlockUntil", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.mocked(resolveProjectName).mockResolvedValue("proj-resolved");
+  });
+
+  it("sends the raw until string and reason for a CUID", async () => {
+    mockRequest.mockResolvedValue({
+      setTicketBlockedUntil: { id: "t", blockedUntil: "2026-12-10T15:00:00.000Z", isTimeBlocked: true, isBlocked: true },
+    });
+
+    const result = await ticketBlockUntil({ ticketId: "t", until: "2026-12-10 10:00 ET", reason: "waiting on review" });
+
+    expect(mockRequest).toHaveBeenCalledTimes(1);
+    expect(mockRequest.mock.calls[0][0]).toContain("setTicketBlockedUntil");
+    expect(mockRequest.mock.calls[0][1]).toEqual({ id: "t", until: "2026-12-10 10:00 ET", reason: "waiting on review" });
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(text(result)).isTimeBlocked).toBe(true);
+  });
+
+  it("resolves a number through projectName and omits an absent reason", async () => {
+    mockRequest
+      .mockResolvedValueOnce({ ticketByNumber: { id: "id-868" } })
+      .mockResolvedValueOnce({ setTicketBlockedUntil: { id: "id-868" } });
+
+    await ticketBlockUntil({ number: "868", projectName: "claude-cadence", until: "2026-12-10T15:00:00Z" });
+
+    expect(resolveProjectName).toHaveBeenCalledWith("claude-cadence");
+    expect(mockRequest.mock.calls[0][1]).toEqual({ projectId: "proj-resolved", number: 868 });
+    expect(mockRequest.mock.calls[1][1]).toEqual({ id: "id-868", until: "2026-12-10T15:00:00Z" });
+  });
+
+  it("requires until", async () => {
+    const result = await ticketBlockUntil({ ticketId: "t", until: "  " });
+
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain("until is required");
+    expect(mockRequest).not.toHaveBeenCalled();
+  });
+
+  it("requires a ticket reference", async () => {
+    const result = await ticketBlockUntil({ until: "2026-12-10T15:00:00Z" });
+
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain("ticketId or number is required");
+    expect(mockRequest).not.toHaveBeenCalled();
+  });
+
+  it("reports an unknown ticket number", async () => {
+    mockRequest.mockResolvedValueOnce({ ticketByNumber: null });
+
+    const result = await ticketBlockUntil({ number: 5, until: "2026-12-10T15:00:00Z" });
+
+    expect(text(result)).toContain("Ticket #5 not found");
+  });
+
+  it("surfaces the server's parse error", async () => {
+    mockRequest.mockRejectedValue(new Error("Time needs a zone"));
+
+    const result = await ticketBlockUntil({ ticketId: "t", until: "2026-12-10 10:00" });
+
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain("Time needs a zone");
+  });
+});
+
+describe("ticketBlockClear", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.mocked(resolveProjectName).mockResolvedValue("proj-resolved");
+  });
+
+  it("calls clearTicketBlockedUntil with the resolved id", async () => {
+    mockRequest
+      .mockResolvedValueOnce({ ticketByNumber: { id: "id-9" } })
+      .mockResolvedValueOnce({ clearTicketBlockedUntil: { id: "id-9", blockedUntil: null, isTimeBlocked: false } });
+
+    const result = await ticketBlockClear({ number: 9 });
+
+    expect(mockRequest.mock.calls[0][1]).toEqual({ projectId: "proj-default", number: 9 });
+    expect(mockRequest.mock.calls[1][0]).toContain("clearTicketBlockedUntil");
+    expect(mockRequest.mock.calls[1][1]).toEqual({ id: "id-9" });
+    expect(JSON.parse(text(result)).blockedUntil).toBeNull();
+  });
+
+  it("rejects both ticketId and number", async () => {
+    const result = await ticketBlockClear({ ticketId: "t", number: 9 });
+
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain("Provide ticketId OR number, not both");
   });
 });

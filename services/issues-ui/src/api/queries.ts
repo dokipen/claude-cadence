@@ -84,6 +84,11 @@ export const BOARD_TICKETS_QUERY = gql`
             id
             state
           }
+          blockedUntil
+          blockedUntilZone
+          blockedUntilReason
+          isTimeBlocked
+          isBlocked
         }
       }
       pageInfo {
@@ -176,6 +181,11 @@ export const TICKET_DETAIL_QUERY = gql`
         title
         state
       }
+      blockedUntil
+      blockedUntilZone
+      blockedUntilReason
+      isTimeBlocked
+      isBlocked
       createdAt
       updatedAt
     }
@@ -187,6 +197,31 @@ export const TRANSITION_TICKET_MUTATION = gql`
     transitionTicket(id: $id, to: $to) {
       id
       state
+    }
+  }
+`;
+
+const TIME_BLOCK_FIELDS = `
+  id
+  blockedUntil
+  blockedUntilZone
+  blockedUntilReason
+  isTimeBlocked
+  isBlocked
+`;
+
+export const SET_TICKET_BLOCKED_UNTIL_MUTATION = gql`
+  mutation SetTicketBlockedUntil($id: ID!, $until: String!, $reason: String) {
+    setTicketBlockedUntil(id: $id, until: $until, reason: $reason) {
+      ${TIME_BLOCK_FIELDS}
+    }
+  }
+`;
+
+export const CLEAR_TICKET_BLOCKED_UNTIL_MUTATION = gql`
+  mutation ClearTicketBlockedUntil($id: ID!) {
+    clearTicketBlockedUntil(id: $id) {
+      ${TIME_BLOCK_FIELDS}
     }
   }
 `;

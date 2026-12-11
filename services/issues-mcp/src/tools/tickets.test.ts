@@ -327,3 +327,40 @@ describe("ticketGet number coercion", () => {
     expect(mockRequest).not.toHaveBeenCalled();
   });
 });
+
+describe("time block fields", () => {
+  const FIELDS = ["blockedUntil", "blockedUntilZone", "blockedUntilReason", "isTimeBlocked", "isBlocked"];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("ticket_get selects them by id and by number", async () => {
+    mockRequest.mockResolvedValue({ ticket: { id: "t" }, ticketByNumber: { id: "t" } });
+    await ticketGet({ id: "t" });
+    await ticketGet({ number: 1, projectId: "p" });
+    for (const call of mockRequest.mock.calls) {
+      for (const f of FIELDS) expect(call[0]).toContain(f);
+    }
+  });
+
+  it("ticket_list selects them and passes them through", async () => {
+    mockRequest.mockResolvedValue({
+      tickets: {
+        edges: [{ node: { id: "t", blockedUntil: "2026-12-10T15:00:00.000Z", isTimeBlocked: true, isBlocked: true } }],
+        totalCount: 1,
+        pageInfo: { hasNextPage: false, endCursor: null },
+      },
+    });
+    const result = await ticketList({ projectId: "p" });
+    for (const f of FIELDS) expect(mockRequest.mock.calls[0][0]).toContain(f);
+    const text = (result.content[0] as { text: string }).text;
+    expect(JSON.parse(text).tickets[0].isTimeBlocked).toBe(true);
+  });
+
+  it("ticket_update returns them", async () => {
+    mockRequest.mockResolvedValue({ updateTicket: { id: "t" } });
+    await ticketUpdate({ id: "t", title: "x" });
+    for (const f of FIELDS) expect(mockRequest.mock.calls[0][0]).toContain(f);
+  });
+});

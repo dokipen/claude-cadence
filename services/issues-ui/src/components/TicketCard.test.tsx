@@ -157,6 +157,7 @@ vi.mock("react-router", () => ({
 }));
 
 import { hasActiveSession, getActiveSessions, TicketCard } from "./TicketCard";
+import { formatInstant } from "../utils/timeBlock";
 
 afterEach(() => {
   cleanup();
@@ -542,6 +543,69 @@ describe("TicketCard blocked badge", () => {
     });
     const { getByTestId } = render(<TicketCard ticket={ticket} sessions={[]} />);
     expect(getByTestId("blocked-badge")).toBeTruthy();
+  });
+});
+
+describe("TicketCard time-block badge", () => {
+  const NOW = Date.parse("2026-12-09T12:00:00Z");
+  const UNTIL = "2026-12-10T15:00:00.000Z";
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: NOW, toFake: ["setTimeout", "clearTimeout", "Date"] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("shows 'Blocked until <time>' in the viewer's zone while the block is active", () => {
+    const ticket = makeTicket({ blockedUntil: UNTIL, blockedUntilZone: "America/New_York" });
+    const { getByTestId } = render(<TicketCard ticket={ticket} sessions={[]} />);
+    expect(getByTestId("blocked-badge").textContent).toBe(`Blocked until ${formatInstant(UNTIL)}`);
+  });
+
+  it("shows no badge when the time block has already expired and there is no open blocker", () => {
+    const ticket = makeTicket({ blockedUntil: "2026-12-08T00:00:00Z" });
+    const { queryByTestId } = render(<TicketCard ticket={ticket} sessions={[]} />);
+    expect(queryByTestId("blocked-badge")).toBeNull();
+  });
+
+  it("falls back to 'Blocked' for an expired time block with an open blocker", () => {
+    const ticket = makeTicket({
+      blockedUntil: "2026-12-08T00:00:00Z",
+      blockedBy: [{ id: "b1", state: "REFINED" }],
+    });
+    const { getByTestId } = render(<TicketCard ticket={ticket} sessions={[]} />);
+    expect(getByTestId("blocked-badge").textContent).toBe("Blocked");
+  });
+
+  it("drops the badge at expiry without a re-render from the parent", () => {
+    const ticket = makeTicket({ blockedUntil: "2026-12-09T12:00:05Z" });
+    const { queryByTestId } = render(<TicketCard ticket={ticket} sessions={[]} />);
+    expect(queryByTestId("blocked-badge")).not.toBeNull();
+
+    act(() => {
+      vi.advanceTimersByTime(4_999);
+    });
+    expect(queryByTestId("blocked-badge")).not.toBeNull();
+
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(queryByTestId("blocked-badge")).toBeNull();
+  });
+
+  it("switches to 'Blocked' at expiry when an open blocker remains", () => {
+    const ticket = makeTicket({
+      blockedUntil: "2026-12-09T12:00:05Z",
+      blockedBy: [{ id: "b1", state: "IN_PROGRESS" }],
+    });
+    const { getByTestId } = render(<TicketCard ticket={ticket} sessions={[]} />);
+    expect(getByTestId("blocked-badge").textContent).toMatch(/^Blocked until /);
+    act(() => {
+      vi.advanceTimersByTime(5_000);
+    });
+    expect(getByTestId("blocked-badge").textContent).toBe("Blocked");
   });
 });
 
