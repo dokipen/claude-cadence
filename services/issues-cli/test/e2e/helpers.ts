@@ -2,6 +2,7 @@ import { spawn, execSync, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import jwt from "jsonwebtoken";
 import { randomBytes } from "node:crypto";
@@ -46,16 +47,107 @@ export interface TestServer {
   authToken: string;
   /** A valid, unrevoked refresh token for the test user (seeded in the DB). */
   refreshToken: string;
+  /** PID of the server process; also its process group id (spawned detached). */
+  pid: number;
   cleanup: () => void;
+}
+
+export interface TestServerOptions {
+  /** Extra env for the server, over the defaults (tests use it to make startup fail). */
+  env?: Record<string, string>;
+  /** How long to wait for "Server ready". Default 15 s. */
+  startTimeoutMs?: number;
+}
+
+// Preloaded into every test server: it exits when its stdin pipe closes, i.e. when
+// the worker that started it is gone, even if that worker was SIGKILLed.
+const EXIT_WITH_PARENT = pathToFileURL(join(__dirname, "exit-with-parent.mjs")).href;
+
+// Servers this worker started that may still be running. Each pid is also a process
+// group id (detached spawn), so killing -pid takes the whole tree.
+const liveServers = new Set<number>();
+// Every server pid this worker has started, for tests that check none survive.
+const startedServers: number[] = [];
+let exitHooksInstalled = false;
+
+/** Pids of every test server this worker has started, in order. */
+export function startedServerPids(): number[] {
+  return [...startedServers];
+}
+
+/**
+ * SIGKILL the server's process group. Not SIGTERM: the issues server's own SIGTERM
+ * listener (src/index.ts) keeps it running under NODE_ENV=test, and a throwaway
+ * server on a temp SQLite DB has nothing to flush.
+ */
+function killServer(pid: number): void {
+  liveServers.delete(pid);
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    // group already gone
+  }
+}
+
+function killAllServers(): void {
+  for (const pid of [...liveServers]) killServer(pid);
+}
+
+/**
+ * Kill any server still running when this worker exits or is interrupted, so an
+ * aborted run (Ctrl-C, runner timeout, session ending) doesn't leave servers behind.
+ * The stdin watchdog (exit-with-parent.mjs) covers a worker that is SIGKILLed.
+ */
+function installExitHooks(): void {
+  if (exitHooksInstalled) return;
+  exitHooksInstalled = true;
+  process.on("exit", killAllServers);
+  // A vitest fork worker talks to the main process over IPC. If the main process
+  // dies (e.g. SIGINT/SIGTERM sent to it alone), the worker can live on, orphaned,
+  // stuck in a hanging test and still holding the servers' stdin: kill them now.
+  if (process.channel) process.on("disconnect", killAllServers);
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    const onSignal = () => {
+      killAllServers();
+      process.removeListener(signal, onSignal);
+      // Leave the signal to the runner's own handlers if it has any; otherwise
+      // re-raise it so the worker still dies the way it would have.
+      if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+    };
+    process.on(signal, onSignal);
+  }
+}
+
+/** Record the pid for globalSetup's teardown check (see globalSetup.ts). */
+function recordServerPid(pid: number): void {
+  try {
+    writeFileSync(join(inject("serverPidDir") as string, String(pid)), "");
+  } catch {
+    // best-effort: the teardown check is a backstop, not the cleanup itself
+  }
 }
 
 /**
  * Start the Apollo Server as a child process with a fresh SQLite database.
  * Waits for "Server ready" on stdout before resolving.
  * Creates a test user and returns a valid auth token.
+ *
+ * The server is `node --import tsx src/index.ts`, not `npx tsx`: npx doesn't pass
+ * signals on to its children, so killing it left tsx and the server running.
+ * It is spawned detached and killed as a process group, on cleanup and on every
+ * failed start.
  */
-export async function createTestServer(): Promise<TestServer> {
+export async function createTestServer(opts: TestServerOptions = {}): Promise<TestServer> {
   const tmpDir = mkdtempSync(join(tmpdir(), "issues-e2e-"));
+  try {
+    return await startServer(tmpDir, opts);
+  } catch (err) {
+    rmSync(tmpDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+async function startServer(tmpDir: string, opts: TestServerOptions): Promise<TestServer> {
   const home = join(tmpDir, "home");
   mkdirSync(home);
   const dbPath = join(tmpDir, "test.db");
@@ -76,6 +168,7 @@ export async function createTestServer(): Promise<TestServer> {
     DATABASE_URL: databaseUrl,
     PORT: "0",
     JWT_SECRET: TEST_JWT_SECRET,
+    ...opts.env,
   });
 
   // Create a test user directly via SQL
@@ -99,25 +192,50 @@ export async function createTestServer(): Promise<TestServer> {
   const jti = randomBytes(16).toString("hex");
   const authToken = jwt.sign({ userId: TEST_USER_ID, jti }, TEST_JWT_SECRET, { expiresIn: "1h" });
 
-  // Start the server as a child process
-  const serverProcess = spawn("npx", ["tsx", join(ISSUES_SERVICE_DIR, "src", "index.ts")], {
-    env,
-    cwd: ISSUES_SERVICE_DIR,
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+  // Start the server as a child process. stdin stays an open pipe: the watchdog
+  // preload exits the server when it closes.
+  installExitHooks();
+  const serverProcess = spawn(
+    process.execPath,
+    ["--import", "tsx", "--import", EXIT_WITH_PARENT, join(ISSUES_SERVICE_DIR, "src", "index.ts")],
+    {
+      env,
+      cwd: ISSUES_SERVICE_DIR,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: true,
+    },
+  );
+  const pid = serverProcess.pid;
+  if (pid !== undefined) {
+    liveServers.add(pid);
+    startedServers.push(pid);
+    recordServerPid(pid);
+  }
+  const kill = () => {
+    if (pid !== undefined) killServer(pid);
+  };
 
-  // Wait for "Server ready at <url>" in stdout and extract the actual bound URL
+  // Wait for "Server ready at <url>" in stdout and extract the actual bound URL.
+  // Every way out other than "ready" kills the server before rejecting.
+  const startTimeoutMs = opts.startTimeoutMs ?? 15_000;
   const url = await new Promise<string>((resolvePromise, reject) => {
-    const timeout = setTimeout(() => {
-      reject(new Error("Server did not start within 15 seconds"));
-    }, 15_000);
-
+    let settled = false;
     let stderr = "";
+    const fail = (message: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      kill();
+      reject(new Error(`${message}\nStderr: ${stderr}`));
+    };
+    const timeout = setTimeout(() => {
+      fail(`Server did not start within ${startTimeoutMs} ms`);
+    }, startTimeoutMs);
 
     serverProcess.stdout.on("data", (data: Buffer) => {
-      const text = data.toString();
-      const match = text.match(/Server ready at (http:\/\/localhost:\d+)/);
-      if (match) {
+      const match = data.toString().match(/Server ready at (http:\/\/localhost:\d+)/);
+      if (match && !settled) {
+        settled = true;
         clearTimeout(timeout);
         resolvePromise(match[1]);
       }
@@ -128,24 +246,17 @@ export async function createTestServer(): Promise<TestServer> {
     });
 
     serverProcess.on("error", (err) => {
-      clearTimeout(timeout);
-      reject(new Error(`Server process error: ${err.message}\nStderr: ${stderr}`));
+      fail(`Server process error: ${err.message}`);
     });
 
-    serverProcess.on("exit", (code) => {
-      if (code !== null && code !== 0) {
-        clearTimeout(timeout);
-        reject(new Error(`Server exited with code ${code}\nStderr: ${stderr}`));
-      }
+    serverProcess.on("exit", (code, signal) => {
+      liveServers.delete(pid!);
+      fail(`Server exited before it was ready (code ${code}, signal ${signal})`);
     });
   });
 
   const cleanup = () => {
-    try {
-      serverProcess.kill("SIGTERM");
-    } catch {
-      // process may already be dead
-    }
+    kill();
     try {
       rmSync(tmpDir, { recursive: true, force: true });
     } catch {
@@ -153,7 +264,7 @@ export async function createTestServer(): Promise<TestServer> {
     }
   };
 
-  return { url, authToken, refreshToken, cleanup };
+  return { url, authToken, refreshToken, pid: pid!, cleanup };
 }
 
 export interface CliResult {

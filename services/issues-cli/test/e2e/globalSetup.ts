@@ -1,5 +1,5 @@
-import { execSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync, execSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -42,11 +42,58 @@ export async function setup({ provide }: { provide: (key: string, value: unknown
 
   provide("templateDbPath", templateDbPath);
 
+  // helpers.ts writes one empty file per test server it starts, named by pid.
+  const serverPidDir = join(templateDir, "server-pids");
+  mkdirSync(serverPidDir);
+  provide("serverPidDir", serverPidDir);
+
   return () => {
+    // Runs after every test file is done: no test server may still be running.
+    const leaked = leakedServers(serverPidDir);
     try {
       rmSync(templateDir, { recursive: true, force: true });
     } catch {
       // best-effort cleanup
     }
+    if (leaked.length > 0) {
+      throw new Error(
+        `CLI E2E teardown: ${leaked.length} issues test server(s) were still running and have been killed:\n` +
+          leaked.join("\n"),
+      );
+    }
   };
+}
+
+const SERVER_ENTRY = join(ISSUES_SERVICE_DIR, "src", "index.ts");
+
+/**
+ * Recorded server pids that are still running this checkout's issues server.
+ * Each one is SIGKILLed (with its process group) and returned as "pid command".
+ * A pid whose command is something else was reused by another process: left alone.
+ */
+function leakedServers(pidDir: string): string[] {
+  const leaked: string[] = [];
+  for (const name of readdirSync(pidDir)) {
+    const pid = Number(name);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    let command: string;
+    try {
+      command = execFileSync("ps", ["-ww", "-o", "command=", "-p", String(pid)], {
+        encoding: "utf8",
+        env: buildChildEnv({}),
+      }).trim();
+    } catch {
+      continue; // ps exits 1: no such process
+    }
+    if (!command.includes(SERVER_ENTRY)) continue;
+    for (const target of [-pid, pid]) {
+      try {
+        process.kill(target, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+    leaked.push(`${pid} ${command}`);
+  }
+  return leaked;
 }

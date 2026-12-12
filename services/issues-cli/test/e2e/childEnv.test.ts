@@ -133,9 +133,10 @@ describe("e2e harness sources", () => {
   it("found the harness files and their child process calls", () => {
     expect(sources.map((s) => s.name)).toEqual(expect.arrayContaining(["helpers.ts", "globalSetup.ts"]));
     const calls = (name: string) => childProcessCalls(sources.find((s) => s.name === name)!.code);
-    // prisma db execute, server spawn, CLI spawn / migrate deploy, db seed / git init + remote add.
+    // prisma db execute, server spawn, CLI spawn / migrate deploy, db seed, leaked-server ps /
+    // git init + remote add.
     expect(calls("helpers.ts")).toHaveLength(3);
-    expect(calls("globalSetup.ts")).toHaveLength(2);
+    expect(calls("globalSetup.ts")).toHaveLength(3);
     expect(calls("project-inference.e2e.ts")).toHaveLength(2);
     expect(childProcessCalls("execSync('git init', { cwd })")).toEqual(["execSync('git init', { cwd })"]);
   });
