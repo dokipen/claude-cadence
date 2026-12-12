@@ -42,7 +42,10 @@ PMBIN="$ROOT/bin-pacman"
 PCBIN="$ROOT/bin-paccache"
 APTBIN="$ROOT/bin-apt"
 GHBIN="$ROOT/bin-gh"
-mkdir -p "$BIN" "$CORE" "$PMBIN" "$PCBIN" "$APTBIN" "$GHBIN"
+CHBIN="$ROOT/bin-chown"
+mkdir -p "$BIN" "$CORE" "$PMBIN" "$PCBIN" "$APTBIN" "$GHBIN" "$CHBIN"
+export CHLOG="$ROOT/chownlog"
+: > "$CHLOG"
 export CALLS="$ROOT/calls"
 export GHLOG="$ROOT/ghlog"
 ALLCALLS="$ROOT/allcalls"
@@ -56,11 +59,18 @@ unset SUDO_UID SUDO_GID SUDO_USER
 export HOST_CLEANUP_TEST=1
 
 # Real core utilities the scripts (and the stubs) need, found once, linked.
+# In CI (CI set) a missing one is a failure, not a quiet skip.
 for t in bash env awk sed grep find du df head tail tr cut sort uniq date id chown \
-  touch cat mkdir ls stat uname hostname dirname basename wc sleep jq nproc uptime tee; do
+  touch cat mkdir ls ln stat uname hostname dirname basename wc sleep jq nproc uptime tee; do
   p="$(command -v "$t" 2>/dev/null || true)"
   case "$p" in
     /*) ln -s "$p" "$CORE/$t" ;;
+    *)
+      if [ -n "${CI:-}" ]; then
+        fail "core tool '$t' not found (CI is set: install it)"
+      else
+        echo "WARNING: core tool '$t' not found; cases that need it will fail or be skipped"
+      fi ;;
   esac
 done
 
@@ -102,6 +112,12 @@ exit 0
 STUB
 
 # gh: records argv, one "[arg]" line per argument, "--" ends a call.
+# chown: only in PATH for the --out race cases; logs to $CHLOG, changes nothing.
+stub "$CHBIN" chown <<'STUB'
+echo "chown $*" >> "$CHLOG"
+exit 0
+STUB
+
 stub "$GHBIN" gh <<'STUB'
 for a in "$@"; do printf '[%s]\n' "$a" >> "$GHLOG"; done
 echo "--" >> "$GHLOG"
@@ -129,9 +145,16 @@ stub "$BIN" pgrep <<'STUB'
 echo "pgrep $*" >> "$CALLS"
 case " $* " in
   *" --help "*)
-    if [ -f "$FIX/pgrep_nohelp" ]; then echo "usage: pgrep [options] pattern"; else echo "usage: pgrep -O, --older <secs>"; fi
+    if [ -f "$FIX/pgrep_nohelp" ]; then echo "usage: pgrep [options] pattern"
+    elif [ -f "$FIX/pgrep_noa" ]; then echo "usage: pgrep -O, --older <secs>"
+    else printf 'usage: pgrep -O, --older <secs>\n -a, --list-full\n'; fi
     exit 0 ;;
   *" -c "*) if [ -f "$FIX/pgrep_count" ]; then cat "$FIX/pgrep_count"; else echo 0; fi; exit 0 ;;
+  # -a lists "PID cmdline" lines from $FIX/pgrep_list; $FIX/pgrep_a_rc forces an exit
+  *" -a "*)
+    [ -f "$FIX/pgrep_a_rc" ] && exit "$(cat "$FIX/pgrep_a_rc")"
+    if [ -s "$FIX/pgrep_list" ]; then cat "$FIX/pgrep_list"; exit 0; fi
+    exit 1 ;;
 esac
 exit 1
 STUB
@@ -142,9 +165,10 @@ if [ -f "$FIX/pkill_rc" ]; then exit "$(cat "$FIX/pkill_rc")"; fi
 exit 0
 STUB
 
-# swap state lives in $FIX/swaps_cur: swapoff -a empties it, swapon -a restores
-# $FIX/swapon_a_restores (if present), swapon -- DEV re-adds DEV only when
-# $FIX/swapon_dev_ok exists, swapon --show prints the current state.
+# swap state lives in $FIX/swaps_cur ("NAME [PRIO]" lines): swapoff -a empties
+# it, swapon -a restores $FIX/swapon_a_restores (if present), swapon [-p P] --
+# DEV re-adds DEV only when $FIX/swapon_dev_ok exists, swapon --show prints the
+# current state.
 stub "$BIN" swapoff <<'STUB'
 echo "swapoff $*" >> "$CALLS"
 [ -f "$FIX/swaps_cur" ] && : > "$FIX/swaps_cur"
@@ -155,6 +179,7 @@ echo "swapon $*" >> "$CALLS"
 case "$1" in
   -a) [ -f "$FIX/swapon_a_restores" ] && cat "$FIX/swapon_a_restores" > "$FIX/swaps_cur" ;;
   --) [ -f "$FIX/swapon_dev_ok" ] && echo "$2" >> "$FIX/swaps_cur" ;;
+  -p) [ -f "$FIX/swapon_dev_ok" ] && echo "$4 $2" >> "$FIX/swaps_cur" ;;
   --show*) [ -f "$FIX/swaps_cur" ] && cat "$FIX/swaps_cur" ;;
 esac
 exit 0
@@ -173,12 +198,17 @@ stub "$BIN" findmnt <<'STUB'
 if [ -f "$FIX/fstype" ]; then cat "$FIX/fstype"; else echo ext4; fi
 STUB
 
-# lsof +D DIR (open-file check in host-cleanup) answers from $FIX/lsof_D; any
-# other call (host-report's lsof +L1) answers from $FIX/lsof.
+# lsof +D DIR (open-file check in host-cleanup) answers from $FIX/lsof_D and
+# exits like real lsof: 0 when it printed a pid, else 1 (or $FIX/lsof_D_rc).
+# Any other call (host-report's lsof +L1) answers from $FIX/lsof.
 stub "$BIN" lsof <<'STUB'
 echo "lsof $*" >> "$CALLS"
 case " $* " in
-  *" +D "*) [ -f "$FIX/lsof_D" ] && cat "$FIX/lsof_D" ;;
+  *" +D "*)
+    [ -f "$FIX/lsof_D" ] && cat "$FIX/lsof_D"
+    [ -f "$FIX/lsof_D_rc" ] && exit "$(cat "$FIX/lsof_D_rc")"
+    [ -s "$FIX/lsof_D" ] && exit 0
+    exit 1 ;;
   *) [ -f "$FIX/lsof" ] && cat "$FIX/lsof" ;;
 esac
 exit 0
@@ -340,8 +370,11 @@ mk_runner() { # mk_runner DIR ID NAME [UNIT]   (acme/app repo runner)
   printf '\xef\xbb\xbf{"agentId":%s,"agentName":"%s","gitHubUrl":"https://github.com/acme/app"}\n' "$2" "$3" > "$1/.runner"
   if [ -n "${4:-}" ]; then
     echo "$4" > "$1/.service"
-    : > "$HOST_CLEANUP_SYSTEMD_DIR/$4"
+    mk_unitfile "$4" "$1"
   fi
+}
+mk_unitfile() { # mk_unitfile UNIT DIR: a unit file in the systemd dir that runs DIR
+  printf '[Service]\nExecStart=%s/runsvc.sh\nWorkingDirectory=%s\n' "$2" "$2" > "$HOST_CLEANUP_SYSTEMD_DIR/$1"
 }
 mk_runner_json() { # mk_runner_json DIR JSON   (raw .runner content)
   mkdir -p "$1/bin"
@@ -374,6 +407,8 @@ else
 fi
 if (PATH="$BIN:$CORE"; command -v bash >/dev/null 2>&1 && command -v awk >/dev/null 2>&1 && command -v jq >/dev/null 2>&1); then
   ok "isolation: core utilities (bash awk jq) are linked"
+elif [ -n "${CI:-}" ]; then
+  fail "isolation: jq (or bash/awk) missing in CI; remove-runners tests would be skipped"
 else
   echo "NOTE: jq missing; remove-runners tests will be skipped"
 fi
@@ -523,6 +558,36 @@ rm -f "$FIX/lsof_D"
 run bash "$CLEAN" --apply --out @OUT@
 gone "$HOST_CLEANUP_TMP_DIR/flutter_tools.busy" "same stale dir without open files is removed"
 
+# lsof failing (exit 2, no output) is not "nothing open": the dir is kept
+newcase
+export HOST_CLEANUP_EUID=0
+mkdir -p "$HOST_CLEANUP_TMP_DIR/flutter_tools.err"
+: > "$HOST_CLEANUP_TMP_DIR/flutter_tools.err/f"
+touch -t "$OLD" "$HOST_CLEANUP_TMP_DIR/flutter_tools.err/f" "$HOST_CLEANUP_TMP_DIR/flutter_tools.err"
+echo 2 > "$FIX/lsof_D_rc"
+run bash "$CLEAN" --apply --out @OUT@
+rc_is 0 "lsof exit 2: run exits 0"
+calls_has "lsof -w -t +D $HOST_CLEANUP_TMP_DIR/flutter_tools.err" "lsof exit 2: lsof was asked"
+exists "$HOST_CLEANUP_TMP_DIR/flutter_tools.err" "lsof exit 2: stale dir is kept (counts as in use)"
+calls_lacks "rm -rf" "lsof exit 2: no rm"
+out_has "kept (open files or in use)" "lsof exit 2: says why"
+
+# the open-file check budget is spent: remaining dirs are kept, lsof not run
+newcase
+export HOST_CLEANUP_EUID=0
+export HOST_CLEANUP_LSOF_BUDGET=0
+mkdir -p "$HOST_CLEANUP_TMP_DIR/flutter_tools.late"
+: > "$HOST_CLEANUP_TMP_DIR/flutter_tools.late/f"
+touch -t "$OLD" "$HOST_CLEANUP_TMP_DIR/flutter_tools.late/f" "$HOST_CLEANUP_TMP_DIR/flutter_tools.late"
+run bash "$CLEAN" --apply --out @OUT@
+rc_is 0 "lsof budget spent: run exits 0"
+exists "$HOST_CLEANUP_TMP_DIR/flutter_tools.late" "lsof budget spent: stale dir is kept"
+calls_lacks "lsof -w -t +D" "lsof budget spent: lsof is not run"
+calls_lacks "rm -rf" "lsof budget spent: no rm"
+out_has "open-file check budget of 0s spent" "lsof budget spent: the dir line says why"
+out_has "budget ran out" "lsof budget spent: a note at the end"
+unset HOST_CLEANUP_LSOF_BUDGET
+
 echo "=== host-cleanup.sh: package managers ==="
 newcase
 export HOST_CLEANUP_EUID=0
@@ -612,6 +677,67 @@ run bash "$CLEAN" --apply --out @OUT@ --kill-pattern foo/bar-server
 rc_is 1 "kill: pgrep without --older fails the step"
 calls_lacks "pkill" "kill: refuses to kill without an age filter"
 out_has "refusing to kill without an age filter" "kill: explains the refusal"
+
+newcase
+export HOST_CLEANUP_EUID=0
+: > "$FIX/pgrep_noa"
+run bash "$CLEAN" --apply --out @OUT@ --kill-pattern foo/bar-server
+rc_is 1 "kill: pgrep without -a/--list-full fails the step"
+calls_lacks "pkill" "kill: no pkill without the live -a check"
+out_has "no -a/--list-full" "kill: explains the missing -a"
+
+# live guard: a matching runner listener refuses the pattern (apply and dry run)
+for mode in apply dry; do
+  newcase
+  export HOST_CLEANUP_EUID=0
+  printf '%s\n' "111 /usr/bin/node /home/github-runner/w/foo/bar-server.js" \
+    "222 /home/github-runner/actions-runner-3/bin/Runner.Listener run" > "$FIX/pgrep_list"
+  if [ "$mode" = apply ]; then
+    run bash "$CLEAN" --apply --out @OUT@ --kill-pattern actions-runner-3
+  else
+    run bash "$CLEAN" --out @OUT@ --kill-pattern actions-runner-3
+  fi
+  rc_is 1 "kill guard ($mode): a live Runner.Listener match exits 1"
+  out_re '^kill +FAILED' "kill guard ($mode): step FAILED"
+  calls_has "pgrep -a -u github-runner -f -O 86400 -- actions-runner-3" "kill guard ($mode): pgrep -a lists the matches"
+  calls_lacks "pkill" "kill guard ($mode): no pkill at all"
+  out_lacks "would run: pkill" "kill guard ($mode): no kill planned"
+  out_has "REFUSED: pattern 'actions-runner-3' matches live protected processes" "kill guard ($mode): says why"
+  out_has "  222 /home/github-runner/actions-runner-3/bin/Runner.Listener run" "kill guard ($mode): prints the offending line"
+done
+for prot in "/usr/local/bin/agentd serve" "sshd: alice@pts/0" "/usr/bin/dockerd -H fd://" \
+  "/usr/bin/containerd" "/usr/lib/systemd/systemd --user" "/home/github-runner/x/run.sh" \
+  "/home/github-runner/x/run-helper.sh" "/home/github-runner/x/bin/Runner.Worker spawnclient"; do
+  newcase
+  export HOST_CLEANUP_EUID=0
+  echo "333 $prot" > "$FIX/pgrep_list"
+  run bash "$CLEAN" --apply --out @OUT@ --kill-pattern foo/bar-server
+  calls_lacks "pkill" "kill guard: live '$prot' match: no pkill"
+  rc_is 1 "kill guard: live '$prot' match: exit 1"
+done
+# only benign matches: the kill goes ahead, and dry run lists them
+newcase
+export HOST_CLEANUP_EUID=0
+printf '%s\n' "111 /usr/bin/node /home/github-runner/w/foo/bar-server.js" \
+  "112 /usr/bin/node /home/github-runner/w/foo/bar-server.js --port 9" > "$FIX/pgrep_list"
+run bash "$CLEAN" --out @OUT@ --kill-pattern foo/bar-server
+rc_is 0 "kill guard: benign matches: dry run exits 0"
+out_has "matching now: 2" "kill guard: dry run counts the matches"
+out_has "  112 /usr/bin/node /home/github-runner/w/foo/bar-server.js --port 9" "kill guard: dry run prints the matched lines"
+out_has "would run: pkill -TERM" "kill guard: benign matches: kill planned"
+run bash "$CLEAN" --apply --out @OUT@ --kill-pattern foo/bar-server
+rc_is 0 "kill guard: benign matches: apply exits 0"
+calls_has "pkill -TERM -u github-runner -f -O 86400 -- foo/bar-server" "kill guard: benign matches: SIGTERM sent"
+calls_has "pkill -KILL -u github-runner -f -O 86400 -- foo/bar-server" "kill guard: benign matches: SIGKILL sent"
+if awk '/^pgrep -a/ { a = NR } /^pkill -TERM/ { t = NR } END { exit !(a && t && a < t) }' "$CALLS"; then ok "kill guard: pgrep -a runs before pkill"; else fail "kill guard: pgrep -a runs before pkill"; fi
+# pgrep -a itself failing refuses the pattern (no blind kill)
+newcase
+export HOST_CLEANUP_EUID=0
+echo 3 > "$FIX/pgrep_a_rc"
+run bash "$CLEAN" --apply --out @OUT@ --kill-pattern foo/bar-server
+rc_is 1 "kill guard: pgrep -a error (exit 3): exit 1"
+calls_lacks "pkill" "kill guard: pgrep -a error: no pkill"
+out_has "REFUSED: pgrep -a failed" "kill guard: pgrep -a error: says why"
 
 # a non-numeric kill wait falls back to the default (5 seconds); dry run only
 newcase
@@ -783,6 +909,27 @@ calls_has "swapon -- /dev/zram0" "swap: lost device: swapon -- DEV was tried"
 out_re '^swap-reset +FAILED' "swap: lost device: summary FAILED"
 out_has "SWAP DEVICES STILL OFF: /dev/zram0" "swap: lost device is named"
 
+# the old priority is recorded before the reset and passed back with -p
+newcase
+export HOST_CLEANUP_EUID=0
+mem 5000000 1500000
+printf '/dev/zram0 100\n/swapfile -2\n' > "$FIX/swaps_cur"
+: > "$FIX/swapon_dev_ok"
+run bash "$CLEAN" --apply --out @OUT@ --swap-reset
+rc_is 0 "swap prio: both devices re-enabled: exit 0"
+calls_has "swapon --show=NAME,PRIO --noheadings --raw" "swap prio: priorities recorded with swapon --show=NAME,PRIO"
+calls_has "swapon -p 100 -- /dev/zram0" "swap prio: zram re-enabled with its priority 100"
+calls_has "swapon -- /swapfile" "swap prio: negative (automatic) priority is not passed"
+calls_lacks "swapon -p -2" "swap prio: never -p with a negative priority"
+out_re '^swap-reset +OK' "swap prio: summary OK"
+newcase
+export HOST_CLEANUP_EUID=0
+mem 5000000 1500000
+printf '/dev/zram0 0\n' > "$FIX/swaps_cur"
+: > "$FIX/swapon_dev_ok"
+run bash "$CLEAN" --apply --out @OUT@ --swap-reset
+calls_has "swapon -p 0 -- /dev/zram0" "swap prio: priority 0 is passed (>= 0)"
+
 echo "=== host-cleanup.sh: --btrfs-balance ==="
 newcase
 export HOST_CLEANUP_EUID=0
@@ -869,6 +1016,30 @@ for kind in clean report rmrun; do
   # reusing the same name a second time is refused
   run_s "$kind" "$CASE/same-$kind.txt"
   rc_is 1 "$kind: reusing the --out name of a previous run is refused"
+  # lost race: a symlink to a device is planted after the pre-checks
+  # (HOST_CLEANUP_OUT_RACE). Noclobber opens it without O_EXCL; the post-open
+  # check must refuse it before any chown or write.
+  RUNPATH="$BIN:$CHBIN:$PMBIN:$CORE"
+  export SUDO_UID=4242 SUDO_GID=4242 HOST_CLEANUP_OUT_RACE=/dev/null
+  : > "$CHLOG"
+  run_s "$kind" "$CASE/race-$kind.txt"
+  rc_is 1 "$kind: --out raced to a device is refused with exit 1"
+  out_has "is not a new regular file with one link" "$kind: raced --out explains"
+  if [ -s "$CHLOG" ]; then fail "$kind: raced --out is never chowned ($(head -n 1 "$CHLOG"))"; else ok "$kind: raced --out is never chowned"; fi
+  no_destructive "$kind: raced --out: nothing destructive ran"
+  # raced to an existing regular file: noclobber refuses the open itself
+  printf 'KEEP\n' > "$CASE/racetgt-$kind.txt"
+  export HOST_CLEANUP_OUT_RACE="$CASE/racetgt-$kind.txt"
+  run_s "$kind" "$CASE/race2-$kind.txt"
+  rc_is 1 "$kind: --out raced to a regular file is refused with exit 1"
+  file_is "$CASE/racetgt-$kind.txt" "KEEP" "$kind: raced regular file is not written"
+  if [ -s "$CHLOG" ]; then fail "$kind: raced regular file is never chowned"; else ok "$kind: raced regular file is never chowned"; fi
+  # control: no race, the new file is chowned to the sudo user
+  unset HOST_CLEANUP_OUT_RACE
+  run_s "$kind" "$CASE/norace-$kind.txt"
+  if grep -q '^chown .*4242:4242' "$CHLOG"; then ok "$kind: control: a fresh --out is chowned to SUDO_UID"; else fail "$kind: control: a fresh --out is chowned to SUDO_UID"; fi
+  unset SUDO_UID SUDO_GID
+  RUNPATH="$BIN:$PMBIN:$CORE"
 done
 
 echo "=== host-cleanup.sh: --out default and stdin ==="
@@ -1243,10 +1414,62 @@ newcase
 export HOST_CLEANUP_EUID=0
 mk_runner_json "$CASE/rr/r1" '{"agentId":7,"agentName":"r1","gitHubUrl":"https://github.com/acme"}'
 echo actions.runner.acme.r1.service > "$CASE/rr/r1/.service"
-: > "$HOST_CLEANUP_SYSTEMD_DIR/actions.runner.acme.r1.service"
+mk_unitfile actions.runner.acme.r1.service "$CASE/rr/r1"
 run bash "$RMRUN" --apply --out @OUT@ --runner-root "$CASE/rr" "$CASE/rr/r1"
 rc_is 0 "org runner with the matching unit is accepted"
 gone "$CASE/rr/r1" "org runner removed"
+
+echo "--- remove-runners: unit file must run the folder ---"
+unitfile_refused() { # unitfile_refused LABEL CONTENT
+  newcase
+  export HOST_CLEANUP_EUID=0
+  mk_runner "$CASE/rr/r1" 42 r1 "$UNIT"
+  printf '%s\n' "$2" > "$HOST_CLEANUP_SYSTEMD_DIR/$UNIT"
+  run bash "$RMRUN" --apply --out @OUT@ --runner-root "$CASE/rr" "$CASE/rr/r1"
+  rc_is 2 "$1: refused with exit 2"
+  out_has "does not name this folder" "$1: says why"
+  no_calls "$1: no tool called (systemctl stop never ran)"
+  exists "$CASE/rr/r1" "$1: dir kept"
+  exists "$HOST_CLEANUP_SYSTEMD_DIR/$UNIT" "$1: unit file kept"
+}
+unitfile_refused "unit file runs another folder" "$(printf '[Service]\nExecStart=%s/rr/r2/runsvc.sh\nWorkingDirectory=%s/rr/r2' "$CASE" "$CASE")"
+unitfile_refused "unit file runs a sibling with a longer name" "$(printf '[Service]\nExecStart=%s/rr/r10/runsvc.sh\nWorkingDirectory=%s/rr/r10' "$CASE" "$CASE")"
+unitfile_refused "empty unit file" ""
+unitfile_refused "folder only in a comment" "$(printf '# %s/rr/r1\nDescription=%s/rr/r1' "$CASE" "$CASE")"
+newcase
+export HOST_CLEANUP_EUID=0
+mk_runner "$CASE/rr/r1" 42 r1 "$UNIT"
+printf '[Service]\nWorkingDirectory=%s/rr/r1\n' "$CASE" > "$HOST_CLEANUP_SYSTEMD_DIR/$UNIT"
+run bash "$RMRUN" --apply --out @OUT@ --runner-root "$CASE/rr" "$CASE/rr/r1"
+rc_is 0 "unit file with only a matching WorkingDirectory= is accepted"
+gone "$CASE/rr/r1" "matching WorkingDirectory=: dir removed"
+newcase
+export HOST_CLEANUP_EUID=0
+mk_runner "$CASE/rr/r1" 42 r1 "$UNIT"
+printf '[Service]\nExecStart=-"%s/rr/r1/runsvc.sh"\n' "$CASE" > "$HOST_CLEANUP_SYSTEMD_DIR/$UNIT"
+run bash "$RMRUN" --apply --out @OUT@ --runner-root "$CASE/rr" "$CASE/rr/r1"
+rc_is 0 "unit file with only a matching (prefixed, quoted) ExecStart= is accepted"
+calls_has "systemctl stop -- $UNIT" "matching ExecStart=: the unit is stopped"
+newcase
+export HOST_CLEANUP_EUID=0
+mk_runner "$CASE/rr/r1" 42 r1 "$UNIT"
+mk_unitfile real.service "$CASE/rr/r1"
+"$REAL_RM" -f "$HOST_CLEANUP_SYSTEMD_DIR/$UNIT"
+ln -s "$HOST_CLEANUP_SYSTEMD_DIR/real.service" "$HOST_CLEANUP_SYSTEMD_DIR/$UNIT"
+run bash "$RMRUN" --apply --out @OUT@ --runner-root "$CASE/rr" "$CASE/rr/r1"
+rc_is 2 "symlinked unit file in the systemd dir is refused"
+no_calls "symlinked unit file: no tool called"
+exists "$CASE/rr/r1" "symlinked unit file: dir kept"
+# one bad runner refuses the whole run, even with a good one first
+newcase
+export HOST_CLEANUP_EUID=0
+mk_runner "$CASE/rr/r1" 42 r1 "$UNIT"
+mk_runner "$CASE/rr/r2" 43 r2 actions.runner.acme-app.r2.service
+mk_unitfile actions.runner.acme-app.r2.service "$CASE/rr/r1"
+run bash "$RMRUN" --apply --out @OUT@ --runner-root "$CASE/rr" "$CASE/rr/r1" "$CASE/rr/r2"
+rc_is 2 "unit file mismatch on the second runner refuses the whole run"
+no_calls "whole-run unit refusal: no tool called"
+exists "$CASE/rr/r1" "whole-run unit refusal: first runner kept"
 
 echo "--- remove-runners: symlinked or odd .runner/.service ---"
 newcase

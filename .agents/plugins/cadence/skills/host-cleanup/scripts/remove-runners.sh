@@ -11,7 +11,9 @@
 # whose agentName, agentId and gitHubUrl (https://github.com/OWNER[/REPO])
 # are well formed, and, when it has a .service file (regular, not a symlink),
 # name the unit actions.runner.<OWNER>-<REPO>.<agentName>.service
-# (actions.runner.<OWNER>.<agentName>.service for an org runner).
+# (actions.runner.<OWNER>.<agentName>.service for an org runner); when that
+# unit file exists in the systemd dir it must be a regular file whose
+# WorkingDirectory= or ExecStart= names the folder.
 #
 # For each runner folder:
 #   1. refuse it when its Runner.Worker is running (a job is in progress)
@@ -28,6 +30,8 @@
 # `sudo -E` cannot redirect what root acts on:
 #   HOST_CLEANUP_SYSTEMD_DIR  where runner unit files live (default /etc/systemd/system)
 #   HOST_CLEANUP_EUID         effective uid for the root check (default $EUID)
+#   HOST_CLEANUP_OUT_RACE     symlink target planted at --out after its checks
+#                             (simulates a lost open race; default unset)
 #
 # Exit status: 0 done (or dry run), 1 a removal step failed or the output file
 # cannot be created, 2 usage, a refused folder, or --apply without root.
@@ -147,6 +151,25 @@ is_direct_child() {
   [ "$(cd -- "$parent" 2>/dev/null && pwd -P)" = "$ROOT_REAL" ]
 }
 
+# unit_refs_dir FILE DIR: a WorkingDirectory= or ExecStart= line of the unit
+# FILE names DIR or a path under it (path-boundary match, so /x/r1 does not
+# match /x/r10). DIR goes through ENVIRON, not awk -v (no escape processing).
+unit_refs_dir() {
+  D="$2" awk '
+    /^[ \t]*(WorkingDirectory|ExecStart)[ \t]*=/ {
+      v = $0
+      sub(/^[^=]*=[ \t]*/, "", v)
+      n = split(v, w, /[ \t]+/)
+      for (i = 1; i <= n; i++) {
+        x = w[i]
+        sub(/^[-@:+!]+/, "", x)
+        gsub(/"/, "", x)
+        if (x == ENVIRON["D"] || index(x, ENVIRON["D"] "/") == 1) found = 1
+      }
+    }
+    END { exit !found }' "$1" 2>/dev/null
+}
+
 # Validate every folder before touching anything. Per folder, parallel arrays
 # hold the validated name, id, API scope (repos/O/R or orgs/O) and unit.
 CLEAN_DIRS=()
@@ -220,6 +243,17 @@ for raw in "${DIRS[@]}"; do
     if [ "$unit" != "actions.runner.$unit_mid.$name.service" ]; then
       die "refusing '$(clean "$raw")': unit $unit does not belong to runner $name of $owner${repo:+/$repo} (expected actions.runner.$unit_mid.$name.service)"
     fi
+    # .runner and .service are written by the runner user, so also check that
+    # the root-owned unit file really runs this folder before stopping it. A
+    # missing unit file (dead runner) is fine.
+    uf="$SYSTEMD_DIR/$unit"
+    if [ -e "$uf" ] || [ -L "$uf" ]; then
+      if [ -L "$uf" ] || [ ! -f "$uf" ]; then
+        die "refusing '$(clean "$raw")': unit file $uf is a symlink or not a regular file; check it by hand"
+      fi
+      unit_refs_dir "$uf" "$d" ||
+        die "refusing '$(clean "$raw")': unit file $uf does not name this folder in WorkingDirectory= or ExecStart=; it may run another runner"
+    fi
   fi
 
   CLEAN_DIRS+=("$d")
@@ -231,8 +265,28 @@ done
 
 # ---- output file: created once with O_EXCL, never reopened by name
 [ -n "$OUT" ] || OUT="./remove-runners-$(date -u +%Y%m%dT%H%M%SZ).txt"
+# out_fd_ok: the fd 3 just opened on $OUT is a regular file with one link.
+# Bash's noclobber open uses O_EXCL only when the target does not exist; an
+# existing non-regular target (e.g. a symlink to a device swapped in after the
+# checks above) is opened without it, so verify what was really opened.
+out_fd_ok() {
+  local h
+  if [ -e /proc/self/fd/3 ]; then
+    # Linux: inspect the open file itself (stat runs with fd 3 inherited).
+    [ -f /proc/self/fd/3 ] || return 1
+    h=$(stat -L -c %h /proc/self/fd/3 2>/dev/null) || return 1
+  else
+    # No /proc (BSD/macOS): the path must be a regular, non-symlink file.
+    [ -f "$OUT" ] && [ ! -L "$OUT" ] || return 1
+    # GNU stat first: BSD stat rejects -c, while GNU stat -f %l is a
+    # filesystem field (max name length), not the link count.
+    h=$(stat -c %h -- "$OUT" 2>/dev/null) || h=$(stat -f %l -- "$OUT" 2>/dev/null) || return 1
+  fi
+  [ "$h" = 1 ]
+}
+
 open_out() {
-  local parent
+  local parent race
   case "$OUT" in
     */*) parent="${OUT%/*}"; [ -n "$parent" ] || parent=/ ;;
     *) parent=. ;;
@@ -245,6 +299,9 @@ open_out() {
     echo "$PROG: $OUT already exists (or is a symlink); refusing to reuse it. Pick a new --out name." >&2
     exit 1
   fi
+  # Test-only: simulate losing the race (a symlink swapped in after the checks).
+  race=$(ov HOST_CLEANUP_OUT_RACE "")
+  [ -z "$race" ] || ln -s -- "$race" "$OUT"
   umask 022
   set -C
   if ! { exec 3>"$OUT"; } 2>/dev/null; then
@@ -252,6 +309,11 @@ open_out() {
     exit 1
   fi
   set +C
+  if ! out_fd_ok; then
+    exec 3>&-
+    echo "$PROG: refusing $OUT: what was opened is not a new regular file with one link (a symlink or device was swapped in?). Nothing was written; pick a new --out name in a directory only you can write." >&2
+    exit 1
+  fi
   case "${SUDO_UID:-}:${SUDO_GID:-}" in
     *[!0-9:]* | :* | *:) ;;
     *)
@@ -289,7 +351,7 @@ act() {
 # The worker is started as "<dir>/bin/Runner.Worker spawnclient ...": compare
 # the first word exactly (a substring match would also match this awk).
 worker_running() {
-  ps -eo args= 2>/dev/null | awk -v p="$1/bin/Runner.Worker" '$1 == p { found = 1 } END { exit !found }'
+  ps -eo args= 2>/dev/null | P="$1/bin/Runner.Worker" awk '$1 == ENVIRON["P"] { found = 1 } END { exit !found }'
 }
 
 # gh_line ARGS...: one shell-quoted command line.
@@ -316,12 +378,12 @@ main() {
     scope="${V_SCOPE[$i]}"
     unit="${V_UNIT[$i]}"
     echo
-    echo "--- $d"
+    echo "--- $(clean "$d")"
     echo "runner: name=$name agentId=$id url=https://github.com/${scope#*/}"
-    du -sh "$d" 2>/dev/null
+    du -sh "$d" 2>/dev/null | LC_ALL=C tr -d '\000-\011\013-\037\177'
 
     if worker_running "$d"; then
-      echo "SKIPPED: $d/bin/Runner.Worker is running (a job is in progress); try again when it is idle"
+      echo "SKIPPED: $(clean "$d")/bin/Runner.Worker is running (a job is in progress); try again when it is idle"
       failed=1
       continue
     fi
@@ -332,7 +394,7 @@ main() {
       if [ "$stop_rc" -eq 5 ]; then
         echo "unit $unit is not loaded (systemctl exit 5): already stopped, continuing"
       elif [ "$stop_rc" -ne 0 ]; then
-        echo "FAILED: systemctl stop $unit (exit $stop_rc); leaving $d in place"
+        echo "FAILED: systemctl stop $unit (exit $stop_rc); leaving $(clean "$d") in place"
         failed=1
         continue
       fi
@@ -340,14 +402,14 @@ main() {
         if [ "$stop_rc" -eq 5 ] || { [ ! -e "$SYSTEMD_DIR/$unit" ] && [ ! -L "$SYSTEMD_DIR/$unit" ]; }; then
           echo "systemctl disable $unit failed because the unit is gone; continuing"
         else
-          echo "FAILED: systemctl disable $unit; leaving $d in place"
+          echo "FAILED: systemctl disable $unit; leaving $(clean "$d") in place"
           failed=1
           continue
         fi
       fi
       if [ -e "$SYSTEMD_DIR/$unit" ] || [ -L "$SYSTEMD_DIR/$unit" ]; then
         if ! act rm -f -- "$SYSTEMD_DIR/$unit"; then
-          echo "FAILED: could not delete $SYSTEMD_DIR/$unit; leaving $d in place"
+          echo "FAILED: could not delete $SYSTEMD_DIR/$unit; leaving $(clean "$d") in place"
           failed=1
           continue
         fi
@@ -373,13 +435,13 @@ main() {
   for d in ${rm_dirs[@]+"${rm_dirs[@]}"}; do
     # Re-check right before deleting: still a real direct child of the root.
     if ! is_direct_child "$d"; then
-      echo "FAILED: $d changed since validation (gone, a symlink, or moved); not deleting it"
+      echo "FAILED: $(clean "$d") changed since validation (gone, a symlink, or moved); not deleting it"
       failed=1
       continue
     fi
     act rm -rf --one-file-system -- "$d"
     rc=$?
-    [ "$rc" -eq 0 ] || { echo "FAILED: rm -rf $d"; failed=1; }
+    [ "$rc" -eq 0 ] || { echo "FAILED: rm -rf $(clean "$d")"; failed=1; }
   done
 
   echo

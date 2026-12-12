@@ -26,6 +26,9 @@
 #   HOST_CLEANUP_APT_CACHE     apt cache, sized only     (default /var/cache/apt/archives)
 #   HOST_CLEANUP_EUID      effective uid for the root check       (default $EUID)
 #   HOST_CLEANUP_KILL_WAIT seconds between SIGTERM and SIGKILL    (default 5)
+#   HOST_CLEANUP_LSOF_BUDGET total seconds for the tmp step's open-file checks (default 300)
+#   HOST_CLEANUP_OUT_RACE  symlink target planted at --out after its checks
+#                          (simulates a lost open race; default unset)
 #
 # Exit status: 0 every step OK or SKIPPED, 1 a step FAILED or the output file
 # cannot be created, 2 usage, a refused option or --apply without root.
@@ -80,6 +83,7 @@ PACMAN_CACHE=$(ov HOST_CLEANUP_PACMAN_CACHE /var/cache/pacman/pkg)
 APT_CACHE=$(ov HOST_CLEANUP_APT_CACHE /var/cache/apt/archives)
 RUN_EUID=$(ov HOST_CLEANUP_EUID "$EUID")
 KILL_WAIT=$(ov HOST_CLEANUP_KILL_WAIT 5)
+LSOF_BUDGET=$(ov HOST_CLEANUP_LSOF_BUDGET 300)
 
 usage() {
   cat <<'EOF'
@@ -94,13 +98,16 @@ Dry run unless --apply. Removes only rebuilt/redownloaded data. Never prompts.
   --kill-pattern PAT      kill leaked processes whose command line matches PAT
                           (pkill -f ERE; repeatable; nothing is killed without
                           it; at least 8 characters; refused when it matches a
-                          runner listener/worker, agentd, systemd, sshd, dockerd...),
+                          runner listener/worker, agentd, systemd, sshd, dockerd...,
+                          or when a live process it matches is one; needs
+                          procps-ng 4+ for pgrep -O),
                           e.g. 'claude-cadence/services/issues'
   --kill-user USER        only that user's processes (default github-runner;
                           never root or the sudo user)
   --kill-age SECS         only processes older than SECS (default 86400, min 3600)
   --swap-reset            swapoff -a, swapon -a, only when MemAvailable > swap used
-                          + max(1 GiB, 10% of RAM); re-enables every device that was on
+                          + max(1 GiB, 10% of RAM); re-enables every device that was on,
+                          with its old priority
   --btrfs-balance         btrfs balance start -dusage=10 / (only when / is btrfs)
   --skip-docker | --skip-packages | --skip-journal | --skip-tmp
 EOF
@@ -217,6 +224,7 @@ for pat in ${KILL_PATTERNS[@]+"${KILL_PATTERNS[@]}"}; do
   esac
 done
 is_uint "$KILL_WAIT" || KILL_WAIT=5
+is_uint "$LSOF_BUDGET" || LSOF_BUDGET=300
 
 if [ "$APPLY" -eq 1 ] && [ "$RUN_EUID" != "0" ]; then
   echo "host-cleanup.sh: --apply needs root. Ask the owner to run: sudo bash $0 --apply ..." >&2
@@ -226,8 +234,28 @@ fi
 
 # ---- output file: created once with O_EXCL, never reopened by name
 [ -n "$OUT" ] || OUT="./host-cleanup-$(date -u +%Y%m%dT%H%M%SZ).txt"
+# out_fd_ok: the fd 3 just opened on $OUT is a regular file with one link.
+# Bash's noclobber open uses O_EXCL only when the target does not exist; an
+# existing non-regular target (e.g. a symlink to a device swapped in after the
+# checks above) is opened without it, so verify what was really opened.
+out_fd_ok() {
+  local h
+  if [ -e /proc/self/fd/3 ]; then
+    # Linux: inspect the open file itself (stat runs with fd 3 inherited).
+    [ -f /proc/self/fd/3 ] || return 1
+    h=$(stat -L -c %h /proc/self/fd/3 2>/dev/null) || return 1
+  else
+    # No /proc (BSD/macOS): the path must be a regular, non-symlink file.
+    [ -f "$OUT" ] && [ ! -L "$OUT" ] || return 1
+    # GNU stat first: BSD stat rejects -c, while GNU stat -f %l is a
+    # filesystem field (max name length), not the link count.
+    h=$(stat -c %h -- "$OUT" 2>/dev/null) || h=$(stat -f %l -- "$OUT" 2>/dev/null) || return 1
+  fi
+  [ "$h" = 1 ]
+}
+
 open_out() {
-  local parent
+  local parent race
   case "$OUT" in
     */*) parent="${OUT%/*}"; [ -n "$parent" ] || parent=/ ;;
     *) parent=. ;;
@@ -240,6 +268,9 @@ open_out() {
     echo "$PROG: $OUT already exists (or is a symlink); refusing to reuse it. Pick a new --out name." >&2
     exit 1
   fi
+  # Test-only: simulate losing the race (a symlink swapped in after the checks).
+  race=$(ov HOST_CLEANUP_OUT_RACE "")
+  [ -z "$race" ] || ln -s -- "$race" "$OUT"
   umask 022
   set -C
   if ! { exec 3>"$OUT"; } 2>/dev/null; then
@@ -247,6 +278,11 @@ open_out() {
     exit 1
   fi
   set +C
+  if ! out_fd_ok; then
+    exec 3>&-
+    echo "$PROG: refusing $OUT: what was opened is not a new regular file with one link (a symlink or device was swapped in?). Nothing was written; pick a new --out name in a directory only you can write." >&2
+    exit 1
+  fi
   if is_uint "${SUDO_UID:-}" && is_uint "${SUDO_GID:-}"; then
     # Linux: chown the file opened above through its fd, so a path swapped
     # in meanwhile is never touched. Elsewhere: chown -h (never follows).
@@ -360,8 +396,10 @@ step_tmp() {
   section "Stale $TMP_DIR/flutter_tools.* dirs (older than ${TMP_AGE_HOURS}h)"
   if [ "$SKIP_TMP" -eq 1 ]; then record tmp SKIPPED; return; fi
   local d n=0 kept=0 failed=0 mins=$((TMP_AGE_HOURS * 60)) inuse=none
+  local deadline=$((SECONDS + LSOF_BUDGET)) left_s spent=0
   if have lsof; then
     inuse="lsof"
+    have timeout || echo "NOTE: timeout not installed; lsof +D runs without a time cap"
   elif have fuser; then
     inuse="fuser"
     echo "NOTE: lsof not installed; fuser checks only the dir itself (not files inside) for use"
@@ -376,7 +414,16 @@ step_tmp() {
       kept=$((kept + 1))
       continue
     fi
-    if dir_in_use "$d" "$inuse"; then
+    # One time budget for all open-file checks: many big stale dirs must not
+    # make the run take hours. Once it is spent, the rest are kept.
+    left_s=$((deadline - SECONDS))
+    if [ "$inuse" = lsof ] && [ "$left_s" -le 0 ]; then
+      echo "kept (open-file check budget of ${LSOF_BUDGET}s spent): $d"
+      kept=$((kept + 1))
+      spent=1
+      continue
+    fi
+    if dir_in_use "$d" "$inuse" "$left_s"; then
       echo "kept (open files or in use): $d"
       kept=$((kept + 1))
       continue
@@ -386,23 +433,27 @@ step_tmp() {
     act rm -rf --one-file-system -- "$d" || failed=1
   done < <(find "$TMP_DIR" -maxdepth 1 -name 'flutter_tools.*' -type d -mmin "+$mins" -print0 2>/dev/null)
   echo "matched: $n, kept as possibly in use: $kept"
+  [ "$spent" -eq 0 ] || echo "NOTE: the ${LSOF_BUDGET}s open-file check budget ran out; the remaining stale dirs were kept. Run again to check them."
   if [ "$failed" -eq 1 ]; then record tmp FAILED; else record tmp OK; fi
 }
 
-# dir_in_use DIR TOOL: best effort; 0 when something has DIR (or, with lsof,
-# a file under it) open. A check that times out counts as in use.
+# dir_in_use DIR TOOL SECS: best effort; 0 when something has DIR (or, with
+# lsof, a file under it) open. lsof gets at most SECS. Conservative: only
+# "lsof exit 1 with no output" means not in use; a timeout (124) or any other
+# exit (lsof errors also exit 1 or >1) counts as in use.
 dir_in_use() {
   local out rc
   case "$2" in
     lsof)
       if have timeout; then
-        out=$(timeout 60 lsof -w -t +D "$1" 2>/dev/null)
+        out=$(timeout "$3" lsof -w -t +D "$1" 2>/dev/null)
         rc=$?
-        [ "$rc" -eq 124 ] && return 0
       else
         out=$(lsof -w -t +D "$1" 2>/dev/null)
+        rc=$?
       fi
-      [ -n "$out" ] ;;
+      [ -n "$out" ] && return 0
+      [ "$rc" -ne 1 ] ;;
     fuser) fuser -s "$1" >/dev/null 2>&1 ;;
     *) return 1 ;;
   esac
@@ -420,15 +471,39 @@ step_kill() {
   # Captured first: grep -q exiting early would SIGPIPE pgrep under pipefail.
   help=$(pgrep --help 2>&1)
   if ! printf '%s\n' "$help" | grep -q -- '--older'; then
-    echo "this pgrep has no -O/--older (procps-ng too old); refusing to kill without an age filter"
+    echo "this pgrep has no -O/--older (procps-ng too old, needs 4+); refusing to kill without an age filter"
     record kill FAILED
     return
   fi
-  local pat rc left failed=0
+  if ! printf '%s\n' "$help" | grep -q -- '--list-full'; then
+    echo "this pgrep has no -a/--list-full; refusing to kill without first checking what would match"
+    record kill FAILED
+    return
+  fi
+  local pat rc left failed=0 matched prc bad
   for pat in "${KILL_PATTERNS[@]}"; do
     echo "pattern: $pat"
-    echo "matching now: $(pgrep -c -u "$KILL_USER" -f -O "$KILL_AGE" -- "$pat")"
-    pgrep -a -u "$KILL_USER" -f -O "$KILL_AGE" -- "$pat" | head -n 10
+    # Live check (also in dry run): list what this pattern matches right now
+    # and refuse it if any match is a runner, agentd, sshd, dockerd,
+    # containerd or systemd process. The static check above only tests
+    # sample command lines.
+    matched=$(pgrep -a -u "$KILL_USER" -f -O "$KILL_AGE" -- "$pat" | LC_ALL=C tr -d '\000-\011\013-\037\177')
+    prc=${PIPESTATUS[0]}
+    if [ "$prc" -ge 2 ]; then
+      echo "REFUSED: pgrep -a failed (exit $prc); not killing anything for this pattern"
+      failed=1
+      continue
+    fi
+    echo "matching now: $(printf '%s' "$matched" | grep -c .)"
+    [ -z "$matched" ] || printf '%s\n' "$matched" | head -n 50 | sed 's/^/  /'
+    bad=$(printf '%s\n' "$matched" | grep -F -e Runner.Listener -e Runner.Worker -e run.sh \
+      -e run-helper.sh -e agentd -e sshd -e dockerd -e containerd -e systemd)
+    if [ -n "$bad" ]; then
+      echo "REFUSED: pattern '$pat' matches live protected processes (runner, agentd, sshd, dockerd, containerd, systemd); nothing killed for it:"
+      printf '%s\n' "$bad" | head -n 50 | sed 's/^/  /'
+      failed=1
+      continue
+    fi
     # pkill prints nothing either way and exits 1 when nothing matched (not an error).
     act pkill -TERM -u "$KILL_USER" -f -O "$KILL_AGE" -- "$pat"
     rc=$?
@@ -454,15 +529,16 @@ meminfo_kb() {
   awk -v k="$1:" '$1 == k { print $2; exit }' "$MEMINFO" 2>/dev/null
 }
 
-# active_swaps: one active swap device/file per line.
+# active_swaps: one "NAME PRIO" line per active swap device/file.
 active_swaps() {
   local out=""
-  have swapon && out=$(swapon --show=NAME --noheadings --raw 2>/dev/null)
+  have swapon && out=$(swapon --show=NAME,PRIO --noheadings --raw 2>/dev/null)
   if [ -z "$out" ] && [ -r /proc/swaps ]; then
-    out=$(awk 'NR > 1 { print $1 }' /proc/swaps)
+    out=$(awk 'NR > 1 { print $1, $5 }' /proc/swaps)
   fi
   [ -n "$out" ] && printf '%s\n' "$out"
 }
+swap_names() { printf '%s\n' "$1" | awk 'NF { print $1 }'; }
 
 step_swap() {
   section "Swap reset"
@@ -491,31 +567,39 @@ step_swap() {
     record swap-reset SKIPPED
     return
   fi
-  local before after dev missing="" ok=1
+  local before before_names after dev prio missing="" ok=1
+  # NAME PRIO, recorded so a device re-enabled by hand gets its old priority
+  # back (e.g. zram at 100 above a disk swap file).
   before=$(active_swaps)
-  echo "active swap before: $(printf '%s' "$before" | tr '\n' ' ')"
+  before_names=$(swap_names "$before")
+  echo "active swap before (name priority): $(printf '%s' "$before" | tr '\n' ';')"
   # swapon -a runs even when swapoff fails half way, so nothing stays off.
   act swapoff -a || ok=0
   act swapon -a || ok=0
-  if [ "$APPLY" -eq 1 ] && [ -n "$before" ]; then
-    after=$(active_swaps)
-    while IFS= read -r dev; do
+  if [ "$APPLY" -eq 1 ] && [ -n "$before_names" ]; then
+    after=$(swap_names "$(active_swaps)")
+    while IFS=' ' read -r dev prio; do
       [ -n "$dev" ] || continue
       printf '%s\n' "$after" | grep -Fxq -- "$dev" && continue
-      act swapon -- "$dev" || true
+      # A negative priority is the kernel's automatic one: leave it out.
+      if is_uint "${prio:-}"; then
+        act swapon -p "$prio" -- "$dev" || true
+      else
+        act swapon -- "$dev" || true
+      fi
     done <<<"$before"
-    after=$(active_swaps)
+    after=$(swap_names "$(active_swaps)")
     while IFS= read -r dev; do
       [ -n "$dev" ] || continue
       printf '%s\n' "$after" | grep -Fxq -- "$dev" || missing="$missing $dev"
-    done <<<"$before"
+    done <<<"$before_names"
     echo "active swap after: $(printf '%s' "$after" | tr '\n' ' ')"
   elif [ "$APPLY" -eq 0 ]; then
-    echo "would then re-enable (swapon -- DEV) any of these still off: $(printf '%s' "$before" | tr '\n' ' ')"
+    echo "would then re-enable (swapon [-p PRIO] -- DEV, with its old priority when >= 0) any of these still off: $(printf '%s' "$before_names" | tr '\n' ' ')"
   fi
   if [ -n "$missing" ]; then
     echo "FAILED: SWAP DEVICES STILL OFF:$missing"
-    echo "FAILED: re-enable them by hand (sudo swapon -- DEV); zram/systemd .swap units may need: sudo systemctl start <dev>.swap"
+    echo "FAILED: re-enable them by hand (sudo swapon [-p PRIO] -- DEV, PRIO from 'active swap before'); zram/systemd .swap units may need: sudo systemctl start <dev>.swap"
     ok=0
   fi
   if [ "$ok" -eq 1 ]; then record swap-reset OK; else record swap-reset FAILED; fi

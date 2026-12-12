@@ -26,6 +26,8 @@
 #   HOST_CLEANUP_SYSTEMD_DIR    systemd unit dir           (default /etc/systemd/system)
 #   HOST_CLEANUP_PROC_DIR       procfs root read for VmSwap          (default /proc)
 #   HOST_CLEANUP_EUID           effective uid used for the root check (default $EUID)
+#   HOST_CLEANUP_OUT_RACE       symlink target planted at --out after its checks
+#                               (simulates a lost open race; default unset)
 #
 # Exit status: 0 report written, 1 cannot create the output file, 2 usage.
 
@@ -109,8 +111,28 @@ done
 
 # ---- output file: created once with O_EXCL, never reopened by name
 [ -n "$OUT" ] || OUT="./host-report-$(date -u +%Y%m%dT%H%M%SZ).txt"
+# out_fd_ok: the fd 3 just opened on $OUT is a regular file with one link.
+# Bash's noclobber open uses O_EXCL only when the target does not exist; an
+# existing non-regular target (e.g. a symlink to a device swapped in after the
+# checks above) is opened without it, so verify what was really opened.
+out_fd_ok() {
+  local h
+  if [ -e /proc/self/fd/3 ]; then
+    # Linux: inspect the open file itself (stat runs with fd 3 inherited).
+    [ -f /proc/self/fd/3 ] || return 1
+    h=$(stat -L -c %h /proc/self/fd/3 2>/dev/null) || return 1
+  else
+    # No /proc (BSD/macOS): the path must be a regular, non-symlink file.
+    [ -f "$OUT" ] && [ ! -L "$OUT" ] || return 1
+    # GNU stat first: BSD stat rejects -c, while GNU stat -f %l is a
+    # filesystem field (max name length), not the link count.
+    h=$(stat -c %h -- "$OUT" 2>/dev/null) || h=$(stat -f %l -- "$OUT" 2>/dev/null) || return 1
+  fi
+  [ "$h" = 1 ]
+}
+
 open_out() {
-  local parent
+  local parent race
   case "$OUT" in
     */*) parent="${OUT%/*}"; [ -n "$parent" ] || parent=/ ;;
     *) parent=. ;;
@@ -123,6 +145,9 @@ open_out() {
     echo "$PROG: $OUT already exists (or is a symlink); refusing to reuse it. Pick a new --out name." >&2
     exit 1
   fi
+  # Test-only: simulate losing the race (a symlink swapped in after the checks).
+  race=$(ov HOST_CLEANUP_OUT_RACE "")
+  [ -z "$race" ] || ln -s -- "$race" "$OUT"
   umask 022
   set -C
   if ! { exec 3>"$OUT"; } 2>/dev/null; then
@@ -130,6 +155,11 @@ open_out() {
     exit 1
   fi
   set +C
+  if ! out_fd_ok; then
+    exec 3>&-
+    echo "$PROG: refusing $OUT: what was opened is not a new regular file with one link (a symlink or device was swapped in?). Nothing was written; pick a new --out name in a directory only you can write." >&2
+    exit 1
+  fi
   if is_uint "${SUDO_UID:-}" && is_uint "${SUDO_GID:-}"; then
     # Linux: chown the file opened above through its fd, so a path swapped
     # in meanwhile is never touched. Elsewhere: chown -h (never follows).
