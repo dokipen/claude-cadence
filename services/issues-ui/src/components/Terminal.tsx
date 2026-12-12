@@ -7,6 +7,7 @@ import styles from "../styles/agents.module.css";
 import { useDarkMode } from "../hooks/useDarkMode";
 import { validateAgentProfile, validateSessionId } from "../utils/validateSession";
 import { loadOsc52Clipboard } from "../utils/osc52Clipboard";
+import { trackSgrMouse, sgrWheelSequence, type SgrMouseTracker } from "../utils/sgrMouse";
 
 type ConnectionState = "connecting" | "connected" | "reconnecting" | "disconnected" | "error";
 
@@ -116,6 +117,9 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
   // read it and show nothing for a session whose window is open (#852).
   const sizeOwnerRef = useRef(Symbol("terminal"));
   const sizeKeyRef = useRef<string | null>(null);
+  // Whether the session's app turned on SGR mouse encoding (1006); touch
+  // swipes become wheel input only then (ticket 860).
+  const sgrMouseRef = useRef<SgrMouseTracker | null>(null);
 
   useImperativeHandle(ref, () => ({
     sendInput: (text: string) => {
@@ -196,6 +200,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     term.loadAddon(fit);
     // Copies made inside the session (OSC 52) land on the viewer's clipboard.
     loadOsc52Clipboard(term, container);
+    sgrMouseRef.current = trackSgrMouse(term);
     term.open(container);
     fit.fit();
 
@@ -446,22 +451,41 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     }
   }, [isDark]);
 
-  // Touch-scroll support: translate vertical swipe gestures into xterm scrollLines() calls.
-  // xterm.js only handles wheel events natively; touch events require manual translation.
+  // Touch-scroll support: xterm.js only handles wheel events natively, so a
+  // vertical swipe is translated by hand. When the app tracks the mouse with
+  // SGR encoding (Claude Code's fullscreen UI draws in place and scrolls itself
+  // on wheel input, leaving xterm with no scrollback), the swipe is sent as
+  // mouse-wheel input, like a real wheel. Otherwise it scrolls xterm's own
+  // scrollback with scrollLines() (a plain shell, less without mouse mode).
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
     let lastTouchY = 0;
+    // Fraction of a line carried between touchmove events, so slow swipes
+    // (under a line per event) still add up.
+    let pendingLines = 0;
 
     const onTouchStart = (e: TouchEvent) => {
       lastTouchY = e.touches[0].clientY;
+      pendingLines = 0;
+    };
+
+    // 1-based cell under a touch point, clamped to the terminal size.
+    const cellAt = (term: XTerm, clientX: number, clientY: number) => {
+      const screenEl = term.element?.querySelector(".xterm-screen") ?? container;
+      const rect = screenEl.getBoundingClientRect();
+      const clamp = (v: number, max: number) => Math.min(Math.max(v, 1), max);
+      const col = rect.width > 0 ? Math.floor(((clientX - rect.left) / rect.width) * term.cols) + 1 : 1;
+      const row = rect.height > 0 ? Math.floor(((clientY - rect.top) / rect.height) * term.rows) + 1 : 1;
+      return { col: clamp(col, term.cols), row: clamp(row, term.rows) };
     };
 
     const onTouchMove = (e: TouchEvent) => {
       e.preventDefault(); // prevent the browser from intercepting as a page scroll
       if (!e.touches.length) return; // guard: touchcancel can empty the list before touchmove
-      const currentY = e.touches[0].clientY;
+      const touch = e.touches[0];
+      const currentY = touch.clientY;
       const deltaY = lastTouchY - currentY; // positive = finger moved up = scroll toward newer content
       lastTouchY = currentY;
 
@@ -473,8 +497,20 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
         ? term.options.fontSize
         : 12;
       const pixelsPerLine = fontSize * 1.5;
-      const lines = Math.round(deltaY / pixelsPerLine);
-      if (lines !== 0) {
+      pendingLines += deltaY / pixelsPerLine;
+      const lines = Math.trunc(pendingLines);
+      if (lines === 0) return;
+      pendingLines -= lines;
+
+      if (term.modes.mouseTrackingMode !== "none" && sgrMouseRef.current?.enabled) {
+        // Finger down (lines < 0) → wheel up, toward older content.
+        const { col, row } = cellAt(term, touch.clientX, touch.clientY);
+        const seq = sgrWheelSequence(lines < 0 ? "up" : "down", col, row);
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(CMD_INPUT + seq.repeat(Math.abs(lines)));
+        }
+      } else {
         term.scrollLines(lines);
       }
     };
