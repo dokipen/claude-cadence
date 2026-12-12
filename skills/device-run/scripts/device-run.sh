@@ -20,8 +20,11 @@
 #   --device D     ios-simulator (default), ios-device or android-device
 #   --target ID    simulator UDID, iPhone UDID or adb serial,
 #                  ^[A-Za-z0-9._:][A-Za-z0-9._:-]*$ (passed to the task as
-#                  DEV_DEVICE_ID; also used by screenshot). Default: the
-#                  task's own choice (DEV_DEVICE_ID is then unset).
+#                  DEV_DEVICE_ID; also used by screenshot). A phone must be
+#                  one of the host's declared phones (see Phones below).
+#                  Default: on a simulator, the task's own choice
+#                  (DEV_DEVICE_ID is then unset); on a phone, the first
+#                  declared phone that is attached.
 #   --wait SECS    phones: how long to wait for the device lock (default 600)
 #   --lease SECS   phones: device lock lease, 1-86400 (default:
 #                  $DEVICE_RUN_LEASE, else 1800). Run renew before it ends.
@@ -42,7 +45,10 @@
 #             (non-global) dev:device task, and that this host has the
 #             device's tools: ios-* need macOS with `xcrun simctl`
 #             (simulator) or `xcrun devicectl` (device); android-device
-#             needs adb (on PATH or via `mise exec`). Prints "ok device=D".
+#             needs adb (on PATH or via `mise exec`). For a phone it also
+#             picks the declared phone to use (device-lock.sh phone) and
+#             fails (69) if none is attached. Prints "ok device=D", with
+#             " phone=ID" for a phone.
 # start       Runs check, takes a start guard in the state dir (a second
 #             concurrent start exits 1), refuses if a run of this worktree
 #             is live, cleans up a dead one (its leftover process group and
@@ -50,9 +56,10 @@
 #             phone (the remote-test skill's device-lock.sh; owner
 #             $AGENTD_SESSION_ID, else an id kept in the state dir), then
 #             starts `mise run dev:device` in the background, in its own
-#             process group, with DEV_DEVICE=D and DEV_DEVICE_ID=ID (only
-#             with --target). If start fails or is interrupted before the
-#             run is recorded, it releases the lock it took. Prints
+#             process group, with DEV_DEVICE=D and DEV_DEVICE_ID=ID (with
+#             --target, and always on a phone: the declared phone). If
+#             start fails or is interrupted before the run is recorded, it
+#             releases the lock it took. Prints
 #             "started device=D pid=PID log=PATH".
 # wait        Polls the run's log until ERE matches (exit 0, prints
 #             "matched: LINE"), the run dies (exit 1, prints the log tail)
@@ -75,6 +82,16 @@
 #             $DEVICE_RUN_STOP_TIMEOUT seconds), releases our device lock and
 #             clears the run state (logs and screenshots are kept). Exits 0
 #             if nothing is running.
+#
+# Phones: a session uses only the phones declared as this host's pipeline
+# phones (dokipen/mobile-pipeline runners.yaml, hosts.<host>.phones),
+# through the host allow-list that device-lock.sh reads (<lock dir>/
+# phones.tsv, written by device-lock.sh sync-phones; see that script).
+# start always passes the chosen phone as DEV_DEVICE_ID, so the
+# dev:device task must use DEV_DEVICE_ID when it is set. An undeclared
+# --target, the owner's own phone for example, is refused (exit 69), and
+# with no declared phone attached check and start exit 69 naming the
+# declared phones that are missing.
 #
 # Signalling rule: the run file records the task's pid (also its process
 # group id) and the leader's start time as its identity: field 22
@@ -132,7 +149,9 @@
 #   2    usage error (incl. an invalid regex or a disallowed --out path)
 #   3    NO MISE: mise is not installed
 #   4    NO DEV:DEVICE TASK: the project defines no dev:device task
-#   69   NO CAPABILITY / NOT ATTACHED / no screenshot tool on this host
+#   69   NO CAPABILITY / NOT ATTACHED (incl. no declared phone attached,
+#        an undeclared --target or no phone allow-list) / no screenshot
+#        tool on this host
 #        (use the remote-test skill on a host that has the device)
 #   75   BUSY: another owner holds the device lock
 #   124  wait timed out
@@ -182,6 +201,27 @@ is_phone() { [ "$1" = ios-device ] || [ "$1" = android-device ]; }
 
 remote_hint() {
   echo "Run it on a host that has it with the remote-test skill: remote-test.sh start --device $1 ..."
+}
+
+# resolve_phone: sets PHONE_ID to the phone this host may use for $DEVICE
+# (device-lock.sh phone): a phone declared in the host's allow-list, never
+# another attached phone. With --target, that phone, which must be
+# declared. Exits 69 (with device-lock.sh's NOT ATTACHED line) when no
+# declared phone is usable.
+PHONE_ID=""
+resolve_phone() {
+  local rc=0
+  if [ -n "$TARGET" ]; then
+    PHONE_ID=$(bash "$LOCK_SH" phone --device "$DEVICE" --id "$TARGET") || rc=$?
+  else
+    PHONE_ID=$(bash "$LOCK_SH" phone --device "$DEVICE") || rc=$?
+  fi
+  case "$rc" in
+    0) ;;
+    69) remote_hint "$DEVICE" >&2; exit "$EXIT_UNAVAILABLE" ;;
+    *) die "device-lock.sh phone failed (exit $rc)" ;;
+  esac
+  [ -n "$PHONE_ID" ] || die "device-lock.sh phone printed no phone id"
 }
 
 # Strips control characters but tab and newline, and cuts each line.
@@ -472,6 +512,7 @@ cmd_check() {
     echo "NO CAPABILITY: $host lacks $DEVICE ($detail). $(remote_hint "$DEVICE")" >&2
     exit "$EXIT_UNAVAILABLE"
   fi
+  if is_phone "$DEVICE"; then resolve_phone; fi
 }
 
 # tail_log FILE N: prints the last N lines of FILE (sanitized) to stderr.
@@ -549,6 +590,9 @@ take_guard() {
 cmd_start() {
   local ts rc pid ident i
   cmd_check
+  # A phone run always names its phone, so dev:device and screenshot use
+  # the declared phone and never pick another attached one themselves.
+  if is_phone "$DEVICE"; then TARGET="$PHONE_ID"; fi
   init_state
   trap start_cleanup EXIT
   trap 'exit 130' INT
@@ -936,7 +980,7 @@ if [ -n "${AGENTD_SESSION_ID:-}" ]; then
 fi
 
 case "$CMD" in
-  check)      cmd_check; echo "ok device=$DEVICE" ;;
+  check)      cmd_check; echo "ok device=$DEVICE${PHONE_ID:+ phone=$PHONE_ID}" ;;
   start)      cmd_start ;;
   wait)       cmd_wait ;;
   status)     cmd_status ;;

@@ -35,6 +35,11 @@ export DEVICE_RUN_POLL=0.1
 export DEVICE_RUN_STOP_TIMEOUT=5
 unset AGENTD_SESSION_ID REMOTE_TEST_LOCK_TTL REMOTE_TEST_LOCK_LEASE REMOTE_TEST_LOCK_GRACE REMOTE_TEST_DEVICE_CHECK DEVICE_RUN_LEASE DEV_DEVICE DEV_DEVICE_ID
 
+# This host's phone allow-list: the stub phones are declared.
+export REMOTE_TEST_PHONES_FILE="$ROOT/phones.tsv"
+printf 'android\temulator-5554\tStub Pixel 8a\nios\t00008110-ABC\tStub iPhone 14\n' > "$REMOTE_TEST_PHONES_FILE"
+chmod 644 "$REMOTE_TEST_PHONES_FILE"
+
 export STUB_STATE="$ROOT/stubstate"
 FAKE_BIN="$ROOT/fakebin"
 mkdir -p "$STUB_STATE" "$FAKE_BIN"
@@ -172,10 +177,11 @@ esac
 out="" prev=""
 for a; do [ "$prev" = --json-output ] && out="$a"; prev="$a"; done
 [ "$1 $2 $3" = "devicectl list devices" ] && [ -n "$out" ] || exit 64
-echo '{"result":{"devices":[{"hardwareProperties":{"platform":"iOS"},"connectionProperties":{"pairingState":"paired","tunnelState":"connected"}}]}}' > "$out"
+echo '{"result":{"devices":[{"hardwareProperties":{"platform":"iOS","udid":"00008110-ABC"},"connectionProperties":{"pairingState":"paired","tunnelState":"connected"}}]}}' > "$out"
 STUB
 
-# adb: version; devices (state in $STUB_STATE/adb: device, none);
+# adb: version; devices (state in $STUB_STATE/adb: device, none, or list:
+# the lines in $STUB_STATE/adbdevs);
 # [-s SERIAL] exec-out screencap -p.
 cat > "$FAKE_BIN/adb" <<'STUB'
 #!/usr/bin/env bash
@@ -185,7 +191,11 @@ case "${1:-}" in
   devices)
     state=$(cat "$STUB_STATE/adb" 2>/dev/null || echo device)
     echo "List of devices attached"
-    [ "$state" = none ] || printf 'emulator-5554\t%s\n' "$state"
+    if [ "$state" = list ]; then
+      cat "$STUB_STATE/adbdevs"
+    elif [ "$state" != none ]; then
+      printf 'emulator-5554\t%s\n' "$state"
+    fi
     echo ;;
   exec-out) printf '\211PNG\r\n\032\nfake-android' ;;
   *) exit 1 ;;
@@ -866,6 +876,59 @@ if wait_for 2 "$STUB_STATE/task.pid"; then
 else
   ok "failed start: task never ran"
 fi
+
+# --- phones: only the host's declared phones ------------------------------------
+OWNERS_PIXEL=5A010DLCH0034K
+adb_list() { stub adb list; printf '%s\n' "$1" > "$STUB_STATE/adbdevs"; }
+
+reset
+run check --device android-device
+expect_contains "phone check names the declared phone" "$OUT" "ok device=android-device phone=emulator-5554"
+run start --device android-device --settle 0
+expect_rc "android start without --target" 0
+check "phone start passes the declared phone as DEV_DEVICE_ID" "DEV_DEVICE_ID=$(env_field DEV_DEVICE_ID)" [ "$(env_field DEV_DEVICE_ID)" = emulator-5554 ]
+check "run file records the declared phone" "target=$(run_field target)" [ "$(run_field target)" = emulator-5554 ]
+run stop
+
+# The owner's Pixel 10 Pro alone: refused, naming the missing declared phone.
+reset
+adb_list "$(printf "%s\tdevice" "$OWNERS_PIXEL")"
+run check --device android-device
+expect_rc "owner's Pixel alone: check refused" 69
+run start --device android-device --settle 0
+expect_rc "owner's Pixel alone: start refused" 69
+expect_contains "owner's Pixel alone: names the missing phone" "$ERR" "missing: Stub Pixel 8a (emulator-5554)"
+expect_contains "owner's Pixel alone: names the ignored phone" "$ERR" "attached but not declared, never used: $OWNERS_PIXEL"
+expect_contains "owner's Pixel alone: remote hint" "$ERR" "remote-test.sh start --device android-device"
+check "owner's Pixel alone: no lock" "lock taken" [ ! -e "$REMOTE_TEST_LOCK_DIR/android-device" ]
+check "owner's Pixel alone: no run" "run file written" [ ! -e "$DEVICE_RUN_STATE_DIR/run" ]
+check "owner's Pixel alone: task never ran" "task ran" [ ! -e "$STUB_STATE/run.env" ]
+
+# Listed first, beside the declared phone: the declared one, also for screenshots.
+adb_list "$(printf '%s\tdevice\nemulator-5554\tdevice' "$OWNERS_PIXEL")"
+run start --device android-device --settle 0
+expect_rc "owner's Pixel listed first: start" 0
+check "owner's Pixel listed first: DEV_DEVICE_ID is the declared phone" "DEV_DEVICE_ID=$(env_field DEV_DEVICE_ID)" [ "$(env_field DEV_DEVICE_ID)" = emulator-5554 ]
+run screenshot
+expect_rc "owner's Pixel listed first: screenshot" 0
+check "owner's Pixel listed first: screenshot uses the declared phone" "adb serial $(cat "$STUB_STATE/adb.serial" 2>/dev/null)" [ "$(cat "$STUB_STATE/adb.serial" 2>/dev/null)" = emulator-5554 ]
+run stop
+
+# --target the owner's Pixel: refused even though it is attached.
+run start --device android-device --target "$OWNERS_PIXEL" --settle 0
+expect_rc "--target owner's Pixel: refused" 69
+expect_contains "--target owner's Pixel: not declared" "$ERR" "phone $OWNERS_PIXEL is not declared for this host"
+check "--target owner's Pixel: no lock" "lock taken" [ ! -e "$REMOTE_TEST_LOCK_DIR/android-device" ]
+
+# No allow-list: no phone at all.
+reset
+mv "$REMOTE_TEST_PHONES_FILE" "$ROOT/phones.saved"
+run check --device ios-device
+expect_rc "no allow-list: ios-device check refused" 69
+expect_contains "no allow-list: says how to sync" "$ERR" "sync-phones"
+mv "$ROOT/phones.saved" "$REMOTE_TEST_PHONES_FILE"
+run check
+expect_rc "no allow-list needed for the simulator" 0
 
 # --- phone screenshot needs our lock ----------------------------------------------
 reset

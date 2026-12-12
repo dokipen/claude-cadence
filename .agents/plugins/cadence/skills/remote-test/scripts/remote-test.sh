@@ -240,7 +240,7 @@ build_prompt() { # uses globals
     if [[ "$DEVICE" == "android-device" || "$DEVICE" == "ios-device" ]]; then
         # The one device lock (device-lock.sh); acquire also checks that the
         # phone is attached. Literal shell text for the remote agent.
-        phone="$step. Take the device lock: \`bash \$L acquire --device $DEVICE --wait 600\`. \$L is <skill base dir>/scripts/device-lock.sh if the skill is loaded, else skills/remote-test/scripts/device-lock.sh in the test worktree if this repo is claude-cadence; if neither exists, report BLOCKED (no device-lock.sh). Exit 69: report BLOCKED with its NOT ATTACHED line. Exit 75: report BUSY. The lease is 10 min: on long runs, \`bash \$L renew --device $DEVICE\` before it ends. Release when done, pass or fail: \`bash \$L release --device $DEVICE\`."$'\n'
+        phone="$step. Take the device lock: \`bash \$L acquire --device $DEVICE --wait 600\`. \$L is <skill base dir>/scripts/device-lock.sh if the skill is loaded, else skills/remote-test/scripts/device-lock.sh in the test worktree if this repo is claude-cadence; if neither exists, report BLOCKED (no device-lock.sh). Exit 69: report BLOCKED with its NOT ATTACHED line. Exit 75: report BUSY. Then \`P=\$(bash \$L phone --device $DEVICE)\` gives this host's declared phone (exit 69: BLOCKED). Use only \$P (DEV_DEVICE_ID or device-run.sh --target, adb -s, UDID), never another attached phone. The lease is 10 min: on long runs, \`bash \$L renew --device $DEVICE\` before it ends. Release when done, pass or fail: \`bash \$L release --device $DEVICE\`."$'\n'
         step=$((step + 1))
     fi
     cat <<EOF

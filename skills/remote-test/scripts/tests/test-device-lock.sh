@@ -58,7 +58,11 @@ cat > "$FAKE_BIN/adb" <<'STUB'
 state=$(cat "$STUB_STATE/adb" 2>/dev/null || echo device)
 [ "$state" = fail ] && exit 1
 echo "List of devices attached"
-[ "$state" = none ] || printf 'emulator-5554\t%s\n' "$state"
+if [ "$state" = list ]; then
+  cat "$STUB_STATE/adbdevs"
+elif [ "$state" != none ]; then
+  printf 'emulator-5554\t%s\n' "$state"
+fi
 echo
 STUB
 cat > "$FAKE_BIN/xcrun" <<'STUB'
@@ -69,7 +73,7 @@ for a; do [ "$prev" = --json-output ] && out="$a"; prev="$a"; done
 [ "$1 $2 $3" = "devicectl list devices" ] && [ -n "$out" ] || exit 64
 printf '%s\n' "$out" > "$STUB_STATE/xcrun.out"
 dev() {
-  printf '{"result":{"devices":[{"hardwareProperties":{"platform":"%s"},"connectionProperties":{"pairingState":"%s","tunnelState":"%s"}}]}}\n' "$1" "$2" "$3" > "$out"
+  printf '{"result":{"devices":[{"hardwareProperties":{"platform":"%s","udid":"%s"},"connectionProperties":{"pairingState":"%s","tunnelState":"%s"}}]}}\n' "$1" "${4:-00008110-STUBIPHONE01}" "$2" "$3" > "$out"
 }
 case "$mode" in
   fail) exit 1 ;;
@@ -79,12 +83,20 @@ case "$mode" in
   unpaired) dev iOS unpaired disconnected ;;
   unavailable) dev iOS paired unavailable ;;
   watch) dev watchOS paired connected ;;
+  owner) dev iOS paired connected 00008150-OWNERSPHONE ;;
+  list) cp "$STUB_STATE/xcrundevs" "$out" ;;
 esac
 STUB
 chmod +x "$FAKE_BIN/adb" "$FAKE_BIN/xcrun"
 export PATH="$FAKE_BIN:$PATH"
 stub() { printf '%s\n' "$2" > "$STUB_STATE/$1"; }
 stub_reset() { rm -f "$STUB_STATE"/*; }
+
+# This host's phone allow-list: the stub phones are declared.
+export REMOTE_TEST_PHONES_FILE="$ROOT/phones.tsv"
+DEFAULT_PHONES=$(printf 'android\temulator-5554\tStub Pixel 8a\nios\t00008110-STUBIPHONE01\tStub iPhone 14\n')
+phones() { printf '%s\n' "$1" > "$REMOTE_TEST_PHONES_FILE"; chmod 644 "$REMOTE_TEST_PHONES_FILE"; }
+phones "$DEFAULT_PHONES"
 
 LOCK="$REMOTE_TEST_LOCK_DIR/android-device"
 
@@ -463,7 +475,7 @@ for st in unauthorized offline none fail; do
 done
 stub adb unauthorized
 run acquire --owner alice
-expect_contains "android unauthorized: detail shows state" "$ERR" "emulator-5554 unauthorized"
+expect_contains "android unauthorized: detail shows state" "$ERR" "emulator-5554 (unauthorized)"
 
 # held by someone else and not attached: 69, not BUSY
 reset
@@ -516,6 +528,187 @@ xout=$(cat "$STUB_STATE/xcrun.out")
 check "ios malformed JSON: temp dir removed" "temp dir ${xout%/*} left" [ ! -e "${xout%/*}" ]
 REMOTE_TEST_DEVICE_CHECK=0 run acquire --device ios-device --owner alice
 expect_rc "ios: REMOTE_TEST_DEVICE_CHECK=0 skips the check" 0
+
+# --- phone allow-list: only declared phones are ever picked ----------------
+OWNERS_PIXEL=5A010DLCH0034K
+# rc_out RC OUT: the last run exited RC and printed OUT.
+rc_out() { [ "$RC" = "$1" ] && [ "$OUT" = "$2" ]; }
+adb_list() { stub adb list; printf '%s\n' "$1" > "$STUB_STATE/adbdevs"; }
+tab=$(printf '\t')
+
+# The owner's Pixel 10 Pro alone: never picked, and the missing phone is named.
+reset
+adb_list "$OWNERS_PIXEL${tab}device"
+run phone --device android-device
+expect_rc "owner's Pixel alone: phone refuses" 69
+expect_contains "owner's Pixel alone: names the missing declared phone" "$ERR" "missing: Stub Pixel 8a (emulator-5554)"
+expect_contains "owner's Pixel alone: names the ignored phone" "$ERR" "attached but not declared, never used: $OWNERS_PIXEL"
+check "owner's Pixel alone: nothing printed" "phone printed '$OUT'" [ -z "$OUT" ]
+run acquire --owner alice
+expect_rc "owner's Pixel alone: acquire refuses" 69
+expect_contains "owner's Pixel alone: acquire message" "$ERR" "NOT ATTACHED: android-device is not attached to "
+check "owner's Pixel alone: lock untouched" "lock dir created" [ ! -e "$LOCK" ]
+
+# The owner's Pixel listed first, beside a declared phone: the declared one.
+adb_list "$(printf '%s\tdevice\nemulator-5554\tdevice' "$OWNERS_PIXEL")"
+run phone --device android-device
+expect_rc "owner's Pixel listed first: phone" 0
+check "owner's Pixel listed first: picks the declared phone" "picked '$OUT'" [ "$OUT" = emulator-5554 ]
+expect_contains "owner's Pixel listed first: says it ignored it" "$ERR" "ignoring attached android phone(s) not declared for this host: $OWNERS_PIXEL"
+run acquire --owner alice
+expect_rc "owner's Pixel listed first: acquire" 0
+run release --owner alice
+
+# --id: an undeclared phone is refused even when attached.
+run phone --device android-device --id "$OWNERS_PIXEL"
+expect_rc "--id owner's Pixel: refused" 69
+expect_contains "--id owner's Pixel: not declared" "$ERR" "phone $OWNERS_PIXEL is not declared for this host"
+run phone --device android-device --id emulator-5554
+check "--id declared phone: printed" "printed '$OUT' (rc $RC)" rc_out 0 emulator-5554
+run phone --device android-device --id 'bad id'
+expect_rc "--id invalid: usage error" 2
+run phone --device ios-simulator
+expect_rc "phone on a simulator: usage error" 2
+
+# Declared order is the preference order.
+phones "$(printf 'android\tAAA111\tGalaxy A16\nandroid\tBBB222\tPixel 8a\n# comment\n\nios\t00008110-STUBIPHONE01\tStub iPhone 14')"
+adb_list "$(printf 'BBB222\tdevice\nAAA111\tdevice')"
+run phone --device android-device
+check "two declared attached: the first declared wins" "picked '$OUT'" [ "$OUT" = AAA111 ]
+adb_list "$(printf 'BBB222\tdevice\nAAA111\tunauthorized')"
+run phone --device android-device
+check "first declared unauthorized: the next one" "picked '$OUT'" [ "$OUT" = BBB222 ]
+adb_list "$(printf 'AAA111\toffline\n%s\tdevice' "$OWNERS_PIXEL")"
+run phone --device android-device
+expect_rc "declared phones unusable: refused" 69
+expect_contains "declared phones unusable: names both" "$ERR" "missing: Galaxy A16 (AAA111), Pixel 8a (BBB222)"
+expect_contains "declared phones unusable: shows the state" "$ERR" "seen but not usable: AAA111 (offline)"
+run phone --device android-device --id BBB222
+expect_rc "--id declared but not attached: refused" 69
+expect_contains "--id declared but not attached: names it" "$ERR" "declared android phone Pixel 8a (BBB222) is not attached"
+
+# The allow-list itself.
+phones "$DEFAULT_PHONES"
+rm -f "$REMOTE_TEST_PHONES_FILE"
+stub_reset
+run phone --device android-device
+expect_rc "no allow-list: phone refuses" 69
+expect_contains "no allow-list: says how to make one" "$ERR" "sync-phones --config"
+run acquire --owner alice
+expect_rc "no allow-list: acquire refuses" 69
+phones "$(printf 'ios\t00008110-STUBIPHONE01\tStub iPhone 14')"
+run phone --device android-device
+expect_rc "no android phone declared: refused" 69
+expect_contains "no android phone declared: says so" "$ERR" "no android phone is declared for this host"
+phones "$(printf 'android\temulator-5554\tX\nwindows\tabc\tY')"
+run phone --device android-device
+expect_rc "bad platform line: whole file refused" 69
+expect_contains "bad platform line: names the line" "$ERR" "line 2: platform must be ios or android"
+phones "$(printf 'android\temulator 5554\tX')"
+run phone --device android-device
+expect_rc "bad id line: refused" 69
+phones "$DEFAULT_PHONES"
+chmod 664 "$REMOTE_TEST_PHONES_FILE"
+run phone --device android-device
+expect_rc "group-writable allow-list: refused" 69
+expect_contains "group-writable allow-list: says why" "$ERR" "writable by group or others"
+phones "$DEFAULT_PHONES"
+mv "$REMOTE_TEST_PHONES_FILE" "$ROOT/phones.real"
+ln -s "$ROOT/phones.real" "$REMOTE_TEST_PHONES_FILE"
+run phone --device android-device
+expect_rc "symlinked allow-list: refused" 69
+rm -f "$REMOTE_TEST_PHONES_FILE"; mv "$ROOT/phones.real" "$REMOTE_TEST_PHONES_FILE"
+REMOTE_TEST_PHONES_FILE=relative/phones.tsv run phone --device android-device
+expect_rc "relative allow-list path: refused" 1
+
+# REMOTE_TEST_DEVICE_CHECK=0 skips looking at the phones, not the allow-list.
+stub adb none
+REMOTE_TEST_DEVICE_CHECK=0 run phone --device android-device
+check "check skipped: first declared phone" "printed '$OUT' (rc $RC)" rc_out 0 emulator-5554
+REMOTE_TEST_DEVICE_CHECK=0 run phone --device android-device --id "$OWNERS_PIXEL"
+expect_rc "check skipped: undeclared --id still refused" 69
+
+# iOS: the owner's iPhone alone, then beside the declared one.
+stub_reset
+stub xcrun owner
+run phone --device ios-device
+expect_rc "ios owner's iPhone alone: refused" 69
+expect_contains "ios owner's iPhone alone: names the missing iPhone" "$ERR" "missing: Stub iPhone 14 (00008110-STUBIPHONE01)"
+run acquire --device ios-device --owner alice
+expect_rc "ios owner's iPhone alone: acquire refuses" 69
+stub xcrun list
+cat > "$STUB_STATE/xcrundevs" <<'JSON'
+{"result":{"devices":[
+ {"hardwareProperties":{"platform":"iOS","udid":"00008150-OWNERSPHONE"},"connectionProperties":{"pairingState":"paired","tunnelState":"connected"}},
+ {"hardwareProperties":{"platform":"iOS","reality":"simulated","udid":"00008110-STUBIPHONE01"},"connectionProperties":{"pairingState":"paired","tunnelState":"connected"}},
+ {"hardwareProperties":{"platform":"iOS","reality":"physical","udid":"00008110-STUBIPHONE01"},"connectionProperties":{"pairingState":"paired","tunnelState":"connected"}}
+]}}
+JSON
+run phone --device ios-device
+check "ios owner's iPhone listed first: picks the declared one" "picked '$OUT' (rc $RC)" rc_out 0 00008110-STUBIPHONE01
+expect_contains "ios: says it ignored the owner's iPhone" "$ERR" "00008150-OWNERSPHONE"
+cat > "$STUB_STATE/xcrundevs" <<'JSON'
+{"result":{"devices":[
+ {"hardwareProperties":{"platform":"iOS","reality":"simulated","udid":"00008110-STUBIPHONE01"},"connectionProperties":{"pairingState":"paired","tunnelState":"connected"}}
+]}}
+JSON
+run phone --device ios-device
+expect_rc "ios: a simulator with the declared UDID does not count" 69
+stub_reset
+
+# --- sync-phones: the allow-list from runners.yaml --------------------------
+if command -v yq >/dev/null 2>&1 || mise exec yq -- yq --version >/dev/null 2>&1; then
+  cat > "$ROOT/runners.yaml" <<'YAML'
+owner: dokipen
+hosts:
+  office-mac:
+    labels: [ios-device, android-device]
+    phones:
+      ios:
+        - {id: "00008110-STUBIPHONE01", name: iPhone 14}
+      android:
+        - {id: "44091JEKB04711", name: Pixel 8a}
+        - {id: "RZCY31DLCZN", name: Galaxy A16}
+  bare-mac:
+    labels: [xcode]
+  dup-mac:
+    phones:
+      android:
+        - {id: "AAA"}
+        - {id: "AAA"}
+  bad-mac:
+    phones:
+      windows:
+        - {id: "AAA"}
+YAML
+  SYNCED="$ROOT/synced/phones.tsv"
+  REMOTE_TEST_PHONES_FILE="$SYNCED" run sync-phones --config "$ROOT/runners.yaml" --host office-mac
+  expect_rc "sync-phones: writes the host's phones" 0
+  expect_contains "sync-phones: summary" "$OUT" "wrote 3 phone(s) for host office-mac"
+  check "sync-phones: file lines" "got: $(grep -v '^#' "$SYNCED" 2>/dev/null | tr '\t\n' '|;')" \
+    [ "$(grep -v '^#' "$SYNCED" | tr '\t\n' '|;')" = "ios|00008110-STUBIPHONE01|iPhone 14;android|44091JEKB04711|Pixel 8a;android|RZCY31DLCZN|Galaxy A16;" ]
+  check "sync-phones: file is private" "group or others can read $SYNCED" [ -z "$(find "$SYNCED" \( -perm -0040 -o -perm -0004 -o -perm -0020 -o -perm -0002 \) 2>/dev/null)" ]
+  adb_list "$(printf '%s\tdevice\nRZCY31DLCZN\tdevice' "$OWNERS_PIXEL")"
+  REMOTE_TEST_PHONES_FILE="$SYNCED" run phone --device android-device
+  check "sync-phones: phone uses the synced list" "picked '$OUT' (rc $RC)" rc_out 0 RZCY31DLCZN
+  stub_reset
+  REMOTE_TEST_PHONES_FILE="$SYNCED" run sync-phones --config "$ROOT/runners.yaml" --host nowhere
+  expect_rc "sync-phones: unknown host" 1
+  REMOTE_TEST_PHONES_FILE="$SYNCED" run sync-phones --config "$ROOT/runners.yaml" --host dup-mac
+  expect_rc "sync-phones: duplicate id" 1
+  REMOTE_TEST_PHONES_FILE="$SYNCED" run sync-phones --config "$ROOT/runners.yaml" --host bad-mac
+  expect_rc "sync-phones: bad platform" 1
+  check "sync-phones: a failed sync keeps the old list" "list changed" grep -q RZCY31DLCZN "$SYNCED"
+  REMOTE_TEST_PHONES_FILE="$SYNCED" run sync-phones --config "$ROOT/runners.yaml" --host bare-mac
+  expect_rc "sync-phones: host without phones" 0
+  expect_contains "sync-phones: warns about no phones" "$ERR" "declares no phones"
+  REMOTE_TEST_PHONES_FILE="$SYNCED" run phone --device android-device
+  expect_rc "sync-phones: empty list, no phone usable" 69
+  run sync-phones --host office-mac
+  expect_rc "sync-phones: needs --config" 2
+else
+  echo "SKIP: sync-phones tests (no yq on PATH or through mise)"
+fi
 
 # other device names are not checked
 reset
