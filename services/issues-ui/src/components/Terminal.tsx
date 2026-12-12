@@ -461,6 +461,8 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     const container = containerRef.current;
     if (!container) return;
 
+    // Caps the wheel input from one fling; the excess of that event is dropped.
+    const MAX_WHEEL_LINES_PER_EVENT = 20;
     let lastTouchY = 0;
     // Fraction of a line carried between touchmove events, so slow swipes
     // (under a line per event) still add up.
@@ -475,7 +477,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     const cellAt = (term: XTerm, clientX: number, clientY: number) => {
       const screenEl = term.element?.querySelector(".xterm-screen") ?? container;
       const rect = screenEl.getBoundingClientRect();
-      const clamp = (v: number, max: number) => Math.min(Math.max(v, 1), max);
+      const clamp = (v: number, max: number) => (Number.isFinite(v) ? Math.min(Math.max(v, 1), max) : 1);
       const col = rect.width > 0 ? Math.floor(((clientX - rect.left) / rect.width) * term.cols) + 1 : 1;
       const row = rect.height > 0 ? Math.floor(((clientY - rect.top) / rect.height) * term.rows) + 1 : 1;
       return { col: clamp(col, term.cols), row: clamp(row, term.rows) };
@@ -502,13 +504,15 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
       if (lines === 0) return;
       pendingLines -= lines;
 
-      if (term.modes.mouseTrackingMode !== "none" && sgrMouseRef.current?.enabled) {
+      // X10 mode (9) never reports the wheel, so only 1000/1002/1003 get wheel input.
+      const mode = term.modes.mouseTrackingMode;
+      if ((mode === "vt200" || mode === "drag" || mode === "any") && sgrMouseRef.current?.enabled) {
         // Finger down (lines < 0) → wheel up, toward older content.
         const { col, row } = cellAt(term, touch.clientX, touch.clientY);
         const seq = sgrWheelSequence(lines < 0 ? "up" : "down", col, row);
         const ws = wsRef.current;
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(CMD_INPUT + seq.repeat(Math.abs(lines)));
+          ws.send(CMD_INPUT + seq.repeat(Math.min(Math.abs(lines), MAX_WHEEL_LINES_PER_EVENT)));
         }
       } else {
         term.scrollLines(lines);

@@ -57,6 +57,12 @@ describe("trackSgrMouse", () => {
     expect(term.modes.mouseTrackingMode).toBe("none");
   });
 
+  it("stays on after a soft reset (DECSTR), as xterm keeps mouse modes then", async () => {
+    await write(term, "\x1b[?1000;1006h\x1b[!p");
+    expect(tracker.enabled).toBe(true);
+    expect(term.modes.mouseTrackingMode).toBe("vt200");
+  });
+
   it("stops tracking once disposed", async () => {
     tracker.dispose();
     await write(term, "\x1b[?1006h");
