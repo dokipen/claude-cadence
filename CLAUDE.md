@@ -23,6 +23,7 @@ An issue-driven, multi-agent development workflow plugin for Claude Code.
 - `device-run` — Run the project's app on this host's simulator or an attached phone through `mise run dev:device`, with screenshots (phones under the shared device lock; only the host's declared pipeline phones)
 - `headless-browser` — Per-session headless Chromium and Playwright MCP for Linux agentd hosts, with human takeover over an SSH tunnel
 - `release-train` — Release status and the release hold (`RELEASE_HOLD`) for mobile apps on the `dokipen/mobile-pipeline` contract; never submits, promotes or resumes a release
+- `host-cleanup` — Diagnose and fix disk/memory pressure on Linux agentd + self-hosted runner hosts: no-sudo triage, then read-only report and cleanup scripts the owner runs with sudo; runner/volume removal only with the owner's OK
 
 ### Agents (6 core specialists)
 - `code-reviewer` — PR reviews, code quality, best practices
