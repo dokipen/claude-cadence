@@ -133,7 +133,11 @@ describe("nested runs (#856)", () => {
 
   afterEach(() => {
     // Kill whatever a failing test left, so a regression doesn't leak on the dev machine.
-    for (const target of [runPid !== undefined ? -runPid : undefined, serverPid !== undefined ? -serverPid : undefined]) {
+    // The run's group is ours (detached) and its workers can outlive the runner, so
+    // it is always killed. The server or stand-in has no children: only if alive.
+    const targets = [runPid !== undefined ? -runPid : undefined];
+    if (serverPid !== undefined && isAlive(serverPid)) targets.push(-serverPid);
+    for (const target of targets) {
       if (target === undefined) continue;
       try {
         process.kill(target, "SIGKILL");
@@ -194,10 +198,12 @@ describe("nested runs (#856)", () => {
     run.stderr!.on("data", (d: Buffer) => (output += d.toString()));
     const exited = exitOf(run);
     expect(await within(exited, 60_000), "nested run did not exit").toBe(true);
+    // Read before any assertion, so afterEach can kill the stand-in if teardown didn't.
+    const standinFile = join(dir, "standin.pid");
+    if (existsSync(standinFile)) serverPid = Number(readFileSync(standinFile, "utf8"));
+    expect(serverPid, "leak fixture never reported its stand-in pid").toBeDefined();
     expect(await exited).not.toBe(0);
-    const match = output.match(/still running and have been killed:\s+(\d+) /);
-    expect(match, output).not.toBeNull();
-    serverPid = Number(match![1]);
-    expect(await survivors([serverPid])).toEqual([]);
+    expect(output).toMatch(new RegExp(`still running and have been killed:\\s+${serverPid} `));
+    expect(await survivors([serverPid!])).toEqual([]);
   });
 });

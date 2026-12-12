@@ -82,7 +82,10 @@ export function startedServerPids(): number[] {
  * server on a temp SQLite DB has nothing to flush.
  */
 function killServer(pid: number): void {
-  // Once killed, never signal that pgid again: the pid could be reused.
+  // Once killed, never signal that pgid again: the pid could be reused. (A server
+  // whose leader crashed stays listed until killed, so its group is signalled once
+  // more at cleanup; a pgid can't be reused while any member lives, so the only
+  // exposure is a fully dead group whose id was reassigned in between.)
   if (!liveServers.delete(pid)) return;
   try {
     process.kill(-pid, "SIGKILL");
