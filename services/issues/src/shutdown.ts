@@ -30,7 +30,6 @@ export function installShutdownHandlers(deps: ShutdownDeps): (signal: NodeJS.Sig
         log(`Shutdown did not finish within ${timeoutMs} ms, exiting`);
         exit(1);
       }, timeoutMs);
-      hardStop.unref();
       try {
         for (const step of deps.steps) await step();
         clearTimeout(hardStop);

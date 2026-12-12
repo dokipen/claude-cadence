@@ -28,13 +28,22 @@ const server = new ApolloServer({
 const port = parseInt(process.env.PORT || "4000", 10);
 
 let cleanup: CleanupSchedule | undefined;
+// Apollo's stop() throws while the server is still starting, so a signal that
+// arrives before listen completes skips it (exiting ends the half-started server).
+let started = false;
 
 // Installed before the server listens, so a SIGTERM/SIGINT that arrives as soon as
 // it is up (or reads "Server ready") is never left to Node's default action.
 // startStandaloneServer adds Apollo's drain plugin, so server.stop() also closes
 // the HTTP server (idle connections at once, in-flight requests drained).
 installShutdownHandlers({
-  steps: [() => cleanup?.stop(), () => server.stop(), () => prisma.$disconnect()],
+  steps: [
+    () => cleanup?.stop(),
+    async () => {
+      if (started) await server.stop();
+    },
+    () => prisma.$disconnect(),
+  ],
 });
 
 const { url } = await startStandaloneServer(server, {
@@ -60,6 +69,7 @@ const { url } = await startStandaloneServer(server, {
   },
 });
 
+started = true;
 cleanup = startCleanupSchedule(prisma);
 
 console.log(`Server ready at ${url}`);

@@ -64,7 +64,7 @@ spawn "$WS/services/issues/src/index.ts"; polite=$LAST
 spawn "$WS/stubborn.js" stubborn; stubborn=$LAST
 spawn "$OTHER/services/issues/src/index.ts"; other=$LAST   # runner-10: prefix-alike path
 spawn "$WORK/runner-1/wsx/index.ts"; sibling=$LAST          # same text, no trailing /
-perl -e 'select(undef,undef,undef,0.3)'
+sleep 0.3
 
 start=$SECONDS
 if run "$WS" 2; then ok "exits 0 after killing"; else bad "exits 0 after killing"; fi
@@ -76,18 +76,27 @@ if alive "$other" && alive "$sibling"; then ok "leaves processes outside the wor
 
 # 3. Polite processes only: no SIGKILL needed.
 spawn "$WS/a.js"; a=$LAST
-perl -e 'select(undef,undef,undef,0.3)'
+sleep 0.3
 if run "$WS" 5 && ! alive "$a" && ! grep -q SIGKILL "$WORK/out"; then ok "no SIGKILL when SIGTERM is enough"; else bad "no SIGKILL when SIGTERM is enough"; fi
+
+# 3a. Run by an absolute path under the workspace, it doesn't kill its own scans.
+mkdir -p "$WS/.github/scripts"
+cp "$SCRIPT" "$WS/.github/scripts/"
+spawn "$WS/abs.js"; abs=$LAST
+sleep 0.3
+guard "$WS"
+if KILL_DIR="$WS" KILL_GRACE_SECONDS=2 bash "$WS/.github/scripts/kill-workspace-processes.sh" >"$WORK/out" 2>&1 \
+  && grep -q "done" "$WORK/out" && ! alive "$abs"; then ok "works when run by an absolute path under the workspace"; else bad "works when run by an absolute path under the workspace"; fi
 
 # 3b. The dry run lists exactly the matching processes and signals nothing.
 spawn "$WS/dry.js"; dry=$LAST
-perl -e 'select(undef,undef,undef,0.3)'
+sleep 0.3
 guard "$WS"
 if [ "$(KILL_DRY_RUN=1 KILL_DIR="$WS" bash "$SCRIPT")" = "$dry" ] && alive "$dry"; then ok "dry run lists the match and kills nothing"; else bad "dry run lists the match and kills nothing"; fi
 kill -KILL "$dry" 2>/dev/null || true
 
 # 4. Refuses an empty, relative or root directory.
-for d in "" "relative/ws" "/"; do
+for d in "" "relative/ws" "/" "/usr" "/a/b"; do
   if KILL_DIR="$d" GITHUB_WORKSPACE="" bash "$SCRIPT" >"$WORK/out" 2>&1; then
     bad "refuses KILL_DIR='$d'"
   else
