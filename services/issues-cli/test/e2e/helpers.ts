@@ -336,9 +336,12 @@ function execCliProcess(serverUrl: string, args: string[], opts: ExecCliOptions)
     ...(opts.authToken ? { ISSUES_AUTH_TOKEN: opts.authToken } : {}),
   });
 
+  // node with issues-cli's own tsx loader, not `npx tsx`: from a cwd outside
+  // issues-cli (project-inference tests) npx can't see the local tsx and fetches
+  // the latest from the registry, which fails offline or on a fresh release (#858).
   return spawn(
-    "npx",
-    ["tsx", join(ISSUES_CLI_DIR, "src", "index.ts"), ...args],
+    process.execPath,
+    ["--import", TSX_LOADER, join(ISSUES_CLI_DIR, "src", "index.ts"), ...args],
     {
       env,
       cwd: opts.cwd ?? ISSUES_CLI_DIR,
