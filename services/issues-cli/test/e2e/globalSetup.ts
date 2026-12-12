@@ -47,9 +47,9 @@ export async function setup({ provide }: { provide: (key: string, value: unknown
   mkdirSync(serverPidDir);
   provide("serverPidDir", serverPidDir);
 
-  return () => {
+  return async () => {
     // Runs after every test file is done: no test server may still be running.
-    const leaked = leakedServers(serverPidDir);
+    const leaked = await leakedServers(serverPidDir);
     try {
       rmSync(templateDir, { recursive: true, force: true });
     } catch {
@@ -65,35 +65,50 @@ export async function setup({ provide }: { provide: (key: string, value: unknown
 }
 
 const SERVER_ENTRY = join(ISSUES_SERVICE_DIR, "src", "index.ts");
+// Only harness-started servers carry this preload (helpers.ts), so a developer's own
+// server or editor on src/index.ts never matches.
+const SERVER_PRELOAD = "exit-with-parent.mjs";
+
+/** Command line of pid, or undefined if there is no such process. */
+function commandOf(pid: number): string | undefined {
+  try {
+    return execFileSync("ps", ["-ww", "-o", "command=", "-p", String(pid)], {
+      encoding: "utf8",
+      env: buildChildEnv({}),
+    }).trim();
+  } catch {
+    return undefined; // ps exits 1: no such process
+  }
+}
+
+function isTestServer(command: string | undefined): command is string {
+  return command !== undefined && command.includes(SERVER_ENTRY) && command.includes(SERVER_PRELOAD);
+}
 
 /**
- * Recorded server pids that are still running this checkout's issues server.
- * Each one is SIGKILLed (with its process group) and returned as "pid command".
- * A pid whose command is something else was reused by another process: left alone.
+ * Recorded server pids still running this checkout's test server, each returned as
+ * "pid command" after its process group is SIGKILLed. A pid running anything else
+ * was reused by another process and is left alone. A match is re-checked for up to
+ * 300 ms first, so a server SIGKILLed a moment ago isn't reported.
  */
-function leakedServers(pidDir: string): string[] {
-  const leaked: string[] = [];
+async function leakedServers(pidDir: string): Promise<string[]> {
+  let candidates: { pid: number; command: string }[] = [];
   for (const name of readdirSync(pidDir)) {
+    if (!/^\d+$/.test(name)) continue;
     const pid = Number(name);
-    if (!Number.isInteger(pid) || pid <= 0) continue;
-    let command: string;
-    try {
-      command = execFileSync("ps", ["-ww", "-o", "command=", "-p", String(pid)], {
-        encoding: "utf8",
-        env: buildChildEnv({}),
-      }).trim();
-    } catch {
-      continue; // ps exits 1: no such process
-    }
-    if (!command.includes(SERVER_ENTRY)) continue;
-    for (const target of [-pid, pid]) {
-      try {
-        process.kill(target, "SIGKILL");
-      } catch {
-        // already gone
-      }
-    }
-    leaked.push(`${pid} ${command}`);
+    const command = commandOf(pid);
+    if (isTestServer(command)) candidates.push({ pid, command });
   }
-  return leaked;
+  for (let i = 0; i < 3 && candidates.length > 0; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    candidates = candidates.filter((c) => isTestServer(commandOf(c.pid)));
+  }
+  for (const { pid } of candidates) {
+    try {
+      process.kill(-pid, "SIGKILL"); // spawned detached: pid is its group id
+    } catch {
+      // already gone
+    }
+  }
+  return candidates.map((c) => `${c.pid} ${c.command}`);
 }

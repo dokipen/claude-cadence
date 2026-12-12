@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -48,7 +48,54 @@ async function survivors(pids: number[], ms = 5_000): Promise<number[]> {
   return pids.filter(isAlive);
 }
 
+function psField(pid: number, field: "command" | "pgid"): string {
+  return execFileSync("ps", ["-ww", "-o", `${field}=`, "-p", String(pid)], {
+    encoding: "utf8",
+    env: buildChildEnv({}),
+  }).trim();
+}
+
+/** Run a nested vitest on one fixture (see abort-fixture.config.ts) in `home`. */
+function spawnNestedRun(home: string, fixture: string): ChildProcess {
+  return spawn(
+    process.execPath,
+    [join(CLI_DIR, "node_modules", "vitest", "vitest.mjs"), "run", "--config", "test/e2e/abort-fixture.config.ts", fixture],
+    {
+      cwd: CLI_DIR,
+      // TMPDIR too: a killed run skips its teardown, and its template DB dir then
+      // goes away with `home` instead of piling up in the real temp dir.
+      env: buildChildEnv({ HOME: home, USERPROFILE: home, TMPDIR: home }),
+      stdio: ["ignore", "pipe", "pipe"],
+      // Own process group, so a test can signal the whole run (runner and workers) at once.
+      detached: true,
+    },
+  );
+}
+
+function exitOf(run: ChildProcess): Promise<number | null> {
+  return new Promise((r) => run.on("exit", (code) => r(code)));
+}
+
+/** Resolves false if `p` doesn't settle within `ms`. */
+function within(p: Promise<unknown>, ms: number): Promise<boolean> {
+  return Promise.race([p.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), ms))]);
+}
+
 describe("test server lifecycle (#856)", () => {
+  it("runs the server as node --import tsx with the watchdog, as its own process group", async () => {
+    const server = await createTestServer();
+    try {
+      const command = psField(server.pid, "command");
+      expect(command).not.toMatch(/\bnpx\b|npm exec/);
+      expect(command).toContain("--import tsx");
+      expect(command).toContain("exit-with-parent.mjs");
+      // Group leader, so killing -pid takes everything it starts.
+      expect(Number(psField(server.pid, "pgid"))).toBe(server.pid);
+    } finally {
+      server.cleanup();
+    }
+  });
+
   it("cleanup() kills the whole server process tree", async () => {
     const server = await createTestServer();
     const tree = processTree(server.pid);
@@ -56,6 +103,9 @@ describe("test server lifecycle (#856)", () => {
     expect(await survivors(tree)).toEqual([]);
   });
 
+  // Checks the rejection and that nothing survives. The server is already dead
+  // when the helper sees the exit, so this can't tell whether the helper killed it;
+  // the timeout case below covers the kill on a failed start.
   it("a server that exits during startup leaves no process behind", async () => {
     const before = startedServerPids().length;
     // An out-of-range port makes listen() throw, so the server exits non-zero.
@@ -67,76 +117,87 @@ describe("test server lifecycle (#856)", () => {
 
   it("a server that does not start in time leaves no process behind", async () => {
     const before = startedServerPids().length;
-    await expect(createTestServer({ startTimeoutMs: 1 })).rejects.toThrow(/did not start within 1 ms/);
+    // Far less than tsx's startup time, so the timeout always wins.
+    await expect(createTestServer({ startTimeoutMs: 50 })).rejects.toThrow(/did not start within 50 ms/);
     const started = startedServerPids().slice(before);
     expect(started).toHaveLength(1);
     expect(await survivors(started)).toEqual([]);
   });
 });
 
-// Interrupting a run: start a nested vitest on abort-fixture.ts, which starts a
-// server, reports its pid and then hangs; kill the run and check the server is gone.
-describe("an interrupted test run leaves no server behind (#856)", () => {
+// Nested runs: a fresh vitest on one fixture, in its own temp HOME and TMPDIR.
+describe("nested runs (#856)", () => {
   let dir: string | undefined;
   let runPid: number | undefined;
+  let serverPid: number | undefined;
 
   afterEach(() => {
-    if (runPid !== undefined) {
+    // Kill whatever a failing test left, so a regression doesn't leak on the dev machine.
+    for (const target of [runPid !== undefined ? -runPid : undefined, serverPid !== undefined ? -serverPid : undefined]) {
+      if (target === undefined) continue;
       try {
-        process.kill(-runPid, "SIGKILL");
+        process.kill(target, "SIGKILL");
       } catch {
         // already gone
       }
     }
-    runPid = undefined;
+    runPid = serverPid = undefined;
     if (dir) rmSync(dir, { recursive: true, force: true });
     dir = undefined;
   });
 
-  async function startHangingRun(): Promise<{ serverPid: number; exited: Promise<void> }> {
+  // abort-fixture.ts starts a server, writes its pid to $HOME/server.pid and hangs.
+  async function startHangingRun(): Promise<{ serverPid: number; exited: Promise<number | null> }> {
     dir = mkdtempSync(join(tmpdir(), "issues-e2e-abort-"));
-    // The fixture writes the server pid to $HOME/server.pid.
     const pidFile = join(dir, "server.pid");
-    const run = spawn(
-      process.execPath,
-      [join(CLI_DIR, "node_modules", "vitest", "vitest.mjs"), "run", "--config", "test/e2e/abort-fixture.config.ts"],
-      {
-        cwd: CLI_DIR,
-        env: buildChildEnv({ HOME: dir, USERPROFILE: dir }),
-        stdio: "ignore",
-        // Own process group, so a test can signal the whole run (runner and workers) at once.
-        detached: true,
-      },
-    );
+    const run = spawnNestedRun(dir, "abort-fixture");
     runPid = run.pid;
-    const exited = new Promise<void>((r) => run.on("exit", () => r()));
+    const exited = exitOf(run);
     const ready = await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "", 45_000);
     expect(ready, "nested run never reported its server pid").toBe(true);
-    const serverPid = Number(readFileSync(pidFile, "utf8"));
+    serverPid = Number(readFileSync(pidFile, "utf8"));
     expect(isAlive(serverPid)).toBe(true);
     return { serverPid, exited };
   }
 
+  async function expectGone(pid: number, exited: Promise<number | null>): Promise<void> {
+    expect(await within(exited, 30_000), "nested run did not exit").toBe(true);
+    expect(await survivors([pid])).toEqual([]);
+  }
+
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    it(`${signal} to the runner alone`, { timeout: 90_000 }, async () => {
+    it(`${signal} to the runner alone leaves no server behind`, { timeout: 90_000 }, async () => {
       const { serverPid, exited } = await startHangingRun();
       process.kill(runPid!, signal);
-      await exited;
-      expect(await survivors([serverPid])).toEqual([]);
+      await expectGone(serverPid, exited);
     });
   }
 
-  it("SIGINT to the runner and its workers (Ctrl-C in a terminal)", { timeout: 90_000 }, async () => {
+  it("SIGINT to the runner and its workers (Ctrl-C in a terminal) leaves no server behind", { timeout: 90_000 }, async () => {
     const { serverPid, exited } = await startHangingRun();
     process.kill(-runPid!, "SIGINT");
-    await exited;
-    expect(await survivors([serverPid])).toEqual([]);
+    await expectGone(serverPid, exited);
   });
 
-  it("SIGKILL to the runner and its workers (no handler gets to run)", { timeout: 90_000 }, async () => {
+  it("SIGKILL to the runner and its workers (no handler gets to run) leaves no server behind", { timeout: 90_000 }, async () => {
     const { serverPid, exited } = await startHangingRun();
     process.kill(-runPid!, "SIGKILL");
-    await exited;
+    await expectGone(serverPid, exited);
+  });
+
+  it("teardown fails the run and kills a server that is still running", { timeout: 90_000 }, async () => {
+    dir = mkdtempSync(join(tmpdir(), "issues-e2e-leak-"));
+    const run = spawnNestedRun(dir, "leak-fixture");
+    runPid = run.pid;
+    let output = "";
+    run.stdout!.on("data", (d: Buffer) => (output += d.toString()));
+    run.stderr!.on("data", (d: Buffer) => (output += d.toString()));
+    const exited = exitOf(run);
+    expect(await within(exited, 60_000), "nested run did not exit").toBe(true);
+    expect(await exited).not.toBe(0);
+    const match = output.match(/still running and have been killed:\s+(\d+) /);
+    expect(match, output).not.toBeNull();
+    serverPid = Number(match![1]);
     expect(await survivors([serverPid])).toEqual([]);
   });
 });

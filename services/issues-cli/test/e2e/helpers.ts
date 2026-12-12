@@ -63,8 +63,9 @@ export interface TestServerOptions {
 // the worker that started it is gone, even if that worker was SIGKILLed.
 const EXIT_WITH_PARENT = pathToFileURL(join(__dirname, "exit-with-parent.mjs")).href;
 
-// Servers this worker started that may still be running. Each pid is also a process
-// group id (detached spawn), so killing -pid takes the whole tree.
+// Servers this worker started and has not killed yet. Each pid is also a process
+// group id (detached spawn), so killing -pid takes the whole tree. POSIX only, like
+// the rest of this harness (process groups, negative-pid kill).
 const liveServers = new Set<number>();
 // Every server pid this worker has started, for tests that check none survive.
 const startedServers: number[] = [];
@@ -81,7 +82,8 @@ export function startedServerPids(): number[] {
  * server on a temp SQLite DB has nothing to flush.
  */
 function killServer(pid: number): void {
-  liveServers.delete(pid);
+  // Once killed, never signal that pgid again: the pid could be reused.
+  if (!liveServers.delete(pid)) return;
   try {
     process.kill(-pid, "SIGKILL");
   } catch {
@@ -249,8 +251,9 @@ async function startServer(tmpDir: string, opts: TestServerOptions): Promise<Tes
       fail(`Server process error: ${err.message}`);
     });
 
+    // The pid stays in liveServers after the leader exits: anything it left in
+    // its group is still killed by cleanup or the exit hooks.
     serverProcess.on("exit", (code, signal) => {
-      liveServers.delete(pid!);
       fail(`Server exited before it was ready (code ${code}, signal ${signal})`);
     });
   });
