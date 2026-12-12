@@ -75,6 +75,10 @@ Sessions use only the phones declared as the host's **pipeline phones**, never a
    bash "$LOCK" sync-phones --config <mobile-pipeline checkout>/runners.yaml --host bobs-macbook-pro
    ```
 
+In `runners.yaml`, quote ids as strings (`id: "44091JEKB04711"`) so YAML doesn't read one as a number. iPhone UDIDs match in any case; adb serials must match exactly.
+
+Like the lock, the allow-list is cooperative. Its ownership and mode checks stop other users and accidents, not a session running as the same user, which could rewrite it or set `REMOTE_TEST_PHONES_FILE` / `REMOTE_TEST_DEVICE_CHECK=0`. Never do either to reach a phone that isn't declared. If the phone you need isn't declared, report BLOCKED and let the owner decide.
+
 `bash "$LOCK" phone --device <D>` prints the id of the phone to use: the first declared phone that is attached and usable. Attached phones that aren't declared are never printed; stderr names them as ignored. `--id ID` checks a specific phone, which must be declared. Exit 69 (`NOT ATTACHED: ...`) names the declared phones that are missing. Pass the id to whatever drives the phone: `DEV_DEVICE_ID` (the `device-run` skill does this itself), `adb -s <id>`, or the UDID for iOS tools. The lock names stay `ios-device` / `android-device`: one lock per platform per host.
 
 ## Choosing the host

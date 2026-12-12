@@ -914,6 +914,22 @@ expect_rc "owner's Pixel listed first: screenshot" 0
 check "owner's Pixel listed first: screenshot uses the declared phone" "adb serial $(cat "$STUB_STATE/adb.serial" 2>/dev/null)" [ "$(cat "$STUB_STATE/adb.serial" 2>/dev/null)" = emulator-5554 ]
 run stop
 
+# screenshot needs the run's phone, still declared: no adb/iOS tool fallback.
+run start --device android-device --settle 0
+expect_rc "screenshot guard: start" 0
+sed -i.bak 's/^target=.*/target=/' "$DEVICE_RUN_STATE_DIR/run"; rm -f "$DEVICE_RUN_STATE_DIR/run.bak"
+rm -f "$STUB_STATE/adb.serial"
+run screenshot
+expect_rc "screenshot of a phone run with no recorded phone: refused" 1
+expect_contains "no recorded phone: says to restart" "$ERR" "records no phone"
+check "no recorded phone: adb never asked for a screenshot" "adb called" [ ! -e "$STUB_STATE/adb.serial" ]
+sed -i.bak "s/^target=.*/target=$OWNERS_PIXEL/" "$DEVICE_RUN_STATE_DIR/run"; rm -f "$DEVICE_RUN_STATE_DIR/run.bak"
+run screenshot
+expect_rc "screenshot of an undeclared recorded phone: refused" 69
+check "undeclared recorded phone: adb never asked for a screenshot" "adb called" [ ! -e "$STUB_STATE/adb.serial" ]
+sed -i.bak 's/^target=.*/target=emulator-5554/' "$DEVICE_RUN_STATE_DIR/run"; rm -f "$DEVICE_RUN_STATE_DIR/run.bak"
+run stop
+
 # --target the owner's Pixel: refused even though it is attached.
 run start --device android-device --target "$OWNERS_PIXEL" --settle 0
 expect_rc "--target owner's Pixel: refused" 69

@@ -69,7 +69,9 @@
 # logs        Prints the tail of the current (or last) run's log.
 # renew       Phones: renews the device lock with the run's owner and lease.
 # screenshot  Takes a screenshot of the running app's device and prints its
-#             absolute path as the last line. ios-simulator: xcrun simctl io;
+#             absolute path as the last line. A phone run must record its
+#             phone, which must still be declared and attached (else exit 1
+#             or 69). ios-simulator: xcrun simctl io;
 #             android-device: adb exec-out screencap; ios-device:
 #             pymobiledevice3, else idevicescreenshot. Phones need our lock.
 #             The capture goes to a temp dir (under <state dir>/tmp when that
@@ -819,6 +821,19 @@ cmd_screenshot() {
   if is_phone "$R_DEVICE" && ! lock_held_by "$R_DEVICE" "$R_OWNER"; then
     die "the $R_DEVICE lock is not held by this run (owner $R_OWNER); not touching the device"
   fi
+  # A phone run must name its phone, and the phone must still be declared:
+  # never let adb or the iOS tools pick whichever phone they see first.
+  if is_phone "$R_DEVICE"; then
+    [ -n "$R_TARGET" ] ||
+      die "this $R_DEVICE run records no phone (started by an older device-run.sh?); stop it and start it again"
+    rc=0
+    bash "$LOCK_SH" phone --device "$R_DEVICE" --id "$R_TARGET" >/dev/null || rc=$?
+    case "$rc" in
+      0) ;;
+      69) exit "$EXIT_UNAVAILABLE" ;;
+      *) die "device-lock.sh phone failed (exit $rc)" ;;
+    esac
+  fi
   if [ -n "$OUT" ]; then
     resolve_out "$OUT"
   else
@@ -853,25 +868,13 @@ cmd_screenshot() {
       xcrun simctl io "${R_TARGET:-booted}" screenshot "$cap" >&2 || rc=$?
       ;;
     android-device)
-      if [ -n "$R_TARGET" ]; then
-        run_adb -s "$R_TARGET" exec-out screencap -p > "$cap" || rc=$?
-      else
-        run_adb exec-out screencap -p > "$cap" || rc=$?
-      fi
+      run_adb -s "$R_TARGET" exec-out screencap -p > "$cap" || rc=$?
       ;;
     ios-device)
       if command -v pymobiledevice3 >/dev/null 2>&1; then
-        if [ -n "$R_TARGET" ]; then
-          pymobiledevice3 developer dvt screenshot --udid "$R_TARGET" "$cap" >&2 || rc=$?
-        else
-          pymobiledevice3 developer dvt screenshot "$cap" >&2 || rc=$?
-        fi
+        pymobiledevice3 developer dvt screenshot --udid "$R_TARGET" "$cap" >&2 || rc=$?
       elif command -v idevicescreenshot >/dev/null 2>&1; then
-        if [ -n "$R_TARGET" ]; then
-          idevicescreenshot -u "$R_TARGET" "$cap" >&2 || rc=$?
-        else
-          idevicescreenshot "$cap" >&2 || rc=$?
-        fi
+        idevicescreenshot -u "$R_TARGET" "$cap" >&2 || rc=$?
       else
         echo "NO SCREENSHOT TOOL: $(short_host) has neither pymobiledevice3 nor idevicescreenshot (libimobiledevice) to capture the iPhone screen; install one. $(remote_hint ios-device)" >&2
         exit "$EXIT_UNAVAILABLE"

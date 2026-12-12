@@ -569,6 +569,21 @@ run phone --device android-device --id 'bad id'
 expect_rc "--id invalid: usage error" 2
 run phone --device ios-simulator
 expect_rc "phone on a simulator: usage error" 2
+REMOTE_TEST_DEVICE_CHECK=0 run phone --device android-device --id "$(printf 'emulator-5554\n%s' "$OWNERS_PIXEL")"
+expect_rc "--id with a newline: usage error, no second id smuggled in" 2
+check "--id with a newline: nothing printed" "printed '$OUT'" [ -z "$OUT" ]
+run phone --device android-device --id -s
+expect_rc "--id starting with -: usage error" 2
+
+# adb through mise when it is not on PATH.
+MISE_BIN="$ROOT/misebin"
+mkdir -p "$MISE_BIN"
+# shellcheck disable=SC2016 # the stub expands these itself
+printf '#!/usr/bin/env bash\n[ "$1" = exec ] && [ "$2" = -- ] || exit 64\nshift 2\nexec "$FAKE_BIN/$@"\n' > "$MISE_BIN/mise"
+chmod +x "$MISE_BIN/mise"
+for t in jq xcrun; do ln -sf "$(command -v "$t")" "$MISE_BIN/$t"; done
+OUT=$(FAKE_BIN="$FAKE_BIN" PATH="$MISE_BIN:/usr/bin:/bin" bash "$SCRIPT" phone --device android-device 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err")
+check "adb through mise: declared phone found" "printed '$OUT' (rc $RC; $ERR)" rc_out 0 emulator-5554
 
 # Declared order is the preference order.
 phones "$(printf 'android\tAAA111\tGalaxy A16\nandroid\tBBB222\tPixel 8a\n# comment\n\nios\t00008110-STUBIPHONE01\tStub iPhone 14')"
@@ -654,6 +669,14 @@ cat > "$STUB_STATE/xcrundevs" <<'JSON'
 JSON
 run phone --device ios-device
 expect_rc "ios: a simulator with the declared UDID does not count" 69
+# UDID case: declared in lower case, devicectl reports upper case.
+phones "$(printf 'ios\t00008110-stubiphone01\tStub iPhone 14')"
+stub xcrun paired
+run phone --device ios-device
+check "ios: UDIDs match in any case" "printed '$OUT' (rc $RC)" rc_out 0 00008110-STUBIPHONE01
+run phone --device ios-device --id 00008110-stubiphone01
+check "ios: --id in lower case matches too" "printed '$OUT' (rc $RC)" rc_out 0 00008110-STUBIPHONE01
+phones "$DEFAULT_PHONES"
 stub_reset
 
 # --- sync-phones: the allow-list from runners.yaml --------------------------

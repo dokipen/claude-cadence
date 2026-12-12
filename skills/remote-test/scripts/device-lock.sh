@@ -51,7 +51,8 @@
 # preference), never another attached phone such as the owner's own. The
 # host's copy is $REMOTE_TEST_PHONES_FILE, else <lock dir>/phones.tsv:
 # "platform<TAB>id<TAB>name" lines (platform ios or android, id the UDID or
-# adb serial; # starts a comment). It must be a regular file, not a symlink,
+# adb serial; # starts a comment; iPhone UDIDs match in any case, adb
+# serials exactly). It must be a regular file, not a symlink,
 # owned by the current user and not writable by group or others; a
 # malformed line refuses the whole file. Without it, no phone is usable.
 # sync-phones writes it from runners.yaml (needs mikefarah yq, on PATH or
@@ -236,12 +237,30 @@ platform_of() {
 }
 
 # A phone id: an adb serial (also host:port) or an iPhone UDID.
+# The whole string is checked (no newline can smuggle a second id in).
 valid_phone_id() {
-  printf '%s' "$1" | grep -Eq '^[A-Za-z0-9._:][A-Za-z0-9._:-]{0,127}$'
+  [ "${#1}" -ge 1 ] && [ "${#1}" -le 128 ] || return 1
+  case "$1" in
+    -*|*[!A-Za-z0-9._:-]*) return 1 ;;
+  esac
+  return 0
 }
 
-# in_list ITEM LIST: LIST (one item per line) holds ITEM.
-in_list() { [ -n "$2" ] && printf '%s\n' "$2" | grep -Fxq -- "$1"; }
+# in_list ITEM LIST: LIST (one item per line) holds ITEM as a whole line.
+in_list() {
+  local line
+  case "$1" in ''|*$'\n'*) return 1 ;; esac
+  while IFS= read -r line; do
+    [ "$line" = "$1" ] && return 0
+  done <<<"$2"
+  return 1
+}
+
+# norm_id PLATFORM ID: iPhone UDIDs compare in upper case (devicectl
+# reports them so); adb serials as they are.
+norm_id() {
+  if [ "$1" = ios ]; then printf '%s' "$2" | tr '[:lower:]' '[:upper:]'; else printf '%s' "$2"; fi
+}
 
 sync_hint() {
   echo "declare the host's phones in dokipen/mobile-pipeline runners.yaml (hosts.<host>.phones) and run: device-lock.sh sync-phones --config <runners.yaml> --host <host>"
@@ -287,6 +306,7 @@ load_declared() {
       DECL_ERR="$PHONES_FILE line $n: invalid phone id '$(clean "$id")'"
       return 1
     fi
+    id=$(norm_id "$p" "$id")
     name=$(clean "$name")
     [ -n "$name" ] || name="$id"
     [ "$p" = "$plat" ] || continue
@@ -326,8 +346,15 @@ list_attached() {
   local out rc
   case "$1" in
     android)
-      if ! command -v adb >/dev/null 2>&1; then printf 'E\tadb not found\n'; return 0; fi
-      if ! out=$(adb devices 2>/dev/null); then printf 'E\tadb devices failed\n'; return 0; fi
+      # adb from PATH, else through mise (the Android SDK may come from it).
+      if command -v adb >/dev/null 2>&1; then
+        out=$(adb devices 2>/dev/null) || { printf 'E\tadb devices failed\n'; return 0; }
+      elif command -v mise >/dev/null 2>&1 && out=$(mise exec -- adb devices 2>/dev/null); then
+        :
+      else
+        printf 'E\tadb not found (on PATH or through mise)\n'
+        return 0
+      fi
       # "SERIAL<TAB>STATE" lines; the header and daemon messages have no tab.
       printf '%s\n' "$out" | tr -d '\r' | awk -F'\t' '
         NF >= 2 && $1 != "" {
@@ -358,8 +385,8 @@ list_attached() {
             and (.hardwareProperties.udid | type) == "string")
         | if .connectionProperties.pairingState == "paired"
              and (.connectionProperties.tunnelState // "unavailable") != "unavailable"
-          then "A\t\(.hardwareProperties.udid)"
-          else "S\t\(.hardwareProperties.udid) (pairing \(.connectionProperties.pairingState // "unknown"), tunnel \(.connectionProperties.tunnelState // "unknown"))"
+          then "A\t\(.hardwareProperties.udid | ascii_upcase)"
+          else "S\t\(.hardwareProperties.udid | ascii_upcase) (pairing \(.connectionProperties.pairingState // "unknown"), tunnel \(.connectionProperties.tunnelState // "unknown"))"
           end' "$IOS_TMP/devices.json" 2>/dev/null) || rc=$?
       if [ "$rc" -ne 0 ]; then
         printf 'E\tdevicectl failed (unreadable JSON output)\n'
@@ -380,6 +407,10 @@ select_phone() {
   local want="${1:-}" plat out line kind val attached="" seen="" err="" id name undeclared=""
   PHONE=""; NOTE=""; DETAIL=""
   plat=$(platform_of "$DEVICE")
+  if [ -n "$want" ]; then
+    valid_phone_id "$want" || { DETAIL="invalid phone id"; return 1; }
+    want=$(norm_id "$plat" "$want")
+  fi
   if ! load_declared "$plat"; then DETAIL="$DECL_ERR"; return 1; fi
   if [ -n "$want" ] && ! in_list "$want" "$(declared_ids)"; then
     DETAIL="phone $want is not declared for this host (declared $plat phones: $(describe_ids "$(declared_ids)"); allow-list $PHONES_FILE)"
@@ -906,6 +937,7 @@ cmd_sync_phones() {
       *) die "hosts.$SYNC_HOST.phones in $CONFIG: platform must be ios or android, not '$(clean "$p")'" ;;
     esac
     valid_phone_id "$id" || die "hosts.$SYNC_HOST.phones.$p in $CONFIG: invalid phone id '$(clean "$id")'"
+    id=$(norm_id "$p" "$id")
     in_list "$id" "$seen" && die "hosts.$SYNC_HOST.phones in $CONFIG: phone id $id is declared twice"
     seen="$seen$id"$'\n'
     name=$(clean "$name")
