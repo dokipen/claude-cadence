@@ -103,6 +103,24 @@ describe("test server lifecycle (#856)", () => {
     expect(await survivors(tree)).toEqual([]);
   });
 
+  // The server must stop on its own when a supervisor (systemd, Docker, pkill, a test
+  // runner) sends SIGTERM or SIGINT to it alone, with no SIGKILL needed (#858).
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    it(`${signal} to the server alone makes it exit cleanly within 5 s`, async () => {
+      const server = await createTestServer();
+      try {
+        process.kill(server.pid, signal);
+        const result = await Promise.race([
+          server.exited,
+          new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 5_000)),
+        ]);
+        expect(result).toEqual({ code: 0, signal: null });
+      } finally {
+        server.cleanup();
+      }
+    });
+  }
+
   // Checks the rejection and that nothing survives. The server is already dead
   // when the helper sees the exit, so this can't tell whether the helper killed it;
   // the timeout case below covers the kill on a failed start.

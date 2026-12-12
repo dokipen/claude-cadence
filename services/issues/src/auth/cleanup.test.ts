@@ -110,13 +110,40 @@ describe("startCleanupSchedule", () => {
     vi.useRealTimers();
   });
 
-  it("should return a timer handle that can be cleared", () => {
+  it("stop() cancels later runs, including ones rescheduled after a run", async () => {
     const prisma = makeMockPrisma();
     vi.spyOn(console, "error").mockImplementation(() => {});
 
     const handle = startCleanupSchedule(prisma as any);
-    expect(handle).toBeDefined();
-    clearTimeout(handle);
+    await vi.advanceTimersByTimeAsync(0); // initial run
+    await vi.advanceTimersByTimeAsync(CLEANUP_INTERVAL_MS); // first scheduled run
+    expect(prisma.refreshToken.deleteMany).toHaveBeenCalledTimes(2);
+
+    handle.stop();
+    await vi.advanceTimersByTimeAsync(CLEANUP_INTERVAL_MS * 3);
+    expect(prisma.refreshToken.deleteMany).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+
+    vi.useRealTimers();
+  });
+
+  it("stop() during a run keeps that run from rescheduling", async () => {
+    const prisma = makeMockPrisma();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let finish!: () => void;
+
+    const handle = startCleanupSchedule(prisma as any);
+    await vi.advanceTimersByTimeAsync(0); // initial run
+    prisma.refreshToken.deleteMany.mockImplementationOnce(
+      () => new Promise((r) => (finish = () => r({ count: 0 })))
+    );
+    await vi.advanceTimersByTimeAsync(CLEANUP_INTERVAL_MS); // scheduled run starts, hangs
+
+    handle.stop();
+    finish();
+    await vi.advanceTimersByTimeAsync(CLEANUP_INTERVAL_MS * 3);
+    expect(prisma.refreshToken.deleteMany).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
 
     vi.useRealTimers();
   });
@@ -136,7 +163,7 @@ describe("startCleanupSchedule", () => {
     expect(prisma.refreshToken.deleteMany).toHaveBeenCalledTimes(2);
     expect(prisma.revokedToken.deleteMany).toHaveBeenCalledTimes(2);
 
-    clearTimeout(handle);
+    handle.stop();
     vi.useRealTimers();
   });
 
@@ -177,7 +204,7 @@ describe("startCleanupSchedule", () => {
     await vi.advanceTimersByTimeAsync(CLEANUP_INTERVAL_MS);
     expect(prisma.refreshToken.deleteMany).toHaveBeenCalledTimes(3);
 
-    clearTimeout(handle);
+    handle.stop();
     vi.useRealTimers();
   });
 });
