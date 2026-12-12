@@ -2,6 +2,7 @@ import { spawn, execSync, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 
 import jwt from "jsonwebtoken";
@@ -58,6 +59,11 @@ export interface TestServerOptions {
   /** How long to wait for "Server ready". Default 15 s. */
   startTimeoutMs?: number;
 }
+
+// tsx's loader from issues-cli's own node_modules (a devDependency here), not the
+// issues service's: in CI that service's node_modules comes from a build artifact,
+// which loses the exec bit on esbuild's binary (spawn EACCES).
+const TSX_LOADER = pathToFileURL(createRequire(join(ISSUES_CLI_DIR, "package.json")).resolve("tsx")).href;
 
 // Preloaded into every test server: it exits when its stdin pipe closes, i.e. when
 // the worker that started it is gone, even if that worker was SIGKILLed.
@@ -137,7 +143,7 @@ function recordServerPid(pid: number): void {
  * Waits for "Server ready" on stdout before resolving.
  * Creates a test user and returns a valid auth token.
  *
- * The server is `node --import tsx src/index.ts`, not `npx tsx`: npx doesn't pass
+ * The server is `node --import <tsx loader> src/index.ts`, not `npx tsx`: npx doesn't pass
  * signals on to its children, so killing it left tsx and the server running.
  * It is spawned detached and killed as a process group, on cleanup and on every
  * failed start.
@@ -202,7 +208,7 @@ async function startServer(tmpDir: string, opts: TestServerOptions): Promise<Tes
   installExitHooks();
   const serverProcess = spawn(
     process.execPath,
-    ["--import", "tsx", "--import", EXIT_WITH_PARENT, join(ISSUES_SERVICE_DIR, "src", "index.ts")],
+    ["--import", TSX_LOADER, "--import", EXIT_WITH_PARENT, join(ISSUES_SERVICE_DIR, "src", "index.ts")],
     {
       env,
       cwd: ISSUES_SERVICE_DIR,

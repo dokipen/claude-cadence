@@ -82,12 +82,12 @@ function within(p: Promise<unknown>, ms: number): Promise<boolean> {
 }
 
 describe("test server lifecycle (#856)", () => {
-  it("runs the server as node --import tsx with the watchdog, as its own process group", async () => {
+  it("runs the server as node --import <tsx loader> with the watchdog, as its own process group", async () => {
     const server = await createTestServer();
     try {
       const command = psField(server.pid, "command");
       expect(command).not.toMatch(/\bnpx\b|npm exec/);
-      expect(command).toContain("--import tsx");
+      expect(command).toMatch(/--import \S*\/tsx\/dist\/loader\.mjs/);
       expect(command).toContain("exit-with-parent.mjs");
       // Group leader, so killing -pid takes everything it starts.
       expect(Number(psField(server.pid, "pgid"))).toBe(server.pid);
