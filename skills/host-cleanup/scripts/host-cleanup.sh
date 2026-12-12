@@ -15,7 +15,10 @@
 # It never runs 'docker volume prune' or 'docker system prune --volumes',
 # never removes runners, and never deletes anything outside the steps above.
 #
-# Environment overrides (for tests):
+# Test-only environment overrides. They are honoured ONLY when
+# HOST_CLEANUP_TEST=1 is set and the script is not really running as root;
+# otherwise any HOST_CLEANUP_* variable makes the script refuse (exit 2), so
+# `sudo -E` cannot redirect what root acts on:
 #   HOST_CLEANUP_ROOT      filesystem root for df/btrfs           (default /)
 #   HOST_CLEANUP_TMP_DIR   directory holding flutter_tools.* dirs (default /tmp)
 #   HOST_CLEANUP_MEMINFO   meminfo file read by --swap-reset      (default /proc/meminfo)
@@ -25,9 +28,37 @@
 #   HOST_CLEANUP_KILL_WAIT seconds between SIGTERM and SIGKILL    (default 5)
 #
 # Exit status: 0 every step OK or SKIPPED, 1 a step FAILED or the output file
-# cannot be written, 2 usage or --apply without root.
+# cannot be created, 2 usage, a refused option or --apply without root.
 
 set -uo pipefail
+
+PROG=host-cleanup.sh
+
+# ---- test-override gate (see header)
+HC_TEST=0
+hc_env_gate() {
+  local v set=""
+  for v in $(compgen -e); do
+    case "$v" in
+      HOST_CLEANUP_TEST) ;;
+      HOST_CLEANUP_*) set="$set $v" ;;
+    esac
+  done
+  if [ "${HOST_CLEANUP_TEST:-}" = 1 ]; then
+    if [ "$EUID" -eq 0 ]; then
+      echo "$PROG: refusing: HOST_CLEANUP_TEST=1 is for the test suite and is never honoured as root (do not use sudo -E)" >&2
+      exit 2
+    fi
+    HC_TEST=1
+  elif [ -n "$set" ]; then
+    echo "$PROG: refusing: test-only override(s) set:$set. They are honoured only by the test suite; unset them (and never use sudo -E)." >&2
+    exit 2
+  fi
+}
+hc_env_gate
+ov() { # ov NAME DEFAULT: the override's value in test mode, else DEFAULT
+  if [ "$HC_TEST" = 1 ] && [ -n "${!1:-}" ]; then printf '%s' "${!1}"; else printf '%s' "$2"; fi
+}
 
 APPLY=0
 OUT=""
@@ -42,13 +73,13 @@ SKIP_DOCKER=0
 SKIP_PACKAGES=0
 SKIP_JOURNAL=0
 SKIP_TMP=0
-ROOT="${HOST_CLEANUP_ROOT:-/}"
-TMP_DIR="${HOST_CLEANUP_TMP_DIR:-/tmp}"
-MEMINFO="${HOST_CLEANUP_MEMINFO:-/proc/meminfo}"
-PACMAN_CACHE="${HOST_CLEANUP_PACMAN_CACHE:-/var/cache/pacman/pkg}"
-APT_CACHE="${HOST_CLEANUP_APT_CACHE:-/var/cache/apt/archives}"
-RUN_EUID="${HOST_CLEANUP_EUID:-$EUID}"
-KILL_WAIT="${HOST_CLEANUP_KILL_WAIT:-5}"
+ROOT=$(ov HOST_CLEANUP_ROOT /)
+TMP_DIR=$(ov HOST_CLEANUP_TMP_DIR /tmp)
+MEMINFO=$(ov HOST_CLEANUP_MEMINFO /proc/meminfo)
+PACMAN_CACHE=$(ov HOST_CLEANUP_PACMAN_CACHE /var/cache/pacman/pkg)
+APT_CACHE=$(ov HOST_CLEANUP_APT_CACHE /var/cache/apt/archives)
+RUN_EUID=$(ov HOST_CLEANUP_EUID "$EUID")
+KILL_WAIT=$(ov HOST_CLEANUP_KILL_WAIT 5)
 
 usage() {
   cat <<'EOF'
@@ -56,15 +87,20 @@ Usage: sudo bash host-cleanup.sh [--apply] [--out FILE] [options]
 
 Dry run unless --apply. Removes only rebuilt/redownloaded data. Never prompts.
   --apply                 act (needs root); without it, only print the plan
-  --out FILE              save output here (default ./host-cleanup-<UTC ts>.txt)
+  --out FILE              save output here; must not exist yet
+                          (default ./host-cleanup-<UTC ts>.txt)
   --journal-size SIZE     journalctl --vacuum-size target (default 500M)
   --tmp-age-hours N       delete flutter_tools.* dirs older than N hours (default 6)
   --kill-pattern PAT      kill leaked processes whose command line matches PAT
-                          (pkill -f; repeatable; nothing is killed without it),
+                          (pkill -f ERE; repeatable; nothing is killed without
+                          it; at least 8 characters; refused when it matches a
+                          runner listener/worker, agentd, systemd, sshd, dockerd...),
                           e.g. 'claude-cadence/services/issues'
-  --kill-user USER        only that user's processes (default github-runner)
+  --kill-user USER        only that user's processes (default github-runner;
+                          never root or the sudo user)
   --kill-age SECS         only processes older than SECS (default 86400, min 3600)
-  --swap-reset            swapoff -a && swapon -a, only when MemAvailable > swap used
+  --swap-reset            swapoff -a, swapon -a, only when MemAvailable > swap used
+                          + max(1 GiB, 10% of RAM); re-enables every device that was on
   --btrfs-balance         btrfs balance start -dusage=10 / (only when / is btrfs)
   --skip-docker | --skip-packages | --skip-journal | --skip-tmp
 EOF
@@ -105,13 +141,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-case "$JOURNAL_SIZE" in
-  [0-9]*) ;;
-  *) echo "host-cleanup.sh: --journal-size must look like 500M" >&2; exit 2 ;;
-esac
-case "$JOURNAL_SIZE" in
-  *[!0-9KMGT]*) echo "host-cleanup.sh: --journal-size must look like 500M" >&2; exit 2 ;;
-esac
+RE_SIZE='^[1-9][0-9]*[KMGT]$'
+if ! [[ $JOURNAL_SIZE =~ $RE_SIZE ]]; then
+  echo "host-cleanup.sh: --journal-size must be a positive number with one unit K, M, G or T, like 500M" >&2
+  exit 2
+fi
 if ! is_uint "$TMP_AGE_HOURS" || [ "$TMP_AGE_HOURS" -lt 1 ]; then
   echo "host-cleanup.sh: --tmp-age-hours must be a whole number >= 1" >&2
   exit 2
@@ -124,6 +158,42 @@ if [ -z "$KILL_USER" ]; then
   echo "host-cleanup.sh: --kill-user must not be empty" >&2
   exit 2
 fi
+# Command lines a kill pattern must never match (pkill -f matches the whole
+# command line as an extended regex, like grep -E).
+PROTECTED_CMDLINES=(
+  "/home/github-runner/x/bin/Runner.Listener run"
+  "/home/github-runner/x/bin/Runner.Worker spawnclient 1 2"
+  "/bin/bash /home/github-runner/x/run.sh"
+  "/bin/bash /home/github-runner/x/run-helper.sh"
+  "/usr/bin/agentd"
+  "/usr/local/bin/agentd serve"
+  "systemd"
+  "/usr/lib/systemd/systemd --user"
+  "/sbin/init"
+  "sshd: "
+  "sshd: doki_pen@pts/0"
+  "/usr/bin/sshd -D"
+  "/usr/bin/dockerd -H fd://"
+  "/usr/bin/containerd"
+  "/usr/bin/containerd-shim-runc-v2 -namespace moby"
+)
+if [ "${#KILL_PATTERNS[@]}" -gt 0 ]; then
+  # Never root or the person running sudo (their own session, shell, agent).
+  kill_uid=""
+  case "$KILL_USER" in
+    *[!0-9]*) kill_uid=$(id -u -- "$KILL_USER" 2>/dev/null) ;;
+    *) kill_uid="$KILL_USER" ;;
+  esac
+  if [ "$KILL_USER" = root ] || [ "$kill_uid" = 0 ] || [ "$KILL_USER" = 0 ]; then
+    echo "host-cleanup.sh: refusing --kill-user $KILL_USER: never kill root's processes" >&2
+    exit 2
+  fi
+  if { [ -n "${SUDO_USER:-}" ] && [ "$KILL_USER" = "$SUDO_USER" ]; } ||
+    { [ -n "${SUDO_UID:-}" ] && [ -n "$kill_uid" ] && [ "$kill_uid" = "$SUDO_UID" ]; }; then
+    echo "host-cleanup.sh: refusing --kill-user $KILL_USER: that is the user running sudo (it would kill your own session)" >&2
+    exit 2
+  fi
+fi
 for pat in ${KILL_PATTERNS[@]+"${KILL_PATTERNS[@]}"}; do
   if [ -z "$pat" ]; then
     echo "host-cleanup.sh: --kill-pattern must not be empty" >&2
@@ -131,6 +201,19 @@ for pat in ${KILL_PATTERNS[@]+"${KILL_PATTERNS[@]}"}; do
   fi
   case "$pat" in
     *$'\n'*) echo "host-cleanup.sh: --kill-pattern must be one line (a wrapped pattern silently matches nothing)" >&2; exit 2 ;;
+  esac
+  if [ "${#pat}" -lt 8 ]; then
+    echo "host-cleanup.sh: --kill-pattern '$pat' is too short (min 8 characters); name the leaking program, e.g. 'claude-cadence/services/issues'" >&2
+    exit 2
+  fi
+  printf '%s\n' "${PROTECTED_CMDLINES[@]}" | grep -E -q -- "$pat" 2>/dev/null
+  case $? in
+    0)
+      echo "host-cleanup.sh: refusing --kill-pattern '$pat': it matches a protected command line:" >&2
+      printf '%s\n' "${PROTECTED_CMDLINES[@]}" | grep -E -- "$pat" 2>/dev/null | sed 's/^/  /' >&2
+      exit 2 ;;
+    1) ;;
+    *) echo "host-cleanup.sh: --kill-pattern '$pat' is not a valid extended regex" >&2; exit 2 ;;
   esac
 done
 is_uint "$KILL_WAIT" || KILL_WAIT=5
@@ -141,16 +224,50 @@ if [ "$APPLY" -eq 1 ] && [ "$RUN_EUID" != "0" ]; then
   exit 2
 fi
 
+# ---- output file: created once with O_EXCL, never reopened by name
 [ -n "$OUT" ] || OUT="./host-cleanup-$(date -u +%Y%m%dT%H%M%SZ).txt"
-if [ -L "$OUT" ]; then
-  echo "host-cleanup.sh: refusing to write through a symlink: $OUT" >&2
-  exit 1
-fi
-umask 022
-if ! : >"$OUT"; then
-  echo "host-cleanup.sh: cannot write $OUT" >&2
-  exit 1
-fi
+open_out() {
+  local parent
+  case "$OUT" in
+    */*) parent="${OUT%/*}"; [ -n "$parent" ] || parent=/ ;;
+    *) parent=. ;;
+  esac
+  if [ ! -d "$parent" ] || [ -L "$parent" ]; then
+    echo "$PROG: the --out directory must exist and must not be a symlink: $parent" >&2
+    exit 1
+  fi
+  if [ -e "$OUT" ] || [ -L "$OUT" ]; then
+    echo "$PROG: $OUT already exists (or is a symlink); refusing to reuse it. Pick a new --out name." >&2
+    exit 1
+  fi
+  umask 022
+  set -C
+  if ! { exec 3>"$OUT"; } 2>/dev/null; then
+    echo "$PROG: cannot create $OUT (it appeared meanwhile, or the directory is not writable). Pick a new --out name." >&2
+    exit 1
+  fi
+  set +C
+  if is_uint "${SUDO_UID:-}" && is_uint "${SUDO_GID:-}"; then
+    # Linux: chown the file opened above through its fd, so a path swapped
+    # in meanwhile is never touched. Elsewhere: chown -h (never follows).
+    if [ -e /proc/self/fd/3 ]; then
+      chown "$SUDO_UID:$SUDO_GID" /proc/self/fd/3 2>/dev/null || true
+    else
+      chown -h "$SUDO_UID:$SUDO_GID" "$OUT" 2>/dev/null || true
+    fi
+  fi
+}
+open_out
+
+# tee_out: copy stdin to stdout and to fd 3 (the file opened above). A shell
+# loop, not tee, so the file is never reopened by path or /dev/fd.
+tee_out() {
+  local l
+  while IFS= read -r l || [ -n "$l" ]; do
+    printf '%s\n' "$l"
+    printf '%s\n' "$l" >&3
+  done
+}
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -217,7 +334,8 @@ step_packages() {
   if have pacman; then
     du -sh "$PACMAN_CACHE" 2>/dev/null
     if have paccache; then
-      act_step packages paccache -rk1
+      # keep the installed version and one older one (a rollback target)
+      act_step packages paccache -rk2
     else
       act_step packages pacman -Sc --noconfirm
     fi
@@ -241,15 +359,53 @@ step_journal() {
 step_tmp() {
   section "Stale $TMP_DIR/flutter_tools.* dirs (older than ${TMP_AGE_HOURS}h)"
   if [ "$SKIP_TMP" -eq 1 ]; then record tmp SKIPPED; return; fi
-  local d n=0 failed=0
+  local d n=0 kept=0 failed=0 mins=$((TMP_AGE_HOURS * 60)) inuse=none
+  if have lsof; then
+    inuse="lsof"
+  elif have fuser; then
+    inuse="fuser"
+    echo "NOTE: lsof not installed; fuser checks only the dir itself (not files inside) for use"
+  else
+    echo "NOTE: neither lsof nor fuser installed; cannot check for open files, relying on modification times only"
+  fi
   # -type d without -L: symlinks are never matched or followed.
   while IFS= read -r -d '' d; do
+    # Something inside changed recently: a live build may still be using it.
+    if [ -n "$(find "$d" -mmin "-$mins" -print -quit 2>/dev/null)" ]; then
+      echo "kept (modified inside within ${TMP_AGE_HOURS}h): $d"
+      kept=$((kept + 1))
+      continue
+    fi
+    if dir_in_use "$d" "$inuse"; then
+      echo "kept (open files or in use): $d"
+      kept=$((kept + 1))
+      continue
+    fi
     n=$((n + 1))
     du -sh "$d" 2>/dev/null
     act rm -rf --one-file-system -- "$d" || failed=1
-  done < <(find "$TMP_DIR" -maxdepth 1 -name 'flutter_tools.*' -type d -mmin "+$((TMP_AGE_HOURS * 60))" -print0 2>/dev/null)
-  echo "matched: $n"
+  done < <(find "$TMP_DIR" -maxdepth 1 -name 'flutter_tools.*' -type d -mmin "+$mins" -print0 2>/dev/null)
+  echo "matched: $n, kept as possibly in use: $kept"
   if [ "$failed" -eq 1 ]; then record tmp FAILED; else record tmp OK; fi
+}
+
+# dir_in_use DIR TOOL: best effort; 0 when something has DIR (or, with lsof,
+# a file under it) open. A check that times out counts as in use.
+dir_in_use() {
+  local out rc
+  case "$2" in
+    lsof)
+      if have timeout; then
+        out=$(timeout 60 lsof -w -t +D "$1" 2>/dev/null)
+        rc=$?
+        [ "$rc" -eq 124 ] && return 0
+      else
+        out=$(lsof -w -t +D "$1" 2>/dev/null)
+      fi
+      [ -n "$out" ] ;;
+    fuser) fuser -s "$1" >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
 }
 
 step_kill() {
@@ -260,7 +416,10 @@ step_kill() {
     return
   fi
   if ! have pkill || ! have pgrep; then echo "pkill/pgrep not installed"; record kill FAILED; return; fi
-  if ! pgrep --help 2>&1 | grep -q -- '--older'; then
+  local help
+  # Captured first: grep -q exiting early would SIGPIPE pgrep under pipefail.
+  help=$(pgrep --help 2>&1)
+  if ! printf '%s\n' "$help" | grep -q -- '--older'; then
     echo "this pgrep has no -O/--older (procps-ng too old); refusing to kill without an age filter"
     record kill FAILED
     return
@@ -295,31 +454,71 @@ meminfo_kb() {
   awk -v k="$1:" '$1 == k { print $2; exit }' "$MEMINFO" 2>/dev/null
 }
 
+# active_swaps: one active swap device/file per line.
+active_swaps() {
+  local out=""
+  have swapon && out=$(swapon --show=NAME --noheadings --raw 2>/dev/null)
+  if [ -z "$out" ] && [ -r /proc/swaps ]; then
+    out=$(awk 'NR > 1 { print $1 }' /proc/swaps)
+  fi
+  [ -n "$out" ] && printf '%s\n' "$out"
+}
+
 step_swap() {
   section "Swap reset"
   if [ "$SWAP_RESET" -eq 0 ]; then record swap-reset SKIPPED; return; fi
-  local avail total free used
+  local avail memtotal total free used headroom
   avail=$(meminfo_kb MemAvailable)
+  memtotal=$(meminfo_kb MemTotal)
   total=$(meminfo_kb SwapTotal)
   free=$(meminfo_kb SwapFree)
-  if ! is_uint "$avail" || ! is_uint "$total" || ! is_uint "$free"; then
-    echo "cannot read MemAvailable/SwapTotal/SwapFree from $MEMINFO"
+  if ! is_uint "$avail" || ! is_uint "$memtotal" || ! is_uint "$total" || ! is_uint "$free"; then
+    echo "cannot read MemTotal/MemAvailable/SwapTotal/SwapFree from $MEMINFO"
     record swap-reset FAILED
     return
   fi
   used=$((total - free))
-  echo "MemAvailable ${avail} kB, swap used ${used} kB"
+  headroom=$((memtotal / 10))
+  [ "$headroom" -ge 1048576 ] || headroom=1048576
+  echo "MemAvailable ${avail} kB, swap used ${used} kB, headroom ${headroom} kB (max of 1 GiB and 10% of MemTotal)"
   if [ "$used" -eq 0 ]; then
     echo "swap is empty; nothing to do"
     record swap-reset SKIPPED
     return
   fi
-  if [ "$avail" -le "$used" ]; then
-    echo "not enough available RAM to take back the swapped pages; skipping (swapoff could trigger the OOM killer)"
+  if [ "$avail" -le $((used + headroom)) ]; then
+    echo "not enough available RAM to take back the swapped pages plus headroom; skipping (swapoff could trigger the OOM killer)"
     record swap-reset SKIPPED
     return
   fi
-  if act swapoff -a && act swapon -a; then record swap-reset OK; else record swap-reset FAILED; fi
+  local before after dev missing="" ok=1
+  before=$(active_swaps)
+  echo "active swap before: $(printf '%s' "$before" | tr '\n' ' ')"
+  # swapon -a runs even when swapoff fails half way, so nothing stays off.
+  act swapoff -a || ok=0
+  act swapon -a || ok=0
+  if [ "$APPLY" -eq 1 ] && [ -n "$before" ]; then
+    after=$(active_swaps)
+    while IFS= read -r dev; do
+      [ -n "$dev" ] || continue
+      printf '%s\n' "$after" | grep -Fxq -- "$dev" && continue
+      act swapon -- "$dev" || true
+    done <<<"$before"
+    after=$(active_swaps)
+    while IFS= read -r dev; do
+      [ -n "$dev" ] || continue
+      printf '%s\n' "$after" | grep -Fxq -- "$dev" || missing="$missing $dev"
+    done <<<"$before"
+    echo "active swap after: $(printf '%s' "$after" | tr '\n' ' ')"
+  elif [ "$APPLY" -eq 0 ]; then
+    echo "would then re-enable (swapon -- DEV) any of these still off: $(printf '%s' "$before" | tr '\n' ' ')"
+  fi
+  if [ -n "$missing" ]; then
+    echo "FAILED: SWAP DEVICES STILL OFF:$missing"
+    echo "FAILED: re-enable them by hand (sudo swapon -- DEV); zram/systemd .swap units may need: sudo systemctl start <dev>.swap"
+    ok=0
+  fi
+  if [ "$ok" -eq 1 ]; then record swap-reset OK; else record swap-reset FAILED; fi
 }
 
 step_balance() {
@@ -369,10 +568,7 @@ main() {
   return "$failed"
 }
 
-main 2>&1 | tee "$OUT"
+main 3>&- 2>&1 | tee_out
 status=${PIPESTATUS[0]}
-
-if is_uint "${SUDO_UID:-}" && is_uint "${SUDO_GID:-}"; then
-  chown "$SUDO_UID:$SUDO_GID" "$OUT" 2>/dev/null || true
-fi
+exec 3>&-
 exit "$status"

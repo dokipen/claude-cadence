@@ -14,7 +14,10 @@
 # and unit state, /var/lib, docker disk use and dangling volumes, journal,
 # package cache, /tmp and flutter_tools.* dirs, leaked processes, lsof +L1.
 #
-# Environment overrides (for tests):
+# Test-only environment overrides. They are honoured ONLY when
+# HOST_CLEANUP_TEST=1 is set and the script is not really running as root;
+# otherwise any HOST_CLEANUP_* variable makes the script refuse (exit 2), so
+# `sudo -E` cannot redirect what root reads or where it writes:
 #   HOST_CLEANUP_ROOT           filesystem root for du/btrfs/fs type (default /)
 #   HOST_CLEANUP_TMP_DIR        temp dir to size                     (default /tmp)
 #   HOST_CLEANUP_VAR_LIB        /var/lib to size                     (default /var/lib)
@@ -24,29 +27,58 @@
 #   HOST_CLEANUP_PROC_DIR       procfs root read for VmSwap          (default /proc)
 #   HOST_CLEANUP_EUID           effective uid used for the root check (default $EUID)
 #
-# Exit status: 0 report written, 1 cannot write the output file, 2 usage.
+# Exit status: 0 report written, 1 cannot create the output file, 2 usage.
 
 set -uo pipefail
+
+PROG=host-report.sh
+
+# ---- test-override gate (see header)
+HC_TEST=0
+hc_env_gate() {
+  local v set=""
+  for v in $(compgen -e); do
+    case "$v" in
+      HOST_CLEANUP_TEST) ;;
+      HOST_CLEANUP_*) set="$set $v" ;;
+    esac
+  done
+  if [ "${HOST_CLEANUP_TEST:-}" = 1 ]; then
+    if [ "$EUID" -eq 0 ]; then
+      echo "$PROG: refusing: HOST_CLEANUP_TEST=1 is for the test suite and is never honoured as root (do not use sudo -E)" >&2
+      exit 2
+    fi
+    HC_TEST=1
+  elif [ -n "$set" ]; then
+    echo "$PROG: refusing: test-only override(s) set:$set. They are honoured only by the test suite; unset them (and never use sudo -E)." >&2
+    exit 2
+  fi
+}
+hc_env_gate
+ov() { # ov NAME DEFAULT: the override's value in test mode, else DEFAULT
+  if [ "$HC_TEST" = 1 ] && [ -n "${!1:-}" ]; then printf '%s' "${!1}"; else printf '%s' "$2"; fi
+}
 
 RUNNER_ROOT=/home/github-runner
 DU_TIMEOUT=600
 CMD_TIMEOUT=60
 OUT=""
-ROOT="${HOST_CLEANUP_ROOT:-/}"
-TMP_DIR="${HOST_CLEANUP_TMP_DIR:-/tmp}"
-VAR_LIB="${HOST_CLEANUP_VAR_LIB:-/var/lib}"
-PACMAN_CACHE="${HOST_CLEANUP_PACMAN_CACHE:-/var/cache/pacman/pkg}"
-APT_CACHE="${HOST_CLEANUP_APT_CACHE:-/var/cache/apt/archives}"
-SYSTEMD_DIR="${HOST_CLEANUP_SYSTEMD_DIR:-/etc/systemd/system}"
-RUN_EUID="${HOST_CLEANUP_EUID:-$EUID}"
-PROC_DIR="${HOST_CLEANUP_PROC_DIR:-/proc}"
+ROOT=$(ov HOST_CLEANUP_ROOT /)
+TMP_DIR=$(ov HOST_CLEANUP_TMP_DIR /tmp)
+VAR_LIB=$(ov HOST_CLEANUP_VAR_LIB /var/lib)
+PACMAN_CACHE=$(ov HOST_CLEANUP_PACMAN_CACHE /var/cache/pacman/pkg)
+APT_CACHE=$(ov HOST_CLEANUP_APT_CACHE /var/cache/apt/archives)
+SYSTEMD_DIR=$(ov HOST_CLEANUP_SYSTEMD_DIR /etc/systemd/system)
+RUN_EUID=$(ov HOST_CLEANUP_EUID "$EUID")
+PROC_DIR=$(ov HOST_CLEANUP_PROC_DIR /proc)
 
 usage() {
   cat <<'EOF'
 Usage: sudo bash host-report.sh [--out FILE] [--runner-root DIR] [--du-timeout SECS]
 
 READ-ONLY. Prints a disk/memory report and saves it to FILE
-(default ./host-report-<UTC timestamp>.txt), owned by the sudo user.
+(default ./host-report-<UTC timestamp>.txt; FILE must not exist yet),
+owned by the sudo user.
   --runner-root DIR   self-hosted runner folders live here (default /home/github-runner)
   --du-timeout SECS   time limit for each du scan (default 600)
 EOF
@@ -75,17 +107,50 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# ---- output file: created once with O_EXCL, never reopened by name
 [ -n "$OUT" ] || OUT="./host-report-$(date -u +%Y%m%dT%H%M%SZ).txt"
+open_out() {
+  local parent
+  case "$OUT" in
+    */*) parent="${OUT%/*}"; [ -n "$parent" ] || parent=/ ;;
+    *) parent=. ;;
+  esac
+  if [ ! -d "$parent" ] || [ -L "$parent" ]; then
+    echo "$PROG: the --out directory must exist and must not be a symlink: $parent" >&2
+    exit 1
+  fi
+  if [ -e "$OUT" ] || [ -L "$OUT" ]; then
+    echo "$PROG: $OUT already exists (or is a symlink); refusing to reuse it. Pick a new --out name." >&2
+    exit 1
+  fi
+  umask 022
+  set -C
+  if ! { exec 3>"$OUT"; } 2>/dev/null; then
+    echo "$PROG: cannot create $OUT (it appeared meanwhile, or the directory is not writable). Pick a new --out name." >&2
+    exit 1
+  fi
+  set +C
+  if is_uint "${SUDO_UID:-}" && is_uint "${SUDO_GID:-}"; then
+    # Linux: chown the file opened above through its fd, so a path swapped
+    # in meanwhile is never touched. Elsewhere: chown -h (never follows).
+    if [ -e /proc/self/fd/3 ]; then
+      chown "$SUDO_UID:$SUDO_GID" /proc/self/fd/3 2>/dev/null || true
+    else
+      chown -h "$SUDO_UID:$SUDO_GID" "$OUT" 2>/dev/null || true
+    fi
+  fi
+}
+open_out
 
-if [ -L "$OUT" ]; then
-  echo "host-report.sh: refusing to write through a symlink: $OUT" >&2
-  exit 1
-fi
-umask 022
-if ! : >"$OUT"; then
-  echo "host-report.sh: cannot write $OUT" >&2
-  exit 1
-fi
+# tee_out: copy stdin to stdout and to fd 3 (the file opened above). A shell
+# loop, not tee, so the file is never reopened by path or /dev/fd.
+tee_out() {
+  local l
+  while IFS= read -r l || [ -n "$l" ]; do
+    printf '%s\n' "$l"
+    printf '%s\n' "$l" >&3
+  done
+}
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -104,7 +169,8 @@ run_t() {
   if have timeout; then
     timeout "$secs" "$@"
     local rc=$?
-    [ "$rc" -eq 124 ] && echo "(timed out after ${secs}s; partial output; rerun with a larger --du-timeout)"
+    # stderr: stdout is often piped into sort/awk
+    [ "$rc" -eq 124 ] && echo "(timed out after ${secs}s; partial output; rerun with a larger --du-timeout)" >&2
     return "$rc"
   fi
   "$@"
@@ -122,7 +188,16 @@ root_fstype() {
 # strip a UTF-8 BOM (the runner writes .runner with one) and read a field.
 runner_field() {
   local file="$1" field="$2"
-  LC_ALL=C sed $'1s/^\xef\xbb\xbf//' "$file" 2>/dev/null | jq -r --arg f "$field" '.[$f] // empty' 2>/dev/null
+  LC_ALL=C sed $'1s/^\xef\xbb\xbf//' "$file" 2>/dev/null | jq -r --arg f "$field" '.[$f] // empty | tostring' 2>/dev/null |
+    LC_ALL=C tr -d '[:cntrl:]' | LC_ALL=C cut -c 1-200
+}
+
+RE_UNIT='^actions\.runner\.[A-Za-z0-9_.-]+\.service$'
+
+# regular_file PATH: exists, is a regular file and not a symlink (root reads
+# these files; a symlink to /etc/shadow must not be followed).
+regular_file() {
+  [ -f "$1" ] && [ ! -L "$1" ]
 }
 
 report_btrfs() {
@@ -173,7 +248,7 @@ report_runners() {
   local dir name id url unit state count=0
   for dir in "$RUNNER_ROOT"/*/; do
     dir="${dir%/}"
-    [ -d "$dir" ] || continue
+    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
     [ -f "$dir/.runner" ] || [ -f "$dir/run.sh" ] || continue
     count=$((count + 1))
     echo
@@ -181,7 +256,9 @@ report_runners() {
     echo "total: $(run_t "$DU_TIMEOUT" du -xsh "$dir" 2>/dev/null | awk '{ print $1 }')"
     [ -d "$dir/_work" ] && echo "_work: $(run_t "$DU_TIMEOUT" du -xsh "$dir/_work" 2>/dev/null | awk '{ print $1 }')"
     [ -d "$dir/_tool" ] && echo "_tool: $(run_t "$DU_TIMEOUT" du -xsh "$dir/_tool" 2>/dev/null | awk '{ print $1 }')"
-    if [ -f "$dir/.runner" ] && have jq; then
+    if [ -L "$dir/.runner" ] || { [ -e "$dir/.runner" ] && [ ! -f "$dir/.runner" ]; }; then
+      echo "runner: SKIPPED reading .runner: it is a symlink or not a regular file"
+    elif [ -f "$dir/.runner" ] && have jq; then
       name=$(runner_field "$dir/.runner" agentName)
       id=$(runner_field "$dir/.runner" agentId)
       url=$(runner_field "$dir/.runner" gitHubUrl)
@@ -190,18 +267,26 @@ report_runners() {
       echo "runner: not configured (no .runner file)"
     fi
     unit=""
-    [ -f "$dir/.service" ] && unit=$(head -n 1 "$dir/.service" | tr -d '[:space:]')
+    if [ -L "$dir/.service" ] || { [ -e "$dir/.service" ] && [ ! -f "$dir/.service" ]; }; then
+      echo "unit: SKIPPED reading .service: it is a symlink or not a regular file"
+    elif regular_file "$dir/.service"; then
+      unit=$(head -n 1 "$dir/.service" | tr -d '[:space:]')
+      if [ -n "$unit" ] && { ! [[ $unit =~ $RE_UNIT ]] || [[ $unit == *..* ]]; }; then
+        echo "unit: SKIPPED: unexpected unit name in .service"
+        unit=""
+      fi
+    else
+      echo "unit: none (.service file missing)"
+    fi
     if [ -n "$unit" ]; then
       if have systemctl; then
-        state=$(systemctl is-active "$unit" 2>/dev/null)
-        systemctl is-failed --quiet "$unit" 2>/dev/null && state="failed"
+        state=$(systemctl is-active -- "$unit" 2>/dev/null)
+        systemctl is-failed --quiet -- "$unit" 2>/dev/null && state="failed"
         echo "unit: $unit ($state)"
       else
         echo "unit: $unit (systemctl missing)"
       fi
       [ -f "$SYSTEMD_DIR/$unit" ] || echo "unit file not in $SYSTEMD_DIR"
-    else
-      echo "unit: none (.service file missing)"
     fi
   done
   echo
@@ -244,7 +329,7 @@ report_packages() {
   if [ -d "$PACMAN_CACHE" ]; then
     run_t "$DU_TIMEOUT" du -sh "$PACMAN_CACHE" 2>/dev/null
     if have paccache; then
-      echo "paccache installed: host-cleanup.sh uses 'paccache -rk1'"
+      echo "paccache installed: host-cleanup.sh uses 'paccache -rk2' (keeps one older version for rollback)"
     else
       echo "paccache not installed: host-cleanup.sh uses 'pacman -Sc --noconfirm'"
     fi
@@ -280,7 +365,7 @@ report_tmp() {
 report_leaks() {
   section "Leaked processes: PPID 1, running longer than 1 day"
   echo "(systemd services also have PPID 1; look for test servers, node, dart, flutter_tester)"
-  ps -eo pid=,ppid=,etimes=,user=,rss=,args= | awk '
+  { ps -eo pid=,ppid=,etimes=,user:32=,rss=,args= 2>/dev/null || ps -eo pid=,ppid=,etimes=,user=,rss=,args=; } | awk '
     $2 == 1 && $3 > 86400 {
       cmd = $6 " " $7
       key = $4 "  " substr(cmd, 1, 100)
@@ -309,7 +394,13 @@ report_lsof() {
   echo "Skipped $memfd memfd entries (e.g. /memfd:doublemapper (deleted) from the .NET Runner.Listener):"
   echo "those are virtual memory mappings, not disk, even when lsof shows terabytes."
   echo "Top real deleted files by size (SIZE/OFF in bytes):"
-  printf '%s\n' "$raw" | awk 'NR > 1 && $0 !~ /memfd:/ { print $7, $1, $2, $3, $NF }' | sort -rn | head -n 20
+  # NAME is field 10 to the end (a path may contain spaces), minus " (deleted)".
+  printf '%s\n' "$raw" | awk 'NR > 1 && $0 !~ /memfd:/ {
+      name = $10
+      for (i = 11; i <= NF; i++) name = name " " $i
+      sub(/ \(deleted\)$/, "", name)
+      print $7, $1, $2, $3, name
+    }' | sort -rn | head -n 20
 }
 
 main() {
@@ -360,9 +451,6 @@ main() {
   echo "Report saved to $OUT"
 }
 
-main 2>&1 | tee "$OUT"
-
-if is_uint "${SUDO_UID:-}" && is_uint "${SUDO_GID:-}"; then
-  chown "$SUDO_UID:$SUDO_GID" "$OUT" 2>/dev/null || true
-fi
+main 3>&- 2>&1 | tee_out
+exec 3>&-
 exit 0

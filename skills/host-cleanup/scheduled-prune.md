@@ -16,16 +16,23 @@ Type=oneshot
 Nice=19
 IOSchedulingClass=idle
 # Images not used by a container and older than a week. Never volumes.
+# This also deletes locally built images that are in no registry.
 ExecStart=-/usr/bin/docker image prune -a -f --filter until=168h
 ExecStart=-/usr/bin/docker builder prune -a -f --filter until=168h
-# Arch: keep only the installed version of each package.
-# With pacman-contrib installed, use instead: ExecStart=-/usr/bin/paccache -rk1
-ExecStart=-/usr/bin/pacman -Sc --noconfirm
-# Debian/Ubuntu instead: ExecStart=-/usr/bin/apt-get clean
-ExecStart=-/usr/bin/journalctl --vacuum-size=500M
+# Arch (needs pacman-contrib): keep the installed and one older version.
+ExecStart=/usr/bin/paccache -rk2
+# Debian/Ubuntu instead of paccache: ExecStart=/usr/bin/apt-get clean
+ExecStart=/usr/bin/journalctl --vacuum-size=500M
 ```
 
-The `-` prefix lets the remaining steps run when one fails (for example docker not running).
+Why each prefix is (or is not) there:
+
+- The two docker lines keep the `-` prefix: when docker is stopped or not installed they fail, and that must not stop the package and journal steps. A docker failure still shows in `journalctl -u host-prune.service`.
+- `paccache` and `journalctl` have no `-`: if one fails, the unit ends `failed` (visible in `systemctl --failed` and `systemctl status host-prune.service`) instead of hiding it. A `paccache` failure skips only the journal vacuum after it, and the failed unit says so.
+
+**`paccache -rk2` rather than `pacman -Sc`:** `pacman -Sc` deletes every cached package that is not the installed version, so after a bad upgrade there is nothing to downgrade to without the network (and the Arch Archive). `paccache -rk2` keeps the installed version plus one older one, which is enough to roll back with `pacman -U /var/cache/pacman/pkg/<old>.pkg.tar.zst`, and still frees most of the cache. Without pacman-contrib, install it (`pacman -S pacman-contrib`) rather than falling back to `pacman -Sc` in a timer.
+
+**No btrfs balance in the timer.** `btrfs balance` rewrites chunks: heavy I/O for minutes to hours, it needs some unallocated space to move chunks into, and it slows every job on the host while it runs. Run it by hand, off-hours, only when `host-report.sh` warns about unallocated space (`host-cleanup.sh --btrfs-balance`, which uses `-dusage=10`, the cheapest form).
 
 ## /etc/systemd/system/host-prune.timer
 

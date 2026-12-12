@@ -13,7 +13,15 @@ The agent user (e.g. `doki_pen`) cannot read `/home/github-runner`, root's Docke
   ! sudo bash <HC>/host-report.sh --out <scratchpad>/host-report.txt
   ```
 
-- Both owner scripts tee their output to `--out` and, under sudo, chown it to `$SUDO_UID:$SUDO_GID`, so you can `read_file` it. They refuse to write through a symlink.
+- The owner scripts copy their output to `--out` and, under sudo, chown it to `$SUDO_UID:$SUDO_GID`, so you can `read_file` it. They create the file once with `O_EXCL` (bash `set -C`), so they refuse an existing name or any symlink (dangling ones too), and the `--out` directory must exist and not be a symlink. A refused `--out` means: pick a new file name, never delete or move the old file for the owner.
+
+## Root runs scripts from an agent-writable checkout
+
+The owner scripts run as root, but the plugin checkout is writable by the agent user. So:
+
+- The `HOST_CLEANUP_*` environment variables exist only for the test suite. The scripts honour them only with `HOST_CLEANUP_TEST=1` and never when really running as root; any other `HOST_CLEANUP_*` makes them refuse. Never hand the owner `sudo -E`, and never retry a refusal with these variables, another user or an edited copy of a script.
+- Suggest the owner reviews the scripts, compares `sha256sum` with `origin/main`, or installs a reviewed copy root-owned (`sudo install -o root -g root -m 0755 <HC>/host-cleanup.sh /usr/local/sbin/`).
+- Files the scripts read as root under `/home/github-runner` (`.runner`, `.service`) are written by the less trusted `github-runner` user: symlinks and non-regular files are refused or skipped, and their values are validated before use.
 
 ## `!` commands get no keyboard input
 
@@ -43,7 +51,7 @@ When **Device unallocated ≈ 0 and Metadata use > 85%**, btrfs cannot allocate 
 btrfs balance start -dusage=10 /     # host-cleanup.sh --btrfs-balance
 ```
 
-which compacts nearly empty data chunks back into unallocated space. Deleting snapshots is an owner decision.
+which compacts nearly empty data chunks back into unallocated space. Deleting snapshots is an owner decision. A balance is heavy I/O and needs some unallocated space to work with: free space first, run it off-hours, and keep it out of timers.
 
 ## `lsof +L1` false positive
 
@@ -62,15 +70,18 @@ The issues-cli e2e tests leaked issues-service process trees (ticket 858): ~130 
   ```
 
 - Keep the pattern on **one line**. A pattern wrapped across lines silently matched nothing. The script rejects patterns containing a newline.
+- Kill-pattern guards: `pkill -f` matches the whole command line as an extended regex, so a loose pattern kills far more than intended. The script refuses patterns shorter than 8 characters and patterns that `grep -E` matches against sample protected command lines (`Runner.Listener`, `Runner.Worker`, `run.sh`, `agentd`, `systemd`, `sshd: `, `dockerd`, `containerd`). It refuses `--kill-user root` (or uid 0) and the user who ran sudo. Name the leaking program, e.g. `claude-cadence/services/issues`.
 - One-off form (owner, sudo): `pkill -KILL -u github-runner -f -O 86400 'claude-cadence/services/issues'`.
 
 ## Swap stays full after the leak is fixed
 
-Linux does not pull swapped pages back in just because memory is free, so swap shows 100% long after the leak is gone. `swapoff -a && swapon -a` empties it, but only safely when **MemAvailable > swap in use** (otherwise the OOM killer runs). `host-cleanup.sh --swap-reset` checks `/proc/meminfo` and skips with a message when there is not enough RAM.
+Linux does not pull swapped pages back in just because memory is free, so swap shows 100% long after the leak is gone. `swapoff -a` then `swapon -a` empties it, but only safely when **MemAvailable > swap in use + headroom** (otherwise the OOM killer runs). `host-cleanup.sh --swap-reset` reads `/proc/meminfo` and skips unless MemAvailable exceeds swap used plus max(1 GiB, 10% of MemTotal).
+
+`swapon -a` only enables swap listed in `/etc/fstab`. **zram devices** (`zram-generator`, `zramswap`) and **systemd `.swap` units** are not in fstab, so `swapoff -a` turns them off and `swapon -a` leaves them off. The script records the active devices first (`swapon --show`, or `/proc/swaps`), runs `swapon -- DEV` for each one still missing afterwards, and reports `FAILED: SWAP DEVICES STILL OFF` with the list if any stay off. A zram device that was reset may need its unit restarted (`systemctl restart systemd-zram-setup@zram0.service` or `systemctl start dev-zram0.swap`).
 
 ## Removing a runner
 
-Two steps, and both need the owner's explicit OK naming the runners.
+Three steps, and all need the owner's explicit OK naming the runners.
 
 1. **GitHub busy check first.** IDs and state:
 
@@ -79,8 +90,8 @@ Two steps, and both need the owner's explicit OK naming the runners.
    ```
 
    Skip any runner with `busy=true`.
-2. **Host** (owner, sudo): stop, disable and delete the `actions.runner.<owner>-<repo>.<name>.service` unit, `systemctl daemon-reload`, delete the runner folder. `remove-runners.sh` does this for explicitly named absolute folders (dry run, then `--apply`); it refuses folders without `.runner`, the runner root, `/`, relative paths, unexpanded globs, and runners whose `Runner.Worker` is running.
-3. **GitHub unregister** (you, with your gh auth; root under sudo has none): `remove-runners.sh` prints one literal line per runner:
+2. **Host** (owner, sudo): stop, disable and delete the `actions.runner.<owner>-<repo>.<name>.service` unit, `systemctl daemon-reload`, delete the runner folder. `remove-runners.sh` does this for explicitly named absolute folders (dry run, then `--apply`). It validates every folder before touching any and refuses the whole run (exit 2) for: the runner root, `/`, relative paths, unexpanded globs, folders that are not real direct children of `--runner-root` (pass the `pwd -P` path), a `.runner` or `.service` that is missing/a symlink/not a regular file, a `.runner` whose `agentName`, `agentId` or `gitHubUrl` is malformed (only `https://github.com/OWNER[/REPO]`; GitHub Enterprise URLs are refused: unregister those in the GitHub UI), and a unit name that is not `actions.runner.<OWNER>-<REPO>.<agentName>.service` (`<OWNER>` alone for an org runner). The runner service may have shortened a very long name; such a runner is refused and must be removed by hand. At run time it skips runners whose `Runner.Worker` is running. `systemctl stop` exit 5 (unit not loaded) and a `disable` of a unit that no longer exists are fine for a dead runner; any other failure keeps the folder.
+3. **GitHub unregister** (you, with your gh auth; root under sudo has none): `remove-runners.sh` prints shell-quoted lines per runner (busy check, then delete). Before running one, check that its owner/repo and runner name are on the list the owner approved:
 
    ```
    gh api -X DELETE repos/<owner>/<repo>/actions/runners/<id>
@@ -94,10 +105,14 @@ In zsh, `ids="1 2 3"; for id in $ids; do ...; done` runs **once** with the whole
 
 ## Docker volumes can hold real data
 
+`docker image prune -a` removes every image no container uses, **including images built locally that exist in no registry**; they are gone until rebuilt. On a CI host that is usually fine (CI rebuilds them); ask first if the host keeps hand-built images.
+
 Dangling volumes (no container attached) are often local databases from dev stacks. `host-report.sh` lists them with sizes under "DO NOT delete without owner OK". Ask per volume; then the owner runs `docker volume rm <name>`. Never run `docker volume prune` or `docker system prune --volumes` blind; `host-cleanup.sh` never does.
 
 ## /tmp is tmpfs
 
 On bootsy `/tmp` is tmpfs, so files there use RAM (and swap). Flutter tests leave `/tmp/flutter_tools.*` directories (~5G). `host-cleanup.sh` deletes only directories matching that name, directly in `/tmp`, older than `--tmp-age-hours` (default 6), without following symlinks.
+
+The age check is a heuristic for "no build is using it". A directory's own mtime does not change when a file deep inside is written, so the script also keeps a dir when anything inside changed within `--tmp-age-hours` (`find -mmin`), and, best effort, when `lsof +D` shows open files under it (with only `fuser`, it checks the dir itself; with neither it says so and relies on the times). A long-running test that writes nothing for hours can still lose its dir; raise `--tmp-age-hours` or `--skip-tmp` while such jobs run.
 
 <!-- Generated by scripts/sync-agy.py from skills/host-cleanup/gotchas.md. Do not edit by hand. -->

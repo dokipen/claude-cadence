@@ -10,7 +10,9 @@
 # users' files or /proc entries, so every size it shows is a LOWER BOUND:
 # for real numbers the owner runs host-report.sh with sudo.
 #
-# Environment overrides (for tests):
+# Test-only environment overrides, honoured ONLY when HOST_CLEANUP_TEST=1 is
+# set (and never when really running as root); otherwise any HOST_CLEANUP_*
+# variable makes the script refuse (exit 2), as in the sudo scripts:
 #   HOST_CLEANUP_TMP_DIR   directory sized as /tmp            (default /tmp)
 #   HOST_CLEANUP_PROC_DIR  procfs root read for VmSwap        (default /proc)
 #   HOST_CLEANUP_UNAME     OS name used instead of `uname -s` (default: uname -s)
@@ -19,12 +21,40 @@
 
 set -uo pipefail
 
+PROG=triage.sh
+
+# ---- test-override gate (see header)
+HC_TEST=0
+hc_env_gate() {
+  local v set=""
+  for v in $(compgen -e); do
+    case "$v" in
+      HOST_CLEANUP_TEST) ;;
+      HOST_CLEANUP_*) set="$set $v" ;;
+    esac
+  done
+  if [ "${HOST_CLEANUP_TEST:-}" = 1 ]; then
+    if [ "$EUID" -eq 0 ]; then
+      echo "$PROG: refusing: HOST_CLEANUP_TEST=1 is for the test suite and is never honoured as root" >&2
+      exit 2
+    fi
+    HC_TEST=1
+  elif [ -n "$set" ]; then
+    echo "$PROG: refusing: test-only override(s) set:$set. They are honoured only by the test suite; unset them." >&2
+    exit 2
+  fi
+}
+hc_env_gate
+ov() { # ov NAME DEFAULT: the override's value in test mode, else DEFAULT
+  if [ "$HC_TEST" = 1 ] && [ -n "${!1:-}" ]; then printf '%s' "${!1}"; else printf '%s' "$2"; fi
+}
+
 RUNNER_ROOT=/home/github-runner
 DU_TIMEOUT=60
 CMD_TIMEOUT=20
-TMP_DIR="${HOST_CLEANUP_TMP_DIR:-/tmp}"
-PROC_DIR="${HOST_CLEANUP_PROC_DIR:-/proc}"
-OS_NAME="${HOST_CLEANUP_UNAME:-$(uname -s)}"
+TMP_DIR=$(ov HOST_CLEANUP_TMP_DIR /tmp)
+PROC_DIR=$(ov HOST_CLEANUP_PROC_DIR /proc)
+OS_NAME=$(ov HOST_CLEANUP_UNAME "$(uname -s)")
 
 usage() {
   cat <<'EOF'
@@ -76,7 +106,8 @@ run_t() {
   if have timeout; then
     timeout "$secs" "$@"
     local rc=$?
-    [ "$rc" -eq 124 ] && echo "(timed out after ${secs}s; partial output above)"
+    # stderr: stdout is often piped into sort/head
+    [ "$rc" -eq 124 ] && echo "(timed out after ${secs}s; partial output)" >&2
     return "$rc"
   fi
   "$@"
@@ -98,13 +129,13 @@ echo "tmpfs mounts (these use RAM):"
 run_t "$CMD_TIMEOUT" df -h -t tmpfs 2>/dev/null
 
 section "Top 10 processes by CPU"
-ps -eo pid,ppid,user,pcpu,pmem,etime,comm --sort=-pcpu | head -n 11
+ps -eo pid,ppid,user:32,pcpu,pmem,etime,comm --sort=-pcpu | head -n 11
 
 section "Top 10 processes by memory (RSS)"
-ps -eo pid,ppid,user,rss,pmem,etime,comm --sort=-rss | head -n 11
+ps -eo pid,ppid,user:32,rss,pmem,etime,comm --sort=-rss | head -n 11
 
 section "Resident memory by user (sum of RSS)"
-ps -eo user=,rss= | awk '{ m[$1] += $2; n[$1]++ } END { for (u in m) printf "%10.1f MiB  %5d procs  %s\n", m[u]/1024, n[u], u }' | sort -rn | head -n 15
+{ ps -eo user:32=,rss= 2>/dev/null || ps -eo user=,rss=; } | awk '{ m[$1] += $2; n[$1]++ } END { for (u in m) printf "%10.1f MiB  %5d procs  %s\n", m[u]/1024, n[u], u }' | sort -rn | head -n 15
 
 section "Top 15 swap users (VmSwap; unreadable /proc entries are skipped)"
 for status in "$PROC_DIR"/[0-9]*/status; do
@@ -124,7 +155,7 @@ done | sort -rn | head -n 15
 
 section "Leaked processes: PPID 1, running longer than 1 day"
 echo "(grouped by runner folder under $RUNNER_ROOT when the command line names one)"
-ps -eo pid=,ppid=,etimes=,user=,args= | awk -v root="$RUNNER_ROOT" '
+{ ps -eo pid=,ppid=,etimes=,user:32=,args= 2>/dev/null || ps -eo pid=,ppid=,etimes=,user=,args=; } | awk -v root="$RUNNER_ROOT" '
   $2 == 1 && $3 > 86400 {
     args = ""
     for (i = 5; i <= NF; i++) args = args (i > 5 ? " " : "") $i
