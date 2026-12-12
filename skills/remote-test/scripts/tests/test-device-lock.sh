@@ -582,8 +582,12 @@ mkdir -p "$MISE_BIN"
 printf '#!/usr/bin/env bash\n[ "$1" = exec ] && [ "$2" = -- ] || exit 64\nshift 2\nexec "$FAKE_BIN/$@"\n' > "$MISE_BIN/mise"
 chmod +x "$MISE_BIN/mise"
 for t in jq xcrun; do ln -sf "$(command -v "$t")" "$MISE_BIN/$t"; done
-OUT=$(FAKE_BIN="$FAKE_BIN" PATH="$MISE_BIN:/usr/bin:/bin" bash "$SCRIPT" phone --device android-device 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err")
-check "adb through mise: declared phone found" "printed '$OUT' (rc $RC; $ERR)" rc_out 0 emulator-5554
+if [ -x /usr/bin/adb ] || [ -x /bin/adb ]; then
+  echo "SKIP: adb-through-mise test (an adb is in /usr/bin or /bin)"
+else
+  OUT=$(FAKE_BIN="$FAKE_BIN" PATH="$MISE_BIN:/usr/bin:/bin" bash "$SCRIPT" phone --device android-device 2>"$ROOT/err"); RC=$?; ERR=$(cat "$ROOT/err")
+  check "adb through mise: declared phone found" "printed '$OUT' (rc $RC; $ERR)" rc_out 0 emulator-5554
+fi
 
 # Declared order is the preference order.
 phones "$(printf 'android\tAAA111\tGalaxy A16\nandroid\tBBB222\tPixel 8a\n# comment\n\nios\t00008110-STUBIPHONE01\tStub iPhone 14')"
