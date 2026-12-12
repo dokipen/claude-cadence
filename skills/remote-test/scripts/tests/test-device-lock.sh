@@ -615,6 +615,10 @@ phones "$(printf 'ios\t00008110-STUBIPHONE01\tStub iPhone 14')"
 run phone --device android-device
 expect_rc "no android phone declared: refused" 69
 expect_contains "no android phone declared: says so" "$ERR" "no android phone is declared for this host"
+phones "$(printf '# only comments\n\n# here')"
+run phone --device ios-device
+expect_rc "comments-only allow-list: no iPhone usable" 69
+expect_contains "comments-only allow-list: says none is declared" "$ERR" "no ios phone is declared for this host"
 phones "$(printf 'android\temulator-5554\tX\nwindows\tabc\tY')"
 run phone --device android-device
 expect_rc "bad platform line: whole file refused" 69
@@ -732,6 +736,13 @@ YAML
 else
   echo "SKIP: sync-phones tests (no yq on PATH or through mise)"
 fi
+
+# --- the skills' docs say where the allow-list comes from ------------------
+for doc in "$SCRIPT_DIR/../../SKILL.md" "$SCRIPT_DIR/../../../device-run/SKILL.md"; do
+  for word in runners.yaml sync-phones phones.tsv; do
+    check "${doc#"$SCRIPT_DIR"/}: mentions $word" "${doc#"$SCRIPT_DIR"/} does not mention $word" grep -q "$word" "$doc"
+  done
+done
 
 # other device names are not checked
 reset
