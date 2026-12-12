@@ -60,9 +60,26 @@ Each phone is leased to one session at a time through `device-lock.sh`, the only
 - **Owner**: the agentd session (`$AGENTD_SESSION_ID`). Outside agentd the default owner differs per shell (`pid-$$`), so pass the same `--owner ID` to every `acquire`, `renew` and `release`.
 - **Lease**: 10 min (`--lease SECS`, 1 to 86400, or `REMOTE_TEST_LOCK_LEASE`; an invalid value makes `acquire` and `renew` exit 2, while `status` and `release` still work). Extend it with `renew` (or by re-acquiring as the same owner) before it ends. Once the lease has expired or the heartbeat is lost, `renew` refuses (exit 1, `lease expired; acquire again`) and the next `acquire` (by anyone, including you) reclaims it and takes a fresh lock. If `acquire` exits 1 because it could not write the lock (disk full, lock dir not writable), it releases any lock it held for you, even one you held before that call: assume you no longer hold it. If `renew` exits 1, treat the lease as lost too.
 - **Keepalive**: `acquire` starts a detached keepalive that writes a heartbeat every 30s. The lock records the pid of the owning `claude` process (`apid=`: the nearest `claude` ancestor, or `REMOTE_TEST_LOCK_AGENT_PID`; `0` for none), and the keepalive stops once that process is gone (two missed checks in a row). Set `REMOTE_TEST_LOCK_AGENT_PID` to the agent's pid when its process is not named `claude` (e.g. a Node-wrapped install). Inside a nested `claude -p`, the lock is tied to that child unless you set it to the outer pid. A heartbeat older than 90s marks the lock stale, so a dead holder's lock frees within 2 min. The pid check matters on macOS, where agentd does not reap the keepalive of a killed session (the Bash tool runs it in its own process session). Without an `apid=` the lock still expires at the end of its lease.
-- **Not attached**: `acquire` first checks the phone is there (`adb devices` for Android, `xcrun devicectl list devices` for the iPhone). If not, it exits 69 at once with `NOT ATTACHED: <device> is not attached to <host>: ...`, without waiting.
+- **Not attached**: `acquire` first checks that one of the host's declared phones (below) is there (`adb devices` for Android, `xcrun devicectl list devices` for the iPhone). If not, it exits 69 at once with `NOT ATTACHED: <device> is not attached to <host>: ...`, without waiting. The message names the declared phones that are missing and any undeclared phone it ignored.
 - **Busy**: held by another owner past `--wait`, it exits 75 (`BUSY: held by ...`).
 - `status` prints `free` or `held id=... expires_in=...s beat_age=...s stale=yes|no`, with ` apid=N` at the end when the lock records an agent pid.
+
+### Declared phones only
+
+Sessions use only the phones declared as the host's **pipeline phones**, never any other phone that happens to be attached. The owner's own Pixel 10 Pro is sometimes plugged into the office Mac, and it must never be used. Where the allow-list comes from:
+
+1. **Source of truth**: `dokipen/mobile-pipeline` `runners.yaml`, `hosts.<host>.phones.ios` / `.android`. These are lists of `{id, name}` in order of preference, where `id` is the iPhone UDID or adb serial. The release pipeline's `scripts/phone check` reads the same entry (mobile-pipeline #33).
+2. **The host's copy**: `<lock dir>/phones.tsv` (`REMOTE_TEST_PHONES_FILE` overrides it). It sits beside the device locks and has one `platform<TAB>id<TAB>name` line per phone. It must be a regular file, owned by the agentd user and not writable by group or others, or it is refused. With no allow-list, or no phone declared for the platform, no phone can be used.
+3. **Sync it** on the device host whenever its phones change in `runners.yaml`. `--host` is the host's key under `hosts:`, not necessarily the machine's hostname. It needs mikefarah `yq`, on PATH or through mise.
+   ```bash
+   bash "$LOCK" sync-phones --config <mobile-pipeline checkout>/runners.yaml --host bobs-macbook-pro
+   ```
+
+In `runners.yaml`, quote ids as strings (`id: "44091JEKB04711"`) so YAML doesn't read one as a number. iPhone UDIDs match in any case; adb serials must match exactly.
+
+Like the lock, the allow-list is cooperative. Its ownership and mode checks stop other users and accidents, not a session running as the same user, which could rewrite it or set `REMOTE_TEST_PHONES_FILE` / `REMOTE_TEST_DEVICE_CHECK=0`. Never do either to reach a phone that isn't declared. If the phone you need isn't declared, report BLOCKED and let the owner decide.
+
+`bash "$LOCK" phone --device <D>` prints the id of the phone to use: the first declared phone that is attached and usable. Attached phones that aren't declared are never printed; stderr names them as ignored. `--id ID` checks a specific phone, which must be declared. Exit 69 (`NOT ATTACHED: ...`) names the declared phones that are missing. Pass the id to whatever drives the phone: `DEV_DEVICE_ID` (the `device-run` skill does this itself), `adb -s <id>`, or the UDID for iOS tools. The lock names stay `ios-device` / `android-device`: one lock per platform per host.
 
 ## Choosing the host
 
@@ -175,7 +192,8 @@ Follow this when your prompt says you are running a delegated test. The prompt g
 
 1. **Check out the SHA, detached, in a new worktree.** The session starts in the shared clone, so never check out or switch branches there. The worktree path is `.worktrees/test-<N>-<slug>-<sha7>` (`<sha7>` is the SHA's first 7 characters). In the clone root, run `git worktree prune` and `git fetch origin '<branch>'`; if that path already exists (left by a killed run), remove it with `git worktree remove --force <path>`, and if that fails (an unregistered leftover dir), `rm -rf` that exact `.worktrees/test-<N>-<slug>-<sha7>` path; then run `git worktree add --detach <path> '<sha>'` and work inside it. Confirm `git rev-parse HEAD` equals the SHA.
 2. **ios-device and android-device only** (`<D>` is the prompt's device):
-   - Take the device lock: `bash "$LOCK" acquire --device <D> --wait 600`. `$LOCK` is this skill's `scripts/device-lock.sh`; if the skill did not load but the repo under test is claude-cadence, use `skills/remote-test/scripts/device-lock.sh` in the test worktree. If neither exists, report **BLOCKED** (no device-lock.sh). Exit 69: the phone is not attached; report **BLOCKED** with its `NOT ATTACHED` line. Exit 75: another session holds it; report **BUSY**.
+   - Take the device lock: `bash "$LOCK" acquire --device <D> --wait 600`. `$LOCK` is this skill's `scripts/device-lock.sh`; if the skill did not load but the repo under test is claude-cadence, use `skills/remote-test/scripts/device-lock.sh` in the test worktree. If neither exists, report **BLOCKED** (no device-lock.sh). Exit 69: no declared phone is attached; report **BLOCKED** with its `NOT ATTACHED` line. Exit 75: another session holds it; report **BUSY**.
+   - Get the phone: `P=$(bash "$LOCK" phone --device <D>)` (exit 69: report **BLOCKED** with its line). Use only `$P`: `device-run.sh start --device <D> --target "$P"`, `adb -s "$P"`, or the UDID `$P` for `devicectl` / `pymobiledevice3`. Never use another attached phone, even when the instructions say "the attached phone" or a tool would pick a different one first.
    - The lease is 10 min. On long runs, `bash "$LOCK" renew --device <D>` before it ends.
    - Release it in every case once you are done, pass or fail: `bash "$LOCK" release --device <D>`.
 3. **Run the instructions** exactly as written.
@@ -204,13 +222,14 @@ Any session on the device host that uses the iPhone or Android phone itself (not
 
 ```bash
 bash "$LOCK" acquire --device ios-device --wait 600   # or android-device
-# ... use the phone; on runs over 10 min:
+P=$(bash "$LOCK" phone --device ios-device)           # the declared phone to use
+# ... use only that phone ($P); on runs over 10 min:
 bash "$LOCK" renew --device ios-device
 # ... when done, pass or fail:
 bash "$LOCK" release --device ios-device
 ```
 
-Exit 69 means the phone is not attached; 75 means another session holds it. Outside an agentd session (no `$AGENTD_SESSION_ID`), add the same `--owner ID` to all three commands.
+Exit 69 means no declared phone is attached (see **Declared phones only**); 75 means another session holds it. Outside an agentd session (no `$AGENTD_SESSION_ID`), add the same `--owner ID` to all three commands.
 
 ## Limits
 
@@ -218,7 +237,7 @@ Exit 69 means the phone is not attached; 75 means another session holds it. Outs
 - A 409 means the caller is no longer running; the ticket or PR comment is then the only result.
 - Sends are rate limited (see the `agent-service` skill, Errors); the remote agent sends once.
 - Delivery is fire-and-forget. The caller's `wait` guard and the durable comment cover a lost message.
-- One session at a time per phone. A lock is stale, and the next `acquire` takes it, when its lease (10 min, `REMOTE_TEST_LOCK_LEASE`) has expired, its heartbeat is older than 90s (`REMOTE_TEST_LOCK_GRACE`: the holder session died), or its epoch is more than 5 minutes in the future. `device-lock.sh status` shows the holder. `REMOTE_TEST_DEVICE_CHECK=0` skips the attached check.
+- One session at a time per phone. A lock is stale, and the next `acquire` takes it, when its lease (10 min, `REMOTE_TEST_LOCK_LEASE`) has expired, its heartbeat is older than 90s (`REMOTE_TEST_LOCK_GRACE`: the holder session died), or its epoch is more than 5 minutes in the future. `device-lock.sh status` shows the holder. `REMOTE_TEST_DEVICE_CHECK=0` skips the attached check (`phone` then prints the first declared phone; the allow-list still applies).
 - The device lock is cooperative: `--owner`, `--lease` and `--force` are not authenticated, so it only coordinates sessions that trust each other (the same OS user). The lock dir (`REMOTE_TEST_LOCK_DIR`, else `<agentd root>/locks`) must be owned by the current user and not writable by group or others; every command exits 1 otherwise (`acquire` creates it with mode 700). Only the lock dir itself is checked, so its parent directories must not be group- or world-writable either. It also refuses a lock dir that is relative, has `.` or `..` components, or is `/` or a system dir, and never deletes a lock dir holding anything besides its `owner` and `beat` files. Run `device-lock.sh` by a path containing a `/` (e.g. `./device-lock.sh` or `"$LOCK"`), not via `bash -s` or stdin: `acquire` and `renew` start the keepalive from it and exit 1 otherwise. `REMOTE_TEST_LOCK_BEAT` and `REMOTE_TEST_LOCK_POLL` must be above 0.
 
 <!-- Generated by scripts/sync-agy.py from skills/remote-test/SKILL.md. Do not edit by hand. -->

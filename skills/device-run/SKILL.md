@@ -60,6 +60,8 @@ Run every command from the worktree under test. `bash "$DR" --help` prints the f
 
 Use a phone only when the user asks for one or a `/lead` Phase 6 device QA pattern names one; otherwise use the simulator. `--target ID` picks a specific simulator UDID, iPhone UDID or adb serial.
 
+**Declared phones only.** On a phone, `check` and `start` pick the phone through `device-lock.sh phone`: the first of the host's declared pipeline phones that is attached. `start` always passes it to the task as `DEV_DEVICE_ID`, and `screenshot` uses it too. A phone that isn't declared (the owner's own Pixel 10 Pro, for one) is never used, even if it is listed first. A `--target` naming one is refused with exit 69. With no declared phone attached, `check` and `start` exit 69, and the message names the declared phones that are missing. `check` prints `ok device=<D> phone=<id>`. The allow-list is the host's `<lock dir>/phones.tsv`, synced from `dokipen/mobile-pipeline` `runners.yaml` (`hosts.<host>.phones`) by `device-lock.sh sync-phones`. See the `remote-test` skill, **Declared phones only**.
+
 ## Run the app
 
 1. **Check** the host and project:
@@ -109,13 +111,13 @@ For `ios-device` and `android-device`, `start` takes the same `device-lock.sh` l
 | 2 | usage error | Fix the command |
 | 3 | mise is not installed | Install mise, or run `mise install` if it is installed but the project's tools are missing |
 | 4 | the project has no `dev:device` task | Stop. Tell the user the project defines no `dev:device` task, which the mobile-pipeline task contract (`dokipen/mobile-pipeline`, `docs/task-contract.md`) expects. Do not fall back to running the stack's own build or run commands |
-| 69 | this host lacks the device's tools, the phone is not attached, or there is no screenshot tool | Use the `remote-test` skill with `--device <same device>` to run it on a host that has it |
+| 69 | this host lacks the device's tools, no declared phone is attached (or `--target` is not declared, or the host has no phone allow-list), or there is no screenshot tool | Use the `remote-test` skill with `--device <same device>` to run it on a host that has it |
 | 75 | another session holds the phone lock | Tell the user, or try again later |
 | 124 | `wait` timed out | Check `logs`; the pattern may be wrong or the app never came up |
 
 ## DEV_DEVICE and DEV_DEVICE_ID
 
-The task contract has not settled how `dev:device` is told which target to use. `start` exports `DEV_DEVICE` (`ios-simulator`, `ios-device` or `android-device`) and, with `--target`, `DEV_DEVICE_ID` for the task to read. A task may ignore them and choose its own target, so check the log for which device it actually used before you trust a screenshot or a phone result.
+The task contract has not settled how `dev:device` is told which target to use. `start` exports `DEV_DEVICE` (`ios-simulator`, `ios-device` or `android-device`) and `DEV_DEVICE_ID` for the task to read: with `--target`, and on a phone always, set to the declared phone. A task may ignore them and choose its own target, so check the log for which device it actually used before you trust a screenshot or a phone result. On a phone, a task that used any device other than `DEV_DEVICE_ID` is a failure: `stop` the run and report it. Don't accept the result.
 
 ## Rules
 
@@ -133,4 +135,4 @@ The task contract has not settled how `dev:device` is told which target to use. 
 - `DEVICE_RUN_POLL`: seconds between log polls in `wait` (1).
 - `DEVICE_RUN_STOP_TIMEOUT`: seconds `stop` waits after TERM before KILL (20).
 - `AGENTD_SESSION_ID`: the lock owner is `<session>-<hash of the state dir>` (`local-...` outside agentd), so each worktree owns its own lock, even within one session. It is kept in the state dir, so all commands share it.
-- `REMOTE_TEST_LOCK_*`: passed through to `device-lock.sh`.
+- `REMOTE_TEST_LOCK_*`, `REMOTE_TEST_PHONES_FILE`: passed through to `device-lock.sh`.

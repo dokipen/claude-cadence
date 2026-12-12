@@ -9,6 +9,8 @@
 #   device-lock.sh renew   [--device NAME] [--owner ID] [--lease SECS]
 #   device-lock.sh release [--device NAME] [--owner ID] [--force]
 #   device-lock.sh status  [--device NAME]
+#   device-lock.sh phone   [--device NAME] [--id ID]
+#   device-lock.sh sync-phones --config RUNNERS_YAML --host HOST
 #
 #   --device NAME  device to lock, ^[a-z0-9-]+$ (default: android-device)
 #   --wait SECS    keep retrying for up to SECS seconds (default: 0; at
@@ -39,6 +41,36 @@
 # paired iOS device whose tunnel is not "unavailable" (needs jq). Other
 # device names are not checked. REMOTE_TEST_DEVICE_CHECK=0 skips the check
 # (escape hatch, e.g. when the tools misreport a device that is there).
+# Only phones in this host's allow-list count (below): with only the
+# owner's own phone, or any other undeclared phone, attached, acquire exits
+# 69 and names the declared phones that are missing.
+#
+# Phone allow-list: agent sessions use only the phones declared as this
+# host's pipeline phones in dokipen/mobile-pipeline's runners.yaml
+# (hosts.<host>.phones.ios / .android, lists of {id, name} in order of
+# preference), never another attached phone such as the owner's own. The
+# host's copy is $REMOTE_TEST_PHONES_FILE, else <lock dir>/phones.tsv:
+# "platform<TAB>id<TAB>name" lines (platform ios or android, id the UDID or
+# adb serial; # starts a comment; iPhone UDIDs match in any case, adb
+# serials exactly). It must be a regular file, not a symlink,
+# owned by the current user and not writable by group or others; a
+# malformed line refuses the whole file. Without it, no phone is usable.
+# sync-phones writes it from runners.yaml (needs mikefarah yq, on PATH or
+# through mise); HOST is the host's key under hosts: there, not
+# necessarily this machine's hostname. Run it again whenever the host's
+# phones change in runners.yaml.
+#
+# phone prints the id of the phone to use for --device (android-device or
+# ios-device) on stdout: the first declared phone, in declared order, that
+# is attached and usable (adb state "device"; a physical, paired iPhone
+# whose tunnel is not "unavailable"). With --id ID, only that phone, which
+# must be declared. Attached phones that are not declared are never
+# printed; they are named on stderr as ignored. When no declared phone is
+# usable it exits 69 with "NOT ATTACHED: ..." naming the missing declared
+# phones (and any undeclared phone it saw). Callers pass the id on to
+# whatever uses the phone (DEV_DEVICE_ID, adb -s, --udid). With
+# REMOTE_TEST_DEVICE_CHECK=0 it does not look at what is attached and
+# prints the first declared phone (or --id, if declared).
 #
 # Lock location: $REMOTE_TEST_LOCK_DIR/<device> when set. Otherwise
 # <agentd root>/locks/<device>, where the agentd root is derived from the
@@ -114,19 +146,23 @@
 #   REMOTE_TEST_LOCK_BEAT    seconds between keepalive beats (30; > 0)
 #   REMOTE_TEST_LOCK_POLL    seconds between retries with --wait (5; > 0)
 #   REMOTE_TEST_DEVICE_CHECK set to 0 to skip the attach check
+#   REMOTE_TEST_PHONES_FILE  the phone allow-list (absolute path; default
+#                            <lock dir>/phones.tsv)
 #   REMOTE_TEST_LOCK_AGENT_PID pid of the agent that owns the lock, for
 #                            acquire and renew (above 1 and running, or 0
 #                            for none; default: the nearest claude
 #                            ancestor). Set but dead: exit 2.
 #
 # Exit codes:
-#   0   acquired / renewed / released / status printed
+#   0   acquired / renewed / released / status printed / phone printed /
+#       allow-list written
 #   1   other error (e.g. release or renew by a non-owner, renew of a free
 #       lock, lock dir not derivable or unsafe, unexpected files in a lock
 #       dir, lock changed hands, creating or writing the lock kept failing)
 #   2   usage error (including an invalid or dead
 #       REMOTE_TEST_LOCK_AGENT_PID)
-#   69  NOT ATTACHED: the device is not attached to this host
+#   69  NOT ATTACHED: the device is not attached to this host, or no phone
+#       declared for this host is (also: no allow-list)
 #   75  BUSY: the lock is held by another owner
 #       ("BUSY: held by <id> since <epoch> on <host>" on stderr)
 
@@ -189,64 +225,247 @@ lock_parent() {
   printf '%s/locks\n' "${rest%/repos}"
 }
 
-# --- attach check -----------------------------------------------------------
+# --- phone allow-list and attach check --------------------------------------
 
-# Each *_detail function prints why the device is not attached, or nothing
-# when it is. They always return 0 (they run in a command substitution).
-android_detail() {
-  local out tab states
-  if ! command -v adb >/dev/null 2>&1; then echo "adb not found"; return 0; fi
-  if ! out=$(adb devices 2>/dev/null); then echo "adb devices failed"; return 0; fi
-  tab=$(printf '\t')
-  if printf '%s\n' "$out" | grep -Eq "^[^[:space:]]+${tab}device\$"; then return 0; fi
-  states=$(printf '%s\n' "$out" |
-    awk -F'\t' 'NF >= 2 { printf "%s%s %s", sep, $1, $2; sep = ", " }')
-  echo "no authorized, online device (adb devices: ${states:-none listed})"
+# platform_of DEVICE: android-device -> android, ios-device -> ios, else "".
+platform_of() {
+  case "$1" in
+    android-device) echo android ;;
+    ios-device) echo ios ;;
+    *) echo "" ;;
+  esac
 }
 
-# Runs in a command substitution (a subshell), so its traps end with it.
-ios_detail() {
-  local rc
-  if ! command -v xcrun >/dev/null 2>&1; then echo "xcrun not found"; return 0; fi
-  if ! command -v jq >/dev/null 2>&1; then echo "jq not found"; return 0; fi
-  IOS_TMP=""
-  # Remove the temp dir however this ends, interrupted or not.
-  trap 'rm -rf "$IOS_TMP"' EXIT
-  trap 'rm -rf "$IOS_TMP"; trap - EXIT; exit 130' INT
-  trap 'rm -rf "$IOS_TMP"; trap - EXIT; exit 143' TERM HUP
-  if ! IOS_TMP=$(mktemp -d 2>/dev/null); then echo "mktemp failed"; return 0; fi
-  local tmp="$IOS_TMP"
-  if ! xcrun devicectl list devices --json-output "$tmp/devices.json" >/dev/null 2>&1; then
-    rm -rf "$tmp"
-    echo "devicectl failed (xcrun devicectl list devices exited non-zero)"
+# A phone id: an adb serial (also host:port) or an iPhone UDID.
+# The whole string is checked (no newline can smuggle a second id in).
+valid_phone_id() {
+  [ "${#1}" -ge 1 ] && [ "${#1}" -le 128 ] || return 1
+  case "$1" in
+    -*|*[!A-Za-z0-9._:-]*) return 1 ;;
+  esac
+  return 0
+}
+
+# in_list ITEM LIST: LIST (one item per line) holds ITEM as a whole line.
+in_list() {
+  local line
+  case "$1" in ''|*$'\n'*) return 1 ;; esac
+  while IFS= read -r line; do
+    [ "$line" = "$1" ] && return 0
+  done <<<"$2"
+  return 1
+}
+
+# norm_id PLATFORM ID: iPhone UDIDs compare in upper case (devicectl
+# reports them so); adb serials as they are.
+norm_id() {
+  if [ "$1" = ios ]; then printf '%s' "$2" | tr '[:lower:]' '[:upper:]'; else printf '%s' "$2"; fi
+}
+
+sync_hint() {
+  echo "declare the host's phones in dokipen/mobile-pipeline runners.yaml (hosts.<host>.phones) and run: device-lock.sh sync-phones --config <runners.yaml> --host <host>"
+}
+
+# check_phones_file: PHONES_FILE is a regular file (not a symlink) owned by
+# the current user and not writable by group or others. Sets DECL_ERR and
+# returns 1 otherwise.
+check_phones_file() {
+  if [ -L "$PHONES_FILE" ]; then
+    DECL_ERR="the phone allow-list $PHONES_FILE is a symlink; refusing it"
+  elif [ ! -e "$PHONES_FILE" ]; then
+    DECL_ERR="no phone allow-list for this host ($PHONES_FILE does not exist); $(sync_hint)"
+  elif [ ! -f "$PHONES_FILE" ] || [ ! -r "$PHONES_FILE" ]; then
+    DECL_ERR="the phone allow-list $PHONES_FILE is not a readable file"
+  elif [ ! -O "$PHONES_FILE" ]; then
+    DECL_ERR="the phone allow-list $PHONES_FILE is not owned by the current user; refusing it"
+  elif [ -n "$(find "$PHONES_FILE" -maxdepth 0 \( -perm -0020 -o -perm -0002 \) 2>/dev/null)" ]; then
+    DECL_ERR="the phone allow-list $PHONES_FILE is writable by group or others; refusing it (chmod go-w)"
+  else
     return 0
   fi
-  rc=0
-  jq -e 'any(.result.devices[]?;
-           .hardwareProperties.platform == "iOS"
-           and .connectionProperties.pairingState == "paired"
-           and .connectionProperties.tunnelState != "unavailable")' \
-    "$tmp/devices.json" >/dev/null 2>&1 || rc=$?
-  rm -rf "$tmp"
-  trap - EXIT INT TERM HUP
-  case "$rc" in
-    0) ;;
-    1) echo "no paired iOS device with an available tunnel (xcrun devicectl list devices)" ;;
-    *) echo "devicectl failed (unreadable JSON output)" ;;
+  return 1
+}
+
+# load_declared PLATFORM: sets DECL to the declared phones of PLATFORM, in
+# declared order, as "id<TAB>name" lines. Any malformed line refuses the
+# whole file. Returns 1 with DECL_ERR set when the file is unusable or
+# declares no phone for PLATFORM.
+load_declared() {
+  local plat="$1" n=0 p id name extra
+  DECL=""; DECL_ERR=""
+  check_phones_file || return 1
+  while IFS=$'\t' read -r p id name extra || [ -n "$p$id$name$extra" ]; do
+    n=$((n + 1))
+    case "$p" in ''|'#'*) continue ;; esac
+    p=$(clean "$p")
+    case "$p" in
+      ios|android) ;;
+      *) DECL_ERR="$PHONES_FILE line $n: platform must be ios or android, not '$p'"; return 1 ;;
+    esac
+    if ! valid_phone_id "$id"; then
+      DECL_ERR="$PHONES_FILE line $n: invalid phone id '$(clean "$id")'"
+      return 1
+    fi
+    id=$(norm_id "$p" "$id")
+    name=$(clean "$name")
+    [ -n "$name" ] || name="$id"
+    [ "$p" = "$plat" ] || continue
+    DECL="$DECL$id"$'\t'"$name"$'\n'
+  done < "$PHONES_FILE"
+  if [ -z "$DECL" ]; then
+    DECL_ERR="no $plat phone is declared for this host in $PHONES_FILE; $(sync_hint)"
+    return 1
+  fi
+  return 0
+}
+
+# declared_ids: the ids in DECL, one per line.
+declared_ids() { printf '%s' "$DECL" | cut -f1; }
+
+# describe_ids IDS: "Name (id), ..." for ids in DECL; other ids as they are.
+describe_ids() {
+  local id name out="" sep=""
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    name=$(printf '%s' "$DECL" | awk -F'\t' -v id="$id" '$1 == id { print $2; exit }')
+    if [ -n "$name" ] && [ "$name" != "$id" ]; then
+      out="$out$sep$name ($id)"
+    else
+      out="$out$sep$id"
+    fi
+    sep=", "
+  done <<<"$1"
+  printf '%s' "$out"
+}
+
+# list_attached PLATFORM: prints "A<TAB>id" for each attached, usable phone,
+# "S<TAB>id (state)" for each phone seen but not usable, and "E<TAB>detail"
+# when the tools fail. Runs in a command substitution (a subshell), so its
+# traps end with it.
+list_attached() {
+  local out rc
+  case "$1" in
+    android)
+      # adb from PATH, else through mise (the Android SDK may come from it).
+      if command -v adb >/dev/null 2>&1; then
+        out=$(adb devices 2>/dev/null) || { printf 'E\tadb devices failed\n'; return 0; }
+      elif command -v mise >/dev/null 2>&1 && out=$(mise exec -- adb devices 2>/dev/null); then
+        :
+      else
+        printf 'E\tadb not found (on PATH or through mise)\n'
+        return 0
+      fi
+      # "SERIAL<TAB>STATE" lines; the header and daemon messages have no tab.
+      printf '%s\n' "$out" | tr -d '\r' | awk -F'\t' '
+        NF >= 2 && $1 != "" {
+          if ($2 == "device") printf "A\t%s\n", $1
+          else printf "S\t%s (%s)\n", $1, $2
+        }'
+      ;;
+    ios)
+      if ! command -v xcrun >/dev/null 2>&1; then printf 'E\txcrun not found\n'; return 0; fi
+      if ! command -v jq >/dev/null 2>&1; then printf 'E\tjq not found\n'; return 0; fi
+      IOS_TMP=""
+      # Remove the temp dir however this ends, interrupted or not.
+      trap 'rm -rf "$IOS_TMP"' EXIT
+      trap 'rm -rf "$IOS_TMP"; trap - EXIT; exit 130' INT
+      trap 'rm -rf "$IOS_TMP"; trap - EXIT; exit 143' TERM HUP
+      if ! IOS_TMP=$(mktemp -d 2>/dev/null); then printf 'E\tmktemp failed\n'; return 0; fi
+      if ! xcrun devicectl list devices --json-output "$IOS_TMP/devices.json" >/dev/null 2>&1; then
+        printf 'E\tdevicectl failed (xcrun devicectl list devices exited non-zero)\n'
+        return 0
+      fi
+      # Physical iPhones only (simulators are listed too), by UDID.
+      rc=0
+      out=$(jq -r '
+        (.result.devices // [])[]
+        | select(type == "object")
+        | select(.hardwareProperties.platform == "iOS"
+            and (.hardwareProperties.reality // "physical") == "physical"
+            and (.hardwareProperties.udid | type) == "string")
+        | if .connectionProperties.pairingState == "paired"
+             and (.connectionProperties.tunnelState // "unavailable") != "unavailable"
+          then "A\t\(.hardwareProperties.udid | ascii_upcase)"
+          else "S\t\(.hardwareProperties.udid | ascii_upcase) (pairing \(.connectionProperties.pairingState // "unknown"), tunnel \(.connectionProperties.tunnelState // "unknown"))"
+          end' "$IOS_TMP/devices.json" 2>/dev/null) || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        printf 'E\tdevicectl failed (unreadable JSON output)\n'
+      else
+        printf '%s\n' "$out"
+      fi
+      ;;
   esac
+  return 0
+}
+
+# select_phone [ID]: picks the phone this host may use for $DEVICE: the
+# first phone declared in the allow-list (in its order) that is attached and
+# usable; with ID, only that phone, which must be declared. Attached phones
+# that are not declared are never picked. Sets PHONE, and NOTE (attached phones it ignored); on failure returns 1 with DETAIL set,
+# naming the declared phones that are missing.
+select_phone() {
+  local want="${1:-}" plat out line kind val attached="" seen="" err="" id name undeclared=""
+  PHONE=""; NOTE=""; DETAIL=""
+  plat=$(platform_of "$DEVICE")
+  if [ -n "$want" ]; then
+    valid_phone_id "$want" || { DETAIL="invalid phone id"; return 1; }
+    want=$(norm_id "$plat" "$want")
+  fi
+  if ! load_declared "$plat"; then DETAIL="$DECL_ERR"; return 1; fi
+  if [ -n "$want" ] && ! in_list "$want" "$(declared_ids)"; then
+    DETAIL="phone $want is not declared for this host (declared $plat phones: $(describe_ids "$(declared_ids)"); allow-list $PHONES_FILE)"
+    return 1
+  fi
+  if [ "${REMOTE_TEST_DEVICE_CHECK:-1}" = 0 ]; then
+    PHONE="${want:-$(declared_ids | head -n 1)}"
+    NOTE="attach check skipped (REMOTE_TEST_DEVICE_CHECK=0)"
+    return 0
+  fi
+  out=$(list_attached "$plat")
+  while IFS= read -r line; do
+    kind="${line%%$'\t'*}"
+    val=$(clean "${line#*$'\t'}")
+    case "$kind" in
+      A) valid_phone_id "$val" && attached="$attached$val"$'\n' ;;
+      S) seen="$seen${seen:+, }$val" ;;
+      E) err="$val" ;;
+    esac
+  done <<<"$out"
+  if [ -n "$err" ]; then DETAIL="$err"; return 1; fi
+  while IFS=$'\t' read -r id name; do
+    [ -n "$id" ] || continue
+    if [ -n "$want" ] && [ "$id" != "$want" ]; then continue; fi
+    if in_list "$id" "$attached"; then PHONE="$id"; break; fi
+  done <<<"$DECL"
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    in_list "$id" "$(declared_ids)" || undeclared="$undeclared${undeclared:+, }$id"
+  done <<<"$attached"
+  if [ -n "$undeclared" ]; then
+    NOTE="ignoring attached $plat phone(s) not declared for this host: $undeclared"
+  fi
+  [ -n "$PHONE" ] && return 0
+  if [ -n "$want" ]; then
+    DETAIL="declared $plat phone $(describe_ids "$want") is not attached and usable"
+  else
+    DETAIL="none of this host's declared $plat phones is attached and usable (missing: $(describe_ids "$(declared_ids)"))"
+  fi
+  [ -z "$undeclared" ] || DETAIL="$DETAIL; attached but not declared, never used: $undeclared"
+  [ -z "$seen" ] || DETAIL="$DETAIL; seen but not usable: $seen"
+  return 1
+}
+
+not_attached() {
+  echo "NOT ATTACHED: $DEVICE is not attached to $(short_host): $1" >&2
+  exit "$EXIT_NOT_ATTACHED"
 }
 
 check_attached() {
-  local detail
   [ "${REMOTE_TEST_DEVICE_CHECK:-1}" = 0 ] && return 0
-  case "$DEVICE" in
-    android-device) detail=$(android_detail) ;;
-    ios-device) detail=$(ios_detail) ;;
-    *) return 0 ;;
-  esac
-  [ -z "$detail" ] && return 0
-  echo "NOT ATTACHED: $DEVICE is not attached to $(short_host): $detail" >&2
-  exit "$EXIT_NOT_ATTACHED"
+  [ -n "$(platform_of "$DEVICE")" ] || return 0
+  select_phone "" || not_attached "$DETAIL"
+  [ -z "$NOTE" ] || echo "note: $NOTE" >&2
+  return 0
 }
 
 # --- owner file, beat and staleness -----------------------------------------
@@ -673,10 +892,84 @@ cmd_status() {
   fi
 }
 
+cmd_phone() {
+  local plat
+  plat=$(platform_of "$DEVICE")
+  [ -n "$plat" ] || usage_err "phone needs --device android-device or ios-device"
+  select_phone "$WANT_ID" || not_attached "$DETAIL"
+  [ -z "$NOTE" ] || echo "note: $NOTE" >&2
+  echo "using $plat phone $(describe_ids "$PHONE")" >&2
+  printf '%s\n' "$PHONE"
+}
+
+# run_yq ARGS...: mikefarah yq from PATH, else through mise.
+run_yq() {
+  if command -v yq >/dev/null 2>&1; then
+    yq "$@"
+  elif command -v mise >/dev/null 2>&1; then
+    mise exec yq -- yq "$@"
+  else
+    die "yq not found (on PATH or through mise); install mikefarah yq, e.g. mise use -g yq"
+  fi
+}
+
+cmd_sync_phones() {
+  local has rows n=0 p id name extra seen="" body="" summary="" tmp
+  [ -n "$CONFIG" ] || usage_err "sync-phones needs --config <runners.yaml>"
+  [ -n "$SYNC_HOST" ] || usage_err "sync-phones needs --host <host key in runners.yaml>"
+  [ -f "$CONFIG" ] && [ -r "$CONFIG" ] || die "cannot read $CONFIG"
+  run_yq --version 2>/dev/null | grep -q mikefarah ||
+    die "yq is not mikefarah yq (https://github.com/mikefarah/yq)"
+  has=$(H="$SYNC_HOST" run_yq '.hosts | has(strenv(H))' "$CONFIG") ||
+    die "yq could not read $CONFIG"
+  [ "$has" = true ] || die "host '$SYNC_HOST' is not declared under hosts: in $CONFIG"
+  # shellcheck disable=SC2016 # yq's own variables
+  rows=$(H="$SYNC_HOST" run_yq '
+    (.hosts[strenv(H)].phones // {}) | to_entries | .[]
+    | .key as $p | (.value // [])[]
+    | [$p, (.id | tostring), ((.name // "") | tostring)] | @tsv' "$CONFIG") ||
+    die "yq could not read hosts.$SYNC_HOST.phones in $CONFIG"
+  while IFS=$'\t' read -r p id name extra; do
+    [ -n "$p$id" ] || continue
+    n=$((n + 1))
+    case "$p" in
+      ios|android) ;;
+      *) die "hosts.$SYNC_HOST.phones in $CONFIG: platform must be ios or android, not '$(clean "$p")'" ;;
+    esac
+    valid_phone_id "$id" || die "hosts.$SYNC_HOST.phones.$p in $CONFIG: invalid phone id '$(clean "$id")'"
+    id=$(norm_id "$p" "$id")
+    in_list "$id" "$seen" && die "hosts.$SYNC_HOST.phones in $CONFIG: phone id $id is declared twice"
+    seen="$seen$id"$'\n'
+    name=$(clean "$name")
+    body="$body$p"$'\t'"$id"$'\t'"$name"$'\n'
+    summary="$summary${summary:+, }$p ${name:-$id} ($id)"
+  done <<<"$rows"
+  ( umask 077; mkdir -p "${PHONES_FILE%/*}" ) || die "cannot create ${PHONES_FILE%/*}"
+  [ -L "$PHONES_FILE" ] && die "$PHONES_FILE is a symlink; refusing to write it"
+  tmp="$PHONES_FILE.tmp.$$.${RANDOM}${RANDOM}"
+  (
+    umask 077
+    set -o noclobber
+    {
+      echo "# Phones that agent sessions on this host may use (device-lock.sh phone)."
+      echo "# Generated by device-lock.sh sync-phones from hosts.$SYNC_HOST.phones in"
+      echo "# $(clean "$CONFIG") on $(date -u +%Y-%m-%dT%H:%M:%SZ). Edit runners.yaml and sync again."
+      echo "# platform<TAB>id<TAB>name, in order of preference."
+      printf '%s' "$body"
+    } > "$tmp"
+  ) || { rm -f "$tmp"; die "cannot write $tmp"; }
+  mv -f "$tmp" "$PHONES_FILE" || { rm -f "$tmp"; die "cannot move $tmp to $PHONES_FILE"; }
+  if [ "$n" -eq 0 ]; then
+    echo "WARNING: host '$SYNC_HOST' declares no phones in $CONFIG; wrote an empty allow-list to $PHONES_FILE, so no phone can be used here" >&2
+  else
+    echo "wrote $n phone(s) for host $SYNC_HOST to $PHONES_FILE: $summary"
+  fi
+}
+
 [ $# -ge 1 ] || usage
 CMD="$1"; shift
 case "$CMD" in
-  acquire|renew|release|status|_keepalive) ;;
+  acquire|renew|release|status|phone|sync-phones|_keepalive) ;;
   -h|--help) usage ;;
   *) echo "ERROR: unknown command: $CMD" >&2; usage ;;
 esac
@@ -690,6 +983,9 @@ BEAT="${REMOTE_TEST_LOCK_BEAT:-30}"
 POLL="${REMOTE_TEST_LOCK_POLL:-5}"
 FORCE=0
 KEPOCH=""
+WANT_ID=""
+CONFIG=""
+SYNC_HOST=""
 
 need_val() { [ $# -ge 2 ] && [ -n "$2" ] || usage_err "$1 needs a value"; }
 
@@ -703,6 +999,9 @@ while [ $# -gt 0 ]; do
       need_val "$@"; LEASE="$2"; shift 2 ;;
     _keepalive:--epoch) need_val "$@"; KEPOCH="$2"; shift 2 ;;
     release:--force) FORCE=1; shift ;;
+    phone:--id) need_val "$@"; WANT_ID="$2"; shift 2 ;;
+    sync-phones:--config) need_val "$@"; CONFIG="$2"; shift 2 ;;
+    sync-phones:--host) need_val "$@"; SYNC_HOST="$2"; shift 2 ;;
     *:-h|*:--help) usage ;;
     *) usage_err "unknown option for $CMD: $1" ;;
   esac
@@ -712,6 +1011,9 @@ case "$DEVICE" in
   ''|*[!abcdefghijklmnopqrstuvwxyz0123456789-]*)
     usage_err "invalid device name '$DEVICE' (must match ^[a-z0-9-]+\$)" ;;
 esac
+if [ -n "$WANT_ID" ] && ! valid_phone_id "$WANT_ID"; then
+  usage_err "invalid phone id '$(clean "$WANT_ID")' (must match ^[A-Za-z0-9._:][A-Za-z0-9._:-]*\$)"
+fi
 valid_num "$WAIT" 9 || usage_err "--wait must be a whole number of seconds (at most 9 digits, no leading 0)"
 if ! valid_num "$LEASE" 9 || [ "$LEASE" -lt 1 ] || [ "$LEASE" -gt 86400 ]; then
   case "$CMD" in
@@ -757,6 +1059,12 @@ case "$_lp" in
 esac
 LOCK_PARENT="$_lp"
 LOCK="$LOCK_PARENT/$DEVICE"
+# The phone allow-list: beside the locks, under the same ownership checks.
+PHONES_FILE="${REMOTE_TEST_PHONES_FILE:-$LOCK_PARENT/phones.tsv}"
+case "$PHONES_FILE" in
+  /*) ;;
+  *) die "phone allow-list '$PHONES_FILE' must be an absolute path" ;;
+esac
 
 # The lock parent must belong to the current user and not be writable by
 # group or others; anyone else who can write there could plant entries.
@@ -785,5 +1093,7 @@ case "$CMD" in
   renew)      cmd_renew ;;
   release)    cmd_release ;;
   status)     cmd_status ;;
+  phone)      cmd_phone ;;
+  sync-phones) cmd_sync_phones ;;
   _keepalive) cmd_keepalive ;;
 esac
