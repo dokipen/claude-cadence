@@ -50,6 +50,8 @@ export interface TestServer {
   refreshToken: string;
   /** PID of the server process; also its process group id (spawned detached). */
   pid: number;
+  /** Resolves when the server process exits, with its exit code or signal. */
+  exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
   cleanup: () => void;
 }
 
@@ -83,9 +85,9 @@ export function startedServerPids(): number[] {
 }
 
 /**
- * SIGKILL the server's process group. Not SIGTERM: the issues server's own SIGTERM
- * listener (src/index.ts) keeps it running under NODE_ENV=test, and a throwaway
- * server on a temp SQLite DB has nothing to flush.
+ * SIGKILL the server's process group. The server does exit on SIGTERM (src/index.ts,
+ * covered in server-lifecycle.e2e.ts), but SIGKILL to the group also takes anything
+ * the server started, and a throwaway server on a temp SQLite DB has nothing to flush.
  */
 function killServer(pid: number): void {
   // Once killed, never signal that pgid again: the pid could be reused. (A server
@@ -217,6 +219,9 @@ async function startServer(tmpDir: string, opts: TestServerOptions): Promise<Tes
     },
   );
   const pid = serverProcess.pid;
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) =>
+    serverProcess.on("exit", (code, signal) => r({ code, signal })),
+  );
   if (pid !== undefined) {
     liveServers.add(pid);
     startedServers.push(pid);
@@ -276,7 +281,7 @@ async function startServer(tmpDir: string, opts: TestServerOptions): Promise<Tes
     }
   };
 
-  return { url, authToken, refreshToken, pid: pid!, cleanup };
+  return { url, authToken, refreshToken, pid: pid!, exited, cleanup };
 }
 
 export interface CliResult {

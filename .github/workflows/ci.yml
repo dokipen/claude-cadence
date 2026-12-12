@@ -97,6 +97,16 @@ jobs:
             services/issues/node_modules/
             services/issues/dist/
           retention-days: 1
+      # Kill any process a test left running in this workspace (ticket 858), before
+      # the workspace is deleted: a leaked issues server would otherwise outlive the
+      # job on the self-hosted runner. Skipped quietly if checkout never ran.
+      - name: Kill leftover workspace processes
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          if [ -f .github/scripts/kill-workspace-processes.sh ]; then
+            bash .github/scripts/kill-workspace-processes.sh
+          fi
       - name: Cleanup workspace
         if: always()
         run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
@@ -128,6 +138,16 @@ jobs:
           npx prisma generate
       - name: Test CLI
         run: cd services/issues-cli && npm ci && npm run typecheck && npm test
+      # Kill any process a test left running in this workspace (ticket 858), before
+      # the workspace is deleted: a leaked issues server would otherwise outlive the
+      # job on the self-hosted runner. Skipped quietly if checkout never ran.
+      - name: Kill leftover workspace processes
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          if [ -f .github/scripts/kill-workspace-processes.sh ]; then
+            bash .github/scripts/kill-workspace-processes.sh
+          fi
       - name: Cleanup workspace
         if: always()
         run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
@@ -221,6 +241,16 @@ jobs:
           path: services/issues-ui/playwright-report/
           if-no-files-found: ignore
           retention-days: 7
+      # Kill any process a test left running in this workspace (ticket 858), before
+      # the workspace is deleted: a leaked issues server would otherwise outlive the
+      # job on the self-hosted runner. Skipped quietly if checkout never ran.
+      - name: Kill leftover workspace processes
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          if [ -f .github/scripts/kill-workspace-processes.sh ]; then
+            bash .github/scripts/kill-workspace-processes.sh
+          fi
       - name: Cleanup workspace
         if: always()
         run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
@@ -395,6 +425,9 @@ jobs:
         run: bash .github/scripts/check-runs-on.sh .github/workflows/ci.yml
       - name: Test fork-safe runs-on check
         run: bash .github/scripts/tests/test-check-runs-on.sh
+      # Self-test for the CI step that kills processes left in the workspace.
+      - name: Test workspace process cleanup
+        run: bash .github/scripts/tests/test-kill-workspace-processes.sh
       # Agents must list each issues MCP tool under its plugin name and its
       # user-server name (#816), reviewers stay read-only (#811), and only
       # ticket-refiner may create tickets.

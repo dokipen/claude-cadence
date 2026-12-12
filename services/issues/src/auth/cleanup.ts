@@ -22,24 +22,37 @@ export async function cleanupExpiredTokens(prisma: PrismaClient) {
   }
 }
 
-export function startCleanupSchedule(prisma: PrismaClient): NodeJS.Timeout {
-  function scheduleNext(): NodeJS.Timeout {
-    return setTimeout(async () => {
+export interface CleanupSchedule {
+  /** Cancel the pending run and stop rescheduling. A run already in progress finishes. */
+  stop(): void;
+}
+
+export function startCleanupSchedule(prisma: PrismaClient): CleanupSchedule {
+  let stopped = false;
+  let timer: NodeJS.Timeout | undefined;
+
+  function scheduleNext(): void {
+    if (stopped) return;
+    timer = setTimeout(async () => {
       try {
         await cleanupExpiredTokens(prisma);
       } catch (err) {
         console.error("Token cleanup failed:", err);
       }
-      timer = scheduleNext();
+      scheduleNext();
     }, CLEANUP_INTERVAL_MS);
   }
-
-  let timer: NodeJS.Timeout;
 
   cleanupExpiredTokens(prisma).catch((err) => {
     console.error("Token cleanup failed:", err);
   });
 
-  timer = scheduleNext();
-  return timer;
+  scheduleNext();
+
+  return {
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+    },
+  };
 }
