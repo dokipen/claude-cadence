@@ -23,6 +23,16 @@ vi.mock("@xterm/xterm", () => ({
     getSelection = vi.fn(() => "");
     cols = 80;
     rows = 24;
+    modes: { mouseTrackingMode: string } = { mouseTrackingMode: "none" };
+    // Captures parser hooks so tests can feed mode sequences (sgrMouse.ts).
+    csiHandlers: Array<{ id: { prefix?: string; final: string }; cb: (params: (number | number[])[]) => boolean }> = [];
+    parser = {
+      registerCsiHandler: vi.fn((id: { prefix?: string; final: string }, cb: (params: (number | number[])[]) => boolean) => {
+        this.csiHandlers.push({ id, cb });
+        return { dispose: vi.fn() };
+      }),
+      registerEscHandler: vi.fn(() => ({ dispose: vi.fn() })),
+    };
     options: Record<string, unknown> = {};
     buffer: { active: { viewportY: number; length: number } } = { active: { viewportY: 0, length: 24 } };
     constructor(opts?: Record<string, unknown>) {
@@ -724,6 +734,203 @@ describe("Terminal", () => {
       expect(term.scrollLines).toHaveBeenCalledWith(expect.any(Number));
       const [lines] = term.scrollLines.mock.calls[0] as [number];
       expect(lines).toBeLessThan(0);
+    });
+
+    // Touch swipe → mouse-wheel input when the app tracks the mouse (ticket 860)
+    type WheelTerm = MockTermExtended & {
+      modes: { mouseTrackingMode: string };
+      csiHandlers: Array<{ id: { prefix?: string; final: string }; cb: (params: (number | number[])[]) => boolean }>;
+    };
+
+    function setPrivateModes(term: WheelTerm, final: "h" | "l", params: number[]) {
+      for (const h of term.csiHandlers) {
+        if (h.id.prefix === "?" && h.id.final === final) h.cb(params);
+      }
+    }
+
+    // 800x480 px screen for 80x24 cells → 10px wide, 20px tall cells, at (0,0).
+    function stubScreenRect(container: HTMLElement) {
+      container.getBoundingClientRect = () =>
+        ({ left: 0, top: 0, width: 800, height: 480, right: 800, bottom: 480, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    }
+
+    function swipe(container: HTMLElement, x: number, ys: number[]) {
+      act(() => {
+        const touchStart = new Event("touchstart", { bubbles: true });
+        Object.defineProperty(touchStart, "touches", { value: [{ clientY: ys[0], clientX: x }] });
+        container.dispatchEvent(touchStart);
+        for (const y of ys.slice(1)) {
+          const touchMove = new Event("touchmove", { bubbles: true, cancelable: true });
+          Object.defineProperty(touchMove, "touches", { value: [{ clientY: y, clientX: x }] });
+          container.dispatchEvent(touchMove);
+        }
+      });
+    }
+
+    function sentInput(ws: MockWebSocket): string {
+      return ws.send.mock.calls.map(([d]) => d as string).filter((d) => d.startsWith("0")).map((d) => d.slice(1)).join("");
+    }
+
+    function renderWithSgrMouse() {
+      renderConnected();
+      const ws = MockWebSocket.instances[0];
+      const term = xtermInstances[0] as unknown as WheelTerm;
+      const container = screen.getByTestId("terminal-container");
+      stubScreenRect(container);
+      term.modes.mouseTrackingMode = "drag";
+      setPrivateModes(term, "h", [1000]);
+      setPrivateModes(term, "h", [1002]);
+      setPrivateModes(term, "h", [1006]);
+      ws.send.mockClear();
+      return { ws, term, container };
+    }
+
+    it("sends SGR wheel-up sequences, one per line, when the finger moves down with mouse tracking on", () => {
+      const { ws, term, container } = renderWithSgrMouse();
+      // fontSize 12 → 18px per line; 54px down = 3 lines. Finger ends at x=255,y=164 → cell col 26, row 9.
+      swipe(container, 255, [110, 164]);
+
+      expect(term.scrollLines).not.toHaveBeenCalled();
+      expect(sentInput(ws)).toBe("\x1b[<64;26;9M".repeat(3));
+    });
+
+    it("sends SGR wheel-down sequences when the finger moves up with mouse tracking on", () => {
+      const { ws, term, container } = renderWithSgrMouse();
+      // 36px up = 2 lines, ending at y=74 → row 4; x=5 → col 1.
+      swipe(container, 5, [110, 74]);
+
+      expect(term.scrollLines).not.toHaveBeenCalled();
+      expect(sentInput(ws)).toBe("\x1b[<65;1;4M".repeat(2));
+    });
+
+    it("clamps the wheel coordinates to the terminal size", () => {
+      const { ws, container } = renderWithSgrMouse();
+      // Touch beyond the bottom-right edge of the screen.
+      swipe(container, 2000, [900, 918]);
+
+      expect(sentInput(ws)).toBe("\x1b[<64;80;24M");
+    });
+
+    it("falls back to scrollLines when mouse tracking is on without SGR encoding", () => {
+      renderConnected();
+      const ws = MockWebSocket.instances[0];
+      const term = xtermInstances[0] as unknown as WheelTerm;
+      const container = screen.getByTestId("terminal-container");
+      stubScreenRect(container);
+      term.modes.mouseTrackingMode = "vt200";
+      setPrivateModes(term, "h", [1000]);
+      ws.send.mockClear();
+
+      swipe(container, 100, [100, 154]);
+
+      expect(term.scrollLines).toHaveBeenCalledWith(-3);
+      expect(sentInput(ws)).toBe("");
+    });
+
+    it("goes back to scrollLines once the app turns mouse tracking off", () => {
+      const { ws, term, container } = renderWithSgrMouse();
+      term.modes.mouseTrackingMode = "none";
+      setPrivateModes(term, "l", [1000, 1002, 1006]);
+
+      swipe(container, 100, [154, 100]);
+
+      expect(term.scrollLines).toHaveBeenCalledWith(3);
+      expect(sentInput(ws)).toBe("");
+    });
+
+    it("computes the wheel cell from the .xterm-screen rect, not the container", () => {
+      const { ws, term, container } = renderWithSgrMouse();
+      // Screen offset by (40,30) inside the container: 10x20 px cells from there.
+      const screenEl = {
+        getBoundingClientRect: () =>
+          ({ left: 40, top: 30, width: 800, height: 480, right: 840, bottom: 510, x: 40, y: 30, toJSON: () => ({}) }) as DOMRect,
+      };
+      (term as unknown as { element: unknown }).element = {
+        querySelector: (sel: string) => (sel === ".xterm-screen" ? screenEl : null),
+      };
+      // 18px down = 1 line, ending at x=95,y=128 → col floor(55/10)+1 = 6, row floor(98/20)+1 = 5.
+      // (From the container rect it would be col 10, row 7.)
+      swipe(container, 95, [110, 128]);
+
+      expect(sentInput(ws)).toBe("\x1b[<64;6;5M");
+    });
+
+    it("falls back to scrollLines when SGR is on but mouse tracking is off", () => {
+      renderConnected();
+      const ws = MockWebSocket.instances[0];
+      const term = xtermInstances[0] as unknown as WheelTerm;
+      const container = screen.getByTestId("terminal-container");
+      stubScreenRect(container);
+      term.modes.mouseTrackingMode = "none";
+      setPrivateModes(term, "h", [1006]);
+      ws.send.mockClear();
+
+      swipe(container, 100, [100, 154]);
+
+      expect(term.scrollLines).toHaveBeenCalledWith(-3);
+      expect(sentInput(ws)).toBe("");
+    });
+
+    it("falls back to scrollLines in X10 mouse mode, which never reports the wheel", () => {
+      renderConnected();
+      const ws = MockWebSocket.instances[0];
+      const term = xtermInstances[0] as unknown as WheelTerm;
+      const container = screen.getByTestId("terminal-container");
+      stubScreenRect(container);
+      term.modes.mouseTrackingMode = "x10";
+      setPrivateModes(term, "h", [9, 1006]);
+      ws.send.mockClear();
+
+      swipe(container, 100, [100, 154]);
+
+      expect(term.scrollLines).toHaveBeenCalledWith(-3);
+      expect(sentInput(ws)).toBe("");
+    });
+
+    it("sends nothing and does not scroll when the WebSocket is not open", () => {
+      const { ws, term, container } = renderWithSgrMouse();
+      ws.readyState = 3; // CLOSED
+
+      swipe(container, 100, [100, 154]);
+
+      expect(ws.send).not.toHaveBeenCalled();
+      expect(term.scrollLines).not.toHaveBeenCalled();
+    });
+
+    it("caps the wheel sequences of one touchmove at 20", () => {
+      const { ws, container } = renderWithSgrMouse();
+      // 1000px down ≈ 55 lines in a single event.
+      swipe(container, 5, [0, 1000]);
+
+      expect(sentInput(ws)).toBe("\x1b[<64;1;24M".repeat(20));
+    });
+
+    it("adds up slow sub-line swipes across touchmove events (mouse tracking off)", () => {
+      renderConnected();
+      const term = xtermInstances[0] as unknown as WheelTerm;
+      const container = screen.getByTestId("terminal-container");
+      // Eight 5px moves = 40px = 2 lines at 18px per line; each move alone is under a line.
+      swipe(container, 0, [300, 295, 290, 285, 280, 275, 270, 265, 260]);
+
+      const total = term.scrollLines.mock.calls.reduce((sum, [n]) => sum + (n as number), 0);
+      expect(total).toBe(2);
+    });
+
+    it("adds up slow sub-line swipes across touchmove events (mouse tracking on)", () => {
+      const { ws, container } = renderWithSgrMouse();
+      swipe(container, 5, [100, 105, 110, 115, 120, 125, 130, 135, 140]);
+
+      expect(sentInput(ws)).toMatch(/^(\x1b\[<64;1;\d+M){2}$/);
+    });
+
+    it("drops the leftover fraction when a new swipe starts", () => {
+      renderConnected();
+      const term = xtermInstances[0] as unknown as WheelTerm;
+      const container = screen.getByTestId("terminal-container");
+      swipe(container, 0, [300, 290]); // 10px: no line yet
+      swipe(container, 0, [300, 290]); // another 10px, but a new gesture
+
+      expect(term.scrollLines).not.toHaveBeenCalled();
     });
 
     it("passes a scroll-restore callback to write() when new output arrives while user is scrolled up", () => {
