@@ -118,7 +118,10 @@ function NotificationItem({ ws, projectId, projectName, onClose }: NotificationI
               {projectName}
             </span>
           )}
-          <span className={layoutStyles.notificationTicketTitle}>
+          <span
+            className={layoutStyles.notificationTicketTitle}
+            title={ticket ? `#${ticket.number} ${ticket.title}` : stripProjectPrefix(ws.session.name)}
+          >
             {ticket ? `#${ticket.number} ${ticket.title}` : stripProjectPrefix(ws.session.name)}
           </span>
         </div>

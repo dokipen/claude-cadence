@@ -113,6 +113,12 @@ export function TerminalWindow({
   const terminalRef = useRef<TerminalHandle>(null);
 
   const title = stripProjectPrefix(session.name);
+  const ticketSuffix = ticket
+    ? ` — ${ticket.title}`
+    : parsedName.ticketNumber !== undefined
+      ? ` — #${parsedName.ticketNumber}`
+      : "";
+  const fullTitle = `${title} on ${agentName}${ticketSuffix}`;
 
   return (
     <div
@@ -135,13 +141,14 @@ export function TerminalWindow({
         onDragEnd={onDragEnd}
         onKeyDown={onHeaderKeyDown}
       >
-        <span className={styles.tileTitle}>
+        <span className={styles.tileTitle} title={fullTitle} data-testid="tile-title">
           {title}
           <span className={styles.tileAgent}> on {agentName}</span>
           {ticket ? (
             <a
               href={`/ticket/${ticket.id}`}
               className={styles.tileTicketLink}
+              title={ticket.title}
               onClick={(e) => e.stopPropagation()}
             >
               {ticket.title}

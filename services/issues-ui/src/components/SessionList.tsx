@@ -89,7 +89,7 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
                     }
                     data-testid={`status-${agent.status}`}
                   />
-                  <span className={styles.sidebarAgentName}>{agent.name}</span>
+                  <span className={styles.sidebarAgentName} title={agent.name}>{agent.name}</span>
                 </div>
                 {agentSessions.length === 0 && (
                   <p className={styles.sidebarNoSessions}>No sessions</p>

@@ -544,6 +544,7 @@ describe("NotificationDropdown — ticket title", () => {
     await openAndLoad(utils);
 
     expect(getByTestId("notification-item").textContent).toContain("Add sound effects");
+    expect(getByTestId("notification-item").querySelector('[title="#42 Add sound effects"]')).not.toBeNull();
   });
 
   it.each([
@@ -586,6 +587,7 @@ describe("NotificationDropdown — ticket title", () => {
     await openAndLoad(utils);
 
     expect(getByTestId("notification-item").textContent).toContain("general-work");
+    expect(getByTestId("notification-item").querySelector('[title="general-work"]')).not.toBeNull();
   });
 });
 
