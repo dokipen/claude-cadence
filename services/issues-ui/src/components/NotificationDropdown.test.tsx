@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
-import { render, cleanup, fireEvent, waitFor, act } from "@testing-library/react";
+import { render, cleanup, fireEvent, waitFor, act, within } from "@testing-library/react";
 import React from "react";
 
 // Mock CSS modules
@@ -544,6 +544,8 @@ describe("NotificationDropdown — ticket title", () => {
     await openAndLoad(utils);
 
     expect(getByTestId("notification-item").textContent).toContain("Add sound effects");
+    const titleEl = within(getByTestId("notification-item")).getByText("#42 Add sound effects");
+    expect(titleEl.getAttribute("title")).toBe("#42 Add sound effects");
   });
 
   it.each([
@@ -586,6 +588,9 @@ describe("NotificationDropdown — ticket title", () => {
     await openAndLoad(utils);
 
     expect(getByTestId("notification-item").textContent).toContain("general-work");
+    // The ticket-title slot falls back to the session name (also shown in the meta row).
+    const titleEl = within(getByTestId("notification-item")).getAllByText("general-work")[0];
+    expect(titleEl.getAttribute("title")).toBe("general-work");
   });
 });
 

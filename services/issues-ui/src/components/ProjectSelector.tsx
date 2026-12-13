@@ -237,7 +237,9 @@ export function ProjectSelector({
           if (e.key === " ") e.preventDefault();
         }}
       >
-        <span className={styles.projectSelectorLabel}>{selectedProject?.name ?? ""}</span>
+        <span className={styles.projectSelectorLabel} title={selectedProject?.name ?? ""}>
+          {selectedProject?.name ?? ""}
+        </span>
         <ChevronDown size={14} aria-hidden="true" className={styles.projectSelectorChevron} />
       </button>
       {open && (

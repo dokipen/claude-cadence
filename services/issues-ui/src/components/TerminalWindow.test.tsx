@@ -386,6 +386,72 @@ describe("ticket title in header", () => {
     expect(document.querySelector('a[href="/ticket/42"]')).toBeNull();
   });
 
+  it("title bar tooltip holds the full title with session, agent and ticket title", () => {
+    const longTitle = "A very long ticket title that the title bar cuts off with an ellipsis";
+    mockUseTicketByNumber.mockReturnValue({
+      ticket: { id: "cuid-abc", number: 42, title: longTitle },
+      loading: false,
+      error: null,
+    });
+
+    render(
+      <TerminalWindow
+        session={leadSession}
+        agentName="agent-1"
+        projectId="proj-1"
+        onMinimize={vi.fn()}
+        onTerminated={vi.fn()}
+      />,
+    );
+
+    const titleEl = screen.getByTestId("tile-title");
+    expect(titleEl.getAttribute("title")).toBe(`myproject-lead-42 on agent-1 — ${longTitle}`);
+    expect(titleEl.textContent).toBe(`myproject-lead-42 on agent-1${longTitle}`);
+    const link = screen.getByRole("link", { name: longTitle });
+    expect(link.getAttribute("title")).toBe(longTitle);
+  });
+
+  it("title bar tooltip falls back to #N when the ticket is not loaded", () => {
+    mockUseTicketByNumber.mockReturnValue({ ticket: null, loading: true, error: null });
+
+    render(
+      <TerminalWindow
+        session={leadSession}
+        agentName="agent-1"
+        projectId="proj-1"
+        onMinimize={vi.fn()}
+        onTerminated={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("tile-title").getAttribute("title")).toBe("myproject-lead-42 on agent-1 — #42");
+  });
+
+  it("title bar tooltip has session and agent only when there is no ticket", () => {
+    mockUseTicketByNumber.mockReturnValue({ ticket: null, loading: false, error: null });
+    const workSession = create(SessionSchema, {
+      id: "sess-work-2",
+      name: "work-session",
+      state: "running",
+      agentProfile: "default",
+      createdAt: "2026-01-01T00:00:00Z",
+      agentPid: 1112,
+      baseRef: "main",
+      waitingForInput: false,
+    });
+
+    render(
+      <TerminalWindow
+        session={workSession}
+        agentName="agent-1"
+        onMinimize={vi.fn()}
+        onTerminated={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("tile-title").getAttribute("title")).toBe("work-session on agent-1");
+  });
+
   it("shows plain #N span (no link) while ticket is loading (null)", () => {
     mockUseTicketByNumber.mockReturnValue({
       ticket: null,
