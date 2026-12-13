@@ -406,8 +406,9 @@ describe("ticket title in header", () => {
 
     const titleEl = screen.getByTestId("tile-title");
     expect(titleEl.getAttribute("title")).toBe(`myproject-lead-42 on agent-1 — ${longTitle}`);
-    const link = document.querySelector('a[href="/ticket/cuid-abc"]');
-    expect(link?.getAttribute("title")).toBe(longTitle);
+    expect(titleEl.textContent).toBe(`myproject-lead-42 on agent-1${longTitle}`);
+    const link = screen.getByRole("link", { name: longTitle });
+    expect(link.getAttribute("title")).toBe(longTitle);
   });
 
   it("title bar tooltip falls back to #N when the ticket is not loaded", () => {

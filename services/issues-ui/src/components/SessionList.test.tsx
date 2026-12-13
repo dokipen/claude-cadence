@@ -101,17 +101,24 @@ describe("SessionList", () => {
     expect(getByText("my-agent")).toBeTruthy();
   });
 
-  it("agent name and session row carry the full name as a tooltip", () => {
+  it("agent name carries the full name as a tooltip", () => {
     const longAgent = "a-very-long-agent-host-name-that-gets-truncated";
-    const agents = [makeAgent(longAgent)];
-    const sessions = [makeSession("long-session-name-for-tooltip", longAgent)];
-    const { getByText, getByTestId } = render(
-      <SessionList {...defaultProps} agents={agents} sessions={sessions} />,
+    const { getByText } = render(
+      <SessionList {...defaultProps} agents={[makeAgent(longAgent)]} />,
     );
     expect(getByText(longAgent).getAttribute("title")).toBe(longAgent);
+  });
+
+  it("session row tooltip holds the full session name, and the name span adds no title that would shadow it", () => {
+    const agents = [makeAgent("agent-1")];
+    const sessions = [makeSession("long-session-name-for-tooltip", "agent-1")];
+    const { getByTestId, getByText } = render(
+      <SessionList {...defaultProps} agents={agents} sessions={sessions} />,
+    );
     expect(getByTestId("sidebar-session").getAttribute("title")).toBe(
       "session-long-session-name-for-tooltip (running)",
     );
+    expect(getByText("session-long-session-name-for-tooltip").hasAttribute("title")).toBe(false);
   });
 
   it("clicking toggle button calls onToggle callback", () => {

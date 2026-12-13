@@ -74,6 +74,14 @@ function activeOptionText(utils: ReturnType<typeof setup>): string | null {
 }
 
 describe("ProjectSelector dropdown (ticket 849)", () => {
+  it("shows the full selected project name as a tooltip on the truncated label", () => {
+    const utils = setup("proj-d");
+    const label = utils.trigger.querySelector("span[title]");
+    expect(label).not.toBeNull();
+    expect(label?.getAttribute("title")).toBe(label?.textContent);
+    expect(label?.getAttribute("title")).not.toBe("");
+  });
+
   it("is a combobox that opens a listbox in the page, not a native select popup", () => {
     const utils = setup("proj-d");
     expect(utils.trigger.tagName).not.toBe("SELECT");

@@ -60,6 +60,7 @@ function NotificationItem({ ws, projectId, projectName, onClose }: NotificationI
   const parsedName = parseTicketRef(ws.session.name);
   const { ticket } = useTicketByNumber(parsedName.projectId ?? projectId, parsedName.ticketNumber);
 
+  const itemTitle = ticket ? `#${ticket.number} ${ticket.title}` : stripProjectPrefix(ws.session.name);
   const linkTo = `/agents?session=${encodeURIComponent(ws.agentName)}:${encodeURIComponent(ws.session.id)}`;
 
   // The bulk session list is metadata-only (#685): fetch the prompt payload
@@ -118,11 +119,8 @@ function NotificationItem({ ws, projectId, projectName, onClose }: NotificationI
               {projectName}
             </span>
           )}
-          <span
-            className={layoutStyles.notificationTicketTitle}
-            title={ticket ? `#${ticket.number} ${ticket.title}` : stripProjectPrefix(ws.session.name)}
-          >
-            {ticket ? `#${ticket.number} ${ticket.title}` : stripProjectPrefix(ws.session.name)}
+          <span className={layoutStyles.notificationTicketTitle} title={itemTitle}>
+            {itemTitle}
           </span>
         </div>
         <div className={layoutStyles.notificationItemMetaRow}>
