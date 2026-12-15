@@ -1087,12 +1087,24 @@ describe("AgentManager — watcher launcher", () => {
     <MemoryRouter><AgentManager sessions={[]} sessionsLoaded={true} selectedProject={project} /></MemoryRouter>
   );
 
-  it("resets the watcher host selection when the project changes", () => {
+  it("resets the watcher host selection to the default when the project changes", () => {
+    const agent = (name: string) => ({
+      name,
+      profiles: { claude: { description: "", repo, type: "claude" } },
+      status: "online",
+      lastSeen: "2024-01-01T00:00:00Z",
+    });
+    vi.mocked(useAgents).mockReturnValue({
+      agents: [agent("test-agent"), agent("other-agent")],
+      loading: false,
+    } as unknown as ReturnType<typeof useAgents>);
     const { getByTestId, rerender } = render(ui(projectA));
-    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "test-agent" } });
-    expect((getByTestId("watcher-host-select") as HTMLSelectElement).value).toBe("test-agent");
+    const select = () => getByTestId("watcher-host-select") as HTMLSelectElement;
+    expect(select().value).toBe("test-agent");
+    fireEvent.change(select(), { target: { value: "other-agent" } });
+    expect(select().value).toBe("other-agent");
     rerender(ui(projectB));
-    expect((getByTestId("watcher-host-select") as HTMLSelectElement).value).toBe("");
+    expect(select().value).toBe("test-agent");
   });
 
   it("launches a watcher for the selected project and opens its window", async () => {

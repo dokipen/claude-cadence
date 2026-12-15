@@ -58,7 +58,8 @@ interface WatcherLauncherProps {
  * the parent remounts this component with `key` set to the project id.
  */
 export function WatcherLauncher({ agents, sessions, projectId, repoUrl, onLaunched }: WatcherLauncherProps) {
-  const [selectedHost, setSelectedHost] = useState("");
+  // The user's explicit pick; empty or stale falls back to the first online host.
+  const [hostChoice, setHostChoice] = useState("");
   const [launching, setLaunching] = useState<WatcherMode | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Synchronous in-flight guard: `launching` state only updates on re-render,
@@ -66,8 +67,12 @@ export function WatcherLauncher({ agents, sessions, projectId, repoUrl, onLaunch
   const inFlightRef = useRef(false);
 
   const onlineAgents = agents.filter((a) => a.status === "online");
-  // A host that went offline or disappeared counts as unselected.
-  const selectedAgent = selectedHost ? onlineAgents.find((a) => a.name === selectedHost) : undefined;
+  // The picked host while it is online (ticket 867). Otherwise the first online
+  // host with a Claude profile for the repo, else the first online host.
+  const selectedAgent =
+    onlineAgents.find((a) => a.name === hostChoice) ??
+    (repoUrl ? onlineAgents.find((a) => watcherProfileKey(a, repoUrl)) : undefined) ??
+    onlineAgents[0];
   const profileKey = selectedAgent && repoUrl ? watcherProfileKey(selectedAgent, repoUrl) : undefined;
 
   const handleLaunch = useCallback(
@@ -104,12 +109,17 @@ export function WatcherLauncher({ agents, sessions, projectId, repoUrl, onLaunch
         <select
           id="watcher-host-select"
           className={`${styles.select} ${styles.watcherSelect}`}
-          value={selectedAgent ? selectedHost : ""}
-          onChange={(e) => setSelectedHost(e.target.value)}
+          value={selectedAgent?.name ?? ""}
+          onChange={(e) => setHostChoice(e.target.value)}
+          disabled={onlineAgents.length === 0}
           autoComplete="off"
           data-testid="watcher-host-select"
         >
-          <option value="">— select host —</option>
+          {onlineAgents.length === 0 && (
+            <option value="" disabled>
+              no hosts online
+            </option>
+          )}
           {onlineAgents.map((a) => (
             <option key={a.name} value={a.name}>
               {a.name}

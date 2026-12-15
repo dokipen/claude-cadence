@@ -79,13 +79,40 @@ describe("watcherSessionName", () => {
 });
 
 describe("WatcherLauncher", () => {
-  it("lists online agents only, with a placeholder", () => {
+  it("lists online agents only, with no placeholder", () => {
     const { getByTestId, getByLabelText } = renderLauncher();
     const select = getByTestId("watcher-host-select") as HTMLSelectElement;
     expect(getByLabelText("Host")).toBe(select);
     const values = Array.from(select.options).map((o) => o.value);
-    expect(values).toEqual(["", "host-a"]);
-    expect(select.options[0].textContent).toBe("— select host —");
+    expect(values).toEqual(["host-a"]);
+  });
+
+  it("defaults to the first online host (ticket 867)", () => {
+    const { getByTestId } = renderLauncher({
+      agents: [makeAgent("host-off", "offline"), makeAgent("host-b"), makeAgent("host-a")],
+    });
+    expect((getByTestId("watcher-host-select") as HTMLSelectElement).value).toBe("host-b");
+    expect(buttons(getByTestId).lead.disabled).toBe(false);
+  });
+
+  it("defaults to the first online host with a Claude profile for the repo", () => {
+    const noClaude = makeAgent("host-a", "online", { shell: profile(REPO, "shell") });
+    const { getByTestId } = renderLauncher({ agents: [noClaude, makeAgent("host-b")] });
+    expect((getByTestId("watcher-host-select") as HTMLSelectElement).value).toBe("host-b");
+    expect(buttons(getByTestId).lead.disabled).toBe(false);
+  });
+
+  it("applies the default once the agent list loads", () => {
+    const { getByTestId, rerender } = renderLauncher({ agents: [] });
+    const select = getByTestId("watcher-host-select") as HTMLSelectElement;
+    expect(select.disabled).toBe(true);
+    expect(select.options[0].textContent).toBe("no hosts online");
+    expect(buttons(getByTestId).lead.disabled).toBe(true);
+    rerender(
+      <WatcherLauncher agents={[makeAgent("host-a")]} sessions={[]} projectId={PID} repoUrl={REPO} onLaunched={vi.fn()} />,
+    );
+    expect((getByTestId("watcher-host-select") as HTMLSelectElement).value).toBe("host-a");
+    expect(buttons(getByTestId).lead.disabled).toBe(false);
   });
 
   it("renders nothing without a project or repo", () => {
@@ -95,13 +122,9 @@ describe("WatcherLauncher", () => {
     expect(queryByTestId("watcher-launcher")).toBeNull();
   });
 
-  it("disables buttons until a host is selected", () => {
+  it("enables buttons for the default host without touching the dropdown", () => {
     const { getByTestId, queryByTestId } = renderLauncher();
-    let b = buttons(getByTestId);
-    expect(b.lead.disabled).toBe(true);
-    expect(b.refine.disabled).toBe(true);
-    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });
-    b = buttons(getByTestId);
+    const b = buttons(getByTestId);
     expect(b.lead.disabled).toBe(false);
     expect(b.refine.disabled).toBe(false);
     expect(queryByTestId("watcher-profile-hint")).toBeNull();
@@ -283,9 +306,26 @@ describe("WatcherLauncher", () => {
     expect(b.refine.hasAttribute("title")).toBe(false);
   });
 
-  it("treats a selected host that goes offline as unselected", () => {
+  it("moves the selection to the first online host when the selected host goes offline", () => {
+    const agents = [makeAgent("host-a"), makeAgent("host-b")];
+    const { getByTestId, rerender } = renderLauncher({ agents });
+    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-b" } });
+    expect((getByTestId("watcher-host-select") as HTMLSelectElement).value).toBe("host-b");
+    rerender(
+      <WatcherLauncher
+        agents={[makeAgent("host-a"), makeAgent("host-b", "offline")]}
+        sessions={[]}
+        projectId={PID}
+        repoUrl={REPO}
+        onLaunched={vi.fn()}
+      />,
+    );
+    expect((getByTestId("watcher-host-select") as HTMLSelectElement).value).toBe("host-a");
+    expect(buttons(getByTestId).lead.disabled).toBe(false);
+  });
+
+  it("shows a disabled placeholder when the only host goes offline", () => {
     const { getByTestId, rerender } = renderLauncher();
-    fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "host-a" } });
     expect(buttons(getByTestId).lead.disabled).toBe(false);
     rerender(
       <WatcherLauncher
@@ -296,7 +336,10 @@ describe("WatcherLauncher", () => {
         onLaunched={vi.fn()}
       />,
     );
-    expect((getByTestId("watcher-host-select") as HTMLSelectElement).value).toBe("");
+    const select = getByTestId("watcher-host-select") as HTMLSelectElement;
+    expect(select.value).toBe("");
+    expect(select.disabled).toBe(true);
+    expect(select.options[0].textContent).toBe("no hosts online");
     expect(buttons(getByTestId).lead.disabled).toBe(true);
   });
 });
@@ -330,8 +373,8 @@ describe("WatcherLauncher profile choice (#832)", () => {
 
   it("updates the profile line when the host changes", () => {
     const other = makeAgent("plain", "online", { "repo-claude-opus": profile(REPO, "agent") });
-    const { getByTestId, queryByTestId } = renderLauncher({ agents: [heavy(), other] });
-    expect(queryByTestId("watcher-profile")).toBeNull();
+    const { getByTestId } = renderLauncher({ agents: [heavy(), other] });
+    expect(getByTestId("watcher-profile").textContent).toBe("Profile: repo-claude");
     fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "heavy" } });
     expect(getByTestId("watcher-profile").textContent).toBe("Profile: repo-claude");
     fireEvent.change(getByTestId("watcher-host-select"), { target: { value: "plain" } });
