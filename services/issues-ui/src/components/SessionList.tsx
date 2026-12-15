@@ -101,8 +101,15 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
     // eslint-disable-next-line react-hooks/exhaustive-deps -- flushPendingWidth only reads refs
   }, [showResizeHandle]);
 
-  // No frame callback after unmount.
-  useEffect(() => () => cancelFrame(), []);
+  // Unmount: no frame callback afterwards, and a drag in progress saves the width it reached.
+  useEffect(() => () => {
+    cancelFrame();
+    pendingWidthRef.current = null;
+    const drag = dragRef.current;
+    dragRef.current = null;
+    if (drag?.lastWidth != null) onResizeEndRef.current?.(drag.lastWidth);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- cancelFrame only reads refs
+  }, []);
 
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!onResize || e.button !== 0) return;
@@ -135,7 +142,7 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
     if (!drag || e.pointerId !== drag.pointerId) return;
     dragRef.current = null;
     flushPendingWidth();
-    if (drag.lastWidth != null) onResizeEnd?.(drag.lastWidth);
+    if (drag.lastWidth != null) onResizeEndRef.current?.(drag.lastWidth);
     try {
       if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -160,8 +167,9 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
     }
     e.preventDefault();
     const clamped = clampSidebarWidth(next);
-    onResize(clamped);
-    onResizeEnd?.(clamped);
+    // A keyboard step is a whole resize: saving it also shows it. Without a save
+    // callback, just show it.
+    (onResizeEnd ?? onResize)(clamped);
   };
   // One batched, polled lookup for every row's ticket, not one request per row.
   const ticketRefs: TicketRef[] = [];

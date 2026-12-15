@@ -1107,15 +1107,66 @@ describe("SessionList — resize handle (#866)", () => {
     expect(onResize).toHaveBeenCalledTimes(1);
   });
 
-  it("keys call onResize then onResizeEnd with the same width", () => {
-    const calls: string[] = [];
-    const onResize = vi.fn((w: number) => calls.push(`resize:${w}`));
-    const onResizeEnd = vi.fn((w: number) => calls.push(`end:${w}`));
+  it("keys call only onResizeEnd when it is provided", () => {
+    const onResize = vi.fn();
+    const onResizeEnd = vi.fn();
     const { getByTestId } = render(
       <SessionList {...defaultProps} width={300} onResize={onResize} onResizeEnd={onResizeEnd} />,
     );
     fireEvent.keyDown(getByTestId("sidebar-resize-handle"), { key: "ArrowRight" });
-    expect(calls).toEqual(["resize:310", "end:310"]);
+    expect(onResizeEnd).toHaveBeenCalledTimes(1);
+    expect(onResizeEnd).toHaveBeenCalledWith(310);
+    expect(onResize).not.toHaveBeenCalled();
+  });
+
+  it("keys fall back to onResize when onResizeEnd is absent", () => {
+    const onResize = vi.fn();
+    const { getByTestId } = render(<SessionList {...defaultProps} width={300} onResize={onResize} />);
+    fireEvent.keyDown(getByTestId("sidebar-resize-handle"), { key: "ArrowLeft" });
+    expect(onResize).toHaveBeenCalledTimes(1);
+    expect(onResize).toHaveBeenCalledWith(290);
+  });
+
+  it("unmounting mid-drag after a move saves the width reached, once", () => {
+    const onResize = vi.fn();
+    const onResizeEnd = vi.fn();
+    const { getByTestId, unmount } = render(
+      <SessionList {...defaultProps} width={300} onResize={onResize} onResizeEnd={onResizeEnd} />,
+    );
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 370, pointerId: 1, button: 0 });
+    unmount();
+    expect(onResizeEnd).toHaveBeenCalledTimes(1);
+    expect(onResizeEnd).toHaveBeenCalledWith(370);
+    // the cancelled frame does not fire after unmount
+    flushFrames();
+    expect(onResize).not.toHaveBeenCalled();
+  });
+
+  it("unmounting mid-drag without a move saves nothing", () => {
+    const onResizeEnd = vi.fn();
+    const { getByTestId, unmount } = render(
+      <SessionList {...defaultProps} width={300} onResize={vi.fn()} onResizeEnd={onResizeEnd} />,
+    );
+    fireEvent.pointerDown(getByTestId("sidebar-resize-handle"), { clientX: 300, pointerId: 1, button: 0 });
+    unmount();
+    expect(onResizeEnd).not.toHaveBeenCalled();
+  });
+
+  it("unmounting with no drag in progress saves nothing", () => {
+    const onResizeEnd = vi.fn();
+    const { getByTestId, unmount } = render(
+      <SessionList {...defaultProps} width={300} onResize={vi.fn()} onResizeEnd={onResizeEnd} />,
+    );
+    const handle = getByTestId("sidebar-resize-handle");
+    // a finished drag must not be saved again at unmount
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 340, pointerId: 1, button: 0 });
+    fireEvent.pointerUp(handle, { clientX: 340, pointerId: 1, button: 0 });
+    expect(onResizeEnd).toHaveBeenCalledTimes(1);
+    unmount();
+    expect(onResizeEnd).toHaveBeenCalledTimes(1);
   });
 
   it.each(["altKey", "ctrlKey", "metaKey"])("%s+ArrowRight is left to the browser", (mod) => {
