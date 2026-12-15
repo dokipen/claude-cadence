@@ -123,12 +123,15 @@ export function TerminalWindow({
       ? ` — #${parsedName.ticketNumber}`
       : "";
   const fullTitle = `${title} on ${agentName}${ticketSuffix}`;
+  // The header is role="button" with its own label, which hides the icon from screen readers,
+  // so the labels carry the state too.
+  const stateSpoken = ticketState ? `, ticket state ${TICKET_STATE_LABELS[ticketState]}` : "";
 
   return (
     <div
       className={`${styles.tileWindow}${isDragOver ? ` ${styles.tileWindowDragOver}` : ""}`}
       data-testid="terminal-window"
-      aria-label={`${title} window, position ${(windowIndex ?? 0) + 1} of ${windowCount ?? 1}`}
+      aria-label={`${title} window${stateSpoken}, position ${(windowIndex ?? 0) + 1} of ${windowCount ?? 1}`}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
       onDrop={onDrop}
@@ -140,7 +143,7 @@ export function TerminalWindow({
         tabIndex={0}
         role="button"
         aria-pressed={isKeyboardGrabbed ?? false}
-        aria-label={isKeyboardGrabbed ? `Moving: ${title}. Use arrow keys to reposition, Space to confirm, Escape to cancel` : `Rearrange window: ${title}. Press Space to start moving.`}
+        aria-label={isKeyboardGrabbed ? `Moving: ${title}${stateSpoken}. Use arrow keys to reposition, Space to confirm, Escape to cancel` : `Rearrange window: ${title}${stateSpoken}. Press Space to start moving.`}
         onDragStart={onDragStart}
         onDragEnd={onDragEnd}
         onKeyDown={onHeaderKeyDown}

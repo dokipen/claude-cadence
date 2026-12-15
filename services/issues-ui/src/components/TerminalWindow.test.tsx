@@ -488,6 +488,23 @@ describe("ticket title in header", () => {
       );
     });
 
+    it("puts the state in the header and window labels, which screen readers announce", () => {
+      mockUseTicketByNumber.mockReturnValue({
+        ticket: { id: "cuid-abc", number: 42, title: "My ticket title", state: "IN_PROGRESS" },
+        loading: false,
+        error: null,
+      });
+
+      renderLead();
+
+      expect(screen.getByTestId("tile-header").getAttribute("aria-label")).toBe(
+        "Rearrange window: myproject-lead-42, ticket state In Progress. Press Space to start moving.",
+      );
+      expect(screen.getByTestId("terminal-window").getAttribute("aria-label")).toBe(
+        "myproject-lead-42 window, ticket state In Progress, position 1 of 1",
+      );
+    });
+
     it("shows no icon for a session without a ticket", () => {
       mockUseTicketByNumber.mockReturnValue({ ticket: null, loading: false, error: null });
       const workSession = create(SessionSchema, {

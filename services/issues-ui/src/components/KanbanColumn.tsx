@@ -19,8 +19,6 @@ export function getActiveRefineAllSession(sessions: ActiveSessionInfo[], project
   ) ?? null;
 }
 
-const STATE_LABELS = TICKET_STATE_LABELS;
-
 interface KanbanColumnProps {
   state: TicketState;
   tickets: Ticket[];
@@ -64,7 +62,7 @@ export function KanbanColumn({ state, tickets, totalCount, hasNextPage, loading,
     <>
     <div className={styles.column} data-testid={`column-${state}`}>
       <div className={styles.columnHeader}>
-        <span className={styles.columnTitle}>{STATE_LABELS[state]}</span>
+        <span className={styles.columnTitle}>{TICKET_STATE_LABELS[state]}</span>
         {state === "BACKLOG" && (
           <button
             className={styles.createTicketButton}

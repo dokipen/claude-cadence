@@ -21,6 +21,10 @@ interface UseTicketByNumberResult {
   error: string | null;
 }
 
+// Faster than the 60s default so a window's state icon follows a move (e.g. to CLOSED on merge)
+// soon after it happens. usePollingQuery pauses while the tab is hidden.
+export const TICKET_BY_NUMBER_POLL_MS = 30_000;
+
 const transformTicket = (result: TicketByNumberResponse): TicketSummary | null =>
   result.ticketByNumber;
 
@@ -45,6 +49,7 @@ export function useTicketByNumber(
     transform: transformTicket,
     initialData: null,
     errorMessage: "Failed to load ticket",
+    intervalMs: TICKET_BY_NUMBER_POLL_MS,
   });
 
   return { ticket: data, loading, error };
