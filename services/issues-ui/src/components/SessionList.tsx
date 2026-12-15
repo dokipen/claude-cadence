@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import type { Agent, ActiveSessionInfo, SessionState } from "../types";
 import type { AgentSession } from "../hooks/useAllSessions";
 import { useSessionsContext } from "../hooks/SessionsContext";
@@ -9,7 +10,6 @@ import { parseSessionName, stripProjectPrefix } from "../utils/sessionName";
 import { useTicketStates, ticketRefKey, type TicketRef } from "../hooks/useTicketStates";
 import { SessionOutputTooltip } from "./SessionOutputTooltip";
 import { TicketStateIcon } from "./TicketStateIcon";
-import { useRef, useState } from "react";
 import { SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, sidebarMaxWidth, clampSidebarWidth } from "./sidebarWidth";
 
 /** Keyboard step for the resize handle, in px (Shift for the large step). */
@@ -31,8 +31,10 @@ interface SessionListProps {
   children?: React.ReactNode;
   /** Width of the expanded sidebar in px. Omitted (e.g. mobile) → the CSS width applies. */
   width?: number;
-  /** Called with the requested width while resizing; the parent clamps and saves it. Omitted → no resize handle. */
+  /** Called with the requested width while resizing (at most once per animation frame); the parent clamps and shows it. Omitted → no resize handle. */
   onResize?: (width: number) => void;
+  /** Called with the final width when a resize ends (drag end, or each keyboard step); the parent saves it. */
+  onResizeEnd?: (width: number) => void;
   /** Restores the default width (double-click on the resize handle). */
   onResetWidth?: () => void;
 }
@@ -53,17 +55,59 @@ function sessionTicketRef(name: string, projectId?: string): TicketRef | null {
 const DEBUG_SESSION_STATE = false;
 
 
-export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessionClick, onKill, isCollapsed, onToggle, projectId, children, width, onResize, onResetWidth }: SessionListProps) {
+export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessionClick, onKill, isCollapsed, onToggle, projectId, children, width, onResize, onResizeEnd, onResetWidth }: SessionListProps) {
   const { optimisticSetDestroying, optimisticResetState } = useSessionsContext();
   const [resizing, setResizing] = useState(false);
-  const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
+  // lastWidth: the latest width of this drag (applied or pending), committed at the end.
+  const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number; lastWidth: number | null } | null>(null);
+  // Width waiting for the next animation frame, so a drag updates the parent at most once per frame.
+  const pendingWidthRef = useRef<number | null>(null);
+  const rafRef = useRef<number | null>(null);
   const showResizeHandle = !!onResize && !isCollapsed;
   const currentWidth = width ?? SIDEBAR_DEFAULT_WIDTH;
+
+  // Latest callbacks for the effects below, which must not re-run on every render.
+  const onResizeRef = useRef(onResize);
+  const onResizeEndRef = useRef(onResizeEnd);
+  useEffect(() => {
+    onResizeRef.current = onResize;
+    onResizeEndRef.current = onResizeEnd;
+  });
+
+  const cancelFrame = () => {
+    if (rafRef.current != null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+  };
+
+  /** Cancels any scheduled frame and applies the pending width now. */
+  const flushPendingWidth = () => {
+    cancelFrame();
+    const pending = pendingWidthRef.current;
+    pendingWidthRef.current = null;
+    if (pending != null) onResizeRef.current?.(pending);
+  };
+
+  // The handle unmounts mid-drag (collapse, or switch to mobile): finish the drag
+  // so `.resizing` does not stick, and save the width reached so far.
+  useEffect(() => {
+    if (showResizeHandle) return;
+    const drag = dragRef.current;
+    flushPendingWidth();
+    dragRef.current = null;
+    setResizing(false);
+    if (drag?.lastWidth != null) onResizeEndRef.current?.(drag.lastWidth);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- flushPendingWidth only reads refs
+  }, [showResizeHandle]);
+
+  // No frame callback after unmount.
+  useEffect(() => () => cancelFrame(), []);
 
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!onResize || e.button !== 0) return;
     e.preventDefault(); // no text selection while dragging
-    dragRef.current = { pointerId: e.pointerId, startX: e.clientX, startWidth: currentWidth };
+    dragRef.current = { pointerId: e.pointerId, startX: e.clientX, startWidth: currentWidth, lastWidth: null };
     try {
       e.currentTarget.setPointerCapture?.(e.pointerId);
     } catch {
@@ -75,13 +119,23 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
   const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag || !onResize || e.pointerId !== drag.pointerId) return;
-    onResize(clampSidebarWidth(drag.startWidth + (e.clientX - drag.startX)));
+    const next = clampSidebarWidth(drag.startWidth + (e.clientX - drag.startX));
+    drag.lastWidth = next;
+    pendingWidthRef.current = next;
+    if (rafRef.current == null) {
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null;
+        flushPendingWidth();
+      });
+    }
   };
 
   const endResize = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag || e.pointerId !== drag.pointerId) return;
     dragRef.current = null;
+    flushPendingWidth();
+    if (drag.lastWidth != null) onResizeEnd?.(drag.lastWidth);
     try {
       if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -93,7 +147,8 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
   };
 
   const handleResizeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!onResize) return;
+    // Leave modified keys (e.g. Alt+Left = browser back) to the browser.
+    if (!onResize || e.altKey || e.ctrlKey || e.metaKey) return;
     const step = e.shiftKey ? RESIZE_STEP_LARGE : RESIZE_STEP;
     let next: number;
     switch (e.key) {
@@ -104,7 +159,9 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
       default: return;
     }
     e.preventDefault();
-    onResize(clampSidebarWidth(next));
+    const clamped = clampSidebarWidth(next);
+    onResize(clamped);
+    onResizeEnd?.(clamped);
   };
   // One batched, polled lookup for every row's ticket, not one request per row.
   const ticketRefs: TicketRef[] = [];

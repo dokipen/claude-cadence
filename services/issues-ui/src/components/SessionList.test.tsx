@@ -921,8 +921,25 @@ describe("SessionList ticket state icon", () => {
 describe("SessionList — resize handle (#866)", () => {
   const OriginalPointerEvent = window.PointerEvent;
   const originalInnerWidth = window.innerWidth;
+  // Drag updates are coalesced to one per animation frame: queue frames and run them on demand.
+  let frames: Map<number, FrameRequestCallback>;
+  let nextFrameId: number;
+  const flushFrames = () =>
+    act(() => {
+      const pending = [...frames.values()];
+      frames.clear();
+      pending.forEach((cb) => cb(performance.now()));
+    });
 
   beforeEach(() => {
+    frames = new Map();
+    nextFrameId = 1;
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      const id = nextFrameId++;
+      frames.set(id, cb);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => { frames.delete(id); });
     class TestPointerEvent extends MouseEvent {
       pointerId: number;
       constructor(type: string, init: PointerEventInit = {}) {
@@ -937,6 +954,7 @@ describe("SessionList — resize handle (#866)", () => {
   afterEach(() => {
     Object.defineProperty(window, "PointerEvent", { configurable: true, writable: true, value: OriginalPointerEvent });
     Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: originalInnerWidth });
+    vi.unstubAllGlobals();
   });
 
   it("renders no handle without onResize", () => {
@@ -959,10 +977,13 @@ describe("SessionList — resize handle (#866)", () => {
     const handle = getByTestId("sidebar-resize-handle");
     fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 0 });
     fireEvent.pointerMove(handle, { clientX: 340, pointerId: 1, button: 0 });
+    flushFrames();
     expect(onResize).toHaveBeenLastCalledWith(340);
     fireEvent.pointerMove(handle, { clientX: -1000, pointerId: 1, button: 0 });
+    flushFrames();
     expect(onResize).toHaveBeenLastCalledWith(180);
     fireEvent.pointerMove(handle, { clientX: 9000, pointerId: 1, button: 0 });
+    flushFrames();
     expect(onResize).toHaveBeenLastCalledWith(500);
   });
 
@@ -972,6 +993,7 @@ describe("SessionList — resize handle (#866)", () => {
     const handle = getByTestId("sidebar-resize-handle");
     fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 2 });
     fireEvent.pointerMove(handle, { clientX: 340, pointerId: 1, button: 2 });
+    flushFrames();
     expect(onResize).not.toHaveBeenCalled();
   });
 

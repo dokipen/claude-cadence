@@ -21,7 +21,10 @@ export function readSidebarWidth(): number {
   try {
     const raw = localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
     if (raw == null) return SIDEBAR_DEFAULT_WIDTH;
-    const parsed = Number.parseInt(raw, 10);
+    // Digits only: parseInt alone would read "300abc" as 300.
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return SIDEBAR_DEFAULT_WIDTH;
+    const parsed = Number.parseInt(trimmed, 10);
     if (!Number.isFinite(parsed) || parsed <= 0) return SIDEBAR_DEFAULT_WIDTH;
     return Math.max(SIDEBAR_MIN_WIDTH, parsed);
   } catch {

@@ -1117,9 +1117,26 @@ describe("AgentManager — watcher launcher", () => {
 describe("AgentManager — resizable agent list (#866)", () => {
   const OriginalPointerEvent = window.PointerEvent;
   const originalInnerWidth = window.innerWidth;
+  // Drag updates are coalesced to one per animation frame: queue frames and run them on demand.
+  let frames: Map<number, FrameRequestCallback>;
+  let nextFrameId: number;
+  const flushFrames = () =>
+    act(() => {
+      const pending = [...frames.values()];
+      frames.clear();
+      pending.forEach((cb) => cb(performance.now()));
+    });
 
   beforeEach(() => {
     vi.stubGlobal("localStorage", makeSessionStorageMock());
+    frames = new Map();
+    nextFrameId = 1;
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      const id = nextFrameId++;
+      frames.set(id, cb);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => { frames.delete(id); });
     mockIsMobile.value = false;
     // jsdom's PointerEvent may not carry clientX/pointerId/button: use a MouseEvent-based one.
     class TestPointerEvent extends MouseEvent {
@@ -1148,9 +1165,15 @@ describe("AgentManager — resizable agent list (#866)", () => {
   const sidebarOf = (r: ReturnType<typeof renderManager>) =>
     r.getByTestId("session-list").firstElementChild as HTMLElement;
 
+  /** A pointer move, then the animation frame that applies it. */
+  const move = (handle: HTMLElement, init: { clientX: number; pointerId: number; button: number }) => {
+    fireEvent.pointerMove(handle, init);
+    flushFrames();
+  };
+
   const drag = (handle: HTMLElement, fromX: number, toX: number) => {
     fireEvent.pointerDown(handle, { clientX: fromX, pointerId: 1, button: 0 });
-    fireEvent.pointerMove(handle, { clientX: toX, pointerId: 1, button: 0 });
+    move(handle, { clientX: toX, pointerId: 1, button: 0 });
   };
 
   it("renders at the default 220px width with an accessible separator", () => {
@@ -1169,7 +1192,7 @@ describe("AgentManager — resizable agent list (#866)", () => {
     drag(handle, 220, 320);
     expect(sidebarOf(r).style.width).toBe("320px");
     expect(handle.getAttribute("aria-valuenow")).toBe("320");
-    fireEvent.pointerMove(handle, { clientX: 270, pointerId: 1, button: 0 });
+    move(handle, { clientX: 270, pointerId: 1, button: 0 });
     expect(sidebarOf(r).style.width).toBe("270px");
     fireEvent.pointerUp(handle, { clientX: 270, pointerId: 1, button: 0 });
     expect(sidebarOf(r).style.width).toBe("270px");
@@ -1194,14 +1217,14 @@ describe("AgentManager — resizable agent list (#866)", () => {
   it("ignores pointer moves without a drag, from other pointers, and non-primary buttons", () => {
     const r = renderManager();
     const handle = r.getByTestId("sidebar-resize-handle");
-    fireEvent.pointerMove(handle, { clientX: 400, pointerId: 1, button: 0 });
+    move(handle, { clientX: 400, pointerId: 1, button: 0 });
     expect(sidebarOf(r).style.width).toBe("220px");
     fireEvent.pointerDown(handle, { clientX: 220, pointerId: 1, button: 0 });
-    fireEvent.pointerMove(handle, { clientX: 400, pointerId: 2, button: 0 });
+    move(handle, { clientX: 400, pointerId: 2, button: 0 });
     expect(sidebarOf(r).style.width).toBe("220px");
     fireEvent.pointerUp(handle, { clientX: 220, pointerId: 1, button: 0 });
     fireEvent.pointerDown(handle, { clientX: 220, pointerId: 3, button: 2 });
-    fireEvent.pointerMove(handle, { clientX: 400, pointerId: 3, button: 2 });
+    move(handle, { clientX: 400, pointerId: 3, button: 2 });
     expect(sidebarOf(r).style.width).toBe("220px");
   });
 
@@ -1211,12 +1234,12 @@ describe("AgentManager — resizable agent list (#866)", () => {
     expect(sidebarOf(r).className).not.toContain("resizing");
     fireEvent.pointerDown(handle, { clientX: 220, pointerId: 1, button: 0 });
     expect(sidebarOf(r).className).toContain("resizing");
-    fireEvent.pointerMove(handle, { clientX: 260, pointerId: 1, button: 0 });
+    move(handle, { clientX: 260, pointerId: 1, button: 0 });
     expect(sidebarOf(r).className).toContain("resizing");
     fireEvent.pointerUp(handle, { clientX: 260, pointerId: 1, button: 0 });
     expect(sidebarOf(r).className).not.toContain("resizing");
     // moves after release no longer resize
-    fireEvent.pointerMove(handle, { clientX: 400, pointerId: 1, button: 0 });
+    move(handle, { clientX: 400, pointerId: 1, button: 0 });
     expect(sidebarOf(r).style.width).toBe("260px");
   });
 

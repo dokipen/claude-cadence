@@ -15,6 +15,7 @@ import {
   SIDEBAR_WIDTH_STORAGE_KEY,
   clampSidebarWidth,
   readSidebarWidth,
+  sidebarMaxWidth,
 } from "./sidebarWidth";
 import { deleteSession } from "../api/agentHubClient";
 import type { TiledWindow } from "./TilingLayout";
@@ -229,15 +230,25 @@ export function AgentManager({ sessions, sessionsLoaded, selectedProject }: Agen
   // clamped to the current viewport at render, so a narrower window shrinks it
   // without overwriting what the user chose.
   const [sidebarWidth, setSidebarWidth] = useState<number>(readSidebarWidth);
-  const [, setViewportTick] = useState(0);
+  // The current max width (half the viewport). Kept in state so a window resize
+  // re-renders only when the max, and so the displayed width, actually changes
+  // (setState with an unchanged value bails out).
+  const [, setSidebarMax] = useState<number>(sidebarMaxWidth);
   useEffect(() => {
     if (isMobile) return;
-    const onResize = () => setViewportTick((t) => t + 1);
+    const onResize = () => setSidebarMax(sidebarMaxWidth());
+    onResize(); // catch up on changes while the listener was off (e.g. on mobile)
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, [isMobile]);
 
+  // Live width while resizing: state only. Saving happens in commitSidebarWidth.
   const resizeSidebar = useCallback((width: number) => {
+    setSidebarWidth(clampSidebarWidth(width));
+  }, []);
+
+  // Saves the width at the end of a drag and after each keyboard step.
+  const commitSidebarWidth = useCallback((width: number) => {
     const next = clampSidebarWidth(width);
     setSidebarWidth(next);
     try {
@@ -427,6 +438,7 @@ export function AgentManager({ sessions, sessionsLoaded, selectedProject }: Agen
           // Desktop only: on mobile the list is full width (CSS), so no inline width or handle.
           width={isMobile ? undefined : clampSidebarWidth(sidebarWidth)}
           onResize={isMobile ? undefined : resizeSidebar}
+          onResizeEnd={isMobile ? undefined : commitSidebarWidth}
           onResetWidth={isMobile ? undefined : resetSidebarWidth}
         >
           {/* Keyed by project so host selection and errors reset on project switch. */}
