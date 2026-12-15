@@ -149,9 +149,10 @@ export function TerminalWindow({
         onKeyDown={onHeaderKeyDown}
       >
         <span className={styles.tileTitle} title={fullTitle} data-testid="tile-title">
+          {/* First, so the title's ellipsis never hides it on narrow tiles. */}
+          {ticketState ? <TicketStateIcon state={ticketState} /> : null}
           {title}
           <span className={styles.tileAgent}> on {agentName}</span>
-          {ticketState ? <TicketStateIcon state={ticketState} /> : null}
           {ticket ? (
             <a
               href={`/ticket/${ticket.id}`}

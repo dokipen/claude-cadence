@@ -481,8 +481,8 @@ describe("ticket title in header", () => {
       const icon = screen.getByRole("img", { name: `Ticket state: ${label}` });
       expect(icon.getAttribute("data-state")).toBe(state);
       expect(icon.getAttribute("title")).toBe(`Ticket state: ${label}`);
-      // The icon sits just before the ticket link.
-      expect(icon.nextElementSibling?.getAttribute("href")).toBe("/ticket/cuid-abc");
+      // The icon comes first in the title, so the title's ellipsis never hides it.
+      expect(screen.getByTestId("tile-title").firstElementChild).toBe(icon);
       expect(screen.getByTestId("tile-title").getAttribute("title")).toBe(
         `myproject-lead-42 on agent-1 — My ticket title (${label})`,
       );

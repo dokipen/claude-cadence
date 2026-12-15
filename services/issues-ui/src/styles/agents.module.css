@@ -702,20 +702,16 @@
   text-decoration: underline;
 }
 
-/* Ticket state icon before the ticket link: colours match the ticket page state badges. */
+/* Ticket state icon at the start of the title: colours match the ticket page state badges. */
 .ticketStateIcon {
   display: inline-block;
-  margin-left: 0.4rem;
+  margin-right: 0.35rem;
   padding: 0 0.25rem;
   border-radius: 3px;
   font-size: 0.65rem;
   line-height: 1.3;
   font-weight: 600;
   vertical-align: middle;
-}
-
-.ticketStateIcon + .tileTicketLink {
-  margin-left: 0.25rem;
 }
 
 .ticketStateBacklog { background: var(--state-backlog-bg); color: var(--state-backlog-text); }
