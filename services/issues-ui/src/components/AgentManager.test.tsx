@@ -34,6 +34,8 @@ vi.mock("../styles/agents.module.css", () => ({
     mobileSessionContent: "mobileSessionContent",
     tilingContainer: "tilingContainer",
     agentManagerBody: "agentManagerBody",
+    sessionSidebar: "sessionSidebar",
+    resizing: "resizing",
   },
 }));
 
@@ -1109,5 +1111,225 @@ describe("AgentManager — watcher launcher", () => {
     ]);
     expect(mockOptimisticAddSession).toHaveBeenCalledWith(session, "test-agent");
     expect(capturedWindows.some((w) => w.key === "test-agent:watch-1")).toBe(true);
+  });
+});
+
+describe("AgentManager — resizable agent list (#866)", () => {
+  const OriginalPointerEvent = window.PointerEvent;
+  const originalInnerWidth = window.innerWidth;
+
+  beforeEach(() => {
+    vi.stubGlobal("localStorage", makeSessionStorageMock());
+    mockIsMobile.value = false;
+    // jsdom's PointerEvent may not carry clientX/pointerId/button: use a MouseEvent-based one.
+    class TestPointerEvent extends MouseEvent {
+      pointerId: number;
+      constructor(type: string, init: PointerEventInit = {}) {
+        super(type, init);
+        this.pointerId = init.pointerId ?? 0;
+      }
+    }
+    Object.defineProperty(window, "PointerEvent", { configurable: true, writable: true, value: TestPointerEvent });
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 1000 });
+  });
+
+  afterEach(() => {
+    mockIsMobile.value = false;
+    Object.defineProperty(window, "PointerEvent", { configurable: true, writable: true, value: OriginalPointerEvent });
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: originalInnerWidth });
+    vi.unstubAllGlobals();
+  });
+
+  const renderManager = () =>
+    render(
+      <MemoryRouter><AgentManager sessions={[makeSession("s1", "a")]} sessionsLoaded={true} selectedProject={null} /></MemoryRouter>,
+    );
+
+  const sidebarOf = (r: ReturnType<typeof renderManager>) =>
+    r.getByTestId("session-list").firstElementChild as HTMLElement;
+
+  const drag = (handle: HTMLElement, fromX: number, toX: number) => {
+    fireEvent.pointerDown(handle, { clientX: fromX, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: toX, pointerId: 1, button: 0 });
+  };
+
+  it("renders at the default 220px width with an accessible separator", () => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    expect(sidebarOf(r).style.width).toBe("220px");
+    expect(handle.getAttribute("role")).toBe("separator");
+    expect(handle.getAttribute("aria-valuenow")).toBe("220");
+    expect(handle.getAttribute("aria-valuemin")).toBe("180");
+    expect(handle.getAttribute("aria-valuemax")).toBe("500");
+  });
+
+  it("dragging the handle resizes the sidebar and updates aria-valuenow", () => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    drag(handle, 220, 320);
+    expect(sidebarOf(r).style.width).toBe("320px");
+    expect(handle.getAttribute("aria-valuenow")).toBe("320");
+    fireEvent.pointerMove(handle, { clientX: 270, pointerId: 1, button: 0 });
+    expect(sidebarOf(r).style.width).toBe("270px");
+    fireEvent.pointerUp(handle, { clientX: 270, pointerId: 1, button: 0 });
+    expect(sidebarOf(r).style.width).toBe("270px");
+  });
+
+  it("clamps at the minimum when dragged far left", () => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    drag(handle, 220, -900);
+    expect(sidebarOf(r).style.width).toBe("180px");
+    expect(handle.getAttribute("aria-valuenow")).toBe("180");
+  });
+
+  it("clamps at half the viewport when dragged far right", () => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    drag(handle, 220, 5000);
+    expect(sidebarOf(r).style.width).toBe("500px");
+    expect(handle.getAttribute("aria-valuenow")).toBe("500");
+  });
+
+  it("ignores pointer moves without a drag, from other pointers, and non-primary buttons", () => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    fireEvent.pointerMove(handle, { clientX: 400, pointerId: 1, button: 0 });
+    expect(sidebarOf(r).style.width).toBe("220px");
+    fireEvent.pointerDown(handle, { clientX: 220, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 400, pointerId: 2, button: 0 });
+    expect(sidebarOf(r).style.width).toBe("220px");
+    fireEvent.pointerUp(handle, { clientX: 220, pointerId: 1, button: 0 });
+    fireEvent.pointerDown(handle, { clientX: 220, pointerId: 3, button: 2 });
+    fireEvent.pointerMove(handle, { clientX: 400, pointerId: 3, button: 2 });
+    expect(sidebarOf(r).style.width).toBe("220px");
+  });
+
+  it("has the resizing class during the drag and removes it after pointerUp", () => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    expect(sidebarOf(r).className).not.toContain("resizing");
+    fireEvent.pointerDown(handle, { clientX: 220, pointerId: 1, button: 0 });
+    expect(sidebarOf(r).className).toContain("resizing");
+    fireEvent.pointerMove(handle, { clientX: 260, pointerId: 1, button: 0 });
+    expect(sidebarOf(r).className).toContain("resizing");
+    fireEvent.pointerUp(handle, { clientX: 260, pointerId: 1, button: 0 });
+    expect(sidebarOf(r).className).not.toContain("resizing");
+    // moves after release no longer resize
+    fireEvent.pointerMove(handle, { clientX: 400, pointerId: 1, button: 0 });
+    expect(sidebarOf(r).style.width).toBe("260px");
+  });
+
+  it("removes the resizing class on pointerCancel", () => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 220, pointerId: 1, button: 0 });
+    expect(sidebarOf(r).className).toContain("resizing");
+    fireEvent.pointerCancel(handle, { pointerId: 1 });
+    expect(sidebarOf(r).className).not.toContain("resizing");
+  });
+
+  it("saves the width to localStorage and restores it after a remount", () => {
+    const first = renderManager();
+    drag(first.getByTestId("sidebar-resize-handle"), 220, 300);
+    fireEvent.pointerUp(first.getByTestId("sidebar-resize-handle"), { clientX: 300, pointerId: 1, button: 0 });
+    expect(localStorage.getItem("cadence_sidebar_width")).toBe("300");
+    first.unmount();
+    const second = renderManager();
+    expect(sidebarOf(second).style.width).toBe("300px");
+    expect(second.getByTestId("sidebar-resize-handle").getAttribute("aria-valuenow")).toBe("300");
+  });
+
+  it.each(["abc", "-5", "0", ""])("falls back to 220 for invalid stored value %j", (stored) => {
+    localStorage.setItem("cadence_sidebar_width", stored);
+    const r = renderManager();
+    expect(sidebarOf(r).style.width).toBe("220px");
+  });
+
+  it("clamps an out-of-range stored width to the allowed range", () => {
+    localStorage.setItem("cadence_sidebar_width", "5000");
+    const big = renderManager();
+    expect(sidebarOf(big).style.width).toBe("500px");
+    big.unmount();
+    localStorage.setItem("cadence_sidebar_width", "50");
+    const small = renderManager();
+    expect(sidebarOf(small).style.width).toBe("180px");
+  });
+
+  it("keyboard: arrows move by 10px, Shift by 50px, Home and End go to the limits", () => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    fireEvent.keyDown(handle, { key: "ArrowRight" });
+    expect(sidebarOf(r).style.width).toBe("230px");
+    fireEvent.keyDown(handle, { key: "ArrowLeft" });
+    fireEvent.keyDown(handle, { key: "ArrowLeft" });
+    expect(sidebarOf(r).style.width).toBe("210px");
+    fireEvent.keyDown(handle, { key: "ArrowRight", shiftKey: true });
+    expect(sidebarOf(r).style.width).toBe("260px");
+    fireEvent.keyDown(handle, { key: "ArrowLeft", shiftKey: true });
+    expect(sidebarOf(r).style.width).toBe("210px");
+    fireEvent.keyDown(handle, { key: "End" });
+    expect(sidebarOf(r).style.width).toBe("500px");
+    expect(handle.getAttribute("aria-valuenow")).toBe("500");
+    fireEvent.keyDown(handle, { key: "ArrowRight" });
+    expect(sidebarOf(r).style.width).toBe("500px");
+    fireEvent.keyDown(handle, { key: "Home" });
+    expect(sidebarOf(r).style.width).toBe("180px");
+    fireEvent.keyDown(handle, { key: "ArrowLeft", shiftKey: true });
+    expect(sidebarOf(r).style.width).toBe("180px");
+    expect(localStorage.getItem("cadence_sidebar_width")).toBe("180");
+  });
+
+  it("keyboard: other keys do not resize", () => {
+    const r = renderManager();
+    fireEvent.keyDown(r.getByTestId("sidebar-resize-handle"), { key: "a" });
+    expect(sidebarOf(r).style.width).toBe("220px");
+    expect(localStorage.getItem("cadence_sidebar_width")).toBeNull();
+  });
+
+  it("double-click resets to 220 and clears the stored width", () => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    fireEvent.keyDown(handle, { key: "End" });
+    expect(sidebarOf(r).style.width).toBe("500px");
+    expect(localStorage.getItem("cadence_sidebar_width")).toBe("500");
+    fireEvent.doubleClick(handle);
+    expect(sidebarOf(r).style.width).toBe("220px");
+    expect(handle.getAttribute("aria-valuenow")).toBe("220");
+    expect(localStorage.getItem("cadence_sidebar_width")).toBeNull();
+    r.unmount();
+    expect(sidebarOf(renderManager()).style.width).toBe("220px");
+  });
+
+  it("collapse removes the handle and inline width; expand restores the custom width", () => {
+    const r = renderManager();
+    fireEvent.keyDown(r.getByTestId("sidebar-resize-handle"), { key: "ArrowRight", shiftKey: true });
+    expect(sidebarOf(r).style.width).toBe("270px");
+    fireEvent.click(r.getByTestId("sidebar-toggle"));
+    expect(r.queryByTestId("sidebar-resize-handle")).toBeNull();
+    expect(sidebarOf(r).style.width).toBe("");
+    fireEvent.click(r.getByTestId("sidebar-toggle"));
+    expect(r.getByTestId("sidebar-resize-handle")).toBeTruthy();
+    expect(sidebarOf(r).style.width).toBe("270px");
+  });
+
+  it("shrinks the displayed width when the window narrows, without overwriting the saved one", () => {
+    const r = renderManager();
+    fireEvent.keyDown(r.getByTestId("sidebar-resize-handle"), { key: "End" });
+    expect(sidebarOf(r).style.width).toBe("500px");
+    act(() => {
+      (window as unknown as { innerWidth: number }).innerWidth = 600;
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(sidebarOf(r).style.width).toBe("300px");
+    expect(localStorage.getItem("cadence_sidebar_width")).toBe("500");
+  });
+
+  it("on mobile there is no handle and no inline width", () => {
+    mockIsMobile.value = true;
+    localStorage.setItem("cadence_sidebar_width", "300");
+    const r = renderManager();
+    expect(r.queryByTestId("sidebar-resize-handle")).toBeNull();
+    expect(sidebarOf(r).style.width).toBe("");
   });
 });

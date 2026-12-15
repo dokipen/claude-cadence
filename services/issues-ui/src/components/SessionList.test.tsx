@@ -917,3 +917,80 @@ describe("SessionList ticket state icon", () => {
     expect(getAllByTestId("ticket-state-icon").map((el) => el.getAttribute("data-state"))).toEqual(["IN_PROGRESS", "CLOSED"]);
   });
 });
+
+describe("SessionList — resize handle (#866)", () => {
+  const OriginalPointerEvent = window.PointerEvent;
+  const originalInnerWidth = window.innerWidth;
+
+  beforeEach(() => {
+    class TestPointerEvent extends MouseEvent {
+      pointerId: number;
+      constructor(type: string, init: PointerEventInit = {}) {
+        super(type, init);
+        this.pointerId = init.pointerId ?? 0;
+      }
+    }
+    Object.defineProperty(window, "PointerEvent", { configurable: true, writable: true, value: TestPointerEvent });
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 1000 });
+  });
+
+  afterEach(() => {
+    Object.defineProperty(window, "PointerEvent", { configurable: true, writable: true, value: OriginalPointerEvent });
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: originalInnerWidth });
+  });
+
+  it("renders no handle without onResize", () => {
+    const { queryByTestId } = render(<SessionList {...defaultProps} width={300} />);
+    expect(queryByTestId("sidebar-resize-handle")).toBeNull();
+  });
+
+  it("renders no handle when collapsed and no inline width", () => {
+    const { queryByTestId, getByTestId } = render(
+      <SessionList {...defaultProps} isCollapsed={true} width={300} onResize={vi.fn()} />,
+    );
+    expect(queryByTestId("sidebar-resize-handle")).toBeNull();
+    expect((getByTestId("session-list").firstElementChild as HTMLElement).style.width).toBe("");
+  });
+
+  it("applies the inline width and calls onResize with the clamped width while dragging", () => {
+    const onResize = vi.fn();
+    const { getByTestId } = render(<SessionList {...defaultProps} width={300} onResize={onResize} />);
+    expect((getByTestId("session-list").firstElementChild as HTMLElement).style.width).toBe("300px");
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 340, pointerId: 1, button: 0 });
+    expect(onResize).toHaveBeenLastCalledWith(340);
+    fireEvent.pointerMove(handle, { clientX: -1000, pointerId: 1, button: 0 });
+    expect(onResize).toHaveBeenLastCalledWith(180);
+    fireEvent.pointerMove(handle, { clientX: 9000, pointerId: 1, button: 0 });
+    expect(onResize).toHaveBeenLastCalledWith(500);
+  });
+
+  it("does not start a drag on a non-primary button", () => {
+    const onResize = vi.fn();
+    const { getByTestId } = render(<SessionList {...defaultProps} width={300} onResize={onResize} />);
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 2 });
+    fireEvent.pointerMove(handle, { clientX: 340, pointerId: 1, button: 2 });
+    expect(onResize).not.toHaveBeenCalled();
+  });
+
+  it("calls onResetWidth on double-click and handles keys", () => {
+    const onResize = vi.fn();
+    const onResetWidth = vi.fn();
+    const { getByTestId } = render(
+      <SessionList {...defaultProps} width={300} onResize={onResize} onResetWidth={onResetWidth} />,
+    );
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.doubleClick(handle);
+    expect(onResetWidth).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(handle, { key: "ArrowRight" });
+    expect(onResize).toHaveBeenLastCalledWith(310);
+    fireEvent.keyDown(handle, { key: "ArrowLeft", shiftKey: true });
+    expect(onResize).toHaveBeenLastCalledWith(250);
+    fireEvent.keyDown(handle, { key: "Home" });
+    expect(onResize).toHaveBeenLastCalledWith(180);
+    fireEvent.keyDown(handle, { key: "End" });
+    expect(onResize).toHaveBeenLastCalledWith(500);
+  });
+});
