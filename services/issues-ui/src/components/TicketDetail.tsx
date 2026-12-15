@@ -21,12 +21,13 @@ import type {
   TicketDetail as TicketDetailType,
 } from "../types";
 import styles from "../styles/detail.module.css";
+import { TICKET_STATE_LABELS } from "../utils/ticketState";
 
 const STATE_LABELS: Record<TicketState, { label: string; className: string }> = {
-  BACKLOG: { label: "Backlog", className: styles.stateBacklog },
-  REFINED: { label: "Refined", className: styles.stateRefined },
-  IN_PROGRESS: { label: "In Progress", className: styles.stateInProgress },
-  CLOSED: { label: "Closed", className: styles.stateClosed },
+  BACKLOG: { label: TICKET_STATE_LABELS.BACKLOG, className: styles.stateBacklog },
+  REFINED: { label: TICKET_STATE_LABELS.REFINED, className: styles.stateRefined },
+  IN_PROGRESS: { label: TICKET_STATE_LABELS.IN_PROGRESS, className: styles.stateInProgress },
+  CLOSED: { label: TICKET_STATE_LABELS.CLOSED, className: styles.stateClosed },
 };
 
 function formatDate(iso: string): string {

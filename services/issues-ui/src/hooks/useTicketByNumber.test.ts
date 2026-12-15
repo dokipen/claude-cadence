@@ -9,6 +9,7 @@ vi.mock("./usePollingQuery", () => ({
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderHook } from "@testing-library/react";
 import { useTicketByNumber } from "./useTicketByNumber";
+import { parse, type FieldNode, type OperationDefinitionNode } from "graphql";
 import { TICKET_BY_NUMBER_QUERY } from "../api/queries";
 
 // ---------------------------------------------------------------------------
@@ -52,12 +53,21 @@ describe("useTicketByNumber — both provided", () => {
       expect.objectContaining({
         query: TICKET_BY_NUMBER_QUERY,
         variables: { projectId: "proj-1", number: 99 },
+        intervalMs: 30_000,
       }),
     );
   });
 });
 
 describe("useTicketByNumber — transform", () => {
+  it("asks for the ticket state, which the polled query keeps current", () => {
+    const op = parse(TICKET_BY_NUMBER_QUERY).definitions[0] as OperationDefinitionNode;
+    const field = op.selectionSet.selections[0] as FieldNode;
+    expect(field.name.value).toBe("ticketByNumber");
+    const names = field.selectionSet!.selections.map((s) => (s as FieldNode).name.value);
+    expect(names).toContain("state");
+  });
+
   it("extracts ticketByNumber from the response, which may be null", () => {
     const fakeTicket = { id: "ticket-xyz", number: 99, title: "A ticket" };
 

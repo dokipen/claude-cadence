@@ -10,6 +10,7 @@ import { AnimatedCadenceIcon } from "./AnimatedCadenceIcon";
 import { SessionOutputTooltip } from "./SessionOutputTooltip";
 import { validateAgentProfile, validateSessionId } from "../utils/validateSession";
 import styles from "../styles/board.module.css";
+import { TICKET_STATE_LABELS } from "../utils/ticketState";
 
 export function getActiveRefineAllSession(sessions: ActiveSessionInfo[], projectId?: string): ActiveSessionInfo | null {
   const prefix = projectId ? `${projectId}-refine-all-` : "refine-all-";
@@ -17,13 +18,6 @@ export function getActiveRefineAllSession(sessions: ActiveSessionInfo[], project
     (s) => s.name.startsWith(prefix) && (s.state === "running" || s.state === "creating" || s.state === "destroying")
   ) ?? null;
 }
-
-const STATE_LABELS: Record<TicketState, string> = {
-  BACKLOG: "Backlog",
-  REFINED: "Refined",
-  IN_PROGRESS: "In Progress",
-  CLOSED: "Closed",
-};
 
 interface KanbanColumnProps {
   state: TicketState;
@@ -68,7 +62,7 @@ export function KanbanColumn({ state, tickets, totalCount, hasNextPage, loading,
     <>
     <div className={styles.column} data-testid={`column-${state}`}>
       <div className={styles.columnHeader}>
-        <span className={styles.columnTitle}>{STATE_LABELS[state]}</span>
+        <span className={styles.columnTitle}>{TICKET_STATE_LABELS[state]}</span>
         {state === "BACKLOG" && (
           <button
             className={styles.createTicketButton}

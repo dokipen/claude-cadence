@@ -232,6 +232,7 @@ export const TICKET_BY_NUMBER_QUERY = gql`
       id
       number
       title
+      state
     }
   }
 `;

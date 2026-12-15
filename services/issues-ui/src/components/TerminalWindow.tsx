@@ -8,6 +8,8 @@ import type { Session } from "../types";
 import styles from "../styles/agents.module.css";
 import { validateSessionId, validateAgentProfile } from "../utils/validateSession";
 import { parseSessionName, stripProjectPrefix } from "../utils/sessionName";
+import { isTicketState, TICKET_STATE_LABELS } from "../utils/ticketState";
+import { TicketStateIcon } from "./TicketStateIcon";
 
 interface TerminalWindowProps {
   session: Session;
@@ -113,18 +115,23 @@ export function TerminalWindow({
   const terminalRef = useRef<TerminalHandle>(null);
 
   const title = stripProjectPrefix(session.name);
+  // Only a state the server reported: no icon (and no guess) while the ticket is loading or missing.
+  const ticketState = ticket && isTicketState(ticket.state) ? ticket.state : undefined;
   const ticketSuffix = ticket
-    ? ` — ${ticket.title}`
+    ? ` — ${ticket.title}${ticketState ? ` (${TICKET_STATE_LABELS[ticketState]})` : ""}`
     : parsedName.ticketNumber !== undefined
       ? ` — #${parsedName.ticketNumber}`
       : "";
   const fullTitle = `${title} on ${agentName}${ticketSuffix}`;
+  // The header is role="button" with its own label, which hides the icon from screen readers,
+  // so the labels carry the state too.
+  const stateSpoken = ticketState ? `, ticket state ${TICKET_STATE_LABELS[ticketState]}` : "";
 
   return (
     <div
       className={`${styles.tileWindow}${isDragOver ? ` ${styles.tileWindowDragOver}` : ""}`}
       data-testid="terminal-window"
-      aria-label={`${title} window, position ${(windowIndex ?? 0) + 1} of ${windowCount ?? 1}`}
+      aria-label={`${title} window${stateSpoken}, position ${(windowIndex ?? 0) + 1} of ${windowCount ?? 1}`}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
       onDrop={onDrop}
@@ -136,12 +143,14 @@ export function TerminalWindow({
         tabIndex={0}
         role="button"
         aria-pressed={isKeyboardGrabbed ?? false}
-        aria-label={isKeyboardGrabbed ? `Moving: ${title}. Use arrow keys to reposition, Space to confirm, Escape to cancel` : `Rearrange window: ${title}. Press Space to start moving.`}
+        aria-label={isKeyboardGrabbed ? `Moving: ${title}${stateSpoken}. Use arrow keys to reposition, Space to confirm, Escape to cancel` : `Rearrange window: ${title}${stateSpoken}. Press Space to start moving.`}
         onDragStart={onDragStart}
         onDragEnd={onDragEnd}
         onKeyDown={onHeaderKeyDown}
       >
         <span className={styles.tileTitle} title={fullTitle} data-testid="tile-title">
+          {/* First, so the title's ellipsis never hides it on narrow tiles. */}
+          {ticketState ? <TicketStateIcon state={ticketState} /> : null}
           {title}
           <span className={styles.tileAgent}> on {agentName}</span>
           {ticket ? (
