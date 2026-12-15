@@ -134,17 +134,17 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
                   const ticketRef = sessionTicketRef(as.session.name, projectId);
                   const ticketState = ticketRef ? ticketStates.get(ticketRefKey(ticketRef)) : undefined;
                   const sessionContent = (
-                    <>
+                    <span className={styles.sessionRowContent}>
                       <span className={styles.sessionDot}>
                         {as.session.waitingForInput ? "◉" : isMinimized ? "▼" : isCreating ? "◌" : isRunning || isDestroying ? "●" : "○"}
                       </span>
                       {/* Before the name, so the name's ellipsis never hides it. */}
                       {ticketState ? <TicketStateIcon state={ticketState} /> : null}
-                      <span className={styles.sessionName}>
+                      <span className={styles.sessionName} data-testid="sidebar-session-name">
                         {stripProjectPrefix(as.session.name)}
                         {DEBUG_SESSION_STATE && ` [${as.session.state}][${as.stateSource ?? "?"}]`}
                       </span>
-                    </>
+                    </span>
                   );
                   // Compute a single, mutually exclusive display state.
                   // Priority: closing > open (panel visible) > waiting > creating > stopped > closed

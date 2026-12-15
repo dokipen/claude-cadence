@@ -2,6 +2,7 @@ import { useCallback, useMemo } from "react";
 import { usePollingQuery } from "./usePollingQuery";
 import { TICKET_BY_NUMBER_POLL_MS } from "./useTicketByNumber";
 import type { TicketState } from "../types";
+import { isTicketState } from "../utils/ticketState";
 
 export interface TicketRef {
   projectId: string;
@@ -15,6 +16,19 @@ export function ticketRefKey(ref: TicketRef): string {
 type TicketStatesResponse = Record<string, { state: TicketState } | null>;
 
 const EMPTY: ReadonlyMap<string, TicketState> = new Map();
+
+/** GraphQL `Int` is 32-bit: a larger number would fail the whole batch at variable coercion. */
+const MAX_GRAPHQL_INT = 2_147_483_647;
+
+/**
+ * Most tickets looked up in one request. Keeps the query bounded if a host runs a very
+ * large number of sessions; tickets past the cap (in sorted key order) show no icon.
+ */
+export const MAX_TICKET_REFS = 100;
+
+function isValidRef(ref: TicketRef): boolean {
+  return ref.projectId !== "" && Number.isSafeInteger(ref.number) && ref.number > 0 && ref.number <= MAX_GRAPHQL_INT;
+}
 
 /**
  * Builds one query with an aliased `ticketByNumber` field per ticket, so a list of
@@ -38,7 +52,12 @@ export function buildTicketStatesQuery(count: number): string {
 export function useTicketStates(refs: TicketRef[]): ReadonlyMap<string, TicketState> {
   // Dedupe and sort so the query and variables only change when the set of tickets
   // does, not when sessions are reordered or refreshed.
-  const keysId = [...new Set(refs.map(ticketRefKey))].sort().join(",");
+  // Keys are "<projectId>:<number>" joined by ",". Project ids are CUIDs ([a-z0-9]),
+  // so neither separator can occur inside one.
+  const keysId = [...new Set(refs.filter(isValidRef).map(ticketRefKey))]
+    .sort()
+    .slice(0, MAX_TICKET_REFS)
+    .join(",");
 
   const { query, variables } = useMemo(() => {
     if (keysId === "") return { query: "", variables: null };
@@ -57,7 +76,9 @@ export function useTicketStates(refs: TicketRef[]): ReadonlyMap<string, TicketSt
       const states = new Map<string, TicketState>();
       keysId.split(",").forEach((key, i) => {
         const ticket = result[`t${i}`];
-        if (ticket?.state) states.set(key, ticket.state);
+        // An unknown state (e.g. one added on the server before this build) shows no icon
+        // rather than breaking TicketStateIcon. A missing ticket (null) also shows none.
+        if (ticket && isTicketState(ticket.state)) states.set(key, ticket.state);
       });
       return states;
     },

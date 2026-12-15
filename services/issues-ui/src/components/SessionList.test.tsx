@@ -817,9 +817,9 @@ describe("SessionList ticket state icon", () => {
     );
     await act(async () => {});
     const icon = getByTestId("ticket-state-icon");
-    const name = getByTestId("sidebar-session").querySelector("span:last-child");
-    expect(name?.contains(icon)).toBe(false);
-    expect(icon.compareDocumentPosition(name!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const name = getByTestId("sidebar-session-name");
+    expect(name.contains(icon)).toBe(false);
+    expect(icon.compareDocumentPosition(name) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("uses the selected project for a session name without a project prefix", async () => {
@@ -872,5 +872,48 @@ describe("SessionList ticket state icon", () => {
       await vi.advanceTimersByTimeAsync(30_000);
     });
     expect(getByTestId("ticket-state-icon").getAttribute("data-state")).toBe("CLOSED");
+  });
+
+  it("removes the icon when the ticket is no longer found", async () => {
+    vi.useFakeTimers();
+    mockRequest.mockResolvedValue({ t0: { state: "REFINED" } });
+    const { queryByTestId } = render(
+      <SessionList
+        {...defaultProps}
+        agents={[makeAgent("agent-a")]}
+        sessions={[named("s1", `${PROJECT}-lead-865`)]}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(queryByTestId("ticket-state-icon")).not.toBeNull();
+
+    mockRequest.mockResolvedValue({ t0: null });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(queryByTestId("ticket-state-icon")).toBeNull();
+  });
+
+  it("shows the icon for a session that appears after the first render", async () => {
+    mockRequest.mockResolvedValue({ t0: { state: "IN_PROGRESS" } });
+    const props = { ...defaultProps, agents: [makeAgent("agent-a")] };
+    const { rerender, getAllByTestId } = render(
+      <SessionList {...props} sessions={[named("s1", `${PROJECT}-lead-865`)]} />,
+    );
+    await act(async () => {});
+    expect(getAllByTestId("ticket-state-icon")).toHaveLength(1);
+
+    mockRequest.mockResolvedValue({ t0: { state: "IN_PROGRESS" }, t1: { state: "CLOSED" } });
+    rerender(
+      <SessionList
+        {...props}
+        sessions={[named("s1", `${PROJECT}-lead-865`), named("s2", `${PROJECT}-refine-866`)]}
+      />,
+    );
+    await act(async () => {});
+    expect(mockRequest).toHaveBeenCalledTimes(2);
+    expect(getAllByTestId("ticket-state-icon").map((el) => el.getAttribute("data-state"))).toEqual(["IN_PROGRESS", "CLOSED"]);
   });
 });

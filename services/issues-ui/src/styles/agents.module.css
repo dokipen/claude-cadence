@@ -566,12 +566,24 @@
   line-height: 1;
 }
 
-/* Keep the ticket state icon full size when a long session name is truncated. */
-.sidebarSession .ticketStateIcon {
+/* Dot, ticket state icon and name. A flex row of its own, because inside
+   SessionOutputTooltip's inline-block wrapper the button's flex layout doesn't
+   reach them: this keeps the icon full size and gives the name its ellipsis. */
+.sessionRowContent {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.sessionRowContent .ticketStateIcon {
   flex-shrink: 0;
+  margin-right: 0;
 }
 
 .sessionName {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
