@@ -9,6 +9,12 @@ import { parseSessionName, stripProjectPrefix } from "../utils/sessionName";
 import { useTicketStates, ticketRefKey, type TicketRef } from "../hooks/useTicketStates";
 import { SessionOutputTooltip } from "./SessionOutputTooltip";
 import { TicketStateIcon } from "./TicketStateIcon";
+import { useRef, useState } from "react";
+import { SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, sidebarMaxWidth, clampSidebarWidth } from "./sidebarWidth";
+
+/** Keyboard step for the resize handle, in px (Shift for the large step). */
+const RESIZE_STEP = 10;
+const RESIZE_STEP_LARGE = 50;
 
 interface SessionListProps {
   agents: Agent[];
@@ -23,6 +29,12 @@ interface SessionListProps {
   projectId?: string;
   /** Extra sidebar content (e.g. the watcher launcher), rendered under the header. */
   children?: React.ReactNode;
+  /** Width of the expanded sidebar in px. Omitted (e.g. mobile) → the CSS width applies. */
+  width?: number;
+  /** Called with the requested width while resizing; the parent clamps and saves it. Omitted → no resize handle. */
+  onResize?: (width: number) => void;
+  /** Restores the default width (double-click on the resize handle). */
+  onResetWidth?: () => void;
 }
 
 function sessionKey(s: AgentSession): string {
@@ -41,8 +53,59 @@ function sessionTicketRef(name: string, projectId?: string): TicketRef | null {
 const DEBUG_SESSION_STATE = false;
 
 
-export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessionClick, onKill, isCollapsed, onToggle, projectId, children }: SessionListProps) {
+export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessionClick, onKill, isCollapsed, onToggle, projectId, children, width, onResize, onResetWidth }: SessionListProps) {
   const { optimisticSetDestroying, optimisticResetState } = useSessionsContext();
+  const [resizing, setResizing] = useState(false);
+  const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
+  const showResizeHandle = !!onResize && !isCollapsed;
+  const currentWidth = width ?? SIDEBAR_DEFAULT_WIDTH;
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!onResize || e.button !== 0) return;
+    e.preventDefault(); // no text selection while dragging
+    dragRef.current = { pointerId: e.pointerId, startX: e.clientX, startWidth: currentWidth };
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // capture is best effort
+    }
+    setResizing(true);
+  };
+
+  const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || !onResize || e.pointerId !== drag.pointerId) return;
+    onResize(clampSidebarWidth(drag.startWidth + (e.clientX - drag.startX)));
+  };
+
+  const endResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    dragRef.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    setResizing(false);
+  };
+
+  const handleResizeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!onResize) return;
+    const step = e.shiftKey ? RESIZE_STEP_LARGE : RESIZE_STEP;
+    let next: number;
+    switch (e.key) {
+      case "ArrowLeft": next = currentWidth - step; break;
+      case "ArrowRight": next = currentWidth + step; break;
+      case "Home": next = SIDEBAR_MIN_WIDTH; break;
+      case "End": next = sidebarMaxWidth(); break;
+      default: return;
+    }
+    e.preventDefault();
+    onResize(clampSidebarWidth(next));
+  };
   // One batched, polled lookup for every row's ticket, not one request per row.
   const ticketRefs: TicketRef[] = [];
   for (const s of sessions) {
@@ -82,7 +145,10 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
 
   return (
     <div className={styles.sidebarWrapper} data-testid="session-list">
-      <div className={`${styles.sessionSidebar}${isCollapsed ? ` ${styles.collapsed}` : ""}`}>
+      <div
+        className={`${styles.sessionSidebar}${isCollapsed ? ` ${styles.collapsed}` : ""}${resizing ? ` ${styles.resizing}` : ""}`}
+        style={width != null && !isCollapsed ? { width } : undefined}
+      >
         <div
           inert={isCollapsed || undefined}
           aria-hidden={isCollapsed}
@@ -226,6 +292,27 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
           })}
         </div>
       </div>
+      {showResizeHandle && (
+        <div
+          className={`${styles.sidebarResizeHandle}${resizing ? ` ${styles.sidebarResizeHandleActive}` : ""}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize agent list"
+          aria-valuenow={currentWidth}
+          aria-valuemin={SIDEBAR_MIN_WIDTH}
+          aria-valuemax={sidebarMaxWidth()}
+          tabIndex={0}
+          title="Drag to resize, double-click to reset"
+          data-testid="sidebar-resize-handle"
+          onPointerDown={handleResizePointerDown}
+          onPointerMove={handleResizePointerMove}
+          onPointerUp={endResize}
+          onPointerCancel={endResize}
+          onLostPointerCapture={endResize}
+          onKeyDown={handleResizeKeyDown}
+          onDoubleClick={() => onResetWidth?.()}
+        />
+      )}
       <button
         className={styles.sidebarToggle}
         onClick={onToggle}

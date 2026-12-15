@@ -10,6 +10,12 @@ import { ComponentVersions } from "./ComponentVersions";
 import { MobileSessionView } from "./MobileSessionView";
 import { useSessionsContext } from "../hooks/SessionsContext";
 import { useIsMobile } from "../hooks/useIsMobile";
+import {
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_WIDTH_STORAGE_KEY,
+  clampSidebarWidth,
+  readSidebarWidth,
+} from "./sidebarWidth";
 import { deleteSession } from "../api/agentHubClient";
 import type { TiledWindow } from "./TilingLayout";
 import type { AgentSession } from "../hooks/useAllSessions";
@@ -219,6 +225,37 @@ export function AgentManager({ sessions, sessionsLoaded, selectedProject }: Agen
     });
   }, []);
 
+  // Saved (unclamped) width of the left agent list; the displayed width is
+  // clamped to the current viewport at render, so a narrower window shrinks it
+  // without overwriting what the user chose.
+  const [sidebarWidth, setSidebarWidth] = useState<number>(readSidebarWidth);
+  const [, setViewportTick] = useState(0);
+  useEffect(() => {
+    if (isMobile) return;
+    const onResize = () => setViewportTick((t) => t + 1);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [isMobile]);
+
+  const resizeSidebar = useCallback((width: number) => {
+    const next = clampSidebarWidth(width);
+    setSidebarWidth(next);
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(next));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const resetSidebarWidth = useCallback(() => {
+    setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    try {
+      localStorage.removeItem(SIDEBAR_WIDTH_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
   const [searchParams] = useSearchParams();
   const initialSessionKey = searchParams.get("session");
   // useRef (not useState) so the one-shot guard doesn't trigger a re-render.
@@ -387,6 +424,10 @@ export function AgentManager({ sessions, sessionsLoaded, selectedProject }: Agen
           isCollapsed={isCollapsed}
           onToggle={toggleSidebar}
           projectId={selectedProject?.id}
+          // Desktop only: on mobile the list is full width (CSS), so no inline width or handle.
+          width={isMobile ? undefined : clampSidebarWidth(sidebarWidth)}
+          onResize={isMobile ? undefined : resizeSidebar}
+          onResetWidth={isMobile ? undefined : resetSidebarWidth}
         >
           {/* Keyed by project so host selection and errors reset on project switch. */}
           <WatcherLauncher
