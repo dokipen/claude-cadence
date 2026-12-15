@@ -8,6 +8,8 @@ import type { Session } from "../types";
 import styles from "../styles/agents.module.css";
 import { validateSessionId, validateAgentProfile } from "../utils/validateSession";
 import { parseSessionName, stripProjectPrefix } from "../utils/sessionName";
+import { isTicketState, TICKET_STATE_LABELS } from "../utils/ticketState";
+import { TicketStateIcon } from "./TicketStateIcon";
 
 interface TerminalWindowProps {
   session: Session;
@@ -113,8 +115,10 @@ export function TerminalWindow({
   const terminalRef = useRef<TerminalHandle>(null);
 
   const title = stripProjectPrefix(session.name);
+  // Only a state the server reported: no icon (and no guess) while the ticket is loading or missing.
+  const ticketState = ticket && isTicketState(ticket.state) ? ticket.state : undefined;
   const ticketSuffix = ticket
-    ? ` — ${ticket.title}`
+    ? ` — ${ticket.title}${ticketState ? ` (${TICKET_STATE_LABELS[ticketState]})` : ""}`
     : parsedName.ticketNumber !== undefined
       ? ` — #${parsedName.ticketNumber}`
       : "";
@@ -144,6 +148,7 @@ export function TerminalWindow({
         <span className={styles.tileTitle} title={fullTitle} data-testid="tile-title">
           {title}
           <span className={styles.tileAgent}> on {agentName}</span>
+          {ticketState ? <TicketStateIcon state={ticketState} /> : null}
           {ticket ? (
             <a
               href={`/ticket/${ticket.id}`}

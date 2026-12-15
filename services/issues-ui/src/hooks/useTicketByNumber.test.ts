@@ -58,6 +58,10 @@ describe("useTicketByNumber — both provided", () => {
 });
 
 describe("useTicketByNumber — transform", () => {
+  it("asks for the ticket state, which the polled query keeps current", () => {
+    expect(TICKET_BY_NUMBER_QUERY).toMatch(/ticketByNumber\([^)]*\)\s*\{[^}]*\bstate\b/);
+  });
+
   it("extracts ticketByNumber from the response, which may be null", () => {
     const fakeTicket = { id: "ticket-xyz", number: 99, title: "A ticket" };
 

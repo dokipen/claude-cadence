@@ -452,6 +452,114 @@ describe("ticket title in header", () => {
     expect(screen.getByTestId("tile-title").getAttribute("title")).toBe("work-session on agent-1");
   });
 
+  describe("ticket state icon", () => {
+    const renderLead = () =>
+      render(
+        <TerminalWindow
+          session={leadSession}
+          agentName="agent-1"
+          projectId="proj-1"
+          onMinimize={vi.fn()}
+          onTerminated={vi.fn()}
+        />,
+      );
+
+    it.each([
+      ["BACKLOG", "Backlog"],
+      ["REFINED", "Refined"],
+      ["IN_PROGRESS", "In Progress"],
+      ["CLOSED", "Closed"],
+    ] as const)("shows a %s icon with its label and tooltip", (state, label) => {
+      mockUseTicketByNumber.mockReturnValue({
+        ticket: { id: "cuid-abc", number: 42, title: "My ticket title", state },
+        loading: false,
+        error: null,
+      });
+
+      renderLead();
+
+      const icon = screen.getByRole("img", { name: `Ticket state: ${label}` });
+      expect(icon.getAttribute("data-state")).toBe(state);
+      expect(icon.getAttribute("title")).toBe(`Ticket state: ${label}`);
+      // The icon sits just before the ticket link.
+      expect(icon.nextElementSibling?.getAttribute("href")).toBe("/ticket/cuid-abc");
+      expect(screen.getByTestId("tile-title").getAttribute("title")).toBe(
+        `myproject-lead-42 on agent-1 — My ticket title (${label})`,
+      );
+    });
+
+    it("shows no icon for a session without a ticket", () => {
+      mockUseTicketByNumber.mockReturnValue({ ticket: null, loading: false, error: null });
+      const workSession = create(SessionSchema, {
+        id: "sess-work-3",
+        name: "work-session",
+        state: "running",
+        agentProfile: "default",
+        createdAt: "2026-01-01T00:00:00Z",
+        agentPid: 1113,
+        baseRef: "main",
+        waitingForInput: false,
+      });
+
+      render(<TerminalWindow session={workSession} agentName="agent-1" onMinimize={vi.fn()} onTerminated={vi.fn()} />);
+
+      expect(screen.queryByTestId("ticket-state-icon")).toBeNull();
+    });
+
+    it("shows no icon (no guessed state) for the unloaded #N fallback", () => {
+      mockUseTicketByNumber.mockReturnValue({ ticket: null, loading: true, error: null });
+
+      renderLead();
+
+      expect(screen.getByText("#42")).toBeDefined();
+      expect(screen.queryByTestId("ticket-state-icon")).toBeNull();
+      expect(screen.getByTestId("tile-title").getAttribute("title")).toBe("myproject-lead-42 on agent-1 — #42");
+    });
+
+    it("shows no icon when the loaded ticket has no known state", () => {
+      mockUseTicketByNumber.mockReturnValue({
+        ticket: { id: "cuid-abc", number: 42, title: "My ticket title" },
+        loading: false,
+        error: null,
+      });
+
+      renderLead();
+
+      expect(screen.queryByTestId("ticket-state-icon")).toBeNull();
+    });
+
+    it("updates the icon when the polled ticket changes state, without remounting", () => {
+      mockUseTicketByNumber.mockReturnValue({
+        ticket: { id: "cuid-abc", number: 42, title: "My ticket title", state: "IN_PROGRESS" },
+        loading: false,
+        error: null,
+      });
+      const { rerender } = renderLead();
+      expect(screen.getByRole("img", { name: "Ticket state: In Progress" })).toBeDefined();
+
+      mockUseTicketByNumber.mockReturnValue({
+        ticket: { id: "cuid-abc", number: 42, title: "My ticket title", state: "CLOSED" },
+        loading: false,
+        error: null,
+      });
+      rerender(
+        <TerminalWindow
+          session={leadSession}
+          agentName="agent-1"
+          projectId="proj-1"
+          onMinimize={vi.fn()}
+          onTerminated={vi.fn()}
+        />,
+      );
+
+      expect(screen.queryByRole("img", { name: "Ticket state: In Progress" })).toBeNull();
+      expect(screen.getByRole("img", { name: "Ticket state: Closed" })).toBeDefined();
+      expect(screen.getByTestId("tile-title").getAttribute("title")).toBe(
+        "myproject-lead-42 on agent-1 — My ticket title (Closed)",
+      );
+    });
+  });
+
   it("shows plain #N span (no link) while ticket is loading (null)", () => {
     mockUseTicketByNumber.mockReturnValue({
       ticket: null,

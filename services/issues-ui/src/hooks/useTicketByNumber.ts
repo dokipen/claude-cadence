@@ -1,11 +1,14 @@
 import { useMemo } from "react";
 import { TICKET_BY_NUMBER_QUERY } from "../api/queries";
 import { usePollingQuery } from "./usePollingQuery";
+import type { TicketState } from "../types";
 
-interface TicketSummary {
+export interface TicketSummary {
   id: string;
   number: number;
   title: string;
+  /** Polled with the rest of the summary, so it follows state changes without a reload. */
+  state?: TicketState;
 }
 
 interface TicketByNumberResponse {

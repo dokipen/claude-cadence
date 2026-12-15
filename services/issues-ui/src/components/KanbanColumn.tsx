@@ -10,6 +10,7 @@ import { AnimatedCadenceIcon } from "./AnimatedCadenceIcon";
 import { SessionOutputTooltip } from "./SessionOutputTooltip";
 import { validateAgentProfile, validateSessionId } from "../utils/validateSession";
 import styles from "../styles/board.module.css";
+import { TICKET_STATE_LABELS } from "../utils/ticketState";
 
 export function getActiveRefineAllSession(sessions: ActiveSessionInfo[], projectId?: string): ActiveSessionInfo | null {
   const prefix = projectId ? `${projectId}-refine-all-` : "refine-all-";
@@ -18,12 +19,7 @@ export function getActiveRefineAllSession(sessions: ActiveSessionInfo[], project
   ) ?? null;
 }
 
-const STATE_LABELS: Record<TicketState, string> = {
-  BACKLOG: "Backlog",
-  REFINED: "Refined",
-  IN_PROGRESS: "In Progress",
-  CLOSED: "Closed",
-};
+const STATE_LABELS = TICKET_STATE_LABELS;
 
 interface KanbanColumnProps {
   state: TicketState;
