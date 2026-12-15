@@ -312,7 +312,7 @@ lacks "never launchctl submit" "launchctl submit" "$(calls)"
 has "plist label" "<string>com.cadence.agentd-deploy-test</string>" "$plist"
 has "plist KeepAlive false" "<key>KeepAlive</key><false/>" "$plist_flat"
 has "plist LaunchOnlyOnce" "<key>LaunchOnlyOnce</key><true/>" "$plist_flat"
-lacks "one-shot deploy plist: no ProcessType (#864)" "<key>ProcessType</key>" "$plist"
+lacks "one-shot deploy plist: no ProcessType (#864)" "<key>ProcessType</key>" "$plist_flat"
 has "plist logs to log path" "<string>$log</string>" "$plist"
 has "child runs deploy.sh" "<string>$DEPLOY</string>" "$plist"
 lacks "child not re-detached" "<string>--detach</string>" "$plist"
@@ -467,6 +467,7 @@ has "agentd plist: ProcessType Interactive (#864)" "<key>ProcessType</key><strin
 if command -v plutil >/dev/null 2>&1; then
     check "agentd plist lints" 0 "$(plutil -lint -s "$SB/plists/com.cadence.agentd-test.plist" >/dev/null 2>&1; echo $?)"
 fi
+check "cleanup plist: no ProcessType (#864)" 0 "$(grep -c 'ProcessType' "$HERE/com.cadence.agentd-cleanup.plist.tmpl" || true)"
 lacks "no ssh token read" "ssh" "$c"
 has "job without pid: not reported running" "agentd is not running" "$out"
 
@@ -594,7 +595,6 @@ check "re-run writes identical content" "$expected_dropin" "$(cat "$DROPINS/10-k
 
 # 18c. The template carries the same setting for fresh install.sh renders.
 check "agentd.service.tmpl has KillMode=process" 1 "$(grep -c '^KillMode=process$' "$HERE/agentd.service.tmpl")"
-check "cleanup plist: no ProcessType (#864)" 0 "$(grep -c 'ProcessType' "$HERE/com.cadence.agentd-cleanup.plist.tmpl" || true)"
 
 # 18d. Live sessions without --force: refused before any drop-in or stop.
 reset
