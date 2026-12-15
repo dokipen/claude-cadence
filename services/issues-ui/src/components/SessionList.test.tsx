@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import React from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, fireEvent, cleanup, act } from "@testing-library/react";
 import { create } from "@bufbuild/protobuf";
@@ -915,5 +916,321 @@ describe("SessionList ticket state icon", () => {
     await act(async () => {});
     expect(mockRequest).toHaveBeenCalledTimes(2);
     expect(getAllByTestId("ticket-state-icon").map((el) => el.getAttribute("data-state"))).toEqual(["IN_PROGRESS", "CLOSED"]);
+  });
+});
+
+describe("SessionList — resize handle (#866)", () => {
+  const OriginalPointerEvent = window.PointerEvent;
+  const originalInnerWidth = window.innerWidth;
+  // Drag updates are coalesced to one per animation frame: queue frames and run them on demand.
+  let frames: Map<number, FrameRequestCallback>;
+  let nextFrameId: number;
+  const flushFrames = () =>
+    act(() => {
+      const pending = [...frames.values()];
+      frames.clear();
+      pending.forEach((cb) => cb(performance.now()));
+    });
+
+  beforeEach(() => {
+    frames = new Map();
+    nextFrameId = 1;
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      const id = nextFrameId++;
+      frames.set(id, cb);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => { frames.delete(id); });
+    class TestPointerEvent extends MouseEvent {
+      pointerId: number;
+      pointerType: string;
+      constructor(type: string, init: PointerEventInit = {}) {
+        super(type, init);
+        this.pointerId = init.pointerId ?? 0;
+        this.pointerType = init.pointerType ?? "mouse";
+      }
+    }
+    Object.defineProperty(window, "PointerEvent", { configurable: true, writable: true, value: TestPointerEvent });
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 1000 });
+  });
+
+  afterEach(() => {
+    if (OriginalPointerEvent === undefined) {
+      Reflect.deleteProperty(window, "PointerEvent");
+    } else {
+      Object.defineProperty(window, "PointerEvent", { configurable: true, writable: true, value: OriginalPointerEvent });
+    }
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: originalInnerWidth });
+    vi.unstubAllGlobals();
+  });
+
+  it("renders no handle without onResize", () => {
+    const { queryByTestId } = render(<SessionList {...defaultProps} width={300} />);
+    expect(queryByTestId("sidebar-resize-handle")).toBeNull();
+  });
+
+  it("renders no handle when collapsed and no inline width", () => {
+    const { queryByTestId, getByTestId } = render(
+      <SessionList {...defaultProps} isCollapsed={true} width={300} onResize={vi.fn()} />,
+    );
+    expect(queryByTestId("sidebar-resize-handle")).toBeNull();
+    expect((getByTestId("session-list").firstElementChild as HTMLElement).style.width).toBe("");
+  });
+
+  it("applies the inline width and calls onResize with the clamped width while dragging", () => {
+    const onResize = vi.fn();
+    const { getByTestId } = render(<SessionList {...defaultProps} width={300} onResize={onResize} />);
+    expect((getByTestId("session-list").firstElementChild as HTMLElement).style.width).toBe("300px");
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 340, pointerId: 1, button: 0 });
+    flushFrames();
+    expect(onResize).toHaveBeenLastCalledWith(340);
+    fireEvent.pointerMove(handle, { clientX: -1000, pointerId: 1, button: 0 });
+    flushFrames();
+    expect(onResize).toHaveBeenLastCalledWith(180);
+    fireEvent.pointerMove(handle, { clientX: 9000, pointerId: 1, button: 0 });
+    flushFrames();
+    expect(onResize).toHaveBeenLastCalledWith(500);
+  });
+
+  it("does not start a drag on a non-primary button", () => {
+    const onResize = vi.fn();
+    const { getByTestId } = render(<SessionList {...defaultProps} width={300} onResize={onResize} />);
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 2 });
+    fireEvent.pointerMove(handle, { clientX: 340, pointerId: 1, button: 2 });
+    flushFrames();
+    expect(onResize).not.toHaveBeenCalled();
+  });
+
+  it("calls onResetWidth on double-click and handles keys", () => {
+    const onResize = vi.fn();
+    const onResetWidth = vi.fn();
+    const { getByTestId } = render(
+      <SessionList {...defaultProps} width={300} onResize={onResize} onResetWidth={onResetWidth} />,
+    );
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.doubleClick(handle);
+    expect(onResetWidth).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(handle, { key: "ArrowRight" });
+    expect(onResize).toHaveBeenLastCalledWith(310);
+    fireEvent.keyDown(handle, { key: "ArrowLeft", shiftKey: true });
+    expect(onResize).toHaveBeenLastCalledWith(250);
+    fireEvent.keyDown(handle, { key: "Home" });
+    expect(onResize).toHaveBeenLastCalledWith(180);
+    fireEvent.keyDown(handle, { key: "End" });
+    expect(onResize).toHaveBeenLastCalledWith(500);
+  });
+
+  it("has an accessible label and is keyboard focusable", () => {
+    const { getByTestId } = render(<SessionList {...defaultProps} width={300} onResize={vi.fn()} />);
+    const handle = getByTestId("sidebar-resize-handle");
+    expect(handle.getAttribute("aria-label")).toBe("Resize agent list");
+    expect(handle.tabIndex).toBe(0);
+    handle.focus();
+    expect(document.activeElement).toBe(handle);
+  });
+
+  it("resizes with a touch pointer", () => {
+    const onResize = vi.fn();
+    const { getByTestId } = render(<SessionList {...defaultProps} width={300} onResize={onResize} />);
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 5, button: 0, pointerType: "touch" });
+    fireEvent.pointerMove(handle, { clientX: 350, pointerId: 5, button: 0, pointerType: "touch" });
+    flushFrames();
+    expect(onResize).toHaveBeenLastCalledWith(350);
+  });
+
+  it("calls onResizeEnd once with the final width at pointerUp, not during the drag", () => {
+    const onResize = vi.fn();
+    const onResizeEnd = vi.fn();
+    const { getByTestId } = render(
+      <SessionList {...defaultProps} width={300} onResize={onResize} onResizeEnd={onResizeEnd} />,
+    );
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 320, pointerId: 1, button: 0 });
+    flushFrames();
+    fireEvent.pointerMove(handle, { clientX: 360, pointerId: 1, button: 0 });
+    flushFrames();
+    expect(onResize).toHaveBeenCalledTimes(2);
+    expect(onResizeEnd).not.toHaveBeenCalled();
+    fireEvent.pointerUp(handle, { clientX: 360, pointerId: 1, button: 0 });
+    expect(onResizeEnd).toHaveBeenCalledTimes(1);
+    expect(onResizeEnd).toHaveBeenCalledWith(360);
+  });
+
+  it("does not call onResizeEnd for a pointerDown/pointerUp without a move", () => {
+    const onResize = vi.fn();
+    const onResizeEnd = vi.fn();
+    const { getByTestId } = render(
+      <SessionList {...defaultProps} width={300} onResize={onResize} onResizeEnd={onResizeEnd} />,
+    );
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 0 });
+    fireEvent.pointerUp(handle, { clientX: 300, pointerId: 1, button: 0 });
+    flushFrames();
+    expect(onResizeEnd).not.toHaveBeenCalled();
+    expect(onResize).not.toHaveBeenCalled();
+  });
+
+  it("coalesces several moves before a frame into one onResize with the last width", () => {
+    const onResize = vi.fn();
+    const { getByTestId } = render(<SessionList {...defaultProps} width={300} onResize={onResize} />);
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 310, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 330, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 345, pointerId: 1, button: 0 });
+    expect(onResize).not.toHaveBeenCalled();
+    flushFrames();
+    expect(onResize).toHaveBeenCalledTimes(1);
+    expect(onResize).toHaveBeenCalledWith(345);
+  });
+
+  it("applies the last width when pointerUp comes before the frame runs", () => {
+    const onResize = vi.fn();
+    const onResizeEnd = vi.fn();
+    const { getByTestId } = render(
+      <SessionList {...defaultProps} width={300} onResize={onResize} onResizeEnd={onResizeEnd} />,
+    );
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 380, pointerId: 1, button: 0 });
+    expect(onResize).not.toHaveBeenCalled();
+    fireEvent.pointerUp(handle, { clientX: 380, pointerId: 1, button: 0 });
+    expect(onResize).toHaveBeenCalledTimes(1);
+    expect(onResize).toHaveBeenCalledWith(380);
+    expect(onResizeEnd).toHaveBeenCalledWith(380);
+    // the cancelled frame must not apply it again
+    flushFrames();
+    expect(onResize).toHaveBeenCalledTimes(1);
+  });
+
+  it("keys call only onResizeEnd when it is provided", () => {
+    const onResize = vi.fn();
+    const onResizeEnd = vi.fn();
+    const { getByTestId } = render(
+      <SessionList {...defaultProps} width={300} onResize={onResize} onResizeEnd={onResizeEnd} />,
+    );
+    fireEvent.keyDown(getByTestId("sidebar-resize-handle"), { key: "ArrowRight" });
+    expect(onResizeEnd).toHaveBeenCalledTimes(1);
+    expect(onResizeEnd).toHaveBeenCalledWith(310);
+    expect(onResize).not.toHaveBeenCalled();
+  });
+
+  it("keys fall back to onResize when onResizeEnd is absent", () => {
+    const onResize = vi.fn();
+    const { getByTestId } = render(<SessionList {...defaultProps} width={300} onResize={onResize} />);
+    fireEvent.keyDown(getByTestId("sidebar-resize-handle"), { key: "ArrowLeft" });
+    expect(onResize).toHaveBeenCalledTimes(1);
+    expect(onResize).toHaveBeenCalledWith(290);
+  });
+
+  it("unmounting mid-drag after a move saves the width reached, once", () => {
+    const onResize = vi.fn();
+    const onResizeEnd = vi.fn();
+    const { getByTestId, unmount } = render(
+      <SessionList {...defaultProps} width={300} onResize={onResize} onResizeEnd={onResizeEnd} />,
+    );
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 370, pointerId: 1, button: 0 });
+    unmount();
+    expect(onResizeEnd).toHaveBeenCalledTimes(1);
+    expect(onResizeEnd).toHaveBeenCalledWith(370);
+    // the cancelled frame does not fire after unmount
+    flushFrames();
+    expect(onResize).not.toHaveBeenCalled();
+  });
+
+  it("unmounting mid-drag without a move saves nothing", () => {
+    const onResizeEnd = vi.fn();
+    const { getByTestId, unmount } = render(
+      <SessionList {...defaultProps} width={300} onResize={vi.fn()} onResizeEnd={onResizeEnd} />,
+    );
+    fireEvent.pointerDown(getByTestId("sidebar-resize-handle"), { clientX: 300, pointerId: 1, button: 0 });
+    unmount();
+    expect(onResizeEnd).not.toHaveBeenCalled();
+  });
+
+  it("unmounting after a finished drag does not save again", () => {
+    const onResizeEnd = vi.fn();
+    const { getByTestId, unmount } = render(
+      <SessionList {...defaultProps} width={300} onResize={vi.fn()} onResizeEnd={onResizeEnd} />,
+    );
+    const handle = getByTestId("sidebar-resize-handle");
+    // a finished drag must not be saved again at unmount
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 340, pointerId: 1, button: 0 });
+    fireEvent.pointerUp(handle, { clientX: 340, pointerId: 1, button: 0 });
+    expect(onResizeEnd).toHaveBeenCalledTimes(1);
+    unmount();
+    expect(onResizeEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("StrictMode mount/unmount/remount then unmount saves nothing", () => {
+    const onResize = vi.fn();
+    const onResizeEnd = vi.fn();
+    const { unmount } = render(
+      <React.StrictMode>
+        <SessionList {...defaultProps} width={300} onResize={onResize} onResizeEnd={onResizeEnd} />
+      </React.StrictMode>,
+    );
+    unmount();
+    flushFrames();
+    expect(onResizeEnd).not.toHaveBeenCalled();
+    expect(onResize).not.toHaveBeenCalled();
+  });
+
+  it("StrictMode: a full drag calls onResizeEnd exactly once with the final width", () => {
+    const onResize = vi.fn();
+    const onResizeEnd = vi.fn();
+    const { getByTestId } = render(
+      <React.StrictMode>
+        <SessionList {...defaultProps} width={300} onResize={onResize} onResizeEnd={onResizeEnd} />
+      </React.StrictMode>,
+    );
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 350, pointerId: 1, button: 0 });
+    flushFrames();
+    fireEvent.pointerUp(handle, { clientX: 350, pointerId: 1, button: 0 });
+    expect(onResizeEnd).toHaveBeenCalledTimes(1);
+    expect(onResizeEnd).toHaveBeenCalledWith(350);
+  });
+
+  it.each(["altKey", "ctrlKey", "metaKey"])("%s+ArrowRight is left to the browser", (mod) => {
+    const onResize = vi.fn();
+    const onResizeEnd = vi.fn();
+    const { getByTestId } = render(
+      <SessionList {...defaultProps} width={300} onResize={onResize} onResizeEnd={onResizeEnd} />,
+    );
+    const handle = getByTestId("sidebar-resize-handle");
+    const notPrevented = fireEvent.keyDown(handle, { key: "ArrowRight", [mod]: true });
+    expect(notPrevented).toBe(true); // fireEvent returns false when defaultPrevented
+    expect(onResize).not.toHaveBeenCalled();
+    expect(onResizeEnd).not.toHaveBeenCalled();
+  });
+
+  it("collapsing mid-drag clears the drag, flushes the pending width and saves it", () => {
+    const onResize = vi.fn();
+    const onResizeEnd = vi.fn();
+    const props = { ...defaultProps, width: 300, onResize, onResizeEnd };
+    const { getByTestId, queryByTestId, rerender } = render(<SessionList {...props} />);
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 340, pointerId: 1, button: 0 });
+    expect(onResizeEnd).not.toHaveBeenCalled();
+    rerender(<SessionList {...props} isCollapsed={true} />);
+    expect(queryByTestId("sidebar-resize-handle")).toBeNull();
+    expect(onResize).toHaveBeenLastCalledWith(340);
+    expect(onResizeEnd).toHaveBeenCalledTimes(1);
+    expect(onResizeEnd).toHaveBeenCalledWith(340);
+    expect((getByTestId("session-list").firstElementChild as HTMLElement).className).not.toContain("resizing");
+    // the cancelled frame does not fire again
+    flushFrames();
+    expect(onResize).toHaveBeenCalledTimes(1);
   });
 });

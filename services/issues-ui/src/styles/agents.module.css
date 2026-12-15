@@ -373,6 +373,53 @@
   color: var(--text);
 }
 
+/* Drag handle on the agent list's right edge (desktop only). */
+.sidebarResizeHandle {
+  flex-shrink: 0;
+  width: 6px;
+  margin-left: -1px;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  background: transparent;
+  transition: background 0.15s ease;
+}
+
+.sidebarResizeHandle:hover,
+.sidebarResizeHandleActive {
+  background: var(--primary-light);
+  opacity: 0.5;
+}
+
+/* Touch: a ~14px handle in its own layout slot, so the hit area overlaps neither
+   the scrolling list nor the toggle button; the highlight stays a centered 6px bar. */
+@media (pointer: coarse) {
+  .sidebarResizeHandle {
+    width: 14px;
+  }
+
+  .sidebarResizeHandle:hover,
+  .sidebarResizeHandleActive {
+    background: linear-gradient(
+      to right,
+      transparent 4px,
+      var(--primary-light) 4px,
+      var(--primary-light) 10px,
+      transparent 10px
+    );
+  }
+}
+
+.sidebarResizeHandle:focus-visible {
+  outline: 2px solid var(--primary-light);
+  outline-offset: -2px;
+}
+
+/* No width animation while the user drags (beats .sessionSidebar's transition). */
+.sessionSidebar.resizing {
+  transition: none;
+}
+
 .sidebarTitle {
   font-size: 0.7rem;
   font-weight: 700;
@@ -1047,7 +1094,8 @@
     border-right: none;
   }
 
-  .sidebarToggle {
+  .sidebarToggle,
+  .sidebarResizeHandle {
     display: none;
   }
 
