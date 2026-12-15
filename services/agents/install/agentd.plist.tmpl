@@ -21,6 +21,13 @@
     <key>KeepAlive</key>
     <true/>
 
+    <!-- Interactive scheduling tier (#864): without it launchd runs agentd as a
+         daemon (priority 20, below ordinary user work at 31), and under heavy
+         load it misses the hub's liveness checks. Sessions inherit the tier.
+         Keep in sync with deploy.sh's inline agentd plist. -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
     <key>StandardOutPath</key>
     <string>__LOG_DIR__/agentd.stdout.log</string>
 

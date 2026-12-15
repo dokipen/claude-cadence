@@ -1352,6 +1352,11 @@ EOF
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <!-- Interactive scheduling tier (#864): as a daemon (the default) agentd runs
+       below ordinary user work and misses hub liveness checks under load.
+       Keep in sync with agentd.plist.tmpl. -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <!-- No AbandonProcessGroup: session children have their own session and
        process group, so bootout/kickstart -k do not reach them (#698/#701).
        Keep in sync with agentd.plist.tmpl (#700 may need to add it to both). -->

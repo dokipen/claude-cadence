@@ -312,6 +312,7 @@ lacks "never launchctl submit" "launchctl submit" "$(calls)"
 has "plist label" "<string>com.cadence.agentd-deploy-test</string>" "$plist"
 has "plist KeepAlive false" "<key>KeepAlive</key><false/>" "$plist_flat"
 has "plist LaunchOnlyOnce" "<key>LaunchOnlyOnce</key><true/>" "$plist_flat"
+lacks "one-shot deploy plist: no ProcessType (#864)" "<key>ProcessType</key>" "$plist"
 has "plist logs to log path" "<string>$log</string>" "$plist"
 has "child runs deploy.sh" "<string>$DEPLOY</string>" "$plist"
 lacks "child not re-detached" "<string>--detach</string>" "$plist"
@@ -462,6 +463,7 @@ has "agentd plist in sandbox" "launchctl bootstrap gui/$(id -u) $SB/plists/com.c
 agentd_plist="$(tr -d ' \n' < "$SB/plists/com.cadence.agentd-test.plist")"
 lacks "agentd plist: no AbandonProcessGroup (#701)" "AbandonProcessGroup</key>" "$agentd_plist"
 has "agentd plist: KeepAlive kept" "<key>KeepAlive</key><true/>" "$agentd_plist"
+has "agentd plist: ProcessType Interactive (#864)" "<key>ProcessType</key><string>Interactive</string>" "$agentd_plist"
 if command -v plutil >/dev/null 2>&1; then
     check "agentd plist lints" 0 "$(plutil -lint -s "$SB/plists/com.cadence.agentd-test.plist" >/dev/null 2>&1; echo $?)"
 fi
@@ -592,6 +594,7 @@ check "re-run writes identical content" "$expected_dropin" "$(cat "$DROPINS/10-k
 
 # 18c. The template carries the same setting for fresh install.sh renders.
 check "agentd.service.tmpl has KillMode=process" 1 "$(grep -c '^KillMode=process$' "$HERE/agentd.service.tmpl")"
+check "cleanup plist: no ProcessType (#864)" 0 "$(grep -c 'ProcessType' "$HERE/com.cadence.agentd-cleanup.plist.tmpl" || true)"
 
 # 18d. Live sessions without --force: refused before any drop-in or stop.
 reset
@@ -773,6 +776,7 @@ has "adopt: bootstraps the existing plist" "launchctl bootstrap gui/$(id -u) $AP
 has "adopt: stale kill uses adopted paths" "pkill -f ^$sb_ere/usrlocal/bin/agentd --config $sb_ere/dotconfig/config\\.yaml( |\$)" "$c"
 check "adopt: never touches the real label" 0 "$(printf '%s\n' "$c" | grep -cE '/com\.cadence\.agentd($| )' || true)"
 has "adopt: plist keeps its XML-encoded token (& and <)" "plist-tok&amp;&lt;9&gt;" "$(cat "$APLIST")"
+has "template plist: ProcessType Interactive (#864)" "<key>ProcessType</key><string>Interactive</string>" "$(tr -d ' \n' < "$APLIST")"
 adopt_pat="$(printf '%s\n' "$c" | sed -n 's/^pkill -f //p' | head -1)"
 if command -v plutil >/dev/null 2>&1; then
     check "adopt: rendered plist lints" 0 "$(plutil -lint -s "$APLIST" >/dev/null 2>&1; echo $?)"
