@@ -1,4 +1,5 @@
 import json
+import inspect
 import os
 import re
 import shutil
@@ -259,7 +260,6 @@ def test_cap_queues_extras(tmp_path):
     assert wt.s["queue"] == [3]
 
 
-
 # ------------------------------------------------- --max default (#863)
 
 @pytest.mark.parametrize("mode,cap", [("lead", 2), ("refine", 3)])
@@ -269,11 +269,10 @@ def test_max_default_per_mode(tmp_path, mode, cap):
 
 
 @pytest.mark.parametrize("mode", ["lead", "refine"])
-def test_max_explicit_overrides_default(tmp_path, mode):
-    for n in (1, 5):
-        mk, iss, hub, clk, logs = make(tmp_path / str(n), mode=mode,
-                                       max_sessions=n)
-        assert mk().max == n
+@pytest.mark.parametrize("n", [1, 5])
+def test_max_explicit_overrides_default(tmp_path, mode, n):
+    mk, iss, hub, clk, logs = make(tmp_path, mode=mode, max_sessions=n)
+    assert mk().max == n
 
 
 @pytest.mark.parametrize("bad", [0, -1])
@@ -330,7 +329,8 @@ def test_max_cli_passes_none_or_value_to_watcher():
     orig = w.Watcher
 
     def fake(*a, **k):
-        seen.append(a[7])
+        bound = inspect.signature(orig).bind(*a, **k)
+        seen.append(bound.arguments.get("max_sessions"))
         raise Stop()
     w.Watcher = fake
     try:
