@@ -72,6 +72,12 @@ vi.mock("../hooks/useAgents", () => ({
 let capturedRepoUrl: string | undefined;
 const FAKE_LAUNCHED_SESSION = { id: "launched-sess-1", name: "my-session" } as unknown as Session;
 const FAKE_LAUNCHED_AGENT = "test-agent";
+// SessionList's ticket state lookup is covered in SessionList.test.tsx.
+vi.mock("../hooks/useTicketStates", () => ({
+  useTicketStates: () => new Map(),
+  ticketRefKey: (r: { projectId: string; number: number }) => `${r.projectId}:${r.number}`,
+}));
+
 vi.mock("./AgentLaunchForm", () => ({
   AgentLaunchForm: ({ repoUrl, onLaunched }: { repoUrl?: string; onLaunched: (s: Session, agentName: string) => void }) => {
     capturedRepoUrl = repoUrl;
