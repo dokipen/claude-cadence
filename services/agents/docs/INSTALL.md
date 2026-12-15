@@ -750,6 +750,41 @@ so agentd starts at login and restarts automatically on failure. It sets no
 `AbandonProcessGroup`. None is needed, because PTY holders run in their own
 process group (`setsid`), outside the job's group that launchd signals on stop.
 
+It also sets `ProcessType` to `Interactive` (#864), and so does `deploy.sh`'s own
+plist. Without it launchd runs agentd as a daemon (`spawn type = daemon (3)`),
+whose threads run at priority 20, below ordinary user work (31). Under heavy load
+(CI builds, Xcode, VMs) agentd then stalls for seconds and misses the hub's
+liveness checks, and the hub drops the connection ("liveness check failed").
+Sessions inherit agentd's tier, so with the key they compete equally with other
+work on the host.
+
+**Existing installs.** Only new installs get the key: `deploy.sh` keeps an
+existing `install.sh` plist as it is. To add it by hand on an existing macOS
+install (as your own user, not with sudo: a root-owned plist in
+`~/Library/LaunchAgents` is rejected by launchd):
+
+```bash
+plist=~/Library/LaunchAgents/com.cadence.agentd.plist
+# Chained: if the key is already set (insert fails) or the plist does not
+# lint, nothing is restarted. kickstart -k does not re-read the plist;
+# bootout + bootstrap does.
+cp -p "$plist" "$plist.bak" &&
+  plutil -insert ProcessType -string Interactive "$plist" &&
+  plutil -lint "$plist" &&
+  launchctl bootout "gui/$(id -u)/com.cadence.agentd" &&
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+launchctl print "gui/$(id -u)/com.cadence.agentd" | grep 'spawn type'   # spawn type = interactive (4)
+```
+
+agentd is down between `bootout` and `bootstrap`. If `bootstrap` fails, it stays
+stopped: restore the backup (`mv "$plist.bak" "$plist"`) and bootstrap again.
+Remove the backup once agentd is running; it holds `HUB_AGENT_TOKEN`.
+
+Restarting agentd this way ends sessions without a PTY holder (section 11), and
+sessions that survive it can lose Local Network access on macOS (see
+Troubleshooting), so do it when no sessions you care about are running. Nothing
+automates this step.
+
 ### Linux — systemd
 
 ```bash
