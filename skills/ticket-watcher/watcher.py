@@ -500,6 +500,11 @@ _CFG_WRITE = (
     _after(c, _CFG, ".", tail=r"[\d.]*\s") for c in ("python", "pypy"))
 _CFG_FILE = (r"^(?i:(?:edit|create|write|overwrite) file|notebook edit)\b"
              r"(?=.{0,%d}?%s)" % (3 * MAX_LINE_LEN, _CFG))
+
+# Concurrent sessions per mode when --max is not given (#863). Lead mode
+# stays low: parallel leads compete for CI runners and device locks.
+DEFAULT_MAX = {"refine": 3, "lead": 2}
+
 DEFAULT_HOLD = (
     _cmd("sudo") + r"\b",
     _cmd("doas") + r"\b",
@@ -1717,7 +1722,11 @@ class Watcher:
         self.mode, self.hub, self.issues = mode, hub, issues
         self.host, self.profile, self.prefix = host, profile, prefix
         self.source = "BACKLOG" if mode == "refine" else "REFINED"
-        self.max = max_sessions or (3 if mode == "refine" else 5)
+        # `is None`, not `or`: a deliberate value is never replaced (#863)
+        self.max = DEFAULT_MAX[mode] if max_sessions is None else max_sessions
+        if self.max < 1:
+            raise ValueError("max_sessions must be at least 1, got %r"
+                             % self.max)
         self.include = set(include)
         self.include_all = include_all
         # new_only: tickets already in the source state at first start are
@@ -4471,7 +4480,11 @@ def build_parser(cls=argparse.ArgumentParser):
     ap.add_argument("--hub")
     ap.add_argument("--host")
     ap.add_argument("--profile")
-    ap.add_argument("--max", type=int)
+    ap.add_argument("--max", type=int, metavar="N",
+                    help="most sessions live at once, tracked or untracked "
+                         "(default: %d in lead mode, %d in refine mode; "
+                         "must be at least 1)"
+                         % (DEFAULT_MAX["lead"], DEFAULT_MAX["refine"]))
     ap.add_argument("--poll", type=int, default=30)
     ap.add_argument("--include", default="",
                     help="with --new-only: comma-separated existing ticket "
@@ -4536,6 +4549,10 @@ def main(argv=None):
         sys.exit(cmd_status(args))
     if not args.mode or not args.state_dir:
         ap.error("--mode and --state-dir are required")
+    if args.max is not None and args.max < 1:
+        ap.error("--max must be at least 1 (got %d); omit it for the "
+                 "default (lead %d, refine %d)"
+                 % (args.max, DEFAULT_MAX["lead"], DEFAULT_MAX["refine"]))
 
     project = args.project
     if not project:
