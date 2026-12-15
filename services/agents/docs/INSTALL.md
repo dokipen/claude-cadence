@@ -765,12 +765,14 @@ install (as your own user, not with sudo: a root-owned plist in
 
 ```bash
 plist=~/Library/LaunchAgents/com.cadence.agentd.plist
-cp -p "$plist" "$plist.bak"                                # for rollback
-plutil -insert ProcessType -string Interactive "$plist"   # fails if already set
-plutil -lint "$plist"                                     # check before stopping agentd
-# kickstart -k does not re-read the plist; bootout + bootstrap does.
-launchctl bootout "gui/$(id -u)/com.cadence.agentd"
-launchctl bootstrap "gui/$(id -u)" "$plist"
+# Chained: if the key is already set (insert fails) or the plist does not
+# lint, nothing is restarted. kickstart -k does not re-read the plist;
+# bootout + bootstrap does.
+cp -p "$plist" "$plist.bak" &&
+  plutil -insert ProcessType -string Interactive "$plist" &&
+  plutil -lint "$plist" &&
+  launchctl bootout "gui/$(id -u)/com.cadence.agentd" &&
+  launchctl bootstrap "gui/$(id -u)" "$plist"
 launchctl print "gui/$(id -u)/com.cadence.agentd" | grep 'spawn type'   # spawn type = interactive (4)
 ```
 
