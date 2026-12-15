@@ -49,6 +49,15 @@ describe("sidebarWidth", () => {
     expect(readSidebarWidth()).toBe(220);
   });
 
+  it("accepts only digits, after trimming", () => {
+    localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, "300abc");
+    expect(readSidebarWidth()).toBe(220);
+    localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, " 300 ");
+    expect(readSidebarWidth()).toBe(300);
+    localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, "3e2");
+    expect(readSidebarWidth()).toBe(220);
+  });
+
   it("falls back to the default when storage throws", () => {
     vi.stubGlobal("localStorage", { getItem: () => { throw new Error("denied"); } });
     expect(readSidebarWidth()).toBe(220);

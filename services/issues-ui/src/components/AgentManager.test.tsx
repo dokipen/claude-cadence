@@ -1141,9 +1141,11 @@ describe("AgentManager — resizable agent list (#866)", () => {
     // jsdom's PointerEvent may not carry clientX/pointerId/button: use a MouseEvent-based one.
     class TestPointerEvent extends MouseEvent {
       pointerId: number;
+      pointerType: string;
       constructor(type: string, init: PointerEventInit = {}) {
         super(type, init);
         this.pointerId = init.pointerId ?? 0;
+        this.pointerType = init.pointerType ?? "mouse";
       }
     }
     Object.defineProperty(window, "PointerEvent", { configurable: true, writable: true, value: TestPointerEvent });
@@ -1152,7 +1154,11 @@ describe("AgentManager — resizable agent list (#866)", () => {
 
   afterEach(() => {
     mockIsMobile.value = false;
-    Object.defineProperty(window, "PointerEvent", { configurable: true, writable: true, value: OriginalPointerEvent });
+    if (OriginalPointerEvent === undefined) {
+      Reflect.deleteProperty(window, "PointerEvent");
+    } else {
+      Object.defineProperty(window, "PointerEvent", { configurable: true, writable: true, value: OriginalPointerEvent });
+    }
     Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: originalInnerWidth });
     vi.unstubAllGlobals();
   });
@@ -1346,6 +1352,88 @@ describe("AgentManager — resizable agent list (#866)", () => {
     });
     expect(sidebarOf(r).style.width).toBe("300px");
     expect(localStorage.getItem("cadence_sidebar_width")).toBe("500");
+  });
+
+  it("handle is labelled and focusable", () => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    expect(handle.getAttribute("aria-label")).toBe("Resize agent list");
+    expect(handle.tabIndex).toBe(0);
+    handle.focus();
+    expect(document.activeElement).toBe(handle);
+  });
+
+  it("resizes with a touch pointer", () => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 220, pointerId: 7, button: 0, pointerType: "touch" });
+    fireEvent.pointerMove(handle, { clientX: 300, pointerId: 7, button: 0, pointerType: "touch" });
+    flushFrames();
+    expect(sidebarOf(r).style.width).toBe("300px");
+  });
+
+  it("does not write localStorage mid-drag, only at pointerUp", () => {
+    localStorage.setItem("cadence_sidebar_width", "250");
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 250, pointerId: 1, button: 0 });
+    move(handle, { clientX: 290, pointerId: 1, button: 0 });
+    move(handle, { clientX: 330, pointerId: 1, button: 0 });
+    expect(sidebarOf(r).style.width).toBe("330px");
+    expect(localStorage.getItem("cadence_sidebar_width")).toBe("250");
+    fireEvent.pointerUp(handle, { clientX: 330, pointerId: 1, button: 0 });
+    expect(localStorage.getItem("cadence_sidebar_width")).toBe("330");
+  });
+
+  it("does not write localStorage for a click without a move", () => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 220, pointerId: 1, button: 0 });
+    fireEvent.pointerUp(handle, { clientX: 220, pointerId: 1, button: 0 });
+    expect(localStorage.getItem("cadence_sidebar_width")).toBeNull();
+  });
+
+  it("applies and saves the last width when pointerUp comes before the frame", () => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 220, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 320, pointerId: 1, button: 0 });
+    fireEvent.pointerUp(handle, { clientX: 320, pointerId: 1, button: 0 });
+    expect(sidebarOf(r).style.width).toBe("320px");
+    expect(localStorage.getItem("cadence_sidebar_width")).toBe("320");
+  });
+
+  it("coalesces several moves in one frame to the last width", () => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 220, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 240, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 280, pointerId: 1, button: 0 });
+    expect(sidebarOf(r).style.width).toBe("220px");
+    flushFrames();
+    expect(sidebarOf(r).style.width).toBe("280px");
+  });
+
+  it.each(["altKey", "ctrlKey", "metaKey"])("%s+ArrowRight does not resize and is not prevented", (mod) => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    const notPrevented = fireEvent.keyDown(handle, { key: "ArrowRight", [mod]: true });
+    expect(notPrevented).toBe(true);
+    expect(sidebarOf(r).style.width).toBe("220px");
+    expect(localStorage.getItem("cadence_sidebar_width")).toBeNull();
+  });
+
+  it("collapsing mid-drag clears resizing and saves the width reached", () => {
+    const r = renderManager();
+    const handle = r.getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 220, pointerId: 1, button: 0 });
+    move(handle, { clientX: 300, pointerId: 1, button: 0 });
+    expect(sidebarOf(r).className).toContain("resizing");
+    fireEvent.click(r.getByTestId("sidebar-toggle"));
+    expect(localStorage.getItem("cadence_sidebar_width")).toBe("300");
+    fireEvent.click(r.getByTestId("sidebar-toggle"));
+    expect(sidebarOf(r).className).not.toContain("resizing");
+    expect(sidebarOf(r).style.width).toBe("300px");
   });
 
   it("on mobile there is no handle and no inline width", () => {
