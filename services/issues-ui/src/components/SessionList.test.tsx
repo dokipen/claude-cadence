@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, fireEvent, cleanup, act } from "@testing-library/react";
 import { create } from "@bufbuild/protobuf";
 import { AgentSchema, SessionSchema } from "../gen/hub/v1/hub_pb";
@@ -22,6 +22,25 @@ vi.mock("./SessionOutputTooltip", () => ({
     <div data-testid="session-output-tooltip-wrapper" data-session-id={session.sessionId}>{children}</div>
   ),
 }));
+
+// Ticket state lookups go through the GraphQL client (batched in useTicketStates)
+const mockRequest = vi.fn();
+vi.mock("../api/client", () => ({
+  getClient: () => ({ request: mockRequest }),
+}));
+// Stable logout: a new function per render would re-run usePollingQuery's effect.
+const mockAuth = { logout: () => {} };
+vi.mock("../auth/AuthContext", () => ({
+  useAuth: () => mockAuth,
+}));
+vi.mock("../hooks/usePageVisibility", () => ({
+  usePageVisibility: () => false,
+}));
+
+beforeEach(() => {
+  mockRequest.mockReset();
+  mockRequest.mockResolvedValue({});
+});
 
 afterEach(() => {
   cleanup();
@@ -751,5 +770,107 @@ describe("SessionList", () => {
     );
     expect(getAllByTestId("sidebar-session")).toHaveLength(1);
     expect(queryByText("lost LAN")).toBeNull();
+  });
+});
+
+describe("SessionList ticket state icon", () => {
+  const PROJECT = "cmmryin270000ny01dc2msx3t";
+  const named = (id: string, name: string): AgentSession => {
+    const s = makeSession(id, "agent-a");
+    s.session.name = name;
+    return s;
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("shows the ticket's state on a row with a ticket and none on a row without", async () => {
+    mockRequest.mockResolvedValue({ t0: { state: "IN_PROGRESS" } });
+    const { getAllByTestId } = render(
+      <SessionList
+        {...defaultProps}
+        agents={[makeAgent("agent-a")]}
+        sessions={[named("s1", `${PROJECT}-lead-865`), named("s2", "refine-all-abc")]}
+      />,
+    );
+    await act(async () => {});
+
+    const rows = getAllByTestId("sidebar-session");
+    const icon = rows[0].querySelector('[data-testid="ticket-state-icon"]');
+    expect(icon?.getAttribute("data-state")).toBe("IN_PROGRESS");
+    expect(icon?.getAttribute("aria-label")).toBe("Ticket state: In Progress");
+    expect(rows[1].querySelector('[data-testid="ticket-state-icon"]')).toBeNull();
+    // One lookup for the row with a ticket, by the prefixed project id.
+    expect(mockRequest).toHaveBeenCalledTimes(1);
+    expect(mockRequest.mock.calls[0][1]).toEqual({ p0: PROJECT, n0: 865 });
+  });
+
+  it("puts the icon before the name, outside the truncated name span", async () => {
+    mockRequest.mockResolvedValue({ t0: { state: "REFINED" } });
+    const { getByTestId } = render(
+      <SessionList
+        {...defaultProps}
+        agents={[makeAgent("agent-a")]}
+        sessions={[named("s1", `${PROJECT}-lead-865`)]}
+      />,
+    );
+    await act(async () => {});
+    const icon = getByTestId("ticket-state-icon");
+    const name = getByTestId("sidebar-session").querySelector("span:last-child");
+    expect(name?.contains(icon)).toBe(false);
+    expect(icon.compareDocumentPosition(name!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("uses the selected project for a session name without a project prefix", async () => {
+    mockRequest.mockResolvedValue({ t0: { state: "BACKLOG" } });
+    render(
+      <SessionList
+        {...defaultProps}
+        projectId={PROJECT}
+        agents={[makeAgent("agent-a")]}
+        sessions={[named("s1", "refine-42")]}
+      />,
+    );
+    await act(async () => {});
+    expect(mockRequest.mock.calls[0][1]).toEqual({ p0: PROJECT, n0: 42 });
+  });
+
+  it("batches every row's ticket into one request", async () => {
+    mockRequest.mockResolvedValue({ t0: { state: "CLOSED" }, t1: { state: "IN_PROGRESS" } });
+    const { getAllByTestId } = render(
+      <SessionList
+        {...defaultProps}
+        agents={[makeAgent("agent-a")]}
+        sessions={[named("s1", `${PROJECT}-lead-2`), named("s2", `${PROJECT}-refine-10`)]}
+      />,
+    );
+    await act(async () => {});
+    expect(mockRequest).toHaveBeenCalledTimes(1);
+    const states = getAllByTestId("ticket-state-icon").map((el) => el.getAttribute("data-state"));
+    // Keys sort as strings: ":10" before ":2"
+    expect(states).toEqual(["IN_PROGRESS", "CLOSED"]);
+  });
+
+  it("updates the icon when the ticket's state changes", async () => {
+    vi.useFakeTimers();
+    mockRequest.mockResolvedValue({ t0: { state: "IN_PROGRESS" } });
+    const { getByTestId } = render(
+      <SessionList
+        {...defaultProps}
+        agents={[makeAgent("agent-a")]}
+        sessions={[named("s1", `${PROJECT}-lead-865`)]}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(getByTestId("ticket-state-icon").getAttribute("data-state")).toBe("IN_PROGRESS");
+
+    mockRequest.mockResolvedValue({ t0: { state: "CLOSED" } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(getByTestId("ticket-state-icon").getAttribute("data-state")).toBe("CLOSED");
   });
 });

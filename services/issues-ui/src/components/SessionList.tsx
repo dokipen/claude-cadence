@@ -5,8 +5,10 @@ import { deleteSession, sendSessionInput } from "../api/agentHubClient";
 import { validateAgentProfile, validateSessionId } from "../utils/validateSession";
 import { StopCircle, CornerDownLeft } from "lucide-react";
 import styles from "../styles/agents.module.css";
-import { stripProjectPrefix } from "../utils/sessionName";
+import { parseSessionName, stripProjectPrefix } from "../utils/sessionName";
+import { useTicketStates, ticketRefKey, type TicketRef } from "../hooks/useTicketStates";
 import { SessionOutputTooltip } from "./SessionOutputTooltip";
+import { TicketStateIcon } from "./TicketStateIcon";
 
 interface SessionListProps {
   agents: Agent[];
@@ -17,6 +19,8 @@ interface SessionListProps {
   onKill?: (key: string) => void;
   isCollapsed: boolean;
   onToggle: () => void;
+  /** Selected project, used for the ticket of a session whose name has no project prefix. */
+  projectId?: string;
   /** Extra sidebar content (e.g. the watcher launcher), rendered under the header. */
   children?: React.ReactNode;
 }
@@ -25,12 +29,27 @@ function sessionKey(s: AgentSession): string {
   return `${s.agentName}:${s.session.id}`;
 }
 
+/** The ticket a session works on, from its name (as in the window title bar), or null. */
+function sessionTicketRef(name: string, projectId?: string): TicketRef | null {
+  const parsed = parseSessionName(name);
+  const ticketProject = parsed.projectId ?? projectId;
+  if (parsed.ticketNumber == null || !ticketProject) return null;
+  return { projectId: ticketProject, number: parsed.ticketNumber };
+}
+
 // Set to true to show session state and source for debugging
 const DEBUG_SESSION_STATE = false;
 
 
-export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessionClick, onKill, isCollapsed, onToggle, children }: SessionListProps) {
+export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessionClick, onKill, isCollapsed, onToggle, projectId, children }: SessionListProps) {
   const { optimisticSetDestroying, optimisticResetState } = useSessionsContext();
+  // One batched, polled lookup for every row's ticket, not one request per row.
+  const ticketRefs: TicketRef[] = [];
+  for (const s of sessions) {
+    const ref = sessionTicketRef(s.session.name, projectId);
+    if (ref) ticketRefs.push(ref);
+  }
+  const ticketStates = useTicketStates(ticketRefs);
 
   const handleKill = async (e: React.MouseEvent, agentName: string, sessionId: string, originalState: string) => {
     e.stopPropagation();
@@ -112,11 +131,15 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
                           repoUrl: as.session.repoUrl,
                         }
                       : null;
+                  const ticketRef = sessionTicketRef(as.session.name, projectId);
+                  const ticketState = ticketRef ? ticketStates.get(ticketRefKey(ticketRef)) : undefined;
                   const sessionContent = (
                     <>
                       <span className={styles.sessionDot}>
                         {as.session.waitingForInput ? "◉" : isMinimized ? "▼" : isCreating ? "◌" : isRunning || isDestroying ? "●" : "○"}
                       </span>
+                      {/* Before the name, so the name's ellipsis never hides it. */}
+                      {ticketState ? <TicketStateIcon state={ticketState} /> : null}
                       <span className={styles.sessionName}>
                         {stripProjectPrefix(as.session.name)}
                         {DEBUG_SESSION_STATE && ` [${as.session.state}][${as.stateSource ?? "?"}]`}

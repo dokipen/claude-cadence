@@ -566,6 +566,11 @@
   line-height: 1;
 }
 
+/* Keep the ticket state icon full size when a long session name is truncated. */
+.sidebarSession .ticketStateIcon {
+  flex-shrink: 0;
+}
+
 .sessionName {
   overflow: hidden;
   text-overflow: ellipsis;
