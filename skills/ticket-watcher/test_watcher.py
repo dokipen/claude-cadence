@@ -259,6 +259,91 @@ def test_cap_queues_extras(tmp_path):
     assert wt.s["queue"] == [3]
 
 
+
+# ------------------------------------------------- --max default (#863)
+
+@pytest.mark.parametrize("mode,cap", [("lead", 2), ("refine", 3)])
+def test_max_default_per_mode(tmp_path, mode, cap):
+    mk, iss, hub, clk, logs = make(tmp_path, mode=mode)
+    assert mk().max == cap == w.DEFAULT_MAX[mode]
+
+
+@pytest.mark.parametrize("mode", ["lead", "refine"])
+def test_max_explicit_overrides_default(tmp_path, mode):
+    for n in (1, 5):
+        mk, iss, hub, clk, logs = make(tmp_path / str(n), mode=mode,
+                                       max_sessions=n)
+        assert mk().max == n
+
+
+@pytest.mark.parametrize("bad", [0, -1])
+def test_max_below_one_rejected_by_watcher(tmp_path, bad):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", max_sessions=bad)
+    with pytest.raises(ValueError, match="at least 1"):
+        mk()
+
+
+def test_lead_default_cap_launches_two(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    for n in (1, 2, 3):
+        iss.set(n, "REFINED")
+    wt.tick()
+    assert [c[1] for c in hub.created] == ["/lead 1", "/lead 2"]
+    assert wt.s["queue"] == [3]
+
+
+def test_lead_default_cap_counts_untracked_live_sessions(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
+    wt = mk()
+    wt.tick()
+    # two live lead sessions the watcher did not launch fill the cap
+    for n in (8, 9):
+        hub.add("PID-lead-%d" % n)
+    iss.set(1, "REFINED")
+    wt.tick()
+    assert hub.created == []
+
+
+@pytest.mark.parametrize("bad", ["0", "-2"])
+def test_max_below_one_rejected_by_cli(bad, capsys):
+    with pytest.raises(SystemExit) as e:
+        w.main(["--mode", "lead", "--state-dir", "unused", "--max", bad])
+    assert e.value.code == 2
+    err = capsys.readouterr().err
+    assert "--max must be at least 1" in err
+    assert "lead 2, refine 3" in err
+
+
+def test_max_help_states_both_defaults():
+    text = " ".join(w.build_parser().format_help().split())
+    assert "default: 2 in lead mode, 3 in refine mode" in text
+
+
+def test_max_cli_passes_none_or_value_to_watcher():
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    orig = w.Watcher
+
+    def fake(*a, **k):
+        seen.append(a[7])
+        raise Stop()
+    w.Watcher = fake
+    try:
+        for argv in ([], ["--max", "4"]):
+            try:
+                _run_main_until_watcher(argv)
+            except Stop:
+                pass
+    finally:
+        w.Watcher = orig
+    assert seen == [None, 4]
+
+
 def test_lead_blocker_defers_launch(tmp_path):
     mk, iss, hub, clk, logs = make(tmp_path, mode="lead")
     wt = mk()
@@ -7010,8 +7095,9 @@ def _on_box(tmp_path, mode="lead", **kw):
 
 
 def test_launch_exists_check_watcher_host_then_target_host(tmp_path):
+    # max 5: the two blocked sessions below count toward the cap (#863)
     mk, wt, iss, hub, clk, logs = _labeled(tmp_path, "lead",
-                                           hub_cls=MultiHub)
+                                           hub_cls=MultiHub, max_sessions=5)
     hub.agents_list.append({"name": "third", "online": True, "profiles": {}})
     hub.hsess["third"] = {}
     # a same-name session on the watcher host blocks, even for host:box
