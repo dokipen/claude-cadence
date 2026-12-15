@@ -535,21 +535,19 @@ test.describe("agent launch form", () => {
 
     // Only "test-agent" (online) should appear as a selectable option
     const options = hostSelect.locator("option");
-    // There is always a blank placeholder option plus the online agents
     const optionTexts = await options.allTextContents();
     expect(optionTexts).toContain("test-agent");
     expect(optionTexts).not.toContain("offline-agent");
   });
 
-  test("profile select is disabled until a host is selected", async ({ page }) => {
+  test("host and profile default to the first online host and its first profile", async ({ page }) => {
     await page.goto("/agents");
 
+    await expect(page.getByTestId("host-select")).toHaveValue("test-agent");
     const profileSelect = page.getByTestId("profile-select");
-    await expect(profileSelect).toBeDisabled();
-
-    // After selecting a host it should become enabled
-    await page.getByTestId("host-select").selectOption("test-agent");
     await expect(profileSelect).not.toBeDisabled();
+    await expect(profileSelect).toHaveValue("default");
+    await expect(page.getByTestId("launch-submit")).not.toBeDisabled();
   });
 
   test("profile select is populated with the selected host's profiles", async ({ page }) => {
@@ -567,7 +565,7 @@ test.describe("agent launch form", () => {
     expect(optionTexts).toContain("fast");
   });
 
-  test("submitting with empty fields shows a validation error and does not call the POST API", async ({ page }) => {
+  test("submitting with an empty name shows a validation error and does not call the POST API", async ({ page }) => {
     let postCalled = false;
 
     await page.route("**/api/v1/agents/*/sessions", (route) => {
@@ -581,12 +579,13 @@ test.describe("agent launch form", () => {
 
     await page.goto("/agents");
 
-    // Submit without filling any fields
+    // Host and profile are preselected; submit without a name
+    await expect(page.getByTestId("host-select")).toHaveValue("test-agent");
     await page.getByTestId("launch-submit").click();
 
     // Validation error should appear
     const form = page.getByTestId("agent-launch-form");
-    await expect(form).toContainText("Host and profile are required.");
+    await expect(form).toContainText("Session name cannot be empty.");
 
     // POST must not have been called
     expect(postCalled).toBe(false);

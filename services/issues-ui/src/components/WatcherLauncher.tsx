@@ -67,8 +67,12 @@ export function WatcherLauncher({ agents, sessions, projectId, repoUrl, onLaunch
   const inFlightRef = useRef(false);
 
   const onlineAgents = agents.filter((a) => a.status === "online");
-  // The picked host while it is online, else the first online host (ticket 867).
-  const selectedAgent = onlineAgents.find((a) => a.name === hostChoice) ?? onlineAgents[0];
+  // The picked host while it is online (ticket 867). Otherwise the first online
+  // host with a Claude profile for the repo, else the first online host.
+  const selectedAgent =
+    onlineAgents.find((a) => a.name === hostChoice) ??
+    (repoUrl ? onlineAgents.find((a) => watcherProfileKey(a, repoUrl)) : undefined) ??
+    onlineAgents[0];
   const profileKey = selectedAgent && repoUrl ? watcherProfileKey(selectedAgent, repoUrl) : undefined;
 
   const handleLaunch = useCallback(

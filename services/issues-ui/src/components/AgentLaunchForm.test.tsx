@@ -103,8 +103,16 @@ describe("AgentLaunchForm", () => {
       );
     });
 
-    // host-a is the first online host; it has no profile for repo-b.
-    expect((getByTestId("host-select") as HTMLSelectElement).value).toBe("host-a");
+    // host-a has no profile for repo-b, so the default is host-b, the first
+    // online host with a usable profile.
+    expect((getByTestId("host-select") as HTMLSelectElement).value).toBe("host-b");
+    expect((getByTestId("profile-select") as HTMLSelectElement).value).toBe("profile-b");
+    expect((getByTestId("launch-submit") as HTMLButtonElement).disabled).toBe(false);
+
+    // Picking host-a (no profile for repo-b) shows the empty-profile state.
+    await act(async () => {
+      fireEvent.change(getByTestId("host-select"), { target: { value: "host-a" } });
+    });
     const profileSelect = getByTestId("profile-select") as HTMLSelectElement;
     expect(profileSelect.value).toBe("");
     expect(profileSelect.disabled).toBe(true);
@@ -612,6 +620,43 @@ describe("AgentLaunchForm default selections (ticket 867)", () => {
     expect(launchDisabled(getByTestId)).toBe(false);
   });
 
+  it("selects the host's first profile on every host change, even when profile keys are shared", async () => {
+    const agents = [
+      makeAgent("host-a", "online", { "p-1": "", "p-2": "" }),
+      makeAgent("host-b", "online", { "p-1": "", "p-2": "" }),
+    ];
+    const { getByTestId } = render(<AgentLaunchForm agents={agents} onLaunched={vi.fn()} />);
+    await act(async () => {
+      fireEvent.change(getByTestId("profile-select"), { target: { value: "p-2" } });
+    });
+    await act(async () => {
+      fireEvent.change(getByTestId("host-select"), { target: { value: "host-b" } });
+    });
+    expect(profileValue(getByTestId)).toBe("p-1");
+    // Back to host-a: its first profile, not the earlier p-2 pick.
+    await act(async () => {
+      fireEvent.change(getByTestId("host-select"), { target: { value: "host-a" } });
+    });
+    expect(hostValue(getByTestId)).toBe("host-a");
+    expect(profileValue(getByTestId)).toBe("p-1");
+  });
+
+  it("resets the profile to the default after a launch on the default host", async () => {
+    vi.mocked(createSession).mockResolvedValue({ id: "s1" } as never);
+    const agents = [makeAgent("host-a", "online", { "p-1": "", "p-2": "" })];
+    const { getByTestId } = render(<AgentLaunchForm agents={agents} onLaunched={vi.fn()} />);
+    await act(async () => {
+      fireEvent.change(getByTestId("profile-select"), { target: { value: "p-2" } });
+      fireEvent.change(getByTestId("name-input"), { target: { value: "job" } });
+    });
+    await act(async () => {
+      fireEvent.submit(getByTestId("agent-launch-form"));
+    });
+    expect(createSession).toHaveBeenCalledWith("host-a", "p-2", "job");
+    expect(profileValue(getByTestId)).toBe("p-1");
+    expect((getByTestId("name-input") as HTMLInputElement).value).toBe("");
+  });
+
   it("returns to the defaults after a launch", async () => {
     vi.mocked(createSession).mockResolvedValue({ id: "s1" } as never);
     const agents = [
@@ -689,6 +734,79 @@ describe("AgentLaunchForm default selections (ticket 867)", () => {
     expect(profileSelect.disabled).toBe(true);
     expect(profileSelect.options[0].textContent).toBe("no profiles");
     expect(launchDisabled(getByTestId)).toBe(true);
+  });
+
+  it("prefers a profile scoped to the project's repo over a repo-less one", () => {
+    const repo = "https://github.com/org/repo-a";
+    const agents = [makeAgent("host-a", "online", { "a-generic": "", "z-project": repo })];
+    const { getByTestId } = render(<AgentLaunchForm agents={agents} onLaunched={vi.fn()} repoUrl={repo} />);
+    expect(profileValue(getByTestId)).toBe("z-project");
+    // The list order is unchanged: still sorted by label.
+    const options = Array.from((getByTestId("profile-select") as HTMLSelectElement).options).map((o) => o.value);
+    expect(options).toEqual(["a-generic", "z-project"]);
+  });
+
+  it("falls back to the first profile when none is scoped to the repo", () => {
+    const repo = "https://github.com/org/repo-a";
+    const agents = [makeAgent("host-a", "online", { "b-generic": "", "a-generic": "" })];
+    const { getByTestId } = render(<AgentLaunchForm agents={agents} onLaunched={vi.fn()} repoUrl={repo} />);
+    expect(profileValue(getByTestId)).toBe("a-generic");
+  });
+
+  it("defaults to the first online host that has a usable profile", () => {
+    const repo = "https://github.com/org/repo-a";
+    const agents = [
+      makeAgent("host-a", "online", { other: "https://github.com/org/other" }),
+      makeAgent("host-b", "online", { mine: repo }),
+    ];
+    const { getByTestId } = render(<AgentLaunchForm agents={agents} onLaunched={vi.fn()} repoUrl={repo} />);
+    expect(hostValue(getByTestId)).toBe("host-b");
+    expect(profileValue(getByTestId)).toBe("mine");
+    expect(launchDisabled(getByTestId)).toBe(false);
+  });
+
+  it("does not carry a profile pick over to the fallback host", async () => {
+    const onLaunched = vi.fn();
+    const both = (bStatus: AgentStatus) => [
+      makeAgent("host-a", "online", { "p-1": "", "p-2": "" }),
+      makeAgent("host-b", bStatus, { "p-1": "", "p-2": "" }),
+    ];
+    const { getByTestId, rerender } = render(<AgentLaunchForm agents={both("online")} onLaunched={onLaunched} />);
+    await act(async () => {
+      fireEvent.change(getByTestId("host-select"), { target: { value: "host-b" } });
+    });
+    await act(async () => {
+      fireEvent.change(getByTestId("profile-select"), { target: { value: "p-2" } });
+    });
+    expect(profileValue(getByTestId)).toBe("p-2");
+    await act(async () => {
+      rerender(<AgentLaunchForm agents={both("offline")} onLaunched={onLaunched} />);
+    });
+    expect(hostValue(getByTestId)).toBe("host-a");
+    // host-a also has p-2, but the pick was made on host-b: use host-a's default.
+    expect(profileValue(getByTestId)).toBe("p-1");
+  });
+
+  it("returns to a picked host when it comes back online", async () => {
+    const onLaunched = vi.fn();
+    const agentsWith = (bStatus: AgentStatus) => [
+      makeAgent("host-a", "online", { "a-1": "" }),
+      makeAgent("host-b", bStatus, { "b-1": "" }),
+    ];
+    const { getByTestId, rerender } = render(<AgentLaunchForm agents={agentsWith("online")} onLaunched={onLaunched} />);
+    await act(async () => {
+      fireEvent.change(getByTestId("host-select"), { target: { value: "host-b" } });
+    });
+    await act(async () => {
+      rerender(<AgentLaunchForm agents={agentsWith("offline")} onLaunched={onLaunched} />);
+    });
+    expect(hostValue(getByTestId)).toBe("host-a");
+    // The pick survives a short outage, e.g. a blip in the agent list.
+    await act(async () => {
+      rerender(<AgentLaunchForm agents={agentsWith("online")} onLaunched={onLaunched} />);
+    });
+    expect(hostValue(getByTestId)).toBe("host-b");
+    expect(profileValue(getByTestId)).toBe("b-1");
   });
 
   it("shows a disabled profile placeholder and disables Launch when the host has no profiles", () => {
