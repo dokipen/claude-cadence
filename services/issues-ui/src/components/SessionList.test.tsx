@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import React from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, fireEvent, cleanup, act } from "@testing-library/react";
 import { create } from "@bufbuild/protobuf";
@@ -1154,7 +1155,7 @@ describe("SessionList — resize handle (#866)", () => {
     expect(onResizeEnd).not.toHaveBeenCalled();
   });
 
-  it("unmounting with no drag in progress saves nothing", () => {
+  it("unmounting after a finished drag does not save again", () => {
     const onResizeEnd = vi.fn();
     const { getByTestId, unmount } = render(
       <SessionList {...defaultProps} width={300} onResize={vi.fn()} onResizeEnd={onResizeEnd} />,
@@ -1167,6 +1168,37 @@ describe("SessionList — resize handle (#866)", () => {
     expect(onResizeEnd).toHaveBeenCalledTimes(1);
     unmount();
     expect(onResizeEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("StrictMode mount/unmount/remount then unmount saves nothing", () => {
+    const onResize = vi.fn();
+    const onResizeEnd = vi.fn();
+    const { unmount } = render(
+      <React.StrictMode>
+        <SessionList {...defaultProps} width={300} onResize={onResize} onResizeEnd={onResizeEnd} />
+      </React.StrictMode>,
+    );
+    unmount();
+    flushFrames();
+    expect(onResizeEnd).not.toHaveBeenCalled();
+    expect(onResize).not.toHaveBeenCalled();
+  });
+
+  it("StrictMode: a full drag calls onResizeEnd exactly once with the final width", () => {
+    const onResize = vi.fn();
+    const onResizeEnd = vi.fn();
+    const { getByTestId } = render(
+      <React.StrictMode>
+        <SessionList {...defaultProps} width={300} onResize={onResize} onResizeEnd={onResizeEnd} />
+      </React.StrictMode>,
+    );
+    const handle = getByTestId("sidebar-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 300, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(handle, { clientX: 350, pointerId: 1, button: 0 });
+    flushFrames();
+    fireEvent.pointerUp(handle, { clientX: 350, pointerId: 1, button: 0 });
+    expect(onResizeEnd).toHaveBeenCalledTimes(1);
+    expect(onResizeEnd).toHaveBeenCalledWith(350);
   });
 
   it.each(["altKey", "ctrlKey", "metaKey"])("%s+ArrowRight is left to the browser", (mod) => {
