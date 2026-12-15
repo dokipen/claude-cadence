@@ -13,20 +13,25 @@ interface AgentLaunchFormProps {
 }
 
 export function AgentLaunchForm({ agents, onLaunched, repoUrl, projectId }: AgentLaunchFormProps) {
-  const [selectedHost, setSelectedHost] = useState<string>("");
-  const [selectedProfile, setSelectedProfile] = useState<string>("");
+  // The user's explicit picks. An empty or stale pick falls back to the
+  // defaults below, so the form never needs effects to follow the agent list.
+  const [hostChoice, setHostChoice] = useState<string>("");
+  const [profileChoice, setProfileChoice] = useState<string>("");
   const [name, setName] = useState<string>("");
   const [launching, setLaunching] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    setSelectedHost("");
-    setSelectedProfile("");
+    setHostChoice("");
+    setProfileChoice("");
   }, [repoUrl]);
 
   const onlineAgents = agents.filter((a) => a.status === "online");
 
-  const selectedAgent = selectedHost ? onlineAgents.find((a) => a.name === selectedHost) : undefined;
+  // The picked host while it is online, else the first online host.
+  const selectedAgent =
+    onlineAgents.find((a) => a.name === hostChoice) ?? onlineAgents[0];
+  const selectedHost = selectedAgent?.name ?? "";
   const profileOptions = selectedAgent
     ? Object.entries(selectedAgent.profiles)
         .filter(([, profile]) =>
@@ -35,11 +40,15 @@ export function AgentLaunchForm({ agents, onLaunched, repoUrl, projectId }: Agen
         .map(([key, profile]) => ({ key, label: profile.name || key }))
         .sort((a, b) => a.label.toLowerCase().localeCompare(b.label.toLowerCase()))
     : [];
+  // The picked profile while the host offers it, else the host's first one.
+  const selectedProfile =
+    (profileOptions.find((p) => p.key === profileChoice) ?? profileOptions[0])?.key ?? "";
 
   const handleHostChange = useCallback(
     (e: React.ChangeEvent<HTMLSelectElement>) => {
-      setSelectedHost(e.target.value);
-      setSelectedProfile("");
+      setHostChoice(e.target.value);
+      // The new host's first profile.
+      setProfileChoice("");
     },
     [],
   );
@@ -65,8 +74,9 @@ export function AgentLaunchForm({ agents, onLaunched, repoUrl, projectId }: Agen
       try {
         const session = await createSession(selectedHost, selectedProfile, projectId ? `${projectId}-${normalized}` : normalized);
         onLaunched(session, selectedHost);
-        setSelectedHost("");
-        setSelectedProfile("");
+        // Back to the defaults: first online host and its first profile.
+        setHostChoice("");
+        setProfileChoice("");
         setName("");
       } catch (err) {
         setError(
@@ -96,9 +106,14 @@ export function AgentLaunchForm({ agents, onLaunched, repoUrl, projectId }: Agen
             value={selectedHost}
             onChange={handleHostChange}
             autoComplete="off"
+            disabled={onlineAgents.length === 0}
             data-testid="host-select"
           >
-            <option value="">— select host —</option>
+            {onlineAgents.length === 0 && (
+              <option value="" disabled>
+                no hosts online
+              </option>
+            )}
             {onlineAgents.map((a) => (
               <option key={a.name} value={a.name}>
                 {a.name}
@@ -118,12 +133,16 @@ export function AgentLaunchForm({ agents, onLaunched, repoUrl, projectId }: Agen
             id="launch-profile-select"
             className={styles.select}
             value={selectedProfile}
-            onChange={(e) => setSelectedProfile(e.target.value)}
-            disabled={!selectedHost}
+            onChange={(e) => setProfileChoice(e.target.value)}
+            disabled={profileOptions.length === 0}
             autoComplete="off"
             data-testid="profile-select"
           >
-            <option value="">— select profile —</option>
+            {profileOptions.length === 0 && (
+              <option value="" disabled>
+                no profiles
+              </option>
+            )}
             {profileOptions.map(({ key, label }) => (
               <option key={key} value={key}>
                 {label}
@@ -155,7 +174,7 @@ export function AgentLaunchForm({ agents, onLaunched, repoUrl, projectId }: Agen
       <button
         type="submit"
         className={styles.launchButton}
-        disabled={launching}
+        disabled={launching || !selectedHost || !selectedProfile}
         data-testid="launch-submit"
       >
         {launching ? "Launching…" : "Launch Session"}
