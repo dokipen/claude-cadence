@@ -207,7 +207,7 @@ plugin_sync:
 
 agentd reports each profile's harness, the agent CLI it runs, to agent-hub, which shows it as `harness` in the profile info from `GET /api/v1/agents`. The ticket watcher uses it to read a session's screen and answer its dialogs with that CLI's rules, so an Antigravity profile need not be named `agy` or `*-agy`.
 
-When `harness:` is unset, agentd infers it from the command's binary: the first word, after any `env` and `NAME=value` words, with its path removed. `claude`, `agy`, `codex` and `gemini` are recognized, so `agy{{if .PluginDir}} ...` is `agy` and `/opt/bin/claude ...` is `claude`. Any other binary, such as a `bwrap` wrapper or a script, reports no harness, and the watcher falls back to the profile name. Set `harness:` for such a profile:
+When `harness:` is unset, agentd infers it from the command's binary: the first word, after any `env` (and its options), `exec` and `NAME=value` words, with its path removed. `claude`, `agy`, `codex` and `gemini` are recognized, so `agy{{if .PluginDir}} ...` is `agy` and `/opt/bin/claude ...` is `claude`. Any other binary, such as a `bwrap` wrapper or a script, reports no harness, and the watcher falls back to the profile name. Set `harness:` for such a profile:
 
 ```yaml
   sandboxed-agy:
@@ -215,7 +215,7 @@ When `harness:` is unset, agentd infers it from the command's binary: the first 
     harness: agy
 ```
 
-`harness:` is a lowercase name of up to 32 letters, digits, `-` or `_`. Shell profiles (`type: shell`) report a harness only when it is set.
+`harness:` is a lowercase name of up to 32 letters, digits, `-` or `_`. Shell profiles (`type: shell`) report a harness only when it is set. An older agentd ignores the key and reports no harness.
 
 ### Examples
 

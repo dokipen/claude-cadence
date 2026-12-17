@@ -34,13 +34,16 @@ func (p Profile) EffectiveHarness() string {
 
 // InferHarness returns the known agent CLI that a command template starts
 // with, or "" when it starts with anything else. Leading `env` and NAME=value
-// assignments are skipped, and a path is reduced to its last element, so
+// assignments (and env's options) and `exec` are skipped, and a path is reduced to its last element, so
 // "env FOO=1 /opt/bin/claude --model opus" is "claude". A wrapper such as
 // bwrap or a script is not looked through: such profiles set harness:.
 // A template action ends the binary's name ("agy{{if .PluginDir}} ..." is
 // "agy"); a command whose first word is a template action is unknown.
 func InferHarness(command string) string {
-	for _, f := range strings.Fields(command) {
+	fields := strings.Fields(command)
+	afterEnv := false
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
 		// A template action glued to the binary ("agy{{if .PluginDir}}")
 		// ends its name; one that starts the word hides it.
 		if i := strings.Index(f, "{{"); i >= 0 {
@@ -49,7 +52,17 @@ func InferHarness(command string) string {
 				return ""
 			}
 		}
-		if f == "env" || (strings.Contains(f, "=") && envVarNameRe.MatchString(f[:strings.Index(f, "=")])) {
+		if f == "env" || f == "exec" {
+			afterEnv = afterEnv || f == "env"
+			continue
+		}
+		if strings.Contains(f, "=") && envVarNameRe.MatchString(f[:strings.Index(f, "=")]) {
+			continue
+		}
+		if afterEnv && strings.HasPrefix(f, "-") {
+			if f == "-u" || f == "--unset" {
+				i++ // its NAME argument
+			}
 			continue
 		}
 		bin := path.Base(strings.Trim(f, `'"`))
