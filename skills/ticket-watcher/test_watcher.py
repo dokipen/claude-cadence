@@ -6363,6 +6363,15 @@ ACTIONABLE = {
 INFORMATIONAL = {
     "watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds",
     "session config from %s: %s",
+    # startup harness of the watcher's own profile (#869)
+    "profile %s runs harness %s (from the hub)",
+    "warning: profile %s runs harness %s (from the hub), which the watcher "
+    "cannot drive: tickets for it are held",
+    "llm:%s runs profile %s, which the hub reports running %s, instead of %s",
+    "hub reports no harness for profile %s: %s from the repo config or its "
+    "name",
+    "hub agents lookup failed (%s): harness of profile %s from the repo "
+    "config or its name",
     "operator model cap: max tier %s, allowed models %s, max effort %s",
     "baseline (not launched): %s",
     "baseline: %d existing %s tickets queued: %s",
@@ -10182,3 +10191,449 @@ def test_profile_label_mapped_by_config_sets_harness(tmp_path):
     assert hub.create_calls[0][1:] == ("alt", "PID-refine-2", "/refine 2",
                                        ["-i"])
     assert wt.s["tracked"]["2"]["harness"] == "agy"
+
+
+# ---- hub-reported harness (#869)
+
+def _hub_harness(hub, **by_profile):
+    """Set the hub `harness` of box profiles (value None: remove it)."""
+    box = hub.agents_list[1]["profiles"]
+    for p, h in by_profile.items():
+        box.setdefault(p, {"repo": "own/repo", "type": "agent"})
+        if h is None:
+            box[p].pop("harness", None)
+        else:
+            box[p]["harness"] = h
+
+
+def test_hub_harness_lookup():
+    agents = [
+        {"name": "a", "profiles": {"x": {"harness": "agy"},
+                                   "y": {"harness": "claude"},
+                                   "bad": {"harness": "Agy;rm"},
+                                   "none": {}}},
+        {"name": "b", "profiles": {"x": {"harness": "agy"},
+                                   "y": {"harness": "agy"}}}]
+    assert w.hub_harness(agents, "x") == "agy"  # hosts agree
+    assert w.hub_harness(agents, "y", "a") == "claude"  # on that host
+    assert w.hub_harness(agents, "y") is None  # hosts disagree
+    assert w.hub_harness(agents, "bad") is None
+    assert w.hub_harness(agents, "none") is None  # older agentd
+    assert w.hub_harness(agents, "missing") is None
+    assert w.hub_harness(agents, "x", "nohost") == "agy"
+    assert w.hub_harness([], "x") is None and w.hub_harness(None, "x") is None
+
+
+def test_older_hub_keeps_name_rule_for_llm(tmp_path):
+    # No harness fields at all (an older hub/agentd): #868 behavior.
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    iss.set(2, "BACKLOG", labels=["llm:agy"])
+    wt.tick()
+    assert [c[:2] for c in hub.create_calls] == [("box", "p-agy")]
+
+
+def test_llm_picks_the_profile_the_hub_says_runs_it(tmp_path):
+    # agy-agent is not named like an agy profile and the repo does not map
+    # it: only the hub says it runs agy.
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    _hub_harness(hub, **{"agy-agent": "agy", "p-agy": None})
+    iss.set(2, "BACKLOG", labels=["llm:agy"])
+    wt.tick()
+    assert [c[:2] + (c[4],) for c in hub.create_calls] == [
+        ("box", "agy-agent", ["-i"])]
+    assert wt.s["tracked"]["2"]["harness"] == "agy"
+
+
+def test_llm_tie_broken_by_name_rule_then_repo_config(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    _hub_harness(hub, **{"agy-agent": "agy", "p-agy": "agy"})
+    iss.set(2, "BACKLOG", labels=["llm:agy"])
+    wt.tick()
+    assert [c[:2] for c in hub.create_calls] == [("box", "p-agy")]
+
+    mk, wt, iss, hub, clk, logs = _llm(
+        tmp_path / "cfg", watcher_config={"profile_agy": "agy-agent"})
+    _hub_harness(hub, **{"agy-agent": "agy", "p-agy": "agy"})
+    iss.set(2, "BACKLOG", labels=["llm:agy"])
+    wt.tick()
+    assert [c[:2] for c in hub.create_calls] == [("box", "agy-agent")]
+
+
+def test_llm_several_hub_profiles_and_no_tie_breaker_held(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    _hub_harness(hub, **{"agy-agent": "agy", "agy-two": "agy",
+                         "p-agy": "claude"})
+    iss.set(2, "BACKLOG", labels=["llm:agy"])
+    wt.tick()
+    assert hub.created == []
+    assert any("#2 held" in m and "several profiles run agy (agy-agent, "
+               "agy-two); set profile_agy" in m for m in logs), logs
+
+
+def test_hub_harness_beats_repo_mapping(tmp_path):
+    # The repo maps llm:agy to p-agy, but the hub says p-agy runs claude
+    # and no other profile runs agy: held rather than misread.
+    mk, wt, iss, hub, clk, logs = _llm(
+        tmp_path, watcher_config={"profile_agy": "p-agy"})
+    _hub_harness(hub, **{"p-agy": "claude"})
+    iss.set(2, "BACKLOG", labels=["llm:agy"])
+    wt.tick()
+    assert hub.created == []
+    assert any("#2 held" in m and "profile p-agy runs claude per the hub, "
+               "not agy" in m for m in logs), logs
+
+
+def test_profile_label_harness_from_hub(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    # agy-agent runs agy and p-agy runs claude, whatever their names say.
+    _hub_harness(hub, **{"agy-agent": "agy", "p-agy": "claude"})
+    iss.set(2, "BACKLOG", labels=["profile:agy-agent"])
+    iss.set(3, "BACKLOG", labels=["profile:p-agy"])
+    wt.tick()
+    assert [c[:2] + (c[4],) for c in hub.create_calls] == [
+        ("box", "agy-agent", ["-i"]), ("box", "p-agy", None)]
+    assert wt.s["tracked"]["2"]["harness"] == "agy"
+    assert wt.s["tracked"]["3"]["harness"] == "claude"
+
+
+def test_profile_label_hub_harness_conflicts_with_llm(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    _hub_harness(hub, **{"agy-agent": "agy"})
+    iss.set(2, "BACKLOG", labels=["profile:agy-agent", "llm:claude"])
+    wt.tick()
+    assert hub.created == []
+    assert any("llm:claude conflicts with profile agy-agent (harness agy)"
+               in m for m in logs), logs
+
+
+def test_profile_label_unsupported_hub_harness_held(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    _hub_harness(hub, **{"p-codex": "codex"})
+    iss.set(2, "BACKLOG", labels=["profile:p-codex"])
+    wt.tick()
+    assert hub.created == []
+    assert any("harness codex is not supported" in m for m in logs), logs
+
+
+def test_own_profile_harness_learned_at_startup(tmp_path):
+    # The watcher runs agy-agent on mac; only the hub says it is agy.
+    mk, iss, hub, clk, logs = make(tmp_path, profile="agy-agent")
+    hub.agents_list = [{"name": "mac", "online": True, "profiles": {
+        "agy-agent": {"repo": "own/repo", "type": "agent",
+                      "harness": "agy"}}}]
+    wt = mk()
+    wt.sleep = lambda s: None
+    assert wt.learn_own_harness() == "agy"
+    assert "profile agy-agent runs harness agy (from the hub)" in logs
+    del hub.agents_calls
+    wt.tick()
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    assert hub.create_calls == [("mac", "agy-agent", "PID-refine-2",
+                                 "/refine 2", ["-i"])]
+    assert wt.s["tracked"]["2"]["harness"] == "agy"
+    assert not hasattr(hub, "agents_calls")  # still no per-tick lookup
+
+
+def test_own_profile_hub_harness_beats_repo_mapping(tmp_path):
+    mk, iss, hub, clk, logs = make(
+        tmp_path, profile="p-claude",
+        watcher_config={"profile_claude": "p-claude"})
+    hub.agents_list = [{"name": "mac", "online": True, "profiles": {
+        "p-claude": {"repo": "own/repo", "harness": "agy"}}}]
+    wt = mk()
+    wt.learn_own_harness()
+    assert wt.harness_of("p-claude") == "agy"
+    assert wt.harness_of("p-claude", "mac") == "agy"
+
+
+@pytest.mark.parametrize("hub_kw,line", [
+    ({"agents_error": OSError("down")},
+     "hub agents lookup failed (OSError): harness of profile p-claude from "
+     "the repo config or its name"),
+    ({}, "hub reports no harness for profile p-claude: claude from the repo "
+         "config or its name")])
+def test_own_harness_falls_back_without_hub_field(tmp_path, hub_kw, line):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    for k, v in hub_kw.items():
+        setattr(hub, k, v)
+    wt = mk()
+    assert wt.learn_own_harness() is None
+    assert line in logs
+    assert wt.harness_of("p-claude") == "claude"
+    assert wt.harness_of("x-agy") == "agy"
+
+
+def test_screen_harness_of_untracked_profile_from_hub(tmp_path):
+    # An entry without a stored harness (older state) is read with the
+    # hub's harness once this tick's /agents is known.
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    _hub_harness(hub, **{"agy-agent": "agy"})
+    wt._agents = hub.agents()
+    assert wt.harness_of("agy-agent", "box") == "agy"
+    wt._track(9, "sx", "PID-refine-9", host="box", profile="agy-agent")
+    assert wt.s["tracked"]["9"]["harness"] == "agy"
+
+
+def test_own_unsupported_hub_harness_warns_and_holds(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path)
+    hub.agents_list = [{"name": "mac", "online": True, "profiles": {
+        "p-claude": {"repo": "own/repo", "harness": "codex"}}}]
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.learn_own_harness()
+    assert "warning: profile p-claude runs harness codex (from the hub), " \
+        "which the watcher cannot drive: tickets for it are held" in logs
+    wt.tick()
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    assert hub.created == []
+    assert any("#2 held" in m and "harness codex of profile p-claude is not "
+               "supported" in m for m in logs), logs
+    assert not any("default_llm" in m for m in logs)
+
+
+def test_own_harness_refreshed_from_a_later_agents_fetch(tmp_path):
+    # The hub was down at startup; a later /agents fetch (for a labeled
+    # ticket) teaches the watcher its own harness without an extra call.
+    mk, iss, hub, clk, logs = make(tmp_path, profile="agy-agent",
+                                   hub_cls=MultiHub)
+    hub.agents_error = OSError("down")
+    wt = mk()
+    wt.sleep = lambda s: None
+    assert wt.learn_own_harness() is None
+    assert wt.harness_of("agy-agent") == "claude"  # by name meanwhile
+    del hub.agents_error
+    hub.agents_list[0]["profiles"]["agy-agent"] = {
+        "repo": "own/repo", "type": "agent", "harness": "agy"}
+    hub.agents_list[1]["profiles"]["alt"]["harness"] = "claude"
+    wt.tick()
+    iss.set(2, "BACKLOG", labels=["profile:alt"])
+    wt.tick()
+    assert wt.own_hub_harness == "agy"
+    assert "profile agy-agent runs harness agy (from the hub)" in logs
+    assert hub.agents_calls == 1
+    # Our host no longer lists our profile: the learned value is kept.
+    wt._note_own_harness([{"name": "mac", "online": True, "profiles": {}}])
+    assert wt.own_hub_harness == "agy"
+
+
+def test_llm_hub_override_is_logged(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    _hub_harness(hub, **{"agy-agent": "agy"})
+    iss.set(2, "BACKLOG", labels=["llm:agy"])
+    wt.tick()
+    assert [c[:2] for c in hub.create_calls] == [("box", "agy-agent")]
+    assert "llm:agy runs profile agy-agent, which the hub reports running " \
+        "agy, instead of p-agy" in logs
+
+
+def test_harness_candidates_filters():
+    repo = "https://github.com/own/repo"
+    agents = [
+        {"name": "mac", "online": True, "profiles": {
+            "own": {"repo": repo, "type": "agent", "harness": "claude"}}},
+        {"name": "box", "online": True, "profiles": {
+            "a": {"repo": repo, "type": "agent", "harness": "agy"},
+            "sh": {"repo": repo, "type": "shell", "harness": "agy"},
+            "other": {"repo": "o/other", "harness": "agy"},
+            "c": {"repo": repo, "harness": "claude"}}},
+        {"name": "off", "online": False, "profiles": {
+            "b": {"repo": repo, "harness": "agy"}}},
+        {"name": "two", "online": True, "profiles": {
+            "d": {"repo": repo, "harness": "agy"}}}]
+    # Own host has none for agy: any online host; shell/other repo/offline
+    # never count.
+    assert w.harness_candidates(agents, "agy", "mac", "own") == ["a", "d"]
+    assert w.harness_candidates(agents, "agy", "mac", "own", "box") == ["a"]
+    assert w.harness_candidates(agents, "agy", "mac", "own", "off") == []
+    # Own host has one: only it.
+    assert w.harness_candidates(agents, "claude", "mac", "own") == ["own"]
+    # No repo of our own: nothing (the #868 pick stands).
+    agents[0]["profiles"]["own"]["repo"] = ""
+    assert w.harness_candidates(agents, "agy", "mac", "own") == []
+
+
+def test_hub_harness_ignores_offline_hosts():
+    agents = [{"name": "a", "online": True,
+               "profiles": {"x": {"harness": "agy"}}},
+              {"name": "b", "online": False,
+               "profiles": {"x": {"harness": "claude"}}}]
+    assert w.hub_harness(agents, "x") == "agy"
+
+
+def test_harness_of_with_cached_agents_error(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    wt._agents = OSError("down")
+    assert wt.harness_of("x-agy", "box") == "agy"  # name rule
+    assert wt.harness_of("p-claude", "box") == "claude"
+
+
+def test_legacy_entry_harness_pinned_from_hub(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    _hub_harness(hub, **{"agy-agent": "agy"})
+    hub.hsess["box"]["s9"] = dict(id="s9", name="PID-refine-9",
+                                  state="running", waiting_for_input=False,
+                                  prompt_context="", agent_profile="agy-agent")
+    wt.s["tracked"]["9"] = {
+        "sid": "s9", "name": "PID-refine-9", "host": "box",
+        "profile": "agy-agent", "launched": clk.t, "last_approve": 0,
+        "human_since": None, "human_logged": False, "done_since": None,
+        "misses": 0, "idle_since": None, "last_nudge": None}
+    iss.set(9, "BACKLOG")
+    wt._agents = hub.agents()
+    hub.session = lambda host, sid: hub.hsess[host].get(sid)
+    wt._service_one("9", wt.s["tracked"]["9"])
+    assert wt.s["tracked"]["9"]["harness"] == "agy"
+    wt._agents = None  # next tick, no /agents fetched: stays agy
+    assert wt.s["tracked"]["9"]["harness"] == "agy"
+
+
+def test_llm_explicit_repo_mapping_never_swapped(tmp_path):
+    # profile_agy names a profile whose (older) agentd reports nothing,
+    # while another reports agy: the operator's mapping stands.
+    mk, wt, iss, hub, clk, logs = _llm(
+        tmp_path, watcher_config={"profile_agy": "p-agy"})
+    _hub_harness(hub, **{"agy-agent": "agy"})
+    iss.set(2, "BACKLOG", labels=["llm:agy"])
+    wt.tick()
+    assert [c[:2] for c in hub.create_calls] == [("box", "p-agy")]
+    assert not any("instead of" in m for m in logs)
+
+
+def test_harness_candidates_skip_unsafe_profile_names():
+    repo = "own/repo"
+    agents = [
+        {"name": "mac", "online": True,
+         "profiles": {"own": {"repo": repo}}},
+        {"name": "box", "online": True, "profiles": {
+            "x\n2026 AUTH EXPIRED": {"repo": repo, "harness": "agy"},
+            "-bad": {"repo": repo, "harness": "agy"},
+            "ok": {"repo": repo, "harness": "agy"}}}]
+    assert w.harness_candidates(agents, "agy", "mac", "own") == ["ok"]
+
+
+def test_own_profile_mapped_to_other_harness_held(tmp_path):
+    # The repo maps profile_agy to our own profile, which the hub says is
+    # Claude: held, not launched with agy's -i and screen rules.
+    mk, iss, hub, clk, logs = make(
+        tmp_path, watcher_config={"profile_agy": "p-claude"})
+    hub.agents_list = [{"name": "mac", "online": True, "profiles": {
+        "p-claude": {"repo": "own/repo", "harness": "claude"}}}]
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.learn_own_harness()
+    wt.tick()
+    iss.set(2, "BACKLOG", labels=["llm:agy"])
+    wt.tick()
+    assert hub.created == []
+    assert any("#2 held" in m and "profile p-claude runs claude per the "
+               "hub, not agy" in m for m in logs), logs
+
+
+def test_unsupported_harness_dialog_never_approved(tmp_path):
+    # Same flow as test_permission_approved_rate_limited_and_human_logged_once,
+    # which approves; a tracked codex session (e.g. adopted) is not.
+    mk, iss, hub, clk, logs = make(tmp_path)
+    wt = mk()
+    wt.tick()
+    iss.set(1, "BACKLOG")
+    wt.tick()
+    tr = wt.s["tracked"]["1"]
+    tr["harness"] = "codex"
+    hub.sess[tr["sid"]].update(waiting_for_input=True, prompt_context=PERM)
+    wt.tick()
+    wt.tick()
+    assert hub.sent == []
+
+
+def test_main_learns_own_harness_before_first_tick(tmp_path, monkeypatch,
+                                                   capsys):
+    # #869: main() asks the hub for our profile's harness once, before the
+    # first tick (the per-tick path stays free of /agents calls).
+    _git_repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(w, "find_parent", lambda **k: None)
+    calls = []
+    real = w.Watcher.learn_own_harness
+
+    def learn(self):
+        calls.append(len(ticks))
+        return real(self)
+    monkeypatch.setattr(w.Watcher, "learn_own_harness", learn)
+    ticks = []
+    with pytest.raises(StopLoop):
+        _main_through_run(tmp_path, monkeypatch, ["--no-parent-bind"], ticks)
+    assert calls == [0] and len(ticks) == 1
+    assert "hub reports no harness for profile p-claude: claude from the " \
+        "repo config or its name" in capsys.readouterr().out
+
+
+def _two_host_hub(hub):
+    """`x` runs agy on box and claude on mac2 (same repo, both online)."""
+    hub.agents_list[1]["profiles"]["x"] = {
+        "repo": "own/repo", "type": "agent", "harness": "agy"}
+    hub.agents_list.append({"name": "mac2", "online": True, "profiles": {
+        "x": {"repo": "own/repo", "type": "agent", "harness": "claude"}}})
+    hub.hsess["mac2"] = {}
+
+
+@pytest.mark.parametrize("host,harness,flags", [
+    ("box", "agy", ["-i"]), ("mac2", "claude", None)])
+def test_profile_harness_follows_the_chosen_host(tmp_path, host, harness,
+                                                 flags):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    _two_host_hub(hub)
+    iss.set(2, "BACKLOG", labels=["profile:x", "host:" + host])
+    wt.tick()
+    assert [c[:2] + (c[4],) for c in hub.create_calls] == [
+        (host, "x", flags)]
+    assert wt.s["tracked"]["2"]["harness"] == harness
+    wt._agents = hub.agents()
+    assert wt.harness_of("x", host) == harness
+    # Untracked harness (older entry): _track and the screen read use the
+    # entry's host, not "any host" (which disagrees -> name rule).
+    wt._track(9, "sx", "PID-refine-9", host=host, profile="x")
+    assert wt.s["tracked"]["9"]["harness"] == harness
+    assert wt.harness_of("x") == "claude"  # hosts disagree: by name
+
+
+def test_llm_candidate_on_labeled_host(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    _two_host_hub(hub)
+    hub.agents_list[1]["profiles"].pop("x")
+    hub.agents_list[2]["profiles"]["x"]["harness"] = "agy"
+    iss.set(2, "BACKLOG", labels=["llm:agy", "host:mac2"])
+    wt.tick()
+    assert [c[:2] for c in hub.create_calls] == [("mac2", "x")]
+
+
+def test_own_harness_change_logged_once_and_kept_on_failure(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, profile="agy-agent",
+                                   hub_cls=MultiHub)
+    hub.agents_list[0]["profiles"]["agy-agent"] = {
+        "repo": "own/repo", "type": "agent", "harness": "agy"}
+    wt = mk()
+    wt.sleep = lambda s: None
+    wt.learn_own_harness()
+    line = "profile agy-agent runs harness agy (from the hub)"
+    for _ in range(2):
+        wt._agents = None
+        wt._hub_agents()
+    assert logs.count(line) == 1
+    hub.agents_error = OSError("down")
+    wt._agents = None
+    with pytest.raises(OSError):
+        wt._hub_agents()
+    assert wt.own_hub_harness == "agy"
+
+
+@pytest.mark.parametrize("info", [
+    {"harness": "Agy;rm -rf /"}, {"harness": 7}, {"harness": "agy\n"}])
+def test_own_garbage_hub_harness_ignored(tmp_path, info):
+    mk, iss, hub, clk, logs = make(tmp_path, profile="x-agy")
+    hub.agents_list = [{"name": "mac", "online": True,
+                        "profiles": {"x-agy": dict(info, repo="own/repo")}}]
+    wt = mk()
+    assert wt.learn_own_harness() is None
+    assert wt.harness_of("x-agy") == "agy"  # name rule
+    assert not any("rm -rf" in m for m in logs)

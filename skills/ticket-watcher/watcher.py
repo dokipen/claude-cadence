@@ -1764,6 +1764,63 @@ def profile_allowed(agents, profile, host, own_host, own_profile, allow=()):
             % profile)
 
 
+def hub_harness(agents, profile, host=None):
+    """The harness agentd reports for `profile` (#869), from hub /agents
+    profile info: its `harness` on `host` when that host has the profile,
+    else the one every host having it agrees on. None when the hub does not
+    say (an older agentd or hub, an unknown CLI) or hosts disagree."""
+    if not profile:
+        return None
+    if host is not None:
+        info = _profile_info(agents, host, profile)
+        if info is not None:
+            return _harness_field(info)
+    seen = set()
+    for a in agents or ():
+        if not _agent_online(a or {}):
+            continue
+        info = ((a or {}).get("profiles") or {}).get(profile)
+        if isinstance(info, dict):
+            seen.add(_harness_field(info))
+    return seen.pop() if len(seen) == 1 else None
+
+
+def _harness_field(info):
+    h = info.get("harness")
+    if isinstance(h, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", h):
+        return h
+    return None
+
+
+def harness_candidates(agents, harness, own_host, own_profile, host=None):
+    """Profiles that run `harness` per the hub (#869), for `llm:<harness>`:
+    the same-repo, non-shell profiles (profile_allowed's repo rule) whose
+    hub harness is `harness`, on `host` when given, else on the watcher's
+    own host when it has any, else on any online host. Sorted; empty when
+    the watcher's own profile has no repo or no profile reports it."""
+    own = _profile_info(agents, own_host, own_profile) or {}
+    mine = normalize_repo(own.get("repo"))
+    if not mine:
+        return []
+
+    def on(a):
+        # Names come from agentd: only label-safe ones (no log forging).
+        return sorted(
+            name for name, info in ((a or {}).get("profiles") or {}).items()
+            if isinstance(name, str) and _SESSION_NAME_RE.fullmatch(name)
+            and isinstance(info, dict) and info.get("type") != "shell"
+            and normalize_repo(info.get("repo")) == mine
+            and _harness_field(info) == harness)
+
+    by_host = {a.get("name"): on(a) for a in agents or ()
+               if _agent_online(a)}
+    if host is not None:
+        return by_host.get(host, [])
+    if by_host.get(own_host):
+        return by_host[own_host]
+    return sorted({p for ps in by_host.values() for p in ps})
+
+
 # ---------------------------------------------------------------- watcher
 
 IDLE, WORKING, PERMISSION, HUMAN, UNKNOWN = (
@@ -1954,6 +2011,10 @@ class Watcher:
         self._worked_reason = {}  # n -> reason last logged (in memory)
         self._all_sessions = None  # hub.all_sessions(), cached per tick
         self._agents = None  # hub.agents() (or its error), cached per tick
+        # The hub harness of our own profile on our host (#869), learned
+        # once at startup (learn_own_harness), so unlabeled launches still
+        # make no /agents call. None: the hub did not say.
+        self.own_hub_harness = None
         self.sleep = sleep
         self.peek = peek  # peek(host, sid) -> raw screen; may raise PeekUnavailable
         self.state_dir = state_dir
@@ -2070,6 +2131,11 @@ class Watcher:
                 self._agents = self.hub.agents()
             except Exception as e:
                 self._agents = e
+            else:
+                try:
+                    self._note_own_harness(self._agents)
+                except Exception:  # a malformed list: keep what we know
+                    pass
         if isinstance(self._agents, Exception):
             raise self._agents
         return self._agents
@@ -2080,16 +2146,70 @@ class Watcher:
 
     def _tracked_harness(self, tr):
         """The harness a tracked session runs: the stored one (#868), else
-        from its profile (an entry saved before #868)."""
+        from its profile on its host (an entry saved before #868; #869:
+        the hub's harness first)."""
         return tr.get("harness") or self.harness_of(
-            tr.get("profile") or self.profile)
+            tr.get("profile") or self.profile, tr.get("host"))
 
-    def harness_of(self, profile):
-        """The harness a profile runs (#868): the one whose
-        `profile_<harness>:` the repo's Ticket Watcher section maps to it,
-        else by its name (harness_of: `agy`/`*-agy` is agy). A profile the
-        repo maps to two harnesses is held in _target; here the name rule
-        decides."""
+    def learn_own_harness(self):
+        """Startup (#869): ask the hub which harness the watcher's own
+        profile runs on its host (agentd's `harness:`, else inferred from
+        the command). Logs where harness_of will take it from; a failed
+        lookup or an older hub leaves the repo config and the name rule."""
+        try:
+            agents = self.hub.agents()
+        except Exception as e:
+            self.log("hub agents lookup failed (%s): harness of profile %s "
+                     "from the repo config or its name"
+                     % (type(e).__name__, self.profile))
+            return None
+        self.own_hub_harness = hub_harness(agents, self.profile, self.host)
+        self._log_own_harness()
+        return self.own_hub_harness
+
+    def _log_own_harness(self):
+        h = self.own_hub_harness
+        if h and h not in HARNESSES:
+            self.log("warning: profile %s runs harness %s (from the hub), "
+                     "which the watcher cannot drive: tickets for it are "
+                     "held" % (self.profile, h))
+        elif h:
+            self.log("profile %s runs harness %s (from the hub)"
+                     % (self.profile, h))
+        else:
+            self.log("hub reports no harness for profile %s: %s from the "
+                     "repo config or its name"
+                     % (self.profile, self.harness_of(self.profile)))
+
+    def _note_own_harness(self, agents):
+        """Refresh own_hub_harness from an /agents list fetched anyway
+        (#869), so a hub that was down or older at startup, or a changed
+        agentd `harness:`, is picked up without an extra call. Only when our
+        host lists our profile; logged when it changes."""
+        if not isinstance(agents, list) or _profile_info(
+                agents, self.host, self.profile) is None:
+            return
+        h = hub_harness(agents, self.profile, self.host)
+        if h != self.own_hub_harness:
+            self.own_hub_harness = h
+            self._log_own_harness()
+
+    def harness_of(self, profile, host=None):
+        """The harness a profile runs. First the hub's (#869: agentd's
+        `harness:` setting, else inferred from its command), on `host` when
+        given: for our own profile as learned at startup, for others from
+        this tick's /agents when already fetched. Then the repo's Ticket
+        Watcher section, the harness whose `profile_<harness>:` maps to it
+        (#868), else its name (harness_of: `agy`/`*-agy` is agy). A profile
+        the repo maps to two harnesses is held in _target; here the name
+        rule decides."""
+        h = None
+        if profile and profile == self.profile and host in (None, self.host):
+            h = self.own_hub_harness
+        if not h and isinstance(self._agents, list):
+            h = hub_harness(self._agents, profile, host)
+        if h:
+            return h
         mapped = self._mapped_harnesses(profile)
         if len(mapped) == 1:
             return mapped[0]
@@ -2113,15 +2233,27 @@ class Watcher:
         if reasons:
             return None, reasons
         dflt, cfg = self.defaults, self.watcher_config
+        if "profile" in req or "host" in req:
+            # Fetched below anyway; first, so harness_of sees the hub's
+            # harness (#869). A failure is reported there.
+            try:
+                self._hub_agents()
+            except Exception:
+                pass
         if "profile" in req:
             profile = req["profile"]
-            harness = self.harness_of(profile)
+            harness = self.harness_of(profile, req.get("host"))
             if req.get("llm") and req["llm"] != harness:
                 return None, ["llm:%s conflicts with profile %s (harness %s)"
                               % (req["llm"], profile, harness)]
         else:
             harness = req.get("llm") or dflt.get("llm") \
                 or self.harness_of(self.profile)
+            if harness not in HARNESSES and not (req.get("llm")
+                                                 or dflt.get("llm")):
+                # Our own profile, per the hub (#869): e.g. codex.
+                return None, ["harness %s of profile %s is not supported"
+                              % (harness, self.profile)]
             if harness not in HARNESSES:  # only a repo default gets here
                 return None, ["repo default_llm %r is not supported"
                               % _clip(harness)]
@@ -2130,6 +2262,32 @@ class Watcher:
             if _SESSION_NAME_RE.fullmatch(profile) is None:
                 return None, ["repo profile_%s %r not allowed"
                               % (harness, _clip(profile))]
+            if profile != self.profile and not cfg.get("profile_" + harness):
+                # The profile the hub says runs it (#869): the same-repo,
+                # non-shell one whose hub harness is `harness`. Several:
+                # the name rule pick above breaks the tie. An explicit repo
+                # profile_<harness> is never swapped; a hub that says it
+                # runs another harness holds it below.
+                try:
+                    agents = self._hub_agents()
+                except Exception:
+                    agents = None  # reported below
+                cands = harness_candidates(agents, harness, self.host,
+                                           self.profile, req.get("host")) \
+                    if agents is not None else []
+                if cands and profile not in cands:
+                    if len(cands) > 1:
+                        return None, [
+                            "llm:%s: several profiles run %s (%s); set "
+                            "profile_%s in the repo's Ticket Watcher "
+                            "section" % (harness, harness, ", ".join(cands),
+                                         harness)]
+                    self.log_once(
+                        ("hubprof", harness, profile, cands[0]),
+                        "llm:%s runs profile %s, which the hub reports "
+                        "running %s, instead of %s"
+                        % (harness, cands[0], harness, profile))
+                    profile = cands[0]
         if harness not in HARNESSES:
             return None, ["harness %s is not supported" % harness]
         if len(self._mapped_harnesses(profile)) > 1:
@@ -2169,6 +2327,11 @@ class Watcher:
                "tier_label": mval if mval in MODEL_TIERS else None,
                "labeled": any(k in req for k in SESSION_KEYS)
                or profile != self.profile or bool(flags)}
+        if profile == self.profile and self.own_hub_harness \
+                and self.own_hub_harness != harness:
+            # E.g. the repo maps profile_agy to our own Claude profile (#869).
+            return None, ["profile %s runs %s per the hub, not %s"
+                          % (profile, self.own_hub_harness, harness)]
         if "host" in req or "profile" in req or profile != self.profile:
             try:
                 agents = self._hub_agents()
@@ -2178,6 +2341,12 @@ class Watcher:
                               % type(e).__name__]
             host, why = pick_host(agents, profile, req.get("host"),
                                   prefer=self.host)
+            hub_h = hub_harness(agents, profile, host) if not why else None
+            if hub_h and hub_h != harness:
+                # The hub knows better than the repo config or the name
+                # (#869): never drive its screen with the wrong rules.
+                why = ("profile %s runs %s per the hub, not %s"
+                       % (profile, hub_h, harness))
             if not why:
                 why = profile_allowed(agents, profile, host,
                                       self.host, self.profile,
@@ -2819,7 +2988,7 @@ class Watcher:
             "host": host or self.host, "profile": profile,
             # The TUI to read (#868); an older entry falls back to the
             # profile (Watcher.harness_of).
-            "harness": harness or self.harness_of(profile),
+            "harness": harness or self.harness_of(profile, host),
             "launched": self.clock() if launched is None else launched,
             "last_approve": 0, "human_since": None, "human_logged": False,
             "done_since": None, "misses": 0, "idle_since": None,
@@ -3321,8 +3490,21 @@ class Watcher:
             if self._handle_stopped(n, key, tr, now, dead, state):
                 return
 
+        if not tr.get("harness") and isinstance(self._agents, list):
+            # An entry from before #868: pin the harness once the hub says,
+            # so it does not change with the per-tick /agents cache.
+            h = hub_harness(self._agents, tr.get("profile") or self.profile,
+                            tr.get("host"))
+            if h:
+                tr["harness"] = h
         agy = self._tracked_harness(tr) == AGY
         kind = self._classify(sess, ctx, down, screen_check, agy)
+        if kind == PERMISSION and self._tracked_harness(tr) \
+                not in HARNESSES:
+            # A CLI the watcher cannot read (#869, e.g. codex from the hub):
+            # never approve its dialogs with Claude's rules. Behind a
+            # "working" hub, a dialog-like screen is not a stall.
+            kind = HUMAN if (waiting or not screen_check) else WORKING
         # agy_menu() only accepts a menu that ends the screen.
         if kind == PERMISSION and from_peek and not agy \
                 and not dialog_at_tail(ctx):
@@ -4957,6 +5139,7 @@ def main(argv=None):
     session_log(w.log)
     w.log("watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds"
           % (project, args.mode, host, profile, prefix, w.max, args.poll))
+    w.learn_own_harness()  # #869: the hub's harness for our profile
     if "/.worktrees/" in os.getcwd() + "/":
         w.log("warning: started from a worktree (%s); start the watcher from "
               "the repo root so removing the worktree cannot strand it"
