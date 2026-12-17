@@ -76,6 +76,11 @@ type ProfileInfo struct {
 	Description string `json:"description"`
 	Repo        string `json:"repo"`
 	Type        string `json:"type"`
+	// Harness is the agent CLI the profile runs ("claude", "agy", ...), as
+	// agentd reports it: its harness: setting, else inferred from the
+	// command. Omitted when agentd does not know it or is too old to send
+	// it; the ticket watcher then falls back to the profile name.
+	Harness string `json:"harness,omitempty"`
 }
 
 // TtydInfo describes the agentd's ttyd configuration.

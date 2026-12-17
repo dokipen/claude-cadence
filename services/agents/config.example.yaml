@@ -50,7 +50,10 @@ profiles:
   # ~/.gemini/config/plugins/cadence. Sessions start in the repo clone, so no
   # --cwd is needed. Set ISSUES_API_URL in agentd's environment: under agy the
   # plugin's issues-mcp runs in the plugin dir and cannot read the repo's
-  # CLAUDE.md. See the agent-service skill.
+  # CLAUDE.md. See the agent-service skill. agentd reports this profile's
+  # harness as agy, inferred from the command, so the ticket watcher reads
+  # its screen as agy despite the name; set `harness:` when the command starts
+  # with a wrapper (see docs/INSTALL.md, "Harness").
   agy-agent:
     repo: "https://github.com/org/project.git"
     command: "agy{{if .PluginDir}} --add-dir {{.PluginDir}}{{end}} {{.ExtraArgs}}"

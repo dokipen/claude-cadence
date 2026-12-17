@@ -327,7 +327,7 @@ func (c *Client) connect(ctx context.Context) (connectedAt time.Time, err error)
 func (c *Client) register(ctx context.Context, conn *websocket.Conn) error {
 	profiles := make(map[string]profileInfo, len(c.profiles))
 	for name, p := range c.profiles {
-		profiles[name] = profileInfo{Name: p.Name, Description: p.Description, Repo: p.Repo, Type: p.Type}
+		profiles[name] = profileInfo{Name: p.Name, Description: p.Description, Repo: p.Repo, Type: p.Type, Harness: p.EffectiveHarness()}
 	}
 
 	params := registerParams{
@@ -942,6 +942,9 @@ type profileInfo struct {
 	Description string `json:"description"`
 	Repo        string `json:"repo"`
 	Type        string `json:"type"`
+	// Harness is the agent CLI the profile runs (config.Profile.
+	// EffectiveHarness); omitted when unknown. Older hubs ignore it.
+	Harness string `json:"harness,omitempty"`
 }
 
 type ttydInfo struct {

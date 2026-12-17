@@ -1367,3 +1367,40 @@ func TestReadConfigYAMLSkipsOversizedAndInvalid(t *testing.T) {
 		t.Errorf("log leaks file content: %s", logs.String())
 	}
 }
+
+// Registration reports each profile's harness (#869): the explicit harness:
+// setting, else the one inferred from the command; none for an unknown one.
+func TestClientRegisterIncludesProfileHarness(t *testing.T) {
+	url, got := captureRegister(t)
+	hcfg := config.HubConfig{URL: url, Name: "harness-agent", ReconnectInterval: 50 * time.Millisecond}
+	profiles := map[string]config.Profile{
+		"agy-agent": {Command: "agy{{if .PluginDir}} --add-dir {{.PluginDir}}{{end}}", Type: "agent"},
+		"claude":    {Command: "claude --model opus", Type: "agent"},
+		"wrapped":   {Command: "bwrap -- claude", Harness: "claude", Type: "agent"},
+		"sh":        {Command: "bash", Type: "shell"},
+	}
+	client := NewClient(hcfg, profiles, config.TtydConfig{}, &stubDispatcher{})
+	client.Start()
+	t.Cleanup(client.Stop)
+
+	select {
+	case raw := <-got:
+		var p struct {
+			Profiles map[string]map[string]any `json:"profiles"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]string{"agy-agent": "agy", "claude": "claude", "wrapped": "claude"}
+		for name, h := range want {
+			if g := p.Profiles[name]["harness"]; g != h {
+				t.Errorf("profile %q: harness = %v, want %q", name, g, h)
+			}
+		}
+		if _, ok := p.Profiles["sh"]["harness"]; ok {
+			t.Errorf("shell profile: harness sent, want omitted: %v", p.Profiles["sh"])
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no register frame received")
+	}
+}

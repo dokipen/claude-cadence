@@ -132,6 +132,7 @@ profiles:
     command: "claude --model sonnet --permission-mode accept --cwd {{.WorktreePath}} {{.ExtraArgs}}"
     description: "Claude Code agent"
     vault_secret: ""   # optional — Vault path for repo credentials
+    harness: ""        # optional — agent CLI it runs (claude, agy, codex, gemini, ...); default: inferred from the command (see "Harness")
     inherit_env: []    # optional — agentd credential env vars this profile may still inherit (see "Session environment: stripped credential variables")
 
 ```
@@ -201,6 +202,20 @@ Only a plain, dedicated clone is updated. agentd refuses, and logs the reason, w
 plugin_sync:
   interval: "5m"
 ```
+
+### Harness
+
+agentd reports each profile's harness, the agent CLI it runs, to agent-hub, which shows it as `harness` in the profile info from `GET /api/v1/agents`. The ticket watcher uses it to read a session's screen and answer its dialogs with that CLI's rules, so an Antigravity profile need not be named `agy` or `*-agy`.
+
+When `harness:` is unset, agentd infers it from the command's binary: the first word, after any `env` and `NAME=value` words, with its path removed. `claude`, `agy`, `codex` and `gemini` are recognized, so `agy{{if .PluginDir}} ...` is `agy` and `/opt/bin/claude ...` is `claude`. Any other binary, such as a `bwrap` wrapper or a script, reports no harness, and the watcher falls back to the profile name. Set `harness:` for such a profile:
+
+```yaml
+  sandboxed-agy:
+    command: "bwrap ... -- agy {{.ExtraArgs}}"
+    harness: agy
+```
+
+`harness:` is a lowercase name of up to 32 letters, digits, `-` or `_`. Shell profiles (`type: shell`) report a harness only when it is set.
 
 ### Examples
 

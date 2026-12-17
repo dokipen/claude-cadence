@@ -154,6 +154,15 @@ func (h *Hub) AcceptRegistration(ctx context.Context, conn *websocket.Conn) (*Co
 			conn.Close(websocket.StatusPolicyViolation, err.Error())
 			return nil, fmt.Errorf("%w: %v", ErrInvalidRegisterParams, err)
 		}
+		if err := ValidateProfileHarness(profile.Harness); err != nil {
+			// The harness is a hint for clients (the ticket watcher), which
+			// fall back to the profile name without it: drop a bad one
+			// rather than refuse the agent.
+			slog.Warn("dropping invalid profile harness",
+				"agent", params.Name, "profile", name, "error", err)
+			profile.Harness = ""
+			params.Profiles[name] = profile
+		}
 	}
 
 	// pendingID is the request the final acknowledgment (or error) answers:
