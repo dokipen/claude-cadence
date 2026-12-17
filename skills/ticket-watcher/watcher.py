@@ -2078,6 +2078,12 @@ class Watcher:
         return [h for h in sorted(HARNESSES) if profile
                 and self.watcher_config.get("profile_" + h) == profile]
 
+    def _tracked_harness(self, tr):
+        """The harness a tracked session runs: the stored one (#868), else
+        from its profile (an entry saved before #868)."""
+        return tr.get("harness") or self.harness_of(
+            tr.get("profile") or self.profile)
+
     def harness_of(self, profile):
         """The harness a profile runs (#868): the one whose
         `profile_<harness>:` the repo's Ticket Watcher section maps to it,
@@ -3315,8 +3321,7 @@ class Watcher:
             if self._handle_stopped(n, key, tr, now, dead, state):
                 return
 
-        agy = (tr.get("harness") or self.harness_of(
-            tr.get("profile") or self.profile)) == AGY
+        agy = self._tracked_harness(tr) == AGY
         kind = self._classify(sess, ctx, down, screen_check, agy)
         # agy_menu() only accepts a menu that ends the screen.
         if kind == PERMISSION and from_peek and not agy \
@@ -4743,6 +4748,31 @@ def cmd_peek(args):
     sys.stdout.write(strip_ansi(text))
 
 
+def session_options(args, directory="."):
+    """(Watcher kwargs, log_startup) for per-ticket LLM selection (#868),
+    from the parsed args and the repo's `## Ticket Watcher` section in
+    `directory`. log_startup(log) logs the config and cap lines once the
+    Watcher exists. Exits on a bad --allow-model name."""
+    for m in args.allow_model:
+        if not _model_syntax_ok(m):
+            sys.exit("bad --allow-model name: %r" % m)
+    cfg_file, cfg = read_watcher_config(directory)
+    kw = {"watcher_config": cfg, "max_model_tier": args.max_model_tier,
+          "allow_models": args.allow_model, "max_effort": args.max_effort}
+
+    def log_startup(log):
+        if cfg_file:
+            log("session config from %s: %s" % (cfg_file, ", ".join(
+                "%s=%s" % (k, _log_safe(v)) for k, v in sorted(cfg.items()))
+                or "no keys"))
+        if args.max_model_tier or args.allow_model or args.max_effort:
+            log("operator model cap: max tier %s, allowed models %s, max "
+                "effort %s" % (args.max_model_tier or "none",
+                               ", ".join(args.allow_model) or "any",
+                               args.max_effort or "none"))
+    return kw, log_startup
+
+
 def build_parser(cls=argparse.ArgumentParser):
     ap = cls(description=__doc__)
     sub = ap.add_subparsers(dest="cmd")
@@ -4893,11 +4923,7 @@ def main(argv=None):
     for p in args.allow_profile:
         if _SESSION_NAME_RE.fullmatch(p) is None:
             sys.exit("bad --allow-profile name: %r" % p)
-    for m in args.allow_model:
-        if not _model_syntax_ok(m):
-            sys.exit("bad --allow-model name: %r" % m)
-    # Per-repo session defaults and harness/tier maps (#868).
-    cfg_file, watcher_cfg = read_watcher_config()
+    session_kw, session_log = session_options(args)  # exits on bad input
     hold = ([] if args.no_default_hold else list(DEFAULT_HOLD)) + args.hold
     try:
         for p in args.hold:
@@ -4927,20 +4953,8 @@ def main(argv=None):
                 peek=lambda h, s: peek_screen(hub_url, h, s),
                 selfcheck=StaleCheck(__file__),
                 reexec_on_update=args.reexec_on_update,
-                allow_profiles=args.allow_profile,
-                watcher_config=watcher_cfg,
-                max_model_tier=args.max_model_tier,
-                allow_models=args.allow_model,
-                max_effort=args.max_effort)
-    if cfg_file:
-        w.log("session config from %s: %s" % (cfg_file, ", ".join(
-            "%s=%s" % (k, _log_safe(v)) for k, v in sorted(watcher_cfg.items()))
-            or "no keys"))
-    if args.max_model_tier or args.allow_model or args.max_effort:
-        w.log("operator model cap: max tier %s, allowed models %s, max "
-              "effort %s" % (args.max_model_tier or "none",
-                             ", ".join(args.allow_model) or "any",
-                             args.max_effort or "none"))
+                allow_profiles=args.allow_profile, **session_kw)
+    session_log(w.log)
     w.log("watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds"
           % (project, args.mode, host, profile, prefix, w.max, args.poll))
     if "/.worktrees/" in os.getcwd() + "/":

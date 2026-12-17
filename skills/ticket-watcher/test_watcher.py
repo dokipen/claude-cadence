@@ -9613,7 +9613,8 @@ def test_session_flags_per_harness():
     ("opus", "best", None, ("best",), None, True),  # model:opus, not a tier
     ("opus", "best", None, ("fast",), "fast", True),  # fast remapped to opus
     ("sonnet", "default", "default", ("sonnet",), None, False),
-    ("sonnet", "default", "fast", ("sonnet",), None, True)])  # both apply
+    ("sonnet", "default", "fast", ("sonnet",), None, True),  # both apply
+    (None, "best", None, ("sonnet",), None, True)])  # no model, not default
 def test_model_cap_reason(model, tier, cap, allow, label, held):
     why = w.model_cap_reason(model, tier, cap, allow, "claude", label)
     assert (why is not None) == held
@@ -9864,8 +9865,8 @@ def test_cap_holds_label_above_tier_and_allows_below(tmp_path):
                                                 "PID-refine-5"]
     assert "#2 held: invalid session labels (model opus (tier best) is " \
         "above the operator cap (tier default))" in logs
-    assert any(m.startswith("#3 held:") and "above the operator cap" in m
-               for m in logs)
+    assert "#3 held: invalid session labels (model opus (tier best) is " \
+        "above the operator cap (tier default))" in logs
 
 
 def test_cap_applies_to_repo_default(tmp_path):
@@ -9877,7 +9878,8 @@ def test_cap_applies_to_repo_default(tmp_path):
     wt.tick()
     assert [c[2:] for c in hub.create_calls] == [
         ("PID-refine-3", "/refine 3", ["--model", "haiku"])]
-    assert any(m.startswith("#2 held:") for m in logs)
+    assert "#2 held: invalid session labels (model opus (tier best) is " \
+        "above the operator cap (tier fast))" in logs
 
 
 def test_allow_model_list(tmp_path):
@@ -10052,3 +10054,130 @@ def test_cli_max_effort_flag():
     assert a.max_effort == "high"
     with pytest.raises(SystemExit):
         w.build_parser().parse_args(["--max-effort", "ultra"])
+
+
+# ---- main() wiring and stored harness (#868 test review)
+
+def _args(*argv):
+    return w.build_parser().parse_args(["--mode", "lead"] + list(argv))
+
+
+def test_session_options_wiring_and_logs(tmp_path):
+    (tmp_path / "CLAUDE.md").write_text(
+        "## Ticket Watcher\ndefault_llm: agy\ntier_best_claude: fable\n")
+    kw, log_startup = w.session_options(
+        _args("--max-model-tier", "default", "--allow-model", "sonnet",
+              "--allow-model", "best", "--max-effort", "high"),
+        str(tmp_path))
+    assert kw == {"watcher_config": {"default_llm": "agy",
+                                     "tier_best_claude": "fable"},
+                  "max_model_tier": "default",
+                  "allow_models": ["sonnet", "best"], "max_effort": "high"}
+    logs = []
+    log_startup(logs.append)
+    assert logs == [
+        "session config from CLAUDE.md: default_llm=agy, "
+        "tier_best_claude=fable",
+        "operator model cap: max tier default, allowed models sonnet, best, "
+        "max effort high"]
+    # The kwargs are the Watcher's own parameters.
+    wt = w.Watcher("lead", FakeHub(), FakeIssues(), "mac", "p-claude", "PID",
+                   str(tmp_path / "s"), log=logs.append, merged_pr=lambda n: 0,
+                   worked=lambda n: None, local_work=lambda n, o: None, **kw)
+    assert (wt.max_model_tier, wt.allow_models, wt.max_effort) == \
+        ("default", {"sonnet", "best"}, "high")
+    assert wt.defaults == {"llm": "agy"}
+
+
+def test_session_options_quiet_without_config_or_cap(tmp_path):
+    kw, log_startup = w.session_options(_args(), str(tmp_path))
+    assert kw["watcher_config"] == {} and kw["max_model_tier"] is None
+    logs = []
+    log_startup(logs.append)
+    assert logs == []
+
+
+@pytest.mark.parametrize("bad", ["bad name!", "Opus", "-x", "gpt-4"])
+def test_session_options_rejects_bad_allow_model(tmp_path, bad):
+    with pytest.raises(SystemExit) as e:
+        w.session_options(_args("--allow-model=" + bad), str(tmp_path))
+    assert "bad --allow-model name" in str(e.value.code)
+
+
+def test_session_options_logs_config_safely(tmp_path):
+    (tmp_path / "CLAUDE.md").write_text(
+        "## Ticket Watcher\ndefault_llm: agy\u001b[31mAUTH\u0007\n")
+    kw, log_startup = w.session_options(_args(), str(tmp_path))
+    logs = []
+    log_startup(logs.append)
+    assert len(logs) == 1 and "\u001b" not in logs[0] \
+        and "\u0007" not in logs[0] and "AUTH" not in logs[0]
+
+
+@pytest.mark.parametrize("stored,profile,want", [
+    ("agy", "p-claude", "agy"),  # the stored harness wins over the name
+    ("claude", "p-agy", "claude"),
+    (None, "p-agy", "agy"),  # an entry saved before #868
+    (None, None, "claude")])  # no profile: the watcher's own
+def test_tracked_harness_prefers_stored(tmp_path, stored, profile, want):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    tr = {"sid": "x"}
+    if stored:
+        tr["harness"] = stored
+    if profile:
+        tr["profile"] = profile
+    assert wt._tracked_harness(tr) == want
+
+
+def test_stored_agy_harness_drives_screen_parsing(tmp_path, monkeypatch):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    seen = []
+    real = wt._classify
+
+    def spy(sess, ctx, stopped, screen_check=False, agy=False):
+        seen.append(agy)
+        return real(sess, ctx, stopped, screen_check, agy)
+    monkeypatch.setattr(wt, "_classify", spy)
+    iss.set(2, "BACKLOG", labels=["llm:agy"])
+    wt.tick()  # launches on box as p-agy
+    # A profile whose name says Claude, but the stored harness is agy.
+    wt.s["tracked"]["2"]["profile"] = "p-claude"
+    hub.hsess["box"]["s1"]["agent_profile"] = "p-claude"
+    wt.tick()
+    assert seen and all(seen)
+
+
+def test_profile_base_prefers_longest_suffix(monkeypatch):
+    monkeypatch.setitem(w.HARNESSES, "gy", w.HARNESSES["agy"])
+    assert w.profile_base("repo-agy") == "repo"  # not "repo-a"
+
+
+def test_tier_map_to_agy_model_rejected():
+    assert w.resolve_model("best", "agy", {"best": "pro"})[2] == \
+        "model tier best maps to 'pro', not a agy model"
+
+
+def test_repo_tier_map_rejected_model_holds(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(
+        tmp_path, watcher_config={"tier_best_claude": "gpt-5"})
+    iss.set(2, "BACKLOG", labels=["model:best"])
+    wt.tick()
+    assert hub.created == []
+    assert "#2 held: invalid session labels (model tier best maps to " \
+        "'gpt-5', not a claude model)" in logs
+
+
+def test_read_watcher_config_empty_value_ignored(tmp_path):
+    (tmp_path / "CLAUDE.md").write_text(
+        "## Ticket Watcher\ndefault_llm:\ndefault_llm: agy\n")
+    assert w.read_watcher_config(str(tmp_path))[1] == {"default_llm": "agy"}
+
+
+def test_profile_label_mapped_by_config_sets_harness(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(
+        tmp_path, watcher_config={"profile_agy": "alt"})
+    iss.set(2, "BACKLOG", labels=["profile:alt"])
+    wt.tick()
+    assert hub.create_calls[0][1:] == ("alt", "PID-refine-2", "/refine 2",
+                                       ["-i"])
+    assert wt.s["tracked"]["2"]["harness"] == "agy"
