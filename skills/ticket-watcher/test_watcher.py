@@ -6284,8 +6284,8 @@ _CONV_RE = re.compile(r"%[-#0 +]*\d*(?:\.\d+)?[sdrgf]")
 # one that needs action).
 ACTIONABLE = {
     # launches, approvals, prompts
-    "launched #%d as %s (%s)",
-    "launched #%d as %s (%s) on %s, profile %s%s",
+    "launched #%d as %s (%s), %s",
+    "launched #%d as %s (%s) on %s, profile %s, %s",
     "#%d held: invalid session labels (%s)",
     "#%d approved: %s",
     "#%d needs human: %s",
@@ -6362,6 +6362,8 @@ ACTIONABLE = {
 # Routine progress; the Monitor may show or drop these.
 INFORMATIONAL = {
     "watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds",
+    "session config from %s: %s",
+    "operator model cap: max tier %s, allowed models %s",
     "baseline (not launched): %s",
     "baseline: %d existing %s tickets queued: %s",
     "restart: %d existing %s tickets never launched, queued: %s",
@@ -6893,7 +6895,8 @@ def test_untagged_launch_is_the_exact_old_call(tmp_path, mode):
     wt.tick()
     assert hub.create_calls == [("mac", "p-claude", "PID-%s-2" % mode,
                                  "/%s 2" % mode, None)]
-    assert "launched #2 as PID-%s-2 (s1)" % mode in logs
+    assert "launched #2 as PID-%s-2 (s1), harness claude, model default" \
+        % mode in logs
     assert not hasattr(hub, "agents_calls")  # no /agents lookup
     assert wt.s["tracked"]["2"]["host"] == "mac"
     assert wt.s["tracked"]["2"]["profile"] == "p-claude"
@@ -6908,7 +6911,7 @@ def test_model_and_effort_flags_in_order_prompt_last(tmp_path, mode):
                                  "/%s 2" % mode,
                                  ["--model", "opus", "--effort", "high"])]
     assert "launched #2 as PID-%s-2 (s1) on mac, profile p-claude, " \
-        "model opus, effort high" % mode in logs
+        "harness claude, model opus, effort high" % mode in logs
 
 
 def test_model_only_flag(tmp_path):
@@ -7686,7 +7689,8 @@ def test_agy_launch_uses_prompt_interactive(tmp_path):
     mk, wt, iss, hub, clk, logs, sid = _agy_lead(tmp_path)
     assert hub.create_calls == [("mac", "p-agy", "PID-lead-1", "/lead 1",
                                  ["-i"])]
-    assert "launched #1 as PID-lead-1 (%s)" % sid in logs
+    assert "launched #1 as PID-lead-1 (%s), harness agy, model default" \
+        % sid in logs
 
 
 def test_claude_launch_unchanged(tmp_path):
@@ -7708,8 +7712,8 @@ def test_agy_model_label_held(tmp_path):
     iss.set(1, "REFINED", labels=["model:opus"])
     wt.tick()
     assert hub.create_calls == []
-    assert ("#1 held: invalid session labels (model labels are not "
-            "supported for agy profile p-agy)") in logs
+    assert ("#1 held: invalid session labels (harness agy takes no model "
+            "flag (model 'opus'); use a model tier)") in logs
     assert 1 in wt.s["queue"]
 
 
@@ -9505,3 +9509,432 @@ def test_time_blocked_live_session_adopted_when_block_cleared_early(
     assert {k: v["sid"] for k, v in wt.s["tracked"].items()} == {"7": s7}
     assert wt._adopt_deferred == {}
     assert hub.created == []
+
+
+# ------------------------------------- per-ticket LLM selection (#868)
+
+class LlmHub(MultiHub):
+    """MultiHub whose box also has this repo's agy profile (`p-agy`, by the
+    `<base>-<harness>` name), an agy profile under another name
+    (`agy-agent`, mapped by repo config) and a codex one."""
+
+    def __init__(self):
+        super().__init__()
+        box = self.agents_list[1]["profiles"]
+        box["p-agy"] = {"repo": "own/repo", "type": "agent"}
+        box["agy-agent"] = {"repo": "own/repo", "type": "agent"}
+        box["p-codex"] = {"repo": "own/repo", "type": "agent"}
+
+
+def _llm(tmp_path, mode="refine", **kw):
+    kw.setdefault("hub_cls", LlmHub)
+    return _labeled(tmp_path, mode, **kw)
+
+
+# ---- the single validator
+
+@pytest.mark.parametrize("v", ["claude", "agy"])
+def test_session_request_llm_values(v):
+    assert w.session_request(["llm:" + v]) == ({"llm": v}, [])
+
+
+@pytest.mark.parametrize("v", ["codex", "gemini", "Claude", "agy;rm", "x" * 50])
+def test_session_request_unknown_llm_held(v):
+    req, reasons = w.session_request(["LLM:" + v])
+    assert "llm" not in req
+    assert reasons == ["llm %r is not supported (one of: agy, claude)"
+                       % w._clip(v)]
+
+
+@pytest.mark.parametrize("tier", ["fast", "default", "best"])
+def test_session_request_model_tiers(tier):
+    assert w.session_request(["model:" + tier]) == ({"model": tier}, [])
+
+
+def test_session_request_duplicate_llm_and_empty():
+    assert w.session_request(["llm:agy", "llm:claude"])[1] == \
+        ["llm label given more than once"]
+    assert w.session_request(["llm:"])[1] == ["empty llm value"]
+
+
+# ---- per-harness models and tiers
+
+@pytest.mark.parametrize("value,model,tier", [
+    ("fast", "haiku", "fast"), ("default", None, "default"),
+    ("best", "opus", "best"), ("sonnet", "sonnet", "default"),
+    ("fable", "fable", "best"), ("claude-haiku-4-5", "claude-haiku-4-5",
+                                 "fast"),
+    ("claude-sonnet-4.5", "claude-sonnet-4.5", "default"),
+    ("claude-opus-4-7", "claude-opus-4-7", "best"),
+    # an unknown family counts as the costliest tier (cap fails closed)
+    ("claude-3-5-haiku-20241022", "claude-3-5-haiku-20241022", "best")])
+def test_resolve_model_claude(value, model, tier):
+    assert w.resolve_model(value, "claude") == (model, tier, None)
+
+
+def test_resolve_model_agy_only_default_tier():
+    assert w.resolve_model("default", "agy") == (None, "default", None)
+    for t in ("fast", "best"):
+        m, tier, why = w.resolve_model(t, "agy")
+        assert m is None and why == ("model tier %s is not available for "
+                                     "harness agy" % t)
+    assert w.resolve_model("opus", "agy")[2] == (
+        "harness agy takes no model flag (model 'opus'); use a model tier")
+
+
+def test_resolve_model_tier_override_from_config():
+    assert w.resolve_model("best", "claude", {"best": "fable"}) == \
+        ("fable", "best", None)
+    assert w.resolve_model("default", "claude", {"default": "sonnet"}) == \
+        ("sonnet", "default", None)
+    why = w.resolve_model("best", "claude", {"best": "gpt-5"})[2]
+    assert why == "model tier best maps to 'gpt-5', not a claude model"
+
+
+def test_session_flags_per_harness():
+    req = {"model": "opus", "effort": "high"}
+    assert w.session_flags(req) == ["--model", "opus", "--effort", "high"]
+    assert w.session_flags(req, "agy") == ["--effort", "high"]
+    assert w.session_flags({"model": None, "effort": None}, "claude") == []
+
+
+# ---- operator cap
+
+@pytest.mark.parametrize("model,tier,cap,allow,held", [
+    (None, None, "fast", (), False),
+    (None, "default", "fast", ("haiku",), False),  # no flag: always fine
+    ("haiku", "fast", "fast", (), False),
+    ("sonnet", "default", "fast", (), True),
+    ("opus", "best", "default", (), True),
+    ("opus", "best", "best", (), False),
+    ("opus", "best", None, ("sonnet",), True),
+    ("opus", "best", None, ("best",), False),  # a tier name in the list
+    ("sonnet", "default", "default", ("sonnet",), False),
+    ("sonnet", "default", "fast", ("sonnet",), True)])  # both must pass
+def test_model_cap_reason(model, tier, cap, allow, held):
+    assert (w.model_cap_reason(model, tier, cap, allow) is not None) == held
+
+
+def test_watcher_rejects_bad_max_model_tier(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, max_model_tier="huge")
+    with pytest.raises(ValueError):
+        mk()
+
+
+# ---- harness -> profile
+
+@pytest.mark.parametrize("profile,base", [
+    ("claude-cadence-claude", "claude-cadence"),
+    ("claude-cadence-agy", "claude-cadence"), ("plain", "plain"),
+    ("x-codex", "x-codex")])
+def test_profile_base(profile, base):
+    assert w.profile_base(profile) == base
+
+
+def test_harness_profile():
+    assert w.harness_profile("agy", "repo-claude") == "repo-agy"
+    assert w.harness_profile("claude", "repo-claude") == "repo-claude"
+    assert w.harness_profile("claude", "repo-agy") == "repo-claude"
+    assert w.harness_profile("agy", "repo-claude",
+                             {"profile_agy": "agy-agent"}) == "agy-agent"
+    # own profile mapped by config runs agy: llm:agy keeps it
+    assert w.harness_profile("agy", "odd", {}, own_harness="agy") == "odd"
+
+
+# ---- repo config
+
+def _write(d, name, text):
+    (d / name).write_text(text)
+
+
+def test_read_watcher_config_keys_and_fences(tmp_path):
+    _write(tmp_path, "CLAUDE.md", "\n".join([
+        "# X", "```", "## Ticket Watcher", "default_llm: codex", "```",
+        "## Ticket Watcher", "default_llm: agy  # comment",
+        "default_model_lead: best", "default_effort: high",
+        "profile_agy: agy-agent", "tier_best_claude: fable",
+        "unknown_key: 1", "default_llm: claude", "  default_model: fast",
+        "## Next", "default_effort: low"]))
+    name, cfg = w.read_watcher_config(str(tmp_path))
+    assert name == "CLAUDE.md"
+    assert cfg == {"default_llm": "agy", "default_model_lead": "best",
+                   "default_effort": "high", "profile_agy": "agy-agent",
+                   "tier_best_claude": "fable"}
+
+
+def test_read_watcher_config_falls_back_to_agents_md(tmp_path):
+    _write(tmp_path, "CLAUDE.md", "## Ticket Provider\nprovider: github\n")
+    _write(tmp_path, "AGENTS.md", "## Ticket Watcher\ndefault_llm: agy\n")
+    assert w.read_watcher_config(str(tmp_path)) == (
+        "AGENTS.md", {"default_llm": "agy"})
+    assert w.read_watcher_config(str(tmp_path / "missing")) == (None, {})
+
+
+def test_session_defaults_mode_specific_wins():
+    cfg = {"default_model": "fast", "default_model_lead": "best",
+           "default_llm_refine": "agy", "default_effort": "low"}
+    assert w.session_defaults(cfg, "lead") == {"model": "best",
+                                               "effort": "low"}
+    assert w.session_defaults(cfg, "refine") == {
+        "llm": "agy", "model": "fast", "effort": "low"}
+
+
+# ---- launches
+
+@pytest.mark.parametrize("mode", ["refine", "lead"])
+def test_llm_agy_label_resolves_profile_without_profile_label(tmp_path, mode):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path, mode)
+    iss.set(2, _BACK[mode], labels=["llm:agy", "effort:high"])
+    wt.tick()
+    assert hub.create_calls == [("box", "p-agy", "PID-%s-2" % mode,
+                                 "/%s 2" % mode, ["--effort", "high", "-i"])]
+    tr = wt.s["tracked"]["2"]
+    assert (tr["host"], tr["profile"], tr["harness"]) == ("box", "p-agy",
+                                                          "agy")
+    assert "launched #2 as PID-%s-2 (s1) on box, profile p-agy, harness " \
+        "agy, model default, effort high" % mode in logs
+
+
+def test_llm_claude_on_claude_watcher_is_the_plain_launch(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    iss.set(2, "BACKLOG", labels=["llm:claude"])
+    wt.tick()
+    assert hub.create_calls == [("mac", "p-claude", "PID-refine-2",
+                                 "/refine 2", None)]
+    assert not hasattr(hub, "agents_calls")  # no /agents lookup
+
+
+def test_llm_claude_from_agy_watcher_picks_claude_profile(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path, profile="p-agy")
+    hub.agents_list[0]["profiles"]["p-agy"] = {"repo": "own/repo",
+                                               "type": "agent"}
+    iss.set(2, "BACKLOG", labels=["llm:claude", "model:best"])
+    wt.tick()
+    assert hub.create_calls == [("mac", "p-claude", "PID-refine-2",
+                                 "/refine 2", ["--model", "opus"])]
+    assert any(m.endswith("harness claude, model opus (tier best)")
+               for m in logs)
+
+
+def test_llm_conflicting_profile_held(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    iss.set(2, "BACKLOG", labels=["llm:agy", "profile:alt"])
+    wt.tick()
+    assert hub.created == []
+    assert "#2 held: invalid session labels (llm:agy conflicts with profile " \
+        "alt (harness claude))" in logs
+
+
+def test_llm_matching_profile_label_launches(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    iss.set(2, "BACKLOG", labels=["llm:agy", "profile:p-agy", "host:box"])
+    wt.tick()
+    assert hub.create_calls[0][:2] == ("box", "p-agy")
+
+
+def test_llm_profile_missing_everywhere_held(tmp_path):
+    mk, wt, iss, hub, clk, logs = _labeled(tmp_path, hub_cls=MultiHub)
+    iss.set(2, "BACKLOG", labels=["llm:agy"])
+    wt.tick()
+    assert hub.created == []
+    assert "#2 held: invalid session labels (profile p-agy is unknown)" \
+        in logs
+
+
+def test_llm_host_label_without_profile_held(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    iss.set(2, "BACKLOG", labels=["llm:agy", "host:mac"])
+    wt.tick()
+    assert hub.created == []
+    assert "#2 held: invalid session labels (host mac has no profile p-agy)" \
+        in logs
+
+
+def test_llm_agy_model_tier_held_and_default_tier_ok(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    iss.set(2, "BACKLOG", labels=["llm:agy", "model:best"])
+    iss.set(3, "BACKLOG", labels=["llm:agy", "model:default"])
+    wt.tick()
+    assert [c[2] for c in hub.create_calls] == ["PID-refine-3"]
+    assert hub.create_calls[0][4] == ["-i"]
+    assert "#2 held: invalid session labels (model tier best is not " \
+        "available for harness agy)" in logs
+
+
+def test_model_tier_label_on_claude(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    iss.set(2, "BACKLOG", labels=["model:fast"])
+    iss.set(3, "BACKLOG", labels=["model:default"])
+    wt.tick()
+    assert [c[4] for c in hub.create_calls] == [["--model", "haiku"], None]
+
+
+def test_agy_profile_mapped_by_repo_config(tmp_path):
+    cfg = {"profile_agy": "agy-agent"}
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path, watcher_config=cfg)
+    iss.set(2, "BACKLOG", labels=["llm:agy"])
+    iss.set(3, "BACKLOG", labels=["profile:agy-agent"])
+    wt.tick()
+    assert [c[:2] + (c[4],) for c in hub.create_calls] == [
+        ("box", "agy-agent", ["-i"]), ("box", "agy-agent", ["-i"])]
+    # The screen is read as agy although the name does not end in -agy.
+    assert wt.s["tracked"]["2"]["harness"] == "agy"
+    assert wt.s["tracked"]["3"]["harness"] == "agy"
+    assert wt.harness_of("agy-agent") == "agy"
+
+
+def test_old_tracked_entry_harness_from_profile(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path)
+    wt._track(9, "sx", "PID-refine-9", host="box", profile="p-agy")
+    assert wt.s["tracked"]["9"]["harness"] == "agy"
+
+
+# ---- repo defaults and precedence
+
+def test_repo_default_llm_moves_unlabeled_ticket(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(
+        tmp_path, watcher_config={"default_llm": "agy"})
+    iss.set(2, "BACKLOG")
+    iss.set(3, "BACKLOG", labels=["llm:claude"])  # label beats the default
+    iss.set(4, "BACKLOG", labels=["profile:alt"])  # so does a profile label
+    wt.tick()
+    assert [c[:3] for c in hub.create_calls] == [
+        ("box", "p-agy", "PID-refine-2"), ("mac", "p-claude", "PID-refine-3"),
+        ("box", "alt", "PID-refine-4")]
+
+
+def test_repo_default_mode_specific(tmp_path):
+    cfg = {"default_llm_lead": "agy", "default_effort_refine": "low"}
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path, watcher_config=cfg)
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    assert hub.create_calls == [("mac", "p-claude", "PID-refine-2",
+                                 "/refine 2", ["--effort", "low"])]
+
+
+def test_repo_default_model_label_wins_and_tier_map(tmp_path):
+    cfg = {"default_model": "best", "tier_best_claude": "fable",
+           "default_effort": "medium"}
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path, watcher_config=cfg)
+    iss.set(2, "BACKLOG")
+    iss.set(3, "BACKLOG", labels=["model:sonnet", "effort:low"])
+    wt.tick()
+    assert [c[4] for c in hub.create_calls] == [
+        ["--model", "fable", "--effort", "medium"],
+        ["--model", "sonnet", "--effort", "low"]]
+
+
+def test_repo_default_model_skipped_on_harness_without_it(tmp_path):
+    # A vendor-model default only reaches tickets whose harness takes it.
+    cfg = {"default_model": "sonnet"}
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path, watcher_config=cfg)
+    iss.set(2, "BACKLOG", labels=["llm:agy"])
+    wt.tick()
+    assert hub.create_calls[0][1:] == ("p-agy", "PID-refine-2", "/refine 2",
+                                       ["-i"])
+
+
+@pytest.mark.parametrize("cfg,why", [
+    ({"default_llm": "codex"}, "repo default_llm 'codex' is not supported"),
+    ({"default_effort": "ultra"}, "repo default_effort 'ultra' not allowed"),
+    ({"default_llm": "agy", "profile_agy": "bad name!"},
+     "repo profile_agy 'bad name!' not allowed")])
+def test_bad_repo_default_holds(tmp_path, cfg, why):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path, watcher_config=cfg)
+    iss.set(2, "BACKLOG")
+    wt.tick()
+    assert hub.created == []
+    assert "#2 held: invalid session labels (%s)" % why in logs
+
+
+# ---- cap applied to labels and defaults
+
+def test_cap_holds_label_above_tier_and_allows_below(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path, max_model_tier="default")
+    iss.set(2, "BACKLOG", labels=["model:opus"])
+    iss.set(3, "BACKLOG", labels=["model:best"])
+    iss.set(4, "BACKLOG", labels=["model:sonnet"])
+    iss.set(5, "BACKLOG")
+    wt.tick()
+    assert [c[2] for c in hub.create_calls] == ["PID-refine-4",
+                                                "PID-refine-5"]
+    assert "#2 held: invalid session labels (model opus (tier best) is " \
+        "above the operator cap (tier default))" in logs
+    assert any(m.startswith("#3 held:") and "above the operator cap" in m
+               for m in logs)
+
+
+def test_cap_applies_to_repo_default(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(
+        tmp_path, max_model_tier="fast",
+        watcher_config={"default_model": "best"})
+    iss.set(2, "BACKLOG")
+    iss.set(3, "BACKLOG", labels=["model:fast"])  # the label replaces it
+    wt.tick()
+    assert [c[2:] for c in hub.create_calls] == [
+        ("PID-refine-3", "/refine 3", ["--model", "haiku"])]
+    assert any(m.startswith("#2 held:") for m in logs)
+
+
+def test_allow_model_list(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path, allow_models=["sonnet"])
+    iss.set(2, "BACKLOG", labels=["model:haiku"])
+    iss.set(3, "BACKLOG", labels=["model:sonnet"])
+    wt.tick()
+    assert [c[2] for c in hub.create_calls] == ["PID-refine-3"]
+    assert "#2 held: invalid session labels (model haiku is not in the " \
+        "operator's allowed models (sonnet))" in logs
+
+
+# ---- orphan relaunch and adoption follow the resolved harness
+
+def test_orphan_relaunch_uses_current_llm_label(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path, "lead", orphan_grace=0)
+    iss.set(5, "IN_PROGRESS", labels=["llm:agy"])
+    for _ in range(3):
+        wt.tick()
+    assert hub.create_calls == [("box", "p-agy", "PID-lead-5", "/lead 5",
+                                 ["-i"])]
+    assert ("sessions_strict", "box") in hub.ops
+
+
+def _adopt_llm(tmp_path, labels, host, profile, cfg=None):
+    mk, iss, hub, clk, logs = make(tmp_path, mode="lead", hub_cls=LlmHub,
+                                   watcher_config=cfg)
+    iss.set(7, "IN_PROGRESS", labels=labels)
+    sid = hub.add_on(host, "PID-lead-7", agent_profile=profile)
+    wt = mk()
+    wt.tick()
+    return wt, hub, logs, sid
+
+
+def test_adoption_follows_llm_label(tmp_path):
+    wt, hub, logs, sid = _adopt_llm(tmp_path, ["llm:agy"], "box", "p-agy")
+    tr = wt.s["tracked"]["7"]
+    assert tr["sid"] == sid and tr["harness"] == "agy"
+    assert hub.created == []
+
+
+def test_adoption_rejects_other_harness_session(tmp_path):
+    wt, hub, logs, sid = _adopt_llm(tmp_path, ["llm:agy"], "box", "p-claude")
+    assert wt.s["tracked"] == {}
+    assert any("profile 'p-claude' is not p-agy, not adopted" in m
+               for m in logs)
+
+
+def test_adoption_follows_repo_default_llm(tmp_path):
+    wt, hub, logs, sid = _adopt_llm(tmp_path, [], "box", "p-agy",
+                                    cfg={"default_llm": "agy"})
+    assert wt.s["tracked"]["7"]["profile"] == "p-agy"
+
+
+# ---- CLI
+
+def test_cli_model_cap_flags_parse():
+    a = w.build_parser().parse_args([
+        "--mode", "lead", "--max-model-tier", "default",
+        "--allow-model", "sonnet", "--allow-model", "fast"])
+    assert a.max_model_tier == "default"
+    assert a.allow_model == ["sonnet", "fast"]
+    with pytest.raises(SystemExit):
+        w.build_parser().parse_args(["--max-model-tier", "huge"])
