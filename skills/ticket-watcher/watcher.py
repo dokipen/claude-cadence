@@ -1571,7 +1571,11 @@ def resolve_model(value, harness, tiers=None):
         if not h.model_flag or not h.model_ok(model):
             return None, value, ("model tier %s maps to %r, not a %s model"
                                  % (value, _clip(model), harness))
-        return model, value, None
+        # A repo remap (`tier_fast_claude: opus`) must not slip a costlier
+        # model past the cap: the tier for the cap is the higher of the
+        # label's tier and the mapped model's own (#868 review).
+        own = h.model_tier(model)
+        return model, max(value, own, key=tier_rank), None
     if not h.model_flag:
         return None, None, ("harness %s takes no model flag (model %r); use "
                             "a model tier" % (harness, _clip(value)))
@@ -1581,20 +1585,35 @@ def resolve_model(value, harness, tiers=None):
     return value, h.model_tier(value), None
 
 
-def model_cap_reason(model, tier, max_tier=None, allow_models=()):
+def model_cap_reason(model, tier, max_tier=None, allow_models=(),
+                     harness=CLAUDE, tier_label=None):
     """Hold reason when the resolved model exceeds the operator cap (#868),
-    else None. No model flag (the profile's own model) is always allowed.
-    --max-model-tier caps the tier; --allow-model lists the only models
-    (and tier names) a ticket may pick. Both apply when both are set."""
+    else None. No model flag (the profile's own model, which the operator
+    configured) is always allowed. --max-model-tier caps the tier (for a
+    tier label, the higher of it and the mapped model's tier: see
+    resolve_model); --allow-model lists the only models a ticket may pick.
+    A tier name in that list allows the tier only at the harness's built-in
+    mapping, so a repo remap of the tier is not covered by it. Both apply
+    when both are set."""
     if model is None and tier in (None, "default"):
         return None
     if max_tier and tier is not None and tier_rank(tier) > tier_rank(max_tier):
         return ("model %s (tier %s) is above the operator cap (tier %s)"
                 % (_clip(model or tier), tier, max_tier))
-    if allow_models and model not in allow_models \
-            and tier not in allow_models:
+    if allow_models and model not in allow_models and not (
+            tier_label in allow_models
+            and HARNESSES[harness].tiers.get(tier_label) == model):
         return ("model %s is not in the operator's allowed models (%s)"
                 % (_clip(model or tier), ", ".join(sorted(allow_models))))
+    return None
+
+
+def effort_cap_reason(effort, max_effort=None):
+    """Hold reason when `effort` is above the operator's --max-effort."""
+    if effort and max_effort and \
+            SESSION_EFFORTS.index(effort) > SESSION_EFFORTS.index(max_effort):
+        return ("effort %s is above the operator cap (effort %s)"
+                % (effort, max_effort))
     return None
 
 
@@ -1619,7 +1638,10 @@ def harness_profile(harness, own_profile, config=None, own_harness=None):
         return cfg
     if (own_harness or harness_of(own_profile)) == harness:
         return own_profile
-    return "%s-%s" % (profile_base(own_profile), harness)
+    base = profile_base(own_profile)
+    if not base or base in HARNESSES:  # a bare `agy` / `claude` profile
+        return harness
+    return "%s-%s" % (base, harness)
 
 
 # Keys of the repo's `## Ticket Watcher` section (#868).
@@ -1868,7 +1890,8 @@ class Watcher:
                  self_login=None, hold=DEFAULT_HOLD, local_work=None,
                  activity_window=30, repo=None, selfcheck=None,
                  reexec_on_update=False, allow_profiles=(),
-                 watcher_config=None, max_model_tier=None, allow_models=()):
+                 watcher_config=None, max_model_tier=None, allow_models=(),
+                 max_effort=None):
         # profile: labels beyond our own repo's profiles (#822)
         self.allow_profiles = set(allow_profiles)
         # The repo's `## Ticket Watcher` keys (#868): harness -> profile
@@ -1881,6 +1904,10 @@ class Watcher:
                              % (", ".join(MODEL_TIERS), max_model_tier))
         self.max_model_tier = max_model_tier
         self.allow_models = set(allow_models)
+        if max_effort is not None and max_effort not in SESSION_EFFORTS:
+            raise ValueError("max_effort must be one of %s, got %r"
+                             % (", ".join(SESSION_EFFORTS), max_effort))
+        self.max_effort = max_effort
         # selfcheck: StaleCheck (or None); logs CODE UPDATED / CWD GONE (#773)
         self.selfcheck = selfcheck
         self.reexec_on_update = reexec_on_update
@@ -2047,13 +2074,19 @@ class Watcher:
             raise self._agents
         return self._agents
 
+    def _mapped_harnesses(self, profile):
+        return [h for h in sorted(HARNESSES) if profile
+                and self.watcher_config.get("profile_" + h) == profile]
+
     def harness_of(self, profile):
         """The harness a profile runs (#868): the one whose
         `profile_<harness>:` the repo's Ticket Watcher section maps to it,
-        else by its name (harness_of: `agy`/`*-agy` is agy)."""
-        for h in sorted(HARNESSES):
-            if profile and self.watcher_config.get("profile_" + h) == profile:
-                return h
+        else by its name (harness_of: `agy`/`*-agy` is agy). A profile the
+        repo maps to two harnesses is held in _target; here the name rule
+        decides."""
+        mapped = self._mapped_harnesses(profile)
+        if len(mapped) == 1:
+            return mapped[0]
         return harness_of(profile)
 
     def _target(self, t):
@@ -2093,24 +2126,36 @@ class Watcher:
                               % (harness, _clip(profile))]
         if harness not in HARNESSES:
             return None, ["harness %s is not supported" % harness]
+        if len(self._mapped_harnesses(profile)) > 1:
+            return None, ["repo maps profile %s to more than one harness (%s)"
+                          % (profile, ", ".join(
+                              self._mapped_harnesses(profile)))]
         model = tier = None
         mval = req.get("model") or dflt.get("model")
+        if mval and "model" not in req and not _model_syntax_ok(mval):
+            # No harness takes it (a typo): hold, as a bad default_effort
+            # does, rather than run the profile's model unnoticed.
+            return None, ["repo default_model %r not allowed" % _clip(mval)]
         if mval:
             tiers = {x: cfg["tier_%s_%s" % (x, harness)] for x in MODEL_TIERS
                      if cfg.get("tier_%s_%s" % (x, harness))}
             model, tier, why = resolve_model(mval, harness, tiers)
             if why and "model" in req:
                 return None, [why]
-            if why:  # a repo default this harness cannot take: no flag
+            if why:  # a valid default this harness cannot take: no flag
                 model = tier = None
-            why = model_cap_reason(model, tier, self.max_model_tier,
-                                   self.allow_models)
+            why = model_cap_reason(
+                model, tier, self.max_model_tier, self.allow_models,
+                harness, mval if mval in MODEL_TIERS else None)
             if why:
                 return None, [why]
         effort = req.get("effort") or dflt.get("effort")
         if effort and effort not in SESSION_EFFORTS:  # only a repo default
             return None, ["repo default_effort %r not allowed"
                           % _clip(effort)]
+        why = effort_cap_reason(effort, self.max_effort)
+        if why:
+            return None, [why]
         flags = session_flags({"model": model, "effort": effort}, harness)
         tgt = {"manual": False, "host": self.host, "profile": profile,
                "harness": harness, "flags": flags, "model": model,
@@ -4768,7 +4813,13 @@ def build_parser(cls=argparse.ArgumentParser):
     ap.add_argument("--max-model-tier", choices=list(MODEL_TIERS),
                     help="operator cap (#868): a ticket label or repo default "
                          "may not pick a model above this tier (fast < "
-                         "default < best); such tickets are held")
+                         "default < best); such tickets are held. Caps only "
+                         "the models a ticket picks with a flag: no model "
+                         "flag runs the profile's own model")
+    ap.add_argument("--max-effort", choices=list(SESSION_EFFORTS),
+                    help="operator cap (#868): a ticket label or repo default "
+                         "may not set a higher effort (low < medium < high < "
+                         "xhigh < max); such tickets are held")
     ap.add_argument("--allow-model", action="append", default=[],
                     metavar="NAME",
                     help="operator allow-list (#868): the only models (or "
@@ -4879,15 +4930,17 @@ def main(argv=None):
                 allow_profiles=args.allow_profile,
                 watcher_config=watcher_cfg,
                 max_model_tier=args.max_model_tier,
-                allow_models=args.allow_model)
+                allow_models=args.allow_model,
+                max_effort=args.max_effort)
     if cfg_file:
         w.log("session config from %s: %s" % (cfg_file, ", ".join(
             "%s=%s" % (k, _log_safe(v)) for k, v in sorted(watcher_cfg.items()))
             or "no keys"))
-    if args.max_model_tier or args.allow_model:
-        w.log("operator model cap: max tier %s, allowed models %s"
-              % (args.max_model_tier or "none",
-                 ", ".join(args.allow_model) or "any"))
+    if args.max_model_tier or args.allow_model or args.max_effort:
+        w.log("operator model cap: max tier %s, allowed models %s, max "
+              "effort %s" % (args.max_model_tier or "none",
+                             ", ".join(args.allow_model) or "any",
+                             args.max_effort or "none"))
     w.log("watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds"
           % (project, args.mode, host, profile, prefix, w.max, args.poll))
     if "/.worktrees/" in os.getcwd() + "/":

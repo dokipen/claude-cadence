@@ -6363,7 +6363,7 @@ ACTIONABLE = {
 INFORMATIONAL = {
     "watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds",
     "session config from %s: %s",
-    "operator model cap: max tier %s, allowed models %s",
+    "operator model cap: max tier %s, allowed models %s, max effort %s",
     "baseline (not launched): %s",
     "baseline: %d existing %s tickets queued: %s",
     "restart: %d existing %s tickets never launched, queued: %s",
@@ -9600,19 +9600,23 @@ def test_session_flags_per_harness():
 
 # ---- operator cap
 
-@pytest.mark.parametrize("model,tier,cap,allow,held", [
-    (None, None, "fast", (), False),
-    (None, "default", "fast", ("haiku",), False),  # no flag: always fine
-    ("haiku", "fast", "fast", (), False),
-    ("sonnet", "default", "fast", (), True),
-    ("opus", "best", "default", (), True),
-    ("opus", "best", "best", (), False),
-    ("opus", "best", None, ("sonnet",), True),
-    ("opus", "best", None, ("best",), False),  # a tier name in the list
-    ("sonnet", "default", "default", ("sonnet",), False),
-    ("sonnet", "default", "fast", ("sonnet",), True)])  # both must pass
-def test_model_cap_reason(model, tier, cap, allow, held):
-    assert (w.model_cap_reason(model, tier, cap, allow) is not None) == held
+@pytest.mark.parametrize("model,tier,cap,allow,label,held", [
+    (None, None, "fast", (), None, False),
+    (None, "default", "fast", ("haiku",), "default", False),  # no flag
+    ("haiku", "fast", "fast", (), None, False),
+    ("sonnet", "default", "fast", (), None, True),
+    ("opus", "best", "default", (), None, True),
+    ("opus", "best", "best", (), None, False),
+    ("opus", "best", None, ("sonnet",), None, True),
+    # a tier name in the list allows that tier at its built-in mapping only
+    ("opus", "best", None, ("best",), "best", False),
+    ("opus", "best", None, ("best",), None, True),  # model:opus, not a tier
+    ("opus", "best", None, ("fast",), "fast", True),  # fast remapped to opus
+    ("sonnet", "default", "default", ("sonnet",), None, False),
+    ("sonnet", "default", "fast", ("sonnet",), None, True)])  # both apply
+def test_model_cap_reason(model, tier, cap, allow, label, held):
+    why = w.model_cap_reason(model, tier, cap, allow, "claude", label)
+    assert (why is not None) == held
 
 
 def test_watcher_rejects_bad_max_model_tier(tmp_path):
@@ -9938,3 +9942,113 @@ def test_cli_model_cap_flags_parse():
     assert a.allow_model == ["sonnet", "fast"]
     with pytest.raises(SystemExit):
         w.build_parser().parse_args(["--max-model-tier", "huge"])
+
+
+# ---- review fixes (#868): remapped tiers, effort cap, bad defaults
+
+def test_tier_remap_counts_mapped_model_tier():
+    # tier_fast_claude: opus must not pass a `fast` cap
+    assert w.resolve_model("fast", "claude", {"fast": "opus"}) == \
+        ("opus", "best", None)
+    assert w.resolve_model("best", "claude", {"best": "haiku"}) == \
+        ("haiku", "best", None)  # the label's tier stays the floor
+
+
+def test_tier_remap_held_by_cap(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(
+        tmp_path, max_model_tier="fast",
+        watcher_config={"tier_fast_claude": "opus",
+                        "tier_default_claude": "claude-opus-4-7",
+                        "default_model": "default"})
+    iss.set(2, "BACKLOG", labels=["model:fast"])
+    iss.set(3, "BACKLOG")  # the repo default maps to opus too
+    wt.tick()
+    assert hub.created == []
+    assert "#2 held: invalid session labels (model opus (tier best) is " \
+        "above the operator cap (tier fast))" in logs
+    assert any(m.startswith("#3 held:") and "above the operator cap" in m
+               for m in logs)
+
+
+def test_allow_list_tier_name_not_widened_by_remap(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(
+        tmp_path, allow_models=["fast"],
+        watcher_config={"tier_fast_claude": "opus"})
+    iss.set(2, "BACKLOG", labels=["model:fast"])
+    wt.tick()
+    assert hub.created == []
+    assert "#2 held: invalid session labels (model opus is not in the " \
+        "operator's allowed models (fast))" in logs
+
+
+def test_allow_list_tier_name_allows_builtin_mapping(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path, allow_models=["fast"])
+    iss.set(2, "BACKLOG", labels=["model:fast"])
+    iss.set(3, "BACKLOG", labels=["model:haiku"])  # a name, not the tier
+    wt.tick()
+    assert [c[2:] for c in hub.create_calls] == [
+        ("PID-refine-2", "/refine 2", ["--model", "haiku"])]
+
+
+@pytest.mark.parametrize("effort,cap,held", [
+    ("high", "high", False), ("xhigh", "high", True), ("low", "low", False),
+    ("max", None, False), (None, "low", False)])
+def test_effort_cap_reason(effort, cap, held):
+    assert (w.effort_cap_reason(effort, cap) is not None) == held
+
+
+def test_effort_cap_holds_label_and_default(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(
+        tmp_path, max_effort="medium",
+        watcher_config={"default_effort": "max"})
+    iss.set(2, "BACKLOG", labels=["effort:high"])
+    iss.set(3, "BACKLOG")
+    iss.set(4, "BACKLOG", labels=["effort:low"])
+    wt.tick()
+    assert [c[2:] for c in hub.create_calls] == [
+        ("PID-refine-4", "/refine 4", ["--effort", "low"])]
+    assert "#2 held: invalid session labels (effort high is above the " \
+        "operator cap (effort medium))" in logs
+    assert any(m.startswith("#3 held:") and "effort max" in m for m in logs)
+
+
+def test_watcher_rejects_bad_max_effort(tmp_path):
+    mk, iss, hub, clk, logs = make(tmp_path, max_effort="huge")
+    with pytest.raises(ValueError):
+        mk()
+
+
+def test_repo_default_model_typo_holds(tmp_path):
+    mk, wt, iss, hub, clk, logs = _llm(
+        tmp_path, watcher_config={"default_model": "opsu"})
+    iss.set(2, "BACKLOG")
+    iss.set(3, "BACKLOG", labels=["model:sonnet"])  # a label replaces it
+    wt.tick()
+    assert [c[2] for c in hub.create_calls] == ["PID-refine-3"]
+    assert "#2 held: invalid session labels (repo default_model 'opsu' " \
+        "not allowed)" in logs
+
+
+@pytest.mark.parametrize("own,harness,want", [
+    ("agy", "claude", "claude"), ("claude", "agy", "agy"),
+    ("claude", "claude", "claude")])
+def test_harness_profile_bare_names(own, harness, want):
+    assert w.harness_profile(harness, own) == want
+
+
+def test_profile_mapped_to_two_harnesses_held(tmp_path):
+    cfg = {"profile_agy": "alt", "profile_claude": "alt"}
+    mk, wt, iss, hub, clk, logs = _llm(tmp_path, watcher_config=cfg)
+    iss.set(2, "BACKLOG", labels=["llm:agy"])
+    wt.tick()
+    assert hub.created == []
+    assert "#2 held: invalid session labels (repo maps profile alt to more " \
+        "than one harness (agy, claude))" in logs
+    assert wt.harness_of("alt") == "claude"  # name rule, never agy
+
+
+def test_cli_max_effort_flag():
+    a = w.build_parser().parse_args(["--max-effort", "high"])
+    assert a.max_effort == "high"
+    with pytest.raises(SystemExit):
+        w.build_parser().parse_args(["--max-effort", "ultra"])

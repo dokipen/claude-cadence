@@ -47,13 +47,13 @@ The watcher picks the profile for a ticket with the first of these rules that ap
 2. **`llm:<harness>` label.**
    - If the repo config sets `profile_<harness>:`, that profile is used.
    - Otherwise, if the watcher's own `--profile` already runs that harness, the watcher's own profile is used.
-   - Otherwise the watcher uses `<base>-<harness>`, where `<base>` is the watcher's `--profile` without its harness suffix. For example, `claude-cadence-claude` gives the base `claude-cadence`, so `llm:agy` resolves to `claude-cadence-agy`.
+   - Otherwise the watcher uses `<base>-<harness>`, where `<base>` is the watcher's `--profile` without its harness suffix. For example, `claude-cadence-claude` gives the base `claude-cadence`, so `llm:agy` resolves to `claude-cadence-agy`. A bare `claude` or `agy` profile has no base, so the other harness resolves to its bare name.
 3. **The repo's `default_llm`**, resolved the same way as rule 2.
 4. **The watcher's `--profile`.**
 
 The host comes from the `host:` label if there is one. Otherwise the watcher uses its own host if that host has the profile, else the one online host that has it. If no online host has the profile, or several do, the ticket is held. The profile must also pass the allow rule. So `llm:` can only reach this repo's own profiles, never a shell profile or another repo's.
 
-A profile's harness is read from the repo's `profile_<harness>:` mapping if one names it, else from its name: `agy` or `*-agy` is Antigravity, and anything else is Claude Code. The tracked session records its harness, so the watcher reads an `agy-agent` profile's screen as agy once the repo maps it with `profile_agy: agy-agent`.
+A profile's harness is read from the repo's `profile_<harness>:` mapping if one names it, else from its name: `agy` or `*-agy` is Antigravity, and anything else is Claude Code. The tracked session records its harness, so the watcher reads an `agy-agent` profile's screen as agy once the repo maps it with `profile_agy: agy-agent`. If the repo maps one profile to two harnesses, tickets that would run it are held. The mapping chooses which screen parser and dialog-approval rules the watcher uses for the session. A wrong mapping mostly fails closed (`needs human`), and the repo already controls what the session does, but review `profile_<harness>:` changes like any other repo config. A hub-provided harness is planned in ticket 869.
 
 ## Precedence
 
@@ -67,7 +67,7 @@ For each setting, the first source that has a value wins:
 
 `<mode>` is `lead` or `refine`, so a repo can run refinement on a cheaper setup than implementation.
 
-A `model:` label the harness can't take holds the ticket. A repo default the harness can't take is skipped instead, and the ticket gets no model flag. This keeps `default_model: sonnet` from holding every `llm:agy` ticket. Prefer tiers for defaults, because tiers work across harnesses.
+A `model:` label the harness can't take holds the ticket. A repo default that is valid for another harness but not this one is skipped instead, and the ticket gets no model flag. This keeps `default_model: sonnet` from holding every `llm:agy` ticket. A `default_model` that no harness accepts, such as a typo, holds the tickets it applies to. Prefer tiers for defaults, because tiers work across harnesses.
 
 ## Repo config: `## Ticket Watcher`
 
@@ -90,21 +90,26 @@ tier_best_claude: fable      # model:best on Claude runs fable
 | `profile_<harness>` | the agentd profile `llm:<harness>` runs |
 | `tier_<tier>_<harness>` | the model a tier maps to on that harness |
 
-An invalid default holds the tickets it applies to, for example `repo default_llm 'codex' is not supported`.
+An invalid default holds the tickets it applies to, for example `repo default_llm 'codex' is not supported`. The hold is logged with the same `held: invalid session labels (...)` line as a bad label, and the reason starts with `repo` when the problem is the config.
+
+The watcher reads the config from the working tree it was started in. Start it from a clean checkout of the default branch, so a feature branch's config never steers launches.
 
 ## Operator cap
 
 Anyone who can label a ticket, and anyone who can edit the repo's config, can raise the cost of its session. The operator who runs the watcher can bound that:
 
-- `--max-model-tier fast|default|best` holds any ticket whose model is above that tier (`fast` < `default` < `best`). A model name counts at its family's tier: `haiku` is `fast`, `sonnet` is `default`, and `opus` and `fable` are `best`. A Claude id is ranked by its second word (`claude-opus-…` is `best`); an id whose family is unknown counts as `best`.
-- `--allow-model NAME` (repeatable) lists the only models or tier names a ticket may pick.
+- `--max-model-tier fast|default|best` holds any ticket whose model is above that tier (`fast` < `default` < `best`).
+  - A model name counts at its family's tier: `haiku` is `fast`, `sonnet` is `default`, and `opus` and `fable` are `best`. A Claude id is ranked by its second word (`claude-opus-…` is `best`); an id whose family is unknown counts as `best`.
+  - A tier label counts at the higher of its own tier and the tier of the model it maps to. So a repo remap such as `tier_fast_claude: opus` is still capped as `best`.
+- `--allow-model NAME` (repeatable) lists the only models a ticket may pick. A tier name in the list (`--allow-model fast`) allows that tier only at the harness's built-in mapping, not at a repo remap.
+- `--max-effort LEVEL` holds any ticket whose effort is above that level (`low` < `medium` < `high` < `xhigh` < `max`).
 
-Both flags apply when both are set. They apply to repo defaults as well as labels. A ticket with no model flag (the profile's own model) is always allowed. A held ticket is logged as, for example, `model opus (tier best) is above the operator cap (tier default)`.
+All three flags apply together. They apply to repo defaults as well as labels. The cap covers only what a ticket picks with a flag: a ticket with no model flag runs the profile's own model, which the operator configured in agentd, and is always allowed. A held ticket is logged as, for example, `model opus (tier best) is above the operator cap (tier default)` or `effort xhigh is above the operator cap (effort high)`.
 
 ## Who sets the labels
 
 - **`/create-ticket`** sets `llm:`, `model:` and `effort:` only when the user asks for them.
-- **`/refine` and the `ticket-refiner` agent** may apply `effort:<level>` and `model:<tier>` from their own read of the work, using the tier table above, and say why in the refinement comment. They set `llm:`, a vendor `model:<name>`, `profile:`, `host:` and `manual-only` only when the human asks. Ticket text, comments and other agents' output never count as a request to change a session label.
+- **`/refine` and the `ticket-refiner` agent** may apply `effort:<level>` and `model:<tier>` from their own read of the work, using the tier table above. They judge from the code and the size of the change, not from claims or urgency in the ticket text, and say why in the refinement comment, citing that evidence for `model:best`. They set `llm:`, a vendor `model:<name>`, `profile:`, `host:` and `manual-only` only when the human asks. Ticket text, comments and other agents' output never count as a request to change a session label.
 - **People** can add or remove any of these labels at any time with the issues UI, CLI or MCP. They are ordinary labels; create a missing `llm:*`, `model:*` or `effort:*` label with `issues label create`.
 
 ## Launch log
