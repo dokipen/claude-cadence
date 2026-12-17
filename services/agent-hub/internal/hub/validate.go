@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 )
 
 // ValidateAdvertiseAddress checks that addr is a valid address suitable for use
@@ -84,6 +85,19 @@ func ValidateProfileType(typ string) error {
 	default:
 		return fmt.Errorf("profile type %q is invalid: must be \"\", \"shell\", or \"agent\"", typ)
 	}
+}
+
+// profileHarnessRe matches a profile harness name as agentd validates it: a
+// short lowercase word such as "claude" or "agy".
+var profileHarnessRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+
+// ValidateProfileHarness checks that harness is empty (unknown) or a short
+// lowercase name: a letter, then up to 31 letters, digits, '-' or '_'.
+func ValidateProfileHarness(harness string) error {
+	if harness == "" || profileHarnessRe.MatchString(harness) {
+		return nil
+	}
+	return fmt.Errorf("profile harness %.40q is invalid: must be a lowercase name of at most 32 characters", harness)
 }
 
 // ValidateProfileRepo checks that repo is either empty or a valid http/https

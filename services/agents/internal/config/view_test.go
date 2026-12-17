@@ -227,3 +227,19 @@ func TestRedactedScrubsURLUserinfo(t *testing.T) {
 		t.Errorf("leaked: %s", b)
 	}
 }
+
+// The config view shows the stored harness setting (#869), not the
+// inferred one: it mirrors the file.
+func TestRedactedIncludesProfileHarness(t *testing.T) {
+	cfg := &Config{Profiles: map[string]Profile{
+		"set":   {Command: "bwrap -- agy", Harness: "agy"},
+		"unset": {Command: "claude"},
+	}}
+	profiles := cfg.Redacted()["profiles"].(map[string]any)
+	if got := profiles["set"].(map[string]any)["harness"]; got != "agy" {
+		t.Errorf("set: harness = %v, want agy", got)
+	}
+	if got := profiles["unset"].(map[string]any)["harness"]; got != "" {
+		t.Errorf("unset: harness = %v, want empty", got)
+	}
+}

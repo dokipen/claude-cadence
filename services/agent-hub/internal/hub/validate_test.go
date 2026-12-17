@@ -148,3 +148,16 @@ func TestValidateProfileRepo(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateProfileHarness(t *testing.T) {
+	for _, h := range []string{"", "claude", "agy", "codex", "gemini", "my-cli_2", "a" + strings.Repeat("b", 31)} {
+		if err := ValidateProfileHarness(h); err != nil {
+			t.Errorf("ValidateProfileHarness(%q) = %v, want nil", h, err)
+		}
+	}
+	for _, h := range []string{"Claude", "my cli", "-agy", "2agy", "agy;rm -rf", "a" + strings.Repeat("b", 32), "agy\n"} {
+		if err := ValidateProfileHarness(h); err == nil {
+			t.Errorf("ValidateProfileHarness(%q) = nil, want error", h)
+		}
+	}
+}

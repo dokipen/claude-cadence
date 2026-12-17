@@ -1320,3 +1320,49 @@ func TestIntegration_MultiMiBListSessionsKeepsAgentOnline(t *testing.T) {
 		t.Fatal("timed out waiting for relay frame after large listSessions reply")
 	}
 }
+
+// /agents reports each profile's harness as agentd sent it (#869), omits it
+// when agentd sent none (an older agentd), and drops an invalid one without
+// refusing the agent.
+func TestIntegration_ProfileHarnessExposed(t *testing.T) {
+	apiToken := "test-api-token"
+	agentToken := "test-agent-token"
+	cfg := testConfig(apiToken, agentToken)
+	h, baseURL := startIntegrationServer(t, cfg)
+
+	simulateAgentWithProfiles(t, baseURL, agentToken, "harness-agent", map[string]hub.ProfileInfo{
+		"agy-agent": {Description: "agy", Repo: "https://github.com/test/repo", Harness: "agy"},
+		"old":       {Description: "older agentd", Repo: "https://github.com/test/repo"},
+		"bad":       {Description: "bad", Repo: "https://github.com/test/repo", Harness: "Not A Harness"},
+	})
+	waitForAgent(t, h, "harness-agent")
+
+	req, _ := http.NewRequest("GET", baseURL+"/api/v1/agents", nil)
+	req.Header.Set("Authorization", "Bearer "+apiToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("list agents: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Agents []struct {
+			Name     string                    `json:"name"`
+			Profiles map[string]map[string]any `json:"profiles"`
+		} `json:"agents"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(body.Agents) != 1 {
+		t.Fatalf("got %d agents, want 1", len(body.Agents))
+	}
+	p := body.Agents[0].Profiles
+	if got := p["agy-agent"]["harness"]; got != "agy" {
+		t.Errorf("agy-agent harness = %v, want agy", got)
+	}
+	for _, name := range []string{"old", "bad"} {
+		if v, ok := p[name]["harness"]; ok {
+			t.Errorf("%s: harness = %v, want omitted", name, v)
+		}
+	}
+}

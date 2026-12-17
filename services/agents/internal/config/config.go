@@ -283,6 +283,12 @@ type Profile struct {
 	VaultSecret string `yaml:"vault_secret,omitempty"` // Vault path for credentials (e.g. "secret/data/agentd/github/repo")
 	PluginDir   string `yaml:"plugin_dir,omitempty"`   // Claude Code plugin directory (available as {{.PluginDir}} in command template)
 	Type        string `yaml:"type,omitempty"`         // "agent" or "shell"; defaults to "agent"
+	// Harness names the agent CLI this profile runs ("claude", "agy",
+	// "codex", "gemini", ...), reported to the hub so the ticket watcher
+	// can read the session's screen with the right rules. Optional: when
+	// unset, EffectiveHarness infers it from the command's binary. Set it
+	// when the command starts with a wrapper (bwrap, a script).
+	Harness string `yaml:"harness,omitempty"`
 	// InheritEnv names credential env vars (see Config.CredentialEnvVars) that
 	// this profile's sessions may still inherit from agentd's environment.
 	// agentd strips them from every other session.
@@ -553,6 +559,9 @@ func validate(cfg *Config) error {
 		}
 		if p.Type != "" && p.Type != "agent" && p.Type != "shell" {
 			return fmt.Errorf("profile %q: type must be \"shell\" or \"agent\", got %q", name, p.Type)
+		}
+		if p.Harness != "" && !harnessRe.MatchString(p.Harness) {
+			return fmt.Errorf("profile %q: harness %q must be a lowercase name (letters, digits, '-' or '_', at most 32 characters)", name, p.Harness)
 		}
 		for _, k := range p.InheritEnv {
 			if !envVarNameRe.MatchString(k) {
