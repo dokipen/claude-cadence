@@ -10148,8 +10148,9 @@ def test_stored_agy_harness_drives_screen_parsing(tmp_path, monkeypatch):
 
 
 def test_profile_base_prefers_longest_suffix(monkeypatch):
-    monkeypatch.setitem(w.HARNESSES, "gy", w.HARNESSES["agy"])
-    assert w.profile_base("repo-agy") == "repo"  # not "repo-a"
+    # A harness name that ends in another's `-<name>`: the longest wins.
+    monkeypatch.setitem(w.HARNESSES, "x-agy", w.HARNESSES["agy"])
+    assert w.profile_base("repo-x-agy") == "repo"  # not "repo-x"
 
 
 def test_tier_map_to_agy_model_rejected():
