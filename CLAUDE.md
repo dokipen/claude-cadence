@@ -53,6 +53,11 @@ project_id: <project-name-or-id> # required for issues-api (accepts name or CUID
 ios_host: <agentd host name>         # optional: host for iOS Simulator tests
 ios_device_host: <agentd host name>  # optional: Mac with the iPhone attached (default: ios_host)
 android_host: <agentd host name>     # optional: Mac with the Android device attached
+
+## Ticket Watcher
+default_llm: claude          # optional: harness for tickets without llm:/profile: labels
+default_model_refine: fast   # optional: model tier (or name), per mode or for both
+profile_agy: <profile>       # optional: profile llm:agy runs (default <repo>-agy)
 ```
 
 **Verification and Build: one mise task each (recommended).** Put a single [mise](https://mise.jdx.dev) task in each section, `mise run verify` and `mise run build:<platform>`, rather than a long command line. `## Build` is optional; include it only if the project has a build step. The task uses the tools pinned in the repo's `mise.toml` and `mise.lock`, so an agent session and CI run the same thing instead of drifting apart. On a fresh checkout, run `mise run setup` (or `mise install`) first if mise is not set to install missing tools automatically. A free-form command (e.g. `flutter analyze && flutter test`) is still supported; nothing parses these sections differently. For mobile projects, use the task names from the mobile-pipeline task contract (`dokipen/mobile-pipeline`, `docs/task-contract.md`):
@@ -69,6 +74,8 @@ mise run build:android
 `verify` is static analysis plus unit tests with no simulator or device; a repo defines only the `build:<platform>` tasks (`ios`, `android`, `macos`, `web`) for platforms it ships. The `## Verification` command is read by `create-pr` pre-flight, which runs only the first command it finds: a multi-line `## Verification` silently runs just its first line, which is another reason to keep it to one task.
 
 The `Ticket Provider` section is optional. When omitted, the default provider is `github` (GitHub Issues via `gh` CLI), maintaining full backward compatibility.
+
+The `Ticket Watcher` section is optional. It sets the LLM (harness, model tier, effort) that `/lead-watch` and `/refine-watch` launch for tickets without `llm:`/`model:`/`effort:` labels, and maps harnesses to agentd profiles; see [`docs/ticket-session-labels.md`](docs/ticket-session-labels.md).
 
 The `Remote Test` section is optional. It pins the host the `remote-test` skill uses for each device (`ios-simulator`, `ios-device`, `android-device`); without it, the skill picks any online macOS host with the repo's `<repo>-claude` profile.
 

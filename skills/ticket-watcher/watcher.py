@@ -1423,21 +1423,70 @@ def blocker_label(b):
 
 # ---------------------------------------------------------------- session labels
 
-# Per-ticket session settings from ticket labels (#822).
+# Per-ticket session settings from ticket labels (#822, #868).
 SESSION_MODELS = ("opus", "sonnet", "haiku", "fable")
 SESSION_EFFORTS = ("low", "medium", "high", "xhigh", "max")
-SESSION_KEYS = ("model", "effort", "profile", "host")
+SESSION_KEYS = ("llm", "model", "effort", "profile", "host")
 MANUAL_ONLY = "manual-only"
 _MODEL_ID_RE = re.compile(r"claude-[a-z0-9]+(?:[-.][a-z0-9]+)*")
 _SESSION_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# Model tiers (#868), cheapest first. A tier names no vendor model: each
+# harness maps it (HARNESSES, or `tier_<tier>_<harness>:` in the repo's
+# `## Ticket Watcher` section). A tier mapped to None passes no model flag,
+# so the profile's own model runs.
+MODEL_TIERS = ("fast", "default", "best")
+_CLAUDE_FAMILY_TIER = {"haiku": "fast", "sonnet": "default", "opus": "best",
+                       "fable": "best"}
+
+
+def _claude_model_ok(v):
+    return v in SESSION_MODELS or (
+        len(v) <= 64 and _MODEL_ID_RE.fullmatch(v) is not None)
+
+
+def _claude_model_tier(v):
+    """Tier of a Claude model name or id, for the operator cap. An id's
+    family is its second word (`claude-opus-4-7`); an unknown family counts
+    as `best`, so the cap fails closed."""
+    fam = v if v in SESSION_MODELS else (v.split("-") + [""])[1]
+    return _CLAUDE_FAMILY_TIER.get(fam, "best")
+
+
+# One entry per harness the watcher can drive (#868): the CLI flags its
+# sessions take, which models it accepts and their tiers, and its default
+# tier mapping. Screen parsing (idle box, dialogs) is keyed on the same
+# names (harness_of). model_flag None: the harness takes no model flag, so
+# a `model:` label naming a model is held there, and only tiers mapped to
+# None (no flag) are accepted.
+Harness = collections.namedtuple(
+    "Harness", "name model_flag effort_flag model_ok model_tier tiers "
+               "prompt_flags")
+HARNESSES = {
+    CLAUDE: Harness(CLAUDE, "--model", "--effort", _claude_model_ok,
+                    _claude_model_tier,
+                    {"fast": "haiku", "default": None, "best": "opus"}, ()),
+    # agy runs a positional prompt in print mode and exits; -i runs it and
+    # keeps the TUI (#831). Its CLI model flag is not confirmed yet, so no
+    # model can be picked (only the `default` tier, which passes no flag).
+    AGY: Harness(AGY, None, "--effort", lambda v: False, lambda v: "best",
+                 {"fast": None, "default": None, "best": None}, ("-i",)),
+}
+
+
+def _model_syntax_ok(v):
+    """A `model:` value some harness could take: a tier or a model name any
+    registered harness accepts. The per-harness check runs once the harness
+    is known (resolve_model)."""
+    return v in MODEL_TIERS or any(h.model_ok(v) for h in HARNESSES.values())
 
 
 def _session_value_ok(key, v):
     if key == "model":
-        return v in SESSION_MODELS or (
-            len(v) <= 64 and _MODEL_ID_RE.fullmatch(v) is not None)
+        return _model_syntax_ok(v)
     if key == "effort":
         return v in SESSION_EFFORTS
+    if key == "llm":
+        return v in HARNESSES
     return _SESSION_NAME_RE.fullmatch(v) is not None  # profile, host
 
 
@@ -1447,12 +1496,14 @@ def _clip(v, limit=40):
 
 
 def session_request(labels):
-    """Parse a ticket's label names into session settings (#822). Returns
-    (req, reasons): req maps each of model/effort/profile/host found to its
-    value, plus "manual": True for `manual-only`; reasons lists what is
-    invalid (a key given twice, an empty or disallowed value). Keys match
-    case-insensitively; values are kept as-is (stripped). Other labels are
-    ignored. Host/profile availability is checked separately (pick_host)."""
+    """Parse a ticket's label names into session settings (#822, #868), the
+    single validator for session labels. Returns (req, reasons): req maps
+    each of llm/model/effort/profile/host found to its value, plus
+    "manual": True for `manual-only`; reasons lists what is invalid (a key
+    given twice, an empty or disallowed value, an unknown harness). Keys
+    match case-insensitively; values are kept as-is (stripped). Other labels
+    are ignored. Per-harness model checks, host/profile availability and
+    the operator cap are checked separately (Watcher._target)."""
     req, reasons, seen = {}, [], set()
     for raw in labels or ():
         if not isinstance(raw, str):
@@ -1473,6 +1524,9 @@ def session_request(labels):
         seen.add(key)
         if not v:
             reasons.append("empty %s value" % key)
+        elif key == "llm" and v not in HARNESSES:
+            reasons.append("llm %r is not supported (one of: %s)"
+                           % (_clip(v), ", ".join(sorted(HARNESSES))))
         elif not _session_value_ok(key, v):
             reasons.append("%s %r not allowed" % (key, _clip(v)))
         else:
@@ -1482,13 +1536,148 @@ def session_request(labels):
     return req, reasons
 
 
-def session_flags(req):
-    """CLI args for a session request: --model, then --effort (#822)."""
+def session_flags(req, harness=CLAUDE):
+    """CLI args for a session request on `harness`: its model flag, then its
+    effort flag (#822). `req["model"]` must already be a concrete model (a
+    tier resolved, see resolve_model); a harness without the flag gets none."""
+    h = HARNESSES[harness]
     flags = []
-    for k in ("model", "effort"):
-        if req.get(k):
-            flags += ["--" + k, req[k]]
+    if req.get("model") and h.model_flag:
+        flags += [h.model_flag, req["model"]]
+    if req.get("effort") and h.effort_flag:
+        flags += [h.effort_flag, req["effort"]]
     return flags
+
+
+def tier_rank(tier):
+    return MODEL_TIERS.index(tier)
+
+
+def resolve_model(value, harness, tiers=None):
+    """(model, tier, reason) for a `model:` value on `harness` (#868).
+    model is the concrete name to pass (None: no flag), tier its tier for
+    the cap; reason is the hold reason, else None. `tiers` overrides the
+    harness's tier mapping (repo config)."""
+    h = HARNESSES[harness]
+    if value in MODEL_TIERS:
+        mapping = dict(h.tiers)
+        mapping.update(tiers or {})
+        model = mapping.get(value)
+        if model is None:
+            if value == "default":
+                return None, "default", None
+            return None, value, ("model tier %s is not available for "
+                                 "harness %s" % (value, harness))
+        if not h.model_flag or not h.model_ok(model):
+            return None, value, ("model tier %s maps to %r, not a %s model"
+                                 % (value, _clip(model), harness))
+        # A repo remap (`tier_fast_claude: opus`) must not slip a costlier
+        # model past the cap: the tier for the cap is the higher of the
+        # label's tier and the mapped model's own (#868 review).
+        own = h.model_tier(model)
+        return model, max(value, own, key=tier_rank), None
+    if not h.model_flag:
+        return None, None, ("harness %s takes no model flag (model %r); use "
+                            "a model tier" % (harness, _clip(value)))
+    if not h.model_ok(value):
+        return None, None, ("model %r is not a %s model"
+                            % (_clip(value), harness))
+    return value, h.model_tier(value), None
+
+
+def model_cap_reason(model, tier, max_tier=None, allow_models=(),
+                     harness=CLAUDE, tier_label=None):
+    """Hold reason when the resolved model exceeds the operator cap (#868),
+    else None. No model flag (the profile's own model, which the operator
+    configured) is always allowed. --max-model-tier caps the tier (for a
+    tier label, the higher of it and the mapped model's tier: see
+    resolve_model); --allow-model lists the only models a ticket may pick.
+    A tier name in that list allows the tier only at the harness's built-in
+    mapping, so a repo remap of the tier is not covered by it. Both apply
+    when both are set."""
+    if model is None and tier in (None, "default"):
+        return None
+    if max_tier and tier is not None and tier_rank(tier) > tier_rank(max_tier):
+        return ("model %s (tier %s) is above the operator cap (tier %s)"
+                % (_clip(model or tier), tier, max_tier))
+    if allow_models and model not in allow_models and not (
+            tier_label in allow_models
+            and HARNESSES[harness].tiers.get(tier_label) == model):
+        return ("model %s is not in the operator's allowed models (%s)"
+                % (_clip(model or tier), ", ".join(sorted(allow_models))))
+    return None
+
+
+def effort_cap_reason(effort, max_effort=None):
+    """Hold reason when `effort` is above the operator's --max-effort."""
+    if effort and max_effort and \
+            SESSION_EFFORTS.index(effort) > SESSION_EFFORTS.index(max_effort):
+        return ("effort %s is above the operator cap (effort %s)"
+                % (effort, max_effort))
+    return None
+
+
+def profile_base(profile):
+    """The watcher profile without its harness suffix (#868):
+    `claude-cadence-claude` -> `claude-cadence`. A profile without a known
+    suffix is its own base."""
+    p = profile or ""
+    for name in sorted(HARNESSES, key=len, reverse=True):
+        if p.endswith("-" + name):
+            return p[:-len(name) - 1]
+    return p
+
+
+def harness_profile(harness, own_profile, config=None, own_harness=None):
+    """Profile that `llm:<harness>` runs (#868): the repo's
+    `profile_<harness>:` (Ticket Watcher section), else the watcher's own
+    profile when it already runs that harness (`own_harness`, by default
+    from its name), else `<base>-<harness>` from the watcher's profile."""
+    cfg = (config or {}).get("profile_" + harness)
+    if cfg:
+        return cfg
+    if (own_harness or harness_of(own_profile)) == harness:
+        return own_profile
+    base = profile_base(own_profile)
+    if not base or base in HARNESSES:  # a bare `agy` / `claude` profile
+        return harness
+    return "%s-%s" % (base, harness)
+
+
+# Keys of the repo's `## Ticket Watcher` section (#868).
+_WATCHER_CFG_RE = re.compile(
+    r"(default_(llm|model|effort)(_(lead|refine))?"
+    r"|profile_[a-z0-9]+|tier_(fast|default|best)_[a-z0-9]+)")
+
+
+def read_watcher_config(directory="."):
+    """(file, {key: value}) from the repo's `## Ticket Watcher` section
+    (#868), same file precedence as every repo section (docs/repo-config.md).
+    Only known keys are kept. Values are validated where used, so a bad
+    one holds the tickets it applies to (fail closed)."""
+    name, lines = read_repo_config_section("Ticket Watcher", directory)
+    if lines is None:
+        return None, {}
+    cfg = {}
+    for line in lines:
+        key, sep, _ = line.partition(":")
+        if sep and _WATCHER_CFG_RE.fullmatch(key) and key not in cfg:
+            v = config_key([line], key)
+            if v:
+                cfg[key] = v
+    return name, cfg
+
+
+def session_defaults(config, mode):
+    """Repo defaults for `mode` (#868): `default_<k>_<mode>` over
+    `default_<k>`, for llm, model and effort."""
+    out = {}
+    for k in ("llm", "model", "effort"):
+        v = config.get("default_%s_%s" % (k, mode)) or config.get(
+            "default_" + k)
+        if v:
+            out[k] = v
+    return out
 
 
 def _agent_online(a):
@@ -1700,9 +1889,25 @@ class Watcher:
                  orphan_grace=10, merged_pr=None, worked=None,
                  self_login=None, hold=DEFAULT_HOLD, local_work=None,
                  activity_window=30, repo=None, selfcheck=None,
-                 reexec_on_update=False, allow_profiles=()):
+                 reexec_on_update=False, allow_profiles=(),
+                 watcher_config=None, max_model_tier=None, allow_models=(),
+                 max_effort=None):
         # profile: labels beyond our own repo's profiles (#822)
         self.allow_profiles = set(allow_profiles)
+        # The repo's `## Ticket Watcher` keys (#868): harness -> profile
+        # map, tier map and per-mode defaults (read_watcher_config).
+        self.watcher_config = dict(watcher_config or {})
+        self.defaults = session_defaults(self.watcher_config, mode)
+        # Operator cap on the models a ticket (or a repo default) may pick.
+        if max_model_tier is not None and max_model_tier not in MODEL_TIERS:
+            raise ValueError("max_model_tier must be one of %s, got %r"
+                             % (", ".join(MODEL_TIERS), max_model_tier))
+        self.max_model_tier = max_model_tier
+        self.allow_models = set(allow_models)
+        if max_effort is not None and max_effort not in SESSION_EFFORTS:
+            raise ValueError("max_effort must be one of %s, got %r"
+                             % (", ".join(SESSION_EFFORTS), max_effort))
+        self.max_effort = max_effort
         # selfcheck: StaleCheck (or None); logs CODE UPDATED / CWD GONE (#773)
         self.selfcheck = selfcheck
         self.reexec_on_update = reexec_on_update
@@ -1869,40 +2074,112 @@ class Watcher:
             raise self._agents
         return self._agents
 
+    def _mapped_harnesses(self, profile):
+        return [h for h in sorted(HARNESSES) if profile
+                and self.watcher_config.get("profile_" + h) == profile]
+
+    def _tracked_harness(self, tr):
+        """The harness a tracked session runs: the stored one (#868), else
+        from its profile (an entry saved before #868)."""
+        return tr.get("harness") or self.harness_of(
+            tr.get("profile") or self.profile)
+
+    def harness_of(self, profile):
+        """The harness a profile runs (#868): the one whose
+        `profile_<harness>:` the repo's Ticket Watcher section maps to it,
+        else by its name (harness_of: `agy`/`*-agy` is agy). A profile the
+        repo maps to two harnesses is held in _target; here the name rule
+        decides."""
+        mapped = self._mapped_harnesses(profile)
+        if len(mapped) == 1:
+            return mapped[0]
+        return harness_of(profile)
+
     def _target(self, t):
-        """Where and how ticket t's session runs, from its labels (#822).
-        Returns (target, reasons). target has host, profile, flags, model,
-        effort, manual and labeled (any session label given); it is None
-        when the labels are invalid (reasons says why: fail closed, never
-        the default). A manual-only ticket gets a target with manual set and
-        nothing resolved. Unlabeled tickets get the watcher's host and
-        profile without any hub call."""
+        """Where and how ticket t's session runs (#822, #868). Precedence:
+        labels > the repo's Ticket Watcher defaults > the watcher's
+        --profile. Returns (target, reasons). target has host, profile,
+        harness, flags, model, tier, effort, manual and labeled (anything
+        differs from the watcher's own launch); it is None when the labels
+        (or a default they rely on) are invalid, conflict or exceed the
+        operator cap (reasons says why: fail closed, never the default). A
+        manual-only ticket gets a target with manual set and nothing
+        resolved. A ticket that resolves to the watcher's own profile with
+        no host label gets the watcher's host without any hub call."""
         req, reasons = session_request((t or {}).get("labels"))
         if req.get("manual"):
             return {"manual": True, "labeled": True, "host": None,
                     "profile": None, "flags": []}, []
         if reasons:
             return None, reasons
-        tgt = {"manual": False, "host": self.host,
-               "profile": req.get("profile") or self.profile,
-               "flags": session_flags(req), "model": req.get("model"),
-               "effort": req.get("effort"),
-               "labeled": any(k in req for k in SESSION_KEYS)}
-        if req.get("model") and harness_of(tgt["profile"]) == AGY:
-            # Model labels name Claude models; agy takes Gemini ones (#831).
-            return None, ["model labels are not supported for agy profile "
-                          "%s" % tgt["profile"]]
-        if "host" in req or "profile" in req:
+        dflt, cfg = self.defaults, self.watcher_config
+        if "profile" in req:
+            profile = req["profile"]
+            harness = self.harness_of(profile)
+            if req.get("llm") and req["llm"] != harness:
+                return None, ["llm:%s conflicts with profile %s (harness %s)"
+                              % (req["llm"], profile, harness)]
+        else:
+            harness = req.get("llm") or dflt.get("llm") \
+                or self.harness_of(self.profile)
+            if harness not in HARNESSES:  # only a repo default gets here
+                return None, ["repo default_llm %r is not supported"
+                              % _clip(harness)]
+            profile = harness_profile(harness, self.profile, cfg,
+                                      self.harness_of(self.profile))
+            if _SESSION_NAME_RE.fullmatch(profile) is None:
+                return None, ["repo profile_%s %r not allowed"
+                              % (harness, _clip(profile))]
+        if harness not in HARNESSES:
+            return None, ["harness %s is not supported" % harness]
+        if len(self._mapped_harnesses(profile)) > 1:
+            return None, ["repo maps profile %s to more than one harness (%s)"
+                          % (profile, ", ".join(
+                              self._mapped_harnesses(profile)))]
+        model = tier = None
+        mval = req.get("model") or dflt.get("model")
+        if mval and "model" not in req and not _model_syntax_ok(mval):
+            # No harness takes it (a typo): hold, as a bad default_effort
+            # does, rather than run the profile's model unnoticed.
+            return None, ["repo default_model %r not allowed" % _clip(mval)]
+        if mval:
+            tiers = {x: cfg["tier_%s_%s" % (x, harness)] for x in MODEL_TIERS
+                     if cfg.get("tier_%s_%s" % (x, harness))}
+            model, tier, why = resolve_model(mval, harness, tiers)
+            if why and "model" in req:
+                return None, [why]
+            if why:  # a valid default this harness cannot take: no flag
+                model = tier = None
+            why = model_cap_reason(
+                model, tier, self.max_model_tier, self.allow_models,
+                harness, mval if mval in MODEL_TIERS else None)
+            if why:
+                return None, [why]
+        effort = req.get("effort") or dflt.get("effort")
+        if effort and effort not in SESSION_EFFORTS:  # only a repo default
+            return None, ["repo default_effort %r not allowed"
+                          % _clip(effort)]
+        why = effort_cap_reason(effort, self.max_effort)
+        if why:
+            return None, [why]
+        flags = session_flags({"model": model, "effort": effort}, harness)
+        tgt = {"manual": False, "host": self.host, "profile": profile,
+               "harness": harness, "flags": flags, "model": model,
+               "tier": tier, "effort": effort,
+               "tier_label": mval if mval in MODEL_TIERS else None,
+               "labeled": any(k in req for k in SESSION_KEYS)
+               or profile != self.profile or bool(flags)}
+        if "host" in req or "profile" in req or profile != self.profile:
             try:
                 agents = self._hub_agents()
             except Exception as e:
                 self._note_net(e)
                 return None, ["hub agents lookup failed (%s)"
                               % type(e).__name__]
-            host, why = pick_host(agents, tgt["profile"], req.get("host"),
+            host, why = pick_host(agents, profile, req.get("host"),
                                   prefer=self.host)
             if not why:
-                why = profile_allowed(agents, tgt["profile"], host,
+                why = profile_allowed(agents, profile, host,
                                       self.host, self.profile,
                                       self.allow_profiles)
             if why:
@@ -2533,11 +2810,16 @@ class Watcher:
                 r += 1
         return r
 
-    def _track(self, n, sid, name, launched=None, host=None, profile=None):
+    def _track(self, n, sid, name, launched=None, host=None, profile=None,
+               harness=None):
+        profile = profile or self.profile
         self.s["tracked"][str(n)] = {
             "sid": sid, "name": name,
             # Where the session runs (#822): servicing uses this host.
-            "host": host or self.host, "profile": profile or self.profile,
+            "host": host or self.host, "profile": profile,
+            # The TUI to read (#868); an older entry falls back to the
+            # profile (Watcher.harness_of).
+            "harness": harness or self.harness_of(profile),
             "launched": self.clock() if launched is None else launched,
             "last_approve": 0, "human_since": None, "human_logged": False,
             "done_since": None, "misses": 0, "idle_since": None,
@@ -2566,7 +2848,8 @@ class Watcher:
                     for t in self.issues.list_state(st)}
         targets = {}
         for n, t in workable.items():
-            if t.get("labels"):
+            # Labels or repo defaults (#868) may move a ticket's session.
+            if t.get("labels") or self.defaults:
                 targets[n] = self._target(t)
         hosts = [self.host] + sorted(
             {tg["host"] for tg, _ in targets.values()
@@ -2604,9 +2887,9 @@ class Watcher:
                 self.log("live session %s: host %s is not %s, not adopted"
                          % (x["name"], host, tgt["host"]))
                 continue
-            cands.append((n, x, host))
+            cands.append((n, x, host, tgt.get("harness")))
         adopted = []
-        for n, x, host in cands:
+        for n, x, host, harness in cands:
             if n not in workable:
                 self.log("live session %s: #%d is not %s, not adopted"
                          % (x["name"], n, " or ".join(states)))
@@ -2624,7 +2907,7 @@ class Watcher:
             self._adopt_deferred.pop(n, None)
             # launched=0: age unknown, never taken for an early stop (#704)
             self._track(n, x["id"], x["name"], launched=0, host=host,
-                        profile=x.get("agent_profile"))
+                        profile=x.get("agent_profile"), harness=harness)
             if n in self.s["queue"]:
                 self.s["queue"].remove(n)
             self._drop_orphan(n)
@@ -2806,10 +3089,9 @@ class Watcher:
                 return  # stays queued; re-checked every tick
         args = (host, tgt["profile"], name, "/%s %d" % (self.mode, n))
         flags = list(tgt["flags"])
-        if harness_of(tgt["profile"]) == AGY:
-            # agy runs a positional prompt and exits; -i runs it and keeps
-            # the TUI (#831). The prompt stays last: `-i /lead N`.
-            flags.append("-i")
+        # agy runs a positional prompt and exits; -i runs it and keeps the
+        # TUI (#831). The prompt stays last: `-i /lead N`.
+        flags += HARNESSES[tgt["harness"]].prompt_flags
         if flags:
             r = self.hub.create(*args, flags=flags)
         else:  # unlabeled: the exact pre-#822 call
@@ -2823,16 +3105,23 @@ class Watcher:
             self.log("orphan #%d (IN_PROGRESS, no session): relaunching" % n)
             self._drop_orphan(n)
         self.s["launches"][str(n)] = self.s["launches"].get(str(n), 0) + 1
-        self._track(n, sid, name, host=host, profile=tgt["profile"])
+        self._track(n, sid, name, host=host, profile=tgt["profile"],
+                    harness=tgt["harness"])
         existing[host].add(name)
         self.persist()  # a kill later in this tick must not lose it (#772)
+        # The line names harness and model (#868): "model default" is the
+        # profile's own model (no flag); a tier shows what it mapped to.
+        model = tgt["model"] or "default"
+        if tgt.get("tier_label") and tgt["model"]:
+            model = "%s (tier %s)" % (tgt["model"], tgt["tier_label"])
+        what = "harness %s, model %s%s" % (
+            tgt["harness"], model,
+            ", effort %s" % tgt["effort"] if tgt["effort"] else "")
         if not tgt["labeled"]:
-            self.log("launched #%d as %s (%s)" % (n, name, sid))
+            self.log("launched #%d as %s (%s), %s" % (n, name, sid, what))
         else:
-            self.log("launched #%d as %s (%s) on %s, profile %s%s"
-                     % (n, name, sid, host, tgt["profile"],
-                        "".join(", %s %s" % (k, tgt[k])
-                                for k in ("model", "effort") if tgt[k])))
+            self.log("launched #%d as %s (%s) on %s, profile %s, %s"
+                     % (n, name, sid, host, tgt["profile"], what))
 
     def _being_worked(self, n, t):
         """True when ticket n is already being worked outside this watcher:
@@ -3032,7 +3321,7 @@ class Watcher:
             if self._handle_stopped(n, key, tr, now, dead, state):
                 return
 
-        agy = harness_of(tr.get("profile") or self.profile) == AGY
+        agy = self._tracked_harness(tr) == AGY
         kind = self._classify(sess, ctx, down, screen_check, agy)
         # agy_menu() only accepts a menu that ends the screen.
         if kind == PERMISSION and from_peek and not agy \
@@ -4459,6 +4748,31 @@ def cmd_peek(args):
     sys.stdout.write(strip_ansi(text))
 
 
+def session_options(args, directory="."):
+    """(Watcher kwargs, log_startup) for per-ticket LLM selection (#868),
+    from the parsed args and the repo's `## Ticket Watcher` section in
+    `directory`. log_startup(log) logs the config and cap lines once the
+    Watcher exists. Exits on a bad --allow-model name."""
+    for m in args.allow_model:
+        if not _model_syntax_ok(m):
+            sys.exit("bad --allow-model name: %r" % m)
+    cfg_file, cfg = read_watcher_config(directory)
+    kw = {"watcher_config": cfg, "max_model_tier": args.max_model_tier,
+          "allow_models": args.allow_model, "max_effort": args.max_effort}
+
+    def log_startup(log):
+        if cfg_file:
+            log("session config from %s: %s" % (cfg_file, ", ".join(
+                "%s=%s" % (k, _log_safe(v)) for k, v in sorted(cfg.items()))
+                or "no keys"))
+        if args.max_model_tier or args.allow_model or args.max_effort:
+            log("operator model cap: max tier %s, allowed models %s, max "
+                "effort %s" % (args.max_model_tier or "none",
+                               ", ".join(args.allow_model) or "any",
+                               args.max_effort or "none"))
+    return kw, log_startup
+
+
 def build_parser(cls=argparse.ArgumentParser):
     ap = cls(description=__doc__)
     sub = ap.add_subparsers(dest="cmd")
@@ -4526,6 +4840,21 @@ def build_parser(cls=argparse.ArgumentParser):
                     help="profile a `profile:` ticket label may name besides "
                          "this repo's own profiles (#822), e.g. a generic or "
                          "shell profile. Repeatable")
+    ap.add_argument("--max-model-tier", choices=list(MODEL_TIERS),
+                    help="operator cap (#868): a ticket label or repo default "
+                         "may not pick a model above this tier (fast < "
+                         "default < best); such tickets are held. Caps only "
+                         "the models a ticket picks with a flag: no model "
+                         "flag runs the profile's own model")
+    ap.add_argument("--max-effort", choices=list(SESSION_EFFORTS),
+                    help="operator cap (#868): a ticket label or repo default "
+                         "may not set a higher effort (low < medium < high < "
+                         "xhigh < max); such tickets are held")
+    ap.add_argument("--allow-model", action="append", default=[],
+                    metavar="NAME",
+                    help="operator allow-list (#868): the only models (or "
+                         "tier names) a ticket label or repo default may "
+                         "pick; others are held. Repeatable")
     ap.add_argument("--reexec-on-update", action="store_true",
                     help="re-exec with the same argv when watcher.py changes "
                          "on disk and still compiles (state persists; the "
@@ -4594,6 +4923,7 @@ def main(argv=None):
     for p in args.allow_profile:
         if _SESSION_NAME_RE.fullmatch(p) is None:
             sys.exit("bad --allow-profile name: %r" % p)
+    session_kw, session_log = session_options(args)  # exits on bad input
     hold = ([] if args.no_default_hold else list(DEFAULT_HOLD)) + args.hold
     try:
         for p in args.hold:
@@ -4623,7 +4953,8 @@ def main(argv=None):
                 peek=lambda h, s: peek_screen(hub_url, h, s),
                 selfcheck=StaleCheck(__file__),
                 reexec_on_update=args.reexec_on_update,
-                allow_profiles=args.allow_profile)
+                allow_profiles=args.allow_profile, **session_kw)
+    session_log(w.log)
     w.log("watching %s mode=%s host=%s profile=%s prefix=%s max=%d poll=%ds"
           % (project, args.mode, host, profile, prefix, w.max, args.poll))
     if "/.worktrees/" in os.getcwd() + "/":

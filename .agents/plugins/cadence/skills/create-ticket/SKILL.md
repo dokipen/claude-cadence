@@ -78,11 +78,14 @@ Gather the following — infer from arguments where possible, otherwise ask the 
 | **Acceptance criteria** | Yes | Bullet list of conditions that define "done" |
 | **Label/type** | If unclear | `bug`, `enhancement`, `chore`, etc. — see default logic below |
 | **Target project** | If no `project_id` in `CLAUDE.md` | Ask the user which project to use |
+| **Session labels** | No | `llm:claude\|agy`, `model:fast\|default\|best` (or a model name), `effort:<level>`: which LLM the Claude Code lead watcher and the Claude Code refine watcher launch for the ticket. Add them only when the user asks for them; never prompt for them. See [`docs/ticket-session-labels.md`](../../docs/ticket-session-labels.md) |
 
 **Default label logic:** Infer the label from context before asking. If the user explicitly states a type, use it as-is without second-guessing. Otherwise apply these rules:
 - `enhancement` — feature requests, new capabilities, or improvements
 - `bug` — defects, errors, or broken behavior
 - `chore` — maintenance, upgrades, refactoring, or housekeeping with no user-visible change
+
+**Session labels** are applied like the type label (resolve each label's ID; with the Issues API create a missing `llm:*`, `model:*` or `effort:*` label with `issues label create --name <name> --color <hex>`). Use only the values in [`docs/ticket-session-labels.md`](../../docs/ticket-session-labels.md): an invalid one holds the ticket in the watcher. Never add `profile:`, `host:` or `manual-only` unless the user names that label.
 
 Ask the user only when the type is genuinely ambiguous after applying these rules (e.g., a vague one-liner that could be bug or enhancement). If asking, include the label question in the same single prompt as any other missing fields — do not ask about the label separately.
 
