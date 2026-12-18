@@ -1264,6 +1264,8 @@ describe("SessionList — harness logo (ticket 870)", () => {
     expect(logo.getAttribute("alt")).toBe("Claude Code");
     expect(logo.getAttribute("title")).toBe("Claude Code · profile repo-claude");
     expect(getByTestId("sidebar-session-kill").nextElementSibling).toBe(logo);
+    // Small enough for Vite to inline as a data URI: pin it by the Claude terracotta.
+    expect(decodeURIComponent(logo.getAttribute("src") ?? "")).toMatch(/claude\.svg$|#D97757/i);
   });
 
   it("shows the Antigravity logo for an agy profile (name rule when the hub reports no harness)", () => {
@@ -1272,6 +1274,24 @@ describe("SessionList — harness logo (ticket 870)", () => {
     expect(logo).toBe(getByTestId("sidebar-session-harness"));
     expect(logo.getAttribute("data-harness")).toBe("agy");
     expect(logo.getAttribute("title")).toBe("Antigravity · profile gridiot-app-agy");
+    expect(logo.getAttribute("src")).toMatch(/antigravity\.svg$/);
+    expect(getByTestId("sidebar-session-kill").nextElementSibling).toBe(logo);
+  });
+
+  it("shows no logo for a shell profile", () => {
+    const { queryByTestId } = renderRow(agentWith({ shell: { type: "shell" } }), sessionOn("s1", "shell"));
+    expect(queryByTestId("sidebar-session-harness")).toBeNull();
+  });
+
+  it("uses the name rule for a profile the agent does not list", () => {
+    const { getByTestId } = renderRow(agentWith({}), sessionOn("s1", "gone-agy"));
+    expect(getByTestId("sidebar-session-harness").getAttribute("data-harness")).toBe("agy");
+  });
+
+  it("keeps the logo while a session is being destroyed", () => {
+    const { getByTestId, queryByTestId } = renderRow(agentWith({ "repo-claude": { harness: "claude" } }), sessionOn("s1", "repo-claude", "destroying"));
+    expect(queryByTestId("sidebar-session-kill")).toBeNull();
+    expect(getByTestId("sidebar-session-harness").getAttribute("data-harness")).toBe("claude");
   });
 
   it("prefers the hub-reported harness over the profile name", () => {
@@ -1292,19 +1312,18 @@ describe("SessionList — harness logo (ticket 870)", () => {
   });
 
   it("is not focusable or clickable", () => {
-    const onSessionClick = vi.fn();
-    const { getByTestId } = render(
-      <SessionList
-        {...defaultProps}
-        onSessionClick={onSessionClick}
-        agents={[agentWith({ "repo-claude": { harness: "claude" } })]}
-        sessions={[sessionOn("s1", "repo-claude")]}
-      />,
-    );
+    const { getByTestId } = renderRow(agentWith({ "repo-claude": { harness: "claude" } }), sessionOn("s1", "repo-claude"));
     const logo = getByTestId("sidebar-session-harness");
-    expect(logo.closest("button")).toBeNull();
+    // Not a control, nor inside one, and out of the tab order.
+    expect(logo.closest("button, a, [role=button]")).toBeNull();
     expect(logo.hasAttribute("tabindex")).toBe(false);
-    fireEvent.click(logo);
-    expect(onSessionClick).not.toHaveBeenCalled();
+    expect(logo.tabIndex).toBeLessThan(0);
+    expect(logo.getAttribute("role")).toBeNull();
+  });
+
+  it("renders no empty action group for an inactive row with an unknown harness", () => {
+    const { getByTestId } = renderRow(agentWith({ "repo-codex": { harness: "codex" } }), sessionOn("s1", "repo-codex", "stopped"));
+    const wrapper = getByTestId("sidebar-session").parentElement!;
+    expect(wrapper.children).toHaveLength(1);
   });
 });

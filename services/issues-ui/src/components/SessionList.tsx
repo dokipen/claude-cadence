@@ -289,6 +289,7 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
                         }
                       : null;
                   const harness = sessionHarness(agent, as.session.agentProfile);
+                  const showControls = isActive && !!as.session.id && as.session.state !== "destroying";
                   const ticketRef = sessionTicketRef(as.session.name, projectId);
                   const ticketState = ticketRef ? ticketStates.get(ticketRefKey(ticketRef)) : undefined;
                   const sessionContent = (
@@ -342,8 +343,10 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
                           sessionContent
                         )}
                       </button>
+                      {(showControls || harness) && (
                       <div className={styles.sidebarSessionActions}>
-                        {isActive && as.session.id && as.session.state !== "destroying" && (<>
+                        {showControls && (
+                          <>
                           <button
                             type="button"
                             className={styles.sidebarSessionInputButton}
@@ -374,10 +377,13 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
                           >
                             <StopCircle size={14} />
                           </button>
-                        </>)}
-                        {/* Always shown, active or not, so the column lines up. */}
+                          </>
+                        )}
+                        {/* Shown on active and inactive rows alike, always last, so the
+                            logos line up at the row's right edge. */}
                         {harness ? <HarnessLogo harness={harness} profile={as.session.agentProfile} /> : null}
                       </div>
+                      )}
                     </div>
                   );
                 })}
