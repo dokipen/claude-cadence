@@ -380,8 +380,13 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
                             </>
                           )}
                           {/* Shown on active and inactive rows alike, always last, so the
-                              logos line up at the row's right edge. */}
-                          {harness ? <HarnessLogo harness={harness} profile={as.session.agentProfile} /> : null}
+                              logos line up at the row's right edge. With no logo, an empty
+                              slot keeps the Stop buttons in line with the other rows'. */}
+                          {harness ? (
+                            <HarnessLogo harness={harness} profile={as.session.agentProfile} />
+                          ) : (
+                            <span className={styles.sidebarSessionHarness} aria-hidden="true" data-testid="sidebar-session-harness-slot" />
+                          )}
                         </div>
                       )}
                     </div>

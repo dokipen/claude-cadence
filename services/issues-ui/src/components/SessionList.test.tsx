@@ -1304,7 +1304,11 @@ describe("SessionList — harness logo (ticket 870)", () => {
   it("shows no logo for a harness it does not know", () => {
     const { queryByTestId, getByTestId } = renderRow(agentWith({ "repo-codex": { harness: "codex" } }), sessionOn("s1", "repo-codex"));
     expect(queryByTestId("sidebar-session-harness")).toBeNull();
-    expect(getByTestId("sidebar-session-kill")).toBeTruthy();
+    // An empty, hidden slot after Stop keeps the Stop buttons aligned across rows.
+    const slot = getByTestId("sidebar-session-kill").nextElementSibling!;
+    expect(slot.getAttribute("data-testid")).toBe("sidebar-session-harness-slot");
+    expect(slot.getAttribute("aria-hidden")).toBe("true");
+    expect(slot.childNodes).toHaveLength(0);
   });
 
   it("shows the logo for an inactive session, without the action buttons", () => {
