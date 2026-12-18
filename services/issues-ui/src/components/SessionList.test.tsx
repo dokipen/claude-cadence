@@ -1234,3 +1234,77 @@ describe("SessionList — resize handle (#866)", () => {
     expect(onResize).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("SessionList — harness logo (ticket 870)", () => {
+  const agentWith = (profiles: Record<string, { harness?: string; type?: string }>): Agent =>
+    create(AgentSchema, {
+      name: "host",
+      profiles: Object.fromEntries(
+        Object.entries(profiles).map(([k, p]) => [k, { description: "", repo: "", type: p.type ?? "", harness: p.harness }]),
+      ),
+      status: "online",
+      lastSeen: "2024-01-01T00:00:00Z",
+    }) as unknown as Agent;
+
+  const sessionOn = (id: string, profile: string, state = "running"): AgentSession => {
+    const s = makeSession(id, "host");
+    s.session.agentProfile = profile;
+    s.session.state = state;
+    return s;
+  };
+
+  const renderRow = (agent: Agent, session: AgentSession) =>
+    render(<SessionList {...defaultProps} agents={[agent]} sessions={[session]} />);
+
+  it("shows the Claude logo for a Claude profile, right after the Stop button", () => {
+    const { getByTestId } = renderRow(agentWith({ "repo-claude": { harness: "claude" } }), sessionOn("s1", "repo-claude"));
+    const logo = getByTestId("sidebar-session-harness");
+    expect(logo.tagName).toBe("IMG");
+    expect(logo.getAttribute("data-harness")).toBe("claude");
+    expect(logo.getAttribute("alt")).toBe("Claude Code");
+    expect(logo.getAttribute("title")).toBe("Claude Code · profile repo-claude");
+    expect(getByTestId("sidebar-session-kill").nextElementSibling).toBe(logo);
+  });
+
+  it("shows the Antigravity logo for an agy profile (name rule when the hub reports no harness)", () => {
+    const { getByTestId, getByAltText } = renderRow(agentWith({ "gridiot-app-agy": {} }), sessionOn("s1", "gridiot-app-agy"));
+    const logo = getByAltText("Antigravity");
+    expect(logo).toBe(getByTestId("sidebar-session-harness"));
+    expect(logo.getAttribute("data-harness")).toBe("agy");
+    expect(logo.getAttribute("title")).toBe("Antigravity · profile gridiot-app-agy");
+  });
+
+  it("prefers the hub-reported harness over the profile name", () => {
+    const { getByTestId } = renderRow(agentWith({ "repo-agy": { harness: "claude" } }), sessionOn("s1", "repo-agy"));
+    expect(getByTestId("sidebar-session-harness").getAttribute("data-harness")).toBe("claude");
+  });
+
+  it("shows no logo for a harness it does not know", () => {
+    const { queryByTestId, getByTestId } = renderRow(agentWith({ "repo-codex": { harness: "codex" } }), sessionOn("s1", "repo-codex"));
+    expect(queryByTestId("sidebar-session-harness")).toBeNull();
+    expect(getByTestId("sidebar-session-kill")).toBeTruthy();
+  });
+
+  it("shows the logo for an inactive session, without the action buttons", () => {
+    const { getByTestId, queryByTestId } = renderRow(agentWith({ "repo-claude": { harness: "claude" } }), sessionOn("s1", "repo-claude", "stopped"));
+    expect(queryByTestId("sidebar-session-kill")).toBeNull();
+    expect(getByTestId("sidebar-session-harness").getAttribute("data-harness")).toBe("claude");
+  });
+
+  it("is not focusable or clickable", () => {
+    const onSessionClick = vi.fn();
+    const { getByTestId } = render(
+      <SessionList
+        {...defaultProps}
+        onSessionClick={onSessionClick}
+        agents={[agentWith({ "repo-claude": { harness: "claude" } })]}
+        sessions={[sessionOn("s1", "repo-claude")]}
+      />,
+    );
+    const logo = getByTestId("sidebar-session-harness");
+    expect(logo.closest("button")).toBeNull();
+    expect(logo.hasAttribute("tabindex")).toBe(false);
+    fireEvent.click(logo);
+    expect(onSessionClick).not.toHaveBeenCalled();
+  });
+});

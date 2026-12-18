@@ -10,6 +10,9 @@ import { parseSessionName, stripProjectPrefix } from "../utils/sessionName";
 import { useTicketStates, ticketRefKey, type TicketRef } from "../hooks/useTicketStates";
 import { SessionOutputTooltip } from "./SessionOutputTooltip";
 import { TicketStateIcon } from "./TicketStateIcon";
+import { sessionHarness, HARNESS_LABELS, type KnownHarness } from "../utils/sessionHarness";
+import claudeLogo from "../assets/harness/claude.svg";
+import antigravityLogo from "../assets/harness/antigravity.svg";
 import { SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, sidebarMaxWidth, clampSidebarWidth } from "./sidebarWidth";
 
 /** Keyboard step for the resize handle, in px (Shift for the large step). */
@@ -49,6 +52,29 @@ function sessionTicketRef(name: string, projectId?: string): TicketRef | null {
   const ticketProject = parsed.projectId ?? projectId;
   if (parsed.ticketNumber == null || !ticketProject) return null;
   return { projectId: ticketProject, number: parsed.ticketNumber };
+}
+
+const HARNESS_LOGOS: Record<KnownHarness, string> = {
+  claude: claudeLogo,
+  agy: antigravityLogo,
+};
+
+/** The harness logo after the Stop button: an image, not a control. */
+function HarnessLogo({ harness, profile }: { harness: KnownHarness; profile: string }) {
+  const label = HARNESS_LABELS[harness];
+  return (
+    <img
+      className={styles.sidebarSessionHarness}
+      src={HARNESS_LOGOS[harness]}
+      alt={label}
+      title={`${label} · profile ${profile}`}
+      width={14}
+      height={14}
+      draggable={false}
+      data-testid="sidebar-session-harness"
+      data-harness={harness}
+    />
+  );
 }
 
 // Set to true to show session state and source for debugging
@@ -262,6 +288,7 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
                           repoUrl: as.session.repoUrl,
                         }
                       : null;
+                  const harness = sessionHarness(agent, as.session.agentProfile);
                   const ticketRef = sessionTicketRef(as.session.name, projectId);
                   const ticketState = ticketRef ? ticketStates.get(ticketRefKey(ticketRef)) : undefined;
                   const sessionContent = (
@@ -315,8 +342,8 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
                           sessionContent
                         )}
                       </button>
-                      {isActive && as.session.id && as.session.state !== "destroying" && (
-                        <div className={styles.sidebarSessionActions}>
+                      <div className={styles.sidebarSessionActions}>
+                        {isActive && as.session.id && as.session.state !== "destroying" && (<>
                           <button
                             type="button"
                             className={styles.sidebarSessionInputButton}
@@ -347,8 +374,10 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
                           >
                             <StopCircle size={14} />
                           </button>
-                        </div>
-                      )}
+                        </>)}
+                        {/* Always shown, active or not, so the column lines up. */}
+                        {harness ? <HarnessLogo harness={harness} profile={as.session.agentProfile} /> : null}
+                      </div>
                     </div>
                   );
                 })}

@@ -599,6 +599,19 @@
   background: rgba(128, 128, 128, 0.08);
 }
 
+/* Harness logo (Claude / Antigravity) after the Stop button: an image, not a
+   control. The padding matches the buttons', so it sits in the same column on
+   active and inactive rows; slightly dimmed to sit quietly in the sidebar. */
+.sidebarSessionHarness {
+  display: block;
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  margin: 0 0.35rem;
+  opacity: 0.85;
+  user-select: none;
+}
+
 .sidebarSessionOpen {
   color: var(--primary);
   font-weight: 600;

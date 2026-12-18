@@ -47,6 +47,10 @@ message AgentProfile {
   // displays this instead of the dictionary key. The dictionary key remains the
   // internal identifier used to select and reference the profile.
   optional string name = 4;
+  // harness is the agent CLI the profile runs ("claude", "agy", ...), as
+  // agentd reports it: its harness: setting, else inferred from the profile's
+  // command. Absent when unknown (e.g. a shell profile, or an older agentd).
+  optional string harness = 5;
 }
 
 // Agent represents an available agent with its profiles and status.
