@@ -344,45 +344,45 @@ export function SessionList({ agents, sessions, openKeys, minimizedKeys, onSessi
                         )}
                       </button>
                       {(showControls || harness) && (
-                      <div className={styles.sidebarSessionActions}>
-                        {showControls && (
-                          <>
-                          <button
-                            type="button"
-                            className={styles.sidebarSessionInputButton}
-                            onClick={(e) => { void handleSendInput(e, as.agentName, as.session.id!, "\r"); }}
-                            aria-label="Send return"
-                            title="Send return"
-                            data-testid="sidebar-session-return"
-                          >
-                            <CornerDownLeft size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            className={styles.sidebarSessionInputButton}
-                            onClick={(e) => { void handleSendInput(e, as.agentName, as.session.id!, "\x1b"); }}
-                            aria-label="Send escape"
-                            title="Send escape"
-                            data-testid="sidebar-session-esc"
-                          >
-                            ⎋
-                          </button>
-                          <button
-                            type="button"
-                            className={styles.sidebarSessionKillButton}
-                            onClick={(e) => handleKill(e, as.agentName, as.session.id!, as.session.state)}
-                            aria-label="Stop session"
-                            title="Stop session"
-                            data-testid="sidebar-session-kill"
-                          >
-                            <StopCircle size={14} />
-                          </button>
-                          </>
-                        )}
-                        {/* Shown on active and inactive rows alike, always last, so the
-                            logos line up at the row's right edge. */}
-                        {harness ? <HarnessLogo harness={harness} profile={as.session.agentProfile} /> : null}
-                      </div>
+                        <div className={styles.sidebarSessionActions}>
+                          {showControls && (
+                            <>
+                              <button
+                                type="button"
+                                className={styles.sidebarSessionInputButton}
+                                onClick={(e) => { void handleSendInput(e, as.agentName, as.session.id!, "\r"); }}
+                                aria-label="Send return"
+                                title="Send return"
+                                data-testid="sidebar-session-return"
+                              >
+                                <CornerDownLeft size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className={styles.sidebarSessionInputButton}
+                                onClick={(e) => { void handleSendInput(e, as.agentName, as.session.id!, "\x1b"); }}
+                                aria-label="Send escape"
+                                title="Send escape"
+                                data-testid="sidebar-session-esc"
+                              >
+                                ⎋
+                              </button>
+                              <button
+                                type="button"
+                                className={styles.sidebarSessionKillButton}
+                                onClick={(e) => handleKill(e, as.agentName, as.session.id!, as.session.state)}
+                                aria-label="Stop session"
+                                title="Stop session"
+                                data-testid="sidebar-session-kill"
+                              >
+                                <StopCircle size={14} />
+                              </button>
+                            </>
+                          )}
+                          {/* Shown on active and inactive rows alike, always last, so the
+                              logos line up at the row's right edge. */}
+                          {harness ? <HarnessLogo harness={harness} profile={as.session.agentProfile} /> : null}
+                        </div>
                       )}
                     </div>
                   );

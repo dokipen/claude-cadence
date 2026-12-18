@@ -5,6 +5,8 @@ import { render, fireEvent, cleanup, act } from "@testing-library/react";
 import { create } from "@bufbuild/protobuf";
 import { AgentSchema, SessionSchema } from "../gen/hub/v1/hub_pb";
 import { SessionList } from "./SessionList";
+import claudeLogo from "../assets/harness/claude.svg";
+import antigravityLogo from "../assets/harness/antigravity.svg";
 import type { Agent, AgentStatus } from "../types";
 import type { AgentSession } from "../hooks/useAllSessions";
 
@@ -1264,8 +1266,7 @@ describe("SessionList — harness logo (ticket 870)", () => {
     expect(logo.getAttribute("alt")).toBe("Claude Code");
     expect(logo.getAttribute("title")).toBe("Claude Code · profile repo-claude");
     expect(getByTestId("sidebar-session-kill").nextElementSibling).toBe(logo);
-    // Small enough for Vite to inline as a data URI: pin it by the Claude terracotta.
-    expect(decodeURIComponent(logo.getAttribute("src") ?? "")).toMatch(/claude\.svg$|#D97757/i);
+    expect(logo.getAttribute("src")).toBe(claudeLogo);
   });
 
   it("shows the Antigravity logo for an agy profile (name rule when the hub reports no harness)", () => {
@@ -1274,7 +1275,8 @@ describe("SessionList — harness logo (ticket 870)", () => {
     expect(logo).toBe(getByTestId("sidebar-session-harness"));
     expect(logo.getAttribute("data-harness")).toBe("agy");
     expect(logo.getAttribute("title")).toBe("Antigravity · profile gridiot-app-agy");
-    expect(logo.getAttribute("src")).toMatch(/antigravity\.svg$/);
+    expect(logo.getAttribute("src")).toBe(antigravityLogo);
+    expect(antigravityLogo).not.toBe(claudeLogo);
     expect(getByTestId("sidebar-session-kill").nextElementSibling).toBe(logo);
   });
 
