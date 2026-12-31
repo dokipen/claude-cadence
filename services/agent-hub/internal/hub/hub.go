@@ -435,10 +435,16 @@ func (h *Hub) Call(ctx context.Context, agent *ConnectedAgent, method string, pa
 		agent.mu.Unlock()
 	}()
 
-	writeCtx, writeCancel := context.WithTimeout(ctx, h.heartbeatTimeout)
-	err = agent.Conn().Write(writeCtx, websocket.MessageText, data)
-	writeCancel()
+	// The write is detached from ctx's cancellation (writeAgentConn, ticket
+	// 871): a caller that gives up mid-write must not close the agent's shared
+	// connection. ctx still bounds how long this call waits, for the write and
+	// for the response below.
+	err = h.writeAgentConn(ctx, agent, websocket.MessageText, data)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// The caller left; the connection is fine.
+			return nil, ctxErr
+		}
 		// Do not increment consecutiveRPCFailures here. A write failure means
 		// the WebSocket connection itself is broken; HandleAgentConnection's read
 		// loop will detect the error, exit, and call markOfflineIfCurrent to
@@ -726,8 +732,43 @@ func (h *Hub) WriteTerminalFrame(ctx context.Context, agentName string, sessionI
 	}
 
 	frame := EncodeTerminalFrame(sessionID, payload)
+	return h.writeAgentConn(ctx, agent, websocket.MessageBinary, frame)
+}
 
-	writeCtx, cancel := context.WithTimeout(ctx, h.heartbeatTimeout)
-	defer cancel()
-	return agent.Conn().Write(writeCtx, websocket.MessageBinary, frame)
+// writeAgentConn writes one message to agent's shared WebSocket on behalf of a
+// caller (an RPC caller or a browser's terminal relay).
+//
+// The write must not inherit the caller's cancellation (ticket 871).
+// coder/websocket closes the WHOLE connection when the ctx passed to Write
+// ends while the frame is being written, and this connection is shared by
+// every caller, the heartbeat and all terminal relays for the agent. A browser
+// closing its tab or a REST client disconnecting mid-write would otherwise
+// knock the agent offline for everyone. So:
+//
+//   - a caller whose ctx is already done sends nothing;
+//   - the write runs with context.WithoutCancel(ctx) (values kept,
+//     cancellation and deadline dropped), bounded by heartbeatTimeout so a
+//     write to a stalled agent still ends (closing a connection that is dead
+//     anyway);
+//   - the write runs in its own goroutine, so a caller whose ctx ends while
+//     the write is queued or in progress returns ctx.Err() at once and the
+//     write finishes (or times out) in the background. A detached write
+//     outlives its caller by at most heartbeatTimeout.
+func (h *Hub) writeAgentConn(ctx context.Context, agent *ConnectedAgent, typ websocket.MessageType, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	conn := agent.Conn()
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.heartbeatTimeout)
+	errCh := make(chan error, 1)
+	go func() {
+		defer cancel()
+		errCh <- conn.Write(writeCtx, typ, data)
+	}()
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
