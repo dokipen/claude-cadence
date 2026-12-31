@@ -81,7 +81,9 @@ func startWctxHub(t *testing.T, hbTimeout time.Duration) (*Hub, string, *atomic.
 
 // waitWriteBlocked returns once the hub's write is observably blocked
 // mid-frame: some bytes (but fewer than a whole frame, frameSize) were written
-// since base, and the count has not grown for a settle period.
+// since base, and the count has not grown for a settle period. It assumes
+// nothing else writes to the conn after base, which holds because
+// startWctxHub's heartbeat interval is an hour.
 func waitWriteBlocked(t *testing.T, written *atomic.Int64, base int64, frameSize int) {
 	t.Helper()
 	const settle = 150 * time.Millisecond
@@ -254,7 +256,9 @@ func TestCall_AlreadyCancelledCtxSendsNothing(t *testing.T) {
 // reads, it ends after that bound and closes the stalled connection, even
 // though its caller left long before.
 func TestCall_DetachedWriteBoundedByHeartbeatTimeout(t *testing.T) {
-	const hbTimeout = 500 * time.Millisecond
+	// Long enough that waitWriteBlocked's settle period fits well inside it on
+	// a slow CI runner, so the write is still in flight when the caller cancels.
+	const hbTimeout = 2 * time.Second
 	h, url, written := startWctxHub(t, hbTimeout)
 	conn := connectRawAgent(t, url, "wctx-bound")
 	defer conn.CloseNow()
@@ -275,7 +279,7 @@ func TestCall_DetachedWriteBoundedByHeartbeatTimeout(t *testing.T) {
 	waitWriteBlocked(t, written, base, len(payload))
 	cancelReturnsPromptly(t, cancel, done)
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(hbTimeout + 5*time.Second)
 	for agent.Status() == StatusOnline && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
