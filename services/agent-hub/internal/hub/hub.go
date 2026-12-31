@@ -438,11 +438,16 @@ func (h *Hub) Call(ctx context.Context, agent *ConnectedAgent, method string, pa
 	// The write is detached from ctx's cancellation (writeAgentConn, ticket
 	// 871): a caller that gives up mid-write must not close the agent's shared
 	// connection. ctx still bounds how long this call waits, for the write and
-	// for the response below.
+	// for the response below. If ctx ends while the write is queued or in
+	// progress, Call returns ctx.Err() but the detached write may still deliver
+	// the request, and the agent may run it (createSession, destroySession,
+	// writeConfig, ...) although the caller saw a cancel or timeout. Only a ctx
+	// already done on entry guarantees nothing is sent.
 	err = h.writeAgentConn(ctx, agent, websocket.MessageText, data)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			// The caller left; the connection is fine.
+			// The caller left. The connection is fine, but the request may
+			// still have been delivered.
 			return nil, ctxErr
 		}
 		// Do not increment consecutiveRPCFailures here. A write failure means
@@ -754,6 +759,10 @@ func (h *Hub) WriteTerminalFrame(ctx context.Context, agentName string, sessionI
 //     the write is queued or in progress returns ctx.Err() at once and the
 //     write finishes (or times out) in the background. A detached write
 //     outlives its caller by at most heartbeatTimeout.
+//
+// A ctx.Err() return therefore does not mean nothing was sent: the background
+// write may still deliver data, and the agent may act on it (for an RPC, run
+// the request). Only a ctx already done on entry guarantees nothing is sent.
 func (h *Hub) writeAgentConn(ctx context.Context, agent *ConnectedAgent, typ websocket.MessageType, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err

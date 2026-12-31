@@ -28,9 +28,11 @@ import (
 // not drained a frame (at most ~MaxSnapshotFrameSize) for this long, i.e. the
 // connection is stalled and the keepalive would soon declare it dead anyway.
 // 10s matches the hub's default per-write bound (heartbeat.timeout) and is
-// well past the old 5s relay-end bound, so a merely slow hub recovers, while a
-// wedged one cannot pin writeMu (and so every other relay and RPC response)
-// indefinitely.
+// well past the old 5s relay-end bound, so a merely slow hub recovers.
+//
+// The trade-off: a cancelled relay's in-flight write can hold writeMu for up
+// to relayFrameWriteTimeout after the cancel. A replacement relay for the same
+// session, and every RPC response, queues behind it during that time.
 const relayFrameWriteTimeout = 10 * time.Second
 
 // writeRelayFrame writes one binary relay frame to hubConn under writeMu.
@@ -38,7 +40,9 @@ const relayFrameWriteTimeout = 10 * time.Second
 // held so time queued behind other writers cannot expire it mid-frame, and is
 // never cancelled by stop. stop is checked once writeMu is held: if it is done
 // the frame is not sent and stop's error is returned, so a cancelled relay
-// stops sending without tearing down the shared connection.
+// stops sending without tearing down the shared connection. A write already
+// in flight when stop ends keeps writeMu, so other writers (a replacement
+// relay, RPC responses) wait up to relayFrameWriteTimeout for it.
 func (c *Client) writeRelayFrame(stop context.Context, hubConn *websocket.Conn, frame []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()

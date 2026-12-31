@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ func TestRunTerminalRelay_CancelDuringBlockedHubWriteKeepsHubConnOpen(t *testing
 	// Fake hub peer: accepts, but does not read until released.
 	release := make(chan struct{})
 	marker := make(chan struct{})
+	var markerOnce sync.Once
 	peerErr := make(chan error, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
@@ -52,7 +54,7 @@ func TestRunTerminalRelay_CancelDuringBlockedHubWriteKeepsHubConnOpen(t *testing
 				return
 			}
 			if typ == websocket.MessageText && string(data) == "marker" {
-				close(marker)
+				markerOnce.Do(func() { close(marker) })
 			}
 		}
 	}))
